@@ -61,7 +61,10 @@ internal class AndroidContactsProvider(context: Context) {
         /** Integer TYPE column (shared `data2` key) where the kind has one. */
         val typeColumn: String? get() = if (this == NAME || this == NOTE || this == PHOTO) null else Data.DATA2
 
-        companion object { fun of(mimeType: String): Kind? = entries.firstOrNull { it.mimeType == mimeType } }
+        companion object {
+            private val BY_MIME_TYPE = entries.associateBy { it.mimeType }
+            fun of(mimeType: String): Kind? = BY_MIME_TYPE[mimeType]
+        }
     }
 
     data class RawSource(val rawContactId: Long, val contactId: Long, val account: ContactAccount?, val writable: Boolean, val version: Int)
@@ -200,7 +203,8 @@ internal class AndroidContactsProvider(context: Context) {
         )
         val args = listOfNotNull(afterContactId?.toString(), updatedSince?.toString()).toTypedArray()
         val cursor = resolver.query(
-            Contacts.CONTENT_URI, CONTACT_PROJECTION, clauses.joinToString(" AND ").ifEmpty { null },
+            Contacts.CONTENT_URI.buildUpon().appendQueryParameter(ContactsContract.LIMIT_PARAM_KEY, (capped + 1).toString()).build(),
+            CONTACT_PROJECTION, clauses.joinToString(" AND ").ifEmpty { null },
             args.takeIf { it.isNotEmpty() }, "${Contacts._ID} ASC",
         ) ?: return Page.Failed(Failure.PROVIDER_UNAVAILABLE)
         cursor.use { c ->
@@ -615,15 +619,16 @@ internal class AndroidContactsProvider(context: Context) {
     private fun fields(raws: Collection<RawSource>): List<Field> {
         val writable = raws.associate { it.rawContactId to it.writable }
         val out = mutableListOf<Field>()
-        val mimeArgs = Kind.entries.map { it.mimeType }
-        writable.keys.toList().chunked(MAX_SQL_ARGS - mimeArgs.size).forEach { chunk ->
-            val selection = "${Data.RAW_CONTACT_ID} IN (${chunk.joinToString(",") { "?" }}) AND ${Data.MIMETYPE} IN (${mimeArgs.joinToString(",") { "?" }})"
-            val args = (chunk.map(Long::toString) + mimeArgs).toTypedArray()
+        writable.keys.toList().chunked(MAX_SQL_ARGS - MIME_ARGS.size).forEach { chunk ->
+            val selection = "${Data.RAW_CONTACT_ID} IN (${chunk.joinToString(",") { "?" }}) AND ${Data.MIMETYPE} IN ($MIME_PLACEHOLDERS)"
+            val args = (chunk.map(Long::toString) + MIME_ARGS).toTypedArray()
             resolver.query(Data.CONTENT_URI, DATA_PROJECTION, selection, args, "${Data.RAW_CONTACT_ID} ASC, ${Data.IS_PRIMARY} DESC, ${Data._ID} ASC")?.use { c ->
                 while (c.moveToNext()) {
                     val kind = Kind.of(c.getString(2) ?: continue) ?: continue
                     val rawId = c.getLong(1)
-                    val values = kind.columns.associateWith { column -> c.getString(DATA_PROJECTION.indexOf(column)) }
+                    val columnIndices = KIND_COLUMN_INDICES.getValue(kind)
+                    val values = LinkedHashMap<String, String?>(columnIndices.size)
+                    for ((column, index) in columnIndices) values[column] = c.getString(index)
                     out += Field(c.getLong(0), rawId, kind, values, writable[rawId] != true, c.getInt(3) != 0, c.getInt(4))
                 }
             } ?: throw IOException("contacts provider unavailable")
@@ -669,5 +674,11 @@ internal class AndroidContactsProvider(context: Context) {
             Data._ID, Data.RAW_CONTACT_ID, Data.MIMETYPE, Data.IS_PRIMARY, Data.DATA_VERSION,
             Data.DATA1, Data.DATA2, Data.DATA3, Data.DATA4, Data.DATA5, Data.DATA6, Data.DATA7, Data.DATA8, Data.DATA9, Data.DATA10, Data.DATA14,
         )
+        private val DATA_COLUMN_INDEX = DATA_PROJECTION.withIndex().associate { (i, col) -> col to i }
+        private val KIND_COLUMN_INDICES = Kind.entries.associateWith { kind ->
+            kind.columns.map { it to DATA_COLUMN_INDEX.getValue(it) }
+        }
+        private val MIME_ARGS = Kind.entries.map { it.mimeType }
+        private val MIME_PLACEHOLDERS = MIME_ARGS.joinToString(",") { "?" }
     }
 }

@@ -31,14 +31,18 @@ pub(crate) struct Settlement {
 
 /// Settles this gateway's unattempted commands against the active send rules. Changes nothing
 /// under the restore guard, outside the active epoch, or without a sending rule.
-pub(crate) fn settle(conn: &Connection, ctx: &Ctx, now_ms: i64) -> Result<Settlement, Error> {
+pub(crate) fn settle(
+    conn: &Connection,
+    ctx: &Ctx,
+    now_ms: i64,
+    rules: &SendRules,
+) -> Result<Settlement, Error> {
     let Some(epoch) = ctx.active_epoch else {
         return Ok(Settlement::default());
     };
     if restore_guarded(conn)? {
         return Ok(Settlement::default());
     }
-    let rules = SendRules::load(conn, ctx.device_id, now_ms)?;
     if rules.is_empty() {
         return Ok(Settlement::default());
     }

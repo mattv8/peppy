@@ -30,7 +30,6 @@ const (
 	// conversationRefreshAttempts bounds the scans one refresh spends on updates that arrive mid-scan.
 	conversationRefreshAttempts   = 3
 	conversationEventDrainTimeout = 5 * time.Second
-	conversationEventDrainPoll    = 20 * time.Millisecond
 	// conversationIndexMaxAge bounds how long a published index is reused without a rescan.
 	conversationIndexMaxAge = 10 * time.Minute
 	// conversationProbeMaxGap bounds re-adoption after a clean stream reopen.
@@ -1173,6 +1172,7 @@ func (link *Link) recordQueuedConversationEventFor(generation uint64, source lib
 	link.clearConversationProbeBasisLocked()
 	if pending && link.pendingConversationEvents > 0 {
 		link.pendingConversationEvents--
+		link.signalConversationEventsDrainedLocked()
 	}
 	id := conversation.GetConversationID()
 	routingChanged := conversationRoutingChanged(id, link.conversationRecords[id], conversation)
@@ -1216,6 +1216,7 @@ func (link *Link) invalidateConversationIndexLocked() {
 	link.unidentifiedConversationRecords = nil
 	link.conversationEvents = []conversationEvent{{Code: "conversation_resync"}}
 	link.pendingConversationEvents = 0
+	link.signalConversationEventsDrainedLocked()
 	link.indexRevision++
 }
 
@@ -1230,6 +1231,7 @@ func (link *Link) clearConversationIndexLocked() {
 	link.unidentifiedConversationRecords = nil
 	link.conversationEvents = nil
 	link.pendingConversationEvents = 0
+	link.signalConversationEventsDrainedLocked()
 	link.indexRevision++
 }
 

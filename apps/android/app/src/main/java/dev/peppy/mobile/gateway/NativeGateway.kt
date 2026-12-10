@@ -95,7 +95,10 @@ class GatewaySession(
     val deviceId: String,
     internal val bearerToken: String,
     internal val generation: Long,
-)
+    internal val vaultId: String = "",
+) {
+    internal fun reachabilityBinding() = GatewayReachabilityBinding(origin, vaultId, deviceId, bearerToken, generation)
+}
 /** Credential-only binding used for authenticated reachability checks while vault keys are locked. */
 internal class GatewayReachabilityBinding(
     val origin: String,
@@ -353,7 +356,11 @@ object NativeGateway {
             val prefs = prefs(context)
             val identity = identity(prefs) ?: return null
             val token = prefs.getString(P_TOKEN, null)?.let { secretBox.open(P_TOKEN, it) } ?: return null
-            GatewaySession(opened, identity.origin, identity.deviceId, String(token, Charsets.UTF_8), generation)
+            try {
+                GatewaySession(opened, identity.origin, identity.deviceId, String(token, Charsets.UTF_8), generation, identity.vaultId)
+            } finally {
+                token.fill(0)
+            }
         }
     }
 

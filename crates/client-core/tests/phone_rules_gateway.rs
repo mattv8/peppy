@@ -175,6 +175,121 @@ fn first_run_sets_the_cursor_so_earlier_messages_never_fire() {
 }
 
 #[test]
+fn idle_passes_do_not_write_with_or_without_settled_entries() {
+    let mut p = pair();
+    let now = now_ms();
+    p.gateway.run_phone_rules(now, 0).unwrap();
+    let observer = raw(&p.gateway_cfg.database_path);
+    let version = || {
+        observer
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = version();
+    observer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    p.gateway.run_phone_rules(now, 0).unwrap();
+    p.gateway.phone_rules_overview(now).unwrap();
+    assert!(p.gateway.take_phone_rules_notices().unwrap().is_empty());
+    assert_eq!(version(), before);
+    observer.execute_batch("ROLLBACK").unwrap();
+
+    p.rules(
+        PLUGIN,
+        json!([sender_rule("archive-known", json!(["archive"]), false)]),
+        now,
+    );
+    p.gateway.run_phone_rules(now, 0).unwrap();
+    p.gateway.phone_rules_overview(now).unwrap();
+    let before = version();
+    observer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    p.gateway.run_phone_rules(now, 0).unwrap();
+    p.gateway.phone_rules_overview(now).unwrap();
+    assert!(p.gateway.take_phone_rules_notices().unwrap().is_empty());
+    assert_eq!(version(), before);
+    observer.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn withdrawing_last_rule_publishes_empty_state() {
+    let mut p = pair();
+    let now = now_ms();
+    p.rules(
+        PLUGIN,
+        json!([sender_rule("archive", json!(["archive"]), false)]),
+        now,
+    );
+    assert_eq!(
+        p.gateway.run_phone_rules(now, 0).unwrap().records_published,
+        1
+    );
+    assert!(
+        p.desktop
+            .withdraw_phone_rule_set(p.gateway_id(), PLUGIN, now + 1)
+            .unwrap()
+    );
+    p.server.upload(&p.desktop);
+    p.server.sync(&p.gateway);
+    assert_eq!(
+        p.gateway
+            .run_phone_rules(now + 1, 0)
+            .unwrap()
+            .records_published,
+        1
+    );
+    let published: String = raw(&p.gateway_cfg.database_path)
+        .query_row(
+            "SELECT v FROM metadata WHERE k='phone_rules_state_published'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&published).unwrap()["entries"],
+        json!([])
+    );
+}
+
+#[test]
+fn revision_sync_preserves_switches_and_week_counts_cover_seven_days() {
+    let mut p = pair();
+    let now = now_ms();
+    p.gateway
+        .set_phone_rule_entry_enabled(PLUGIN, p.desktop_cfg.device_id, false)
+        .unwrap();
+    p.rules(
+        PLUGIN,
+        json!([sender_rule("archive-known", json!(["archive"]), false)]),
+        now,
+    );
+    let first = p.gateway.phone_rules_overview(now).unwrap();
+    assert!(!first.entries[0].enabled);
+    assert_eq!(first.entries[0].changed_at_ms, Some(now));
+    let conn = raw(&p.gateway_cfg.database_path);
+    let day = now.div_euclid(24 * HOUR_MS);
+    for (offset, organized, held, refused) in [(0, 1, 2, 3), (6, 4, 5, 6), (7, 100, 100, 100)] {
+        conn.execute("INSERT INTO phone_rule_counts(plugin_id,writer_device_id,utc_day,organized,held,refused) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![PLUGIN, p.desktop_cfg.device_id.to_string(), day - offset, organized, held, refused]).unwrap();
+    }
+    let view = p.gateway.phone_rules_overview(now).unwrap();
+    assert_eq!(
+        (
+            view.entries[0].organized_7d,
+            view.entries[0].held_7d,
+            view.entries[0].refused_7d
+        ),
+        (5, 7, 9)
+    );
+    p.rules(
+        PLUGIN,
+        json!([sender_rule("archive-new", json!(["archive"]), false)]),
+        now + 1,
+    );
+    let view = p.gateway.phone_rules_overview(now + 1).unwrap();
+    assert!(!view.entries[0].enabled);
+    assert_eq!(view.entries[0].changed_at_ms, Some(now + 1));
+}
+
+#[test]
 fn an_incoming_sms_after_an_archive_rule_is_archived_once() {
     let mut p = pair();
     p.gateway.run_phone_rules(now_ms(), 0).unwrap();

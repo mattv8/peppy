@@ -100,6 +100,7 @@ type Link struct {
 	conversationIndexGeneration     uint64
 	conversationIndexStreamEpoch    uint64
 	pendingConversationEvents       uint64
+	conversationEventsDrained       chan struct{}
 	pendingRoutingUpdate            bool
 	settings                        *gmproto.Settings
 	settingsAt                      time.Time
@@ -905,26 +906,37 @@ func (link *Link) sessionEvidenceRequestLocked() func() {
 
 // awaitConversationEventsApplied waits briefly for accepted conversation updates to reach the index.
 func (link *Link) awaitConversationEventsApplied(ctx context.Context) bool {
+	link.mu.Lock()
+	if link.pendingConversationEvents == 0 {
+		link.mu.Unlock()
+		return true
+	}
 	ctx, cancel := context.WithTimeout(ctx, conversationEventDrainTimeout)
 	defer cancel()
-	ticker := time.NewTicker(conversationEventDrainPoll)
-	defer ticker.Stop()
-	for link.hasPendingConversationEvents() {
+	for link.pendingConversationEvents != 0 {
+		if link.conversationEventsDrained == nil {
+			link.conversationEventsDrained = make(chan struct{})
+		}
+		waitCh := link.conversationEventsDrained
+		link.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return false
-		case <-ticker.C:
+		case <-waitCh:
 		}
+		link.mu.Lock()
 	}
+	link.mu.Unlock()
 	return true
 }
 
 var errConversationScanSuperseded = errors.New("conversation_scan_superseded")
 
-func (link *Link) hasPendingConversationEvents() bool {
-	link.mu.Lock()
-	defer link.mu.Unlock()
-	return link.pendingConversationEvents != 0
+func (link *Link) signalConversationEventsDrainedLocked() {
+	if link.pendingConversationEvents == 0 && link.conversationEventsDrained != nil {
+		close(link.conversationEventsDrained)
+		link.conversationEventsDrained = nil
+	}
 }
 
 func refreshConversationIndexJSON(refusal string) string {
@@ -1328,11 +1340,9 @@ func (link *Link) persistRuntimeAuthSnapshot(generation, revision uint64, snapsh
 	link.auth = snapshot
 	link.authPersistRevision = revision
 	link.seq++
-	auth, authErr := json.Marshal(link.auth)
-	state := persistedState{Version: stateVersion, Seq: link.seq, State: link.state, PairingFrom: link.pairingFrom, StopCode: link.stopCode, PairingEvidenceID: link.pairingEvidenceID, Auth: auth}
-	encoded, stateErr := json.Marshal(state)
+	encoded, err := link.marshalPersistedStateLocked()
 	link.mu.Unlock()
-	if authErr != nil || stateErr != nil {
+	if err != nil {
 		return errPersistFailed
 	}
 	if err := link.host.PersistState(encoded); err != nil {
@@ -1679,17 +1689,20 @@ func (link *Link) completeTerminal(completion *terminalCompletion) {
 	link.persistMu.Lock()
 	link.mu.Lock()
 	persistCurrent := link.pendingCompletion == completion && link.state == completion.state.State && link.stopCode == completion.state.StopCode && (link.stateRevision == completion.revision || link.closed)
-	var encoded []byte
+	var state persistedState
 	var err error
 	if persistCurrent {
 		link.seq++
-		state := completion.state
+		state = completion.state
 		state.Seq = link.seq
-		encoded, err = json.Marshal(state)
 	}
 	link.mu.Unlock()
-	if persistCurrent && err == nil {
-		err = link.host.PersistState(encoded)
+	if persistCurrent {
+		encoded, marshalErr := json.Marshal(state)
+		err = marshalErr
+		if err == nil {
+			err = link.host.PersistState(encoded)
+		}
 	}
 	link.persistMu.Unlock()
 
@@ -1923,6 +1936,24 @@ func (link *Link) recordPingHealthFor(queued queuedEvent) {
 	link.enqueueOutput(hostOutput{kind: "health", code: "ok", generation: queued.generation, revision: revision, streamEpoch: streamEpoch, requireGeneration: true, requireRevision: true, requireStreamEpoch: true})
 }
 
+type persistedStateWrite struct {
+	Version           int             `json:"version"`
+	Seq               uint64          `json:"seq"`
+	State             string          `json:"state"`
+	PairingFrom       string          `json:"pairing_from,omitempty"`
+	StopCode          string          `json:"stop_code"`
+	PairingEvidenceID string          `json:"pairing_evidence_id,omitempty"`
+	Auth              *libgm.AuthData `json:"auth"`
+}
+
+func (link *Link) persistedStateWriteLocked(auth *libgm.AuthData) persistedStateWrite {
+	return persistedStateWrite{Version: stateVersion, Seq: link.seq, State: link.state, PairingFrom: link.pairingFrom, StopCode: link.stopCode, PairingEvidenceID: link.pairingEvidenceID, Auth: auth}
+}
+
+func (link *Link) marshalPersistedStateLocked() ([]byte, error) {
+	return json.Marshal(link.persistedStateWriteLocked(link.auth))
+}
+
 // persist writes the envelope. It writes nothing once the link is closed.
 func (link *Link) persistIfGeneration(generation uint64) error {
 	link.persistMu.Lock()
@@ -1933,11 +1964,9 @@ func (link *Link) persistIfGeneration(generation uint64) error {
 		return nil
 	}
 	link.seq++
-	auth, err := json.Marshal(link.auth)
-	state := persistedState{Version: stateVersion, Seq: link.seq, State: link.state, PairingFrom: link.pairingFrom, StopCode: link.stopCode, PairingEvidenceID: link.pairingEvidenceID, Auth: auth}
-	encoded, marshalErr := json.Marshal(state)
+	encoded, err := link.marshalPersistedStateLocked()
 	link.mu.Unlock()
-	if err != nil || marshalErr != nil {
+	if err != nil {
 		return errPersistFailed
 	}
 	if err := link.host.PersistState(encoded); err != nil {
@@ -1955,11 +1984,9 @@ func (link *Link) persist() error {
 		return errLinkClosed
 	}
 	link.seq++
-	auth, err := json.Marshal(link.auth)
-	state := persistedState{Version: stateVersion, Seq: link.seq, State: link.state, PairingFrom: link.pairingFrom, StopCode: link.stopCode, PairingEvidenceID: link.pairingEvidenceID, Auth: auth}
-	encoded, marshalErr := json.Marshal(state)
+	encoded, err := link.marshalPersistedStateLocked()
 	link.mu.Unlock()
-	if err != nil || marshalErr != nil {
+	if err != nil {
 		return errPersistFailed
 	}
 	if err := link.host.PersistState(encoded); err != nil {

@@ -25,6 +25,8 @@ internal class MmsImageFitter(
         parts: List<MmsFitPart>,
         measure: (List<MmsFitPart>) -> Long,
     ): MmsFitResult {
+        val cache = DecodedSourceCache()
+        try {
         if (parts.none { it.resizable }) return MmsFitResult.Impossible
         val directory = File(root, commandId)
         load(directory, fingerprint, parts)?.let { cached ->
@@ -47,7 +49,7 @@ internal class MmsImageFitter(
             if (missing >= 0) {
                 if (preparations >= MAX_PREPARATIONS_PER_COMMAND || beforePreparation?.invoke() == false) return transient(directory)
                 preparations++
-                when (val candidate = nextCandidate(parts[missing], missing, attempts, directory)) {
+                when (val candidate = nextCandidate(parts[missing], missing, attempts, directory, cache)) {
                     is EncodeResult.Success -> selected[missing] = parts[missing].copy(file = candidate.file, mediaType = "image/jpeg", name = jpegName(parts[missing].name))
                     EncodeResult.Invalid -> return impossible(directory)
                     EncodeResult.Transient -> return transient(directory)
@@ -68,7 +70,7 @@ internal class MmsImageFitter(
                 if (attempts[index] >= LADDER.size) continue
                 if (preparations >= MAX_PREPARATIONS_PER_COMMAND || beforePreparation?.invoke() == false) return transient(directory)
                 preparations++
-                when (val candidate = nextCandidate(parts[index], index, attempts, directory)) {
+                when (val candidate = nextCandidate(parts[index], index, attempts, directory, cache)) {
                     is EncodeResult.Success -> {
                         selected[index] = parts[index].copy(file = candidate.file, mediaType = "image/jpeg", name = jpegName(parts[index].name))
                         nextPart = index + 1
@@ -83,6 +85,7 @@ internal class MmsImageFitter(
             }
             if (!advanced) return impossible(directory)
         }
+        } finally { cache.clear() }
     }
 
     /** null means the PDU could not be measured, so oversize is not proven. */
@@ -122,11 +125,11 @@ internal class MmsImageFitter(
         }
     }.getOrNull()
 
-    private fun nextCandidate(part: MmsFitPart, index: Int, attempts: IntArray, directory: File): EncodeResult {
+    private fun nextCandidate(part: MmsFitPart, index: Int, attempts: IntArray, directory: File, cache: DecodedSourceCache): EncodeResult {
         var retryableFailure = false
         while (attempts[index] < LADDER.size) {
             val (edge, quality) = LADDER[attempts[index]++]
-            when (val result = encode(part.file, edge, quality, File(directory, "$index-$edge-$quality.jpg"))) {
+            when (val result = encode(part.file, index, edge, quality, File(directory, "$index-$edge-$quality.jpg"), cache)) {
                 EncodeResult.Retryable -> retryableFailure = true
                 else -> return result
             }
@@ -137,7 +140,17 @@ internal class MmsImageFitter(
     private fun impossible(directory: File): MmsFitResult { directory.deleteRecursively(); return MmsFitResult.Impossible }
     private fun transient(directory: File): MmsFitResult { directory.deleteRecursively(); return MmsFitResult.Transient }
 
-    private fun encode(source: File, edge: Int, quality: Int, destination: File): EncodeResult {
+    private class DecodedSourceCache {
+        var index: Int = -1
+        var bitmap: Bitmap? = null
+        fun clear() {
+            bitmap?.let { if (!it.isRecycled) it.recycle() }
+            bitmap = null
+            index = -1
+        }
+    }
+
+    private fun encode(source: File, index: Int, edge: Int, quality: Int, destination: File, cache: DecodedSourceCache): EncodeResult {
         encoder?.let {
             return try { EncodeResult.Success(it(source, edge, quality, destination)) }
             catch (_: OutOfMemoryError) { EncodeResult.Transient }
@@ -147,25 +160,33 @@ internal class MmsImageFitter(
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P && source.extension.lowercase() in setOf("heic", "heif")) return EncodeResult.Invalid
         return try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(source.path, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return EncodeResult.Invalid
-            val sample = sampleSize(bounds.outWidth, bounds.outHeight)
-            val bitmap = BitmapFactory.decodeFile(source.path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return EncodeResult.Invalid
-            var oriented: Bitmap? = null
+            val cached = cache.bitmap
+            val oriented = if (cache.index == index && cached != null && !cached.isRecycled) cached else {
+                cache.clear()
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(source.path, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return EncodeResult.Invalid
+                val sample = sampleSize(bounds.outWidth, bounds.outHeight)
+                val bitmap = BitmapFactory.decodeFile(source.path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return EncodeResult.Invalid
+                val result = try { orient(bitmap, orientation(source)) } catch (error: Throwable) {
+                    bitmap.recycle()
+                    throw error
+                }
+                if (result !== bitmap) bitmap.recycle()
+                cache.index = index
+                cache.bitmap = result
+                result
+            }
             var resized: Bitmap? = null
             try {
-                oriented = orient(bitmap, orientation(source))
                 val scale = minOf(1f, edge.toFloat() / maxOf(oriented.width, oriented.height))
                 resized = if (scale < 1f) Bitmap.createScaledBitmap(oriented, (oriented.width * scale).toInt().coerceAtLeast(1), (oriented.height * scale).toInt().coerceAtLeast(1), true) else oriented
                 destination.outputStream().use { resized.compress(Bitmap.CompressFormat.JPEG, quality, it) }
                 destination.takeIf { it.isFile && it.length() > 0 }?.let(EncodeResult::Success) ?: EncodeResult.Invalid
             } finally {
                 if (resized != null && resized !== oriented) resized.recycle()
-                if (oriented != null && oriented !== bitmap) oriented.recycle()
-                bitmap.recycle()
             }
-        } catch (_: OutOfMemoryError) { EncodeResult.Transient }
+        } catch (_: OutOfMemoryError) { cache.clear(); EncodeResult.Transient }
         catch (_: java.io.IOException) { EncodeResult.Transient }
         catch (_: RuntimeException) { EncodeResult.Invalid }
     }
@@ -194,11 +215,19 @@ internal class MmsImageFitter(
         val base = name?.substringBeforeLast('.', name)?.ifEmpty { "image" } ?: "image"
         val bounded = StringBuilder()
         var offset = 0
+        var usedBytes = 0
         while (offset < base.length) {
             val codePoint = base.codePointAt(offset)
-            val character = String(Character.toChars(codePoint))
-            if (bounded.toString().toByteArray(Charsets.UTF_8).size + character.toByteArray(Charsets.UTF_8).size > MAX_JPEG_BASENAME_BYTES) break
-            bounded.append(character)
+            val charBytes = when {
+                codePoint <= 0x7F -> 1
+                codePoint <= 0x7FF -> 2
+                codePoint in 0xD800..0xDFFF -> 1
+                codePoint <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (usedBytes + charBytes > MAX_JPEG_BASENAME_BYTES) break
+            bounded.appendCodePoint(codePoint)
+            usedBytes += charBytes
             offset += Character.charCount(codePoint)
         }
         return "${bounded.ifEmpty { "image" }}.jpg"

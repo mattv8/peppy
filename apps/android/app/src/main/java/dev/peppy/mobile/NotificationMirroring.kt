@@ -16,6 +16,7 @@ import dev.peppy.mobile.diagnostics.BackgroundDiagnostics
 import dev.peppy.mobile.diagnostics.PhoneReadDiagnostics
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.gateway.GatewayPolicyHost
+import dev.peppy.mobile.gateway.GatewaySession
 import dev.peppy.mobile.gateway.NativeGateway
 import dev.peppy.mobile.notifications.NotificationAppMetadata
 import dev.peppy.mobile.phoneread.AndroidPhoneReadNotifications
@@ -151,9 +152,12 @@ internal object NotificationExtraction {
         val markReadSupported: Boolean,
     )
 
-    fun extract(context: Context, sbn: StatusBarNotification, isSilent: Boolean = false): Captured? {
+    fun extract(context: Context, sbn: StatusBarNotification, isSilent: Boolean = false): Captured? =
+        extract(context, sbn, isSilent, null, false)
+
+    fun extract(context: Context, sbn: StatusBarNotification, isSilent: Boolean, precomputedDefaultSms: String?, hasDefaultSms: Boolean): Captured? {
         val notification = sbn.notification ?: return null
-        if (sbn.packageName == context.packageName || sbn.packageName == defaultSmsPackage(context)) return null
+        if (sbn.packageName == context.packageName || sbn.packageName == (if (hasDefaultSms) precomputedDefaultSms else defaultSmsPackage(context))) return null
         if (sbn.isOngoing || (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return null
         val extras = notification.extras ?: return null
         if (extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE) || extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0) return null
@@ -180,9 +184,10 @@ internal object NotificationExtraction {
             val c = value[index]
             if (c.isHighSurrogate() && (index + 1 == value.length || !value[index + 1].isLowSurrogate())) { index++; continue }
             if (c.isLowSurrogate()) { index++; continue }
-            val point = Character.codePointAt(value, index); val part = String(Character.toChars(point)); val bytes = part.toByteArray(Charsets.UTF_8)
-            if (used + bytes.size > maxBytes) break
-            output.append(part); used += bytes.size; index += Character.charCount(point)
+            val point = Character.codePointAt(value, index)
+            val bytes = when { point <= 0x7F -> 1; point <= 0x7FF -> 2; point <= 0xFFFF -> 3; else -> 4 }
+            if (used + bytes > maxBytes) break
+            output.appendCodePoint(point); used += bytes; index += Character.charCount(point)
         }
         return output.toString()
     }
@@ -209,8 +214,10 @@ class NotificationMirrorService : NotificationListenerService() {
     private fun capturePosted(sbn: StatusBarNotification, rankingMap: RankingMap?) {
         // Default-SMS notifications remain excluded from mirroring, but can wake the separate
         // local effect runner. This runs on the listener handler, never the main thread.
-        if (phoneReadPendingHint && sbn.packageName == defaultSmsPackage()) schedulePhoneReads()
-        val capture = NotificationExtraction.extract(applicationContext, sbn, isSilent(sbn, rankingMap)) ?: return
+        val hasDefaultSms = phoneReadPendingHint
+        val smsPackage = if (hasDefaultSms) defaultSmsPackage() else null
+        if (hasDefaultSms && sbn.packageName == smsPackage) schedulePhoneReads()
+        val capture = NotificationExtraction.extract(applicationContext, sbn, isSilent(sbn, rankingMap), smsPackage, hasDefaultSms) ?: return
         observed[capture.packageName] = ObservedNotificationApp(capture.packageName, capture.appName)
         if (!permitted(capture.isSilent)) return
         pending[capture.key] = capture
@@ -249,10 +256,10 @@ class NotificationMirrorService : NotificationListenerService() {
     private fun capturePending(key: String, instance: String) {
         val capture = pending[key]?.takeIf { it.instance == instance } ?: return
         pending.remove(key, capture); callbacks.remove(key)
-        if (!permitted(capture.isSilent)) return
+        if (connected !== this) return
         val active = try { activeNotifications ?: return } catch (_: SecurityException) { return }
         if (active.none { it.key == key && "${it.key}:${it.postTime}" == instance }) return
-        val session = NativeGateway.session(applicationContext) ?: return
+        val session = permittedSession(capture.isSilent) ?: return
         try {
             val outcome = session.client.captureNotification(NativeNotificationCapture(
                 capture.key, capture.instance, capture.packageName, capture.appName, capture.title, capture.text,
@@ -264,11 +271,13 @@ class NotificationMirrorService : NotificationListenerService() {
         }
     }
 
-    private fun permitted(isSilent: Boolean): Boolean {
-        if (connected !== this) return false
+    private fun permitted(isSilent: Boolean): Boolean = permittedSession(isSilent) != null
+
+    private fun permittedSession(isSilent: Boolean): GatewaySession? {
+        if (connected !== this) return null
         // This calls Rust at effect time with the listener, Wi-Fi transport, and RankingMap facts.
-        return GatewayPolicyHost(this).decision(notificationIsSilent = isSilent)?.captureNotification == true &&
-            NativeGateway.session(applicationContext) != null
+        if (GatewayPolicyHost(this).decision(notificationIsSilent = isSilent)?.captureNotification != true) return null
+        return NativeGateway.session(applicationContext)
     }
 
     private fun defaultSmsPackage(): String? = try { android.provider.Telephony.Sms.getDefaultSmsPackage(this) } catch (_: Exception) { null }
@@ -326,8 +335,10 @@ class NotificationMirrorService : NotificationListenerService() {
         if (!dismissalPermitted()) return 0
         var completed = 0
         val active = try { activeNotifications ?: return 0 } catch (_: SecurityException) { return 0 }
+        val activeByKey = LinkedHashMap<String, StatusBarNotification>(active.size)
+        for (sbn in active) activeByKey.putIfAbsent(sbn.key, sbn)
         for (dismissal in try { session.client.pendingNotificationDismissals(50uL) } catch (_: MobileBindingsException) { return 0 }) {
-            val current = active.firstOrNull { it.key == dismissal.target.notificationKey }
+            val current = activeByKey[dismissal.target.notificationKey]
             if (current == null || "${current.key}:${current.postTime}" != dismissal.instance) continue
             if (!current.isClearable) continue
             // Fresh policy per effect: a switch-off mid-batch stops further OS effects and acks.
