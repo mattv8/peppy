@@ -564,13 +564,25 @@ mod tests {
         assert!(find_route(&[view], &id, "sim").is_some());
     }
     #[test]
-    fn malformed_mms_never_enables_mms_and_revoked_self_has_no_role() {
+    fn malformed_mms_never_enables_mms() {
         let id = uuid::Uuid::new_v4().to_string();
         let devices: DevicesResponse = serde_json::from_value(
-            serde_json::json!({"devices":[{"device_id":id,"role":"gateway","revoked":true}]}),
+            serde_json::json!({"devices":[{"device_id":id,"role":"gateway","revoked":false}]}),
         )
         .unwrap();
         let caps: CapabilitiesResponse = serde_json::from_value(serde_json::json!({"capabilities":[{"device_id":id,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim","sms":"available","mms":"available","mms_content_version":"2"}]}}]})).unwrap();
+        let view = gateway_views(&devices, &caps).pop().unwrap();
+        assert!(view.supports_sms);
+        assert!(!view.supports_mms);
+    }
+
+    #[test]
+    fn revoked_self_has_no_role() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let devices: DevicesResponse = serde_json::from_value(
+            serde_json::json!({"devices":[{"device_id":id,"role":"gateway","revoked":true}]}),
+        ).unwrap();
+        let caps: CapabilitiesResponse = serde_json::from_value(serde_json::json!({"capabilities":[{"device_id":id,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim","sms":"available","mms":"available","mms_content_version":2}]}}]})).unwrap();
         assert!(gateway_views(&devices, &caps).is_empty());
         assert_eq!(extract_device_role(&devices, &id), None);
     }

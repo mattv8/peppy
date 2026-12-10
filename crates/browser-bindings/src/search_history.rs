@@ -158,10 +158,6 @@ mod tests {
         }}))
         .unwrap();
         assert_eq!(facts.proof.unwrap().context.started_at_ms, 10);
-        assert_eq!(
-            json!({"kind":"requestPhone","requestId":"request","targetDeviceId":"device"})["kind"],
-            "requestPhone"
-        );
         assert!(handles("get_history_search"));
         assert!(handles("_worker_history_search_sync_context"));
     }

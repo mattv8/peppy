@@ -20,6 +20,44 @@ const PASSPHRASE: &str = "correct horse battery staple";
 // Verbatim record object from gmlink/receive_test.go: TestProjectRcsMessage's JSON assertion.
 const GO_RECORD: &str = r#"{"google_message_id":"message-1","google_conversation_id":"conversation-1","direction":"outgoing","body":"synthetic body","sent_at_ms":1735689600123,"status":"delivered","tmp_id":"tmp-1","rcs_reported":true}"#;
 
+#[test]
+fn gmlink_gap_page_record_ingests_through_mobile_boundary() {
+    let page: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/contracts/fixtures/gmlink-replies/gap-page.json"
+    )))
+    .unwrap();
+    let record = &page["page"]["records"][0];
+    let fixture = fixture();
+    let db = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    db.execute_batch(
+        "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE rcs_lane_ownership SET proof_time_ms=0 WHERE conversation_id=?",
+        [&fixture.conversation_id],
+    )
+    .unwrap();
+    let outcome = fixture
+        .client
+        .gateway_ingest_rcs_projected_observation(
+            fixture.conversation_id.clone(),
+            fixture.generation,
+            record.to_string(),
+            NativeRcsObservationProvenance::Historical,
+        )
+        .unwrap();
+    assert_eq!(outcome.record_outcome, "inserted");
+    let message = stored_by_body(&fixture, record["body"].as_str().unwrap());
+    assert_eq!(
+        serde_json::to_value(message.payload.direction).unwrap(),
+        record["direction"]
+    );
+    assert_eq!(message.payload.sent_at_ms, record["sent_at_ms"].as_i64());
+    assert_eq!(message.payload.reply_to, None);
+}
+
 fn go_incoming(status: &str) -> String {
     let mut value: serde_json::Value = serde_json::from_str(GO_RECORD).unwrap();
     value["direction"] = json!("incoming");
@@ -877,13 +915,26 @@ struct Fixture {
     conversation_id: String,
     generation: u64,
     database_path: String,
+    _directory: TestDirectory,
+}
+
+struct TestDirectory(std::path::PathBuf);
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn fixture() -> Fixture {
     let vault_id = Uuid::new_v4().to_string();
     let device_id = Uuid::new_v4().to_string();
-    let database_path = std::env::temp_dir()
-        .join(format!("peppy-mobile-rcs-{}.sqlite", Uuid::new_v4()))
+    let directory =
+        TestDirectory(std::env::temp_dir().join(format!("peppy-mobile-rcs-{}", Uuid::new_v4())));
+    std::fs::create_dir(&directory.0).unwrap();
+    let database_path = directory
+        .0
+        .join("client.sqlite")
         .to_string_lossy()
         .into_owned();
     let client = open_native_client(NativeOpenConfig {
@@ -933,6 +984,7 @@ fn fixture() -> Fixture {
         conversation_id,
         generation,
         database_path,
+        _directory: directory,
     }
 }
 

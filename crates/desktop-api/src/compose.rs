@@ -3617,7 +3617,7 @@ mod tests {
     }
 
     #[test]
-    fn compose_intent_draft_is_not_refused_by_the_roster_check() {
+    fn compose_intent_with_stale_roster_revision_is_invalid() {
         let (fixture, conversation, _) = stale_roster_draft();
         let client = &fixture.client;
         let intent = client
@@ -3649,10 +3649,14 @@ mod tests {
             Some(&[gateway(GatewayAvailability::Connected)]),
         );
 
-        assert!(!matches!(
-            &result,
-            Ok(sent) if sent.reason.as_deref() == Some("members_changed")
+        assert!(matches!(
+            result,
+            Err(ComposeError::Ui {
+                code: "invalid-recipient",
+                ..
+            })
         ));
+        assert_eq!(client.compose_draft(saved.draft_id).unwrap().unwrap().revision, saved.revision);
     }
 
     /// Moves a new draft from its own conversation into `captured`'s, which leaves its old ID

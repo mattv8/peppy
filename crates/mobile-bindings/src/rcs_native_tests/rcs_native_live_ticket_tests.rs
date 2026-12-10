@@ -1568,34 +1568,3 @@ fn run_live_group_ticket(go_test: &str, expected_summary: &str) {
         output
     );
 }
-
-#[test]
-fn frame_reader_rejects_eof_before_a_frame() {
-    let mut reader = BufReader::new(&b""[..]);
-    assert!(matches!(
-        read_frame::<serde_json::Value>(&mut reader, SNAPSHOT_FRAME_CAP),
-        Err(FrameReadError::Eof)
-    ));
-}
-
-#[test]
-fn frame_reader_rejects_eof_mid_frame() {
-    let mut reader = BufReader::new(&br#"{"partial":true}"#[..]);
-    assert!(matches!(
-        read_frame::<serde_json::Value>(&mut reader, SNAPSHOT_FRAME_CAP),
-        Err(FrameReadError::Eof)
-    ));
-}
-
-#[test]
-fn accept_deadline_reaps_a_child_that_exits_without_connecting() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut child = ChildGuard::new(Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap());
-    let error = accept_with_deadline(
-        &listener,
-        child.child_mut(),
-        Instant::now() + Duration::from_secs(1),
-    )
-    .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
-}

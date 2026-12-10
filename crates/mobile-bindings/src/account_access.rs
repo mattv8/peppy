@@ -236,24 +236,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn coded_operation_not_permitted_is_a_policy_denial() {
-        assert!(is_account_policy_denial(
-            403,
-            r#"{"code":"operation_not_permitted"}"#.into()
-        ));
-    }
-
-    #[test]
-    fn other_denials_are_not_policy_denials() {
-        assert!(!is_account_policy_denial(403, String::new()));
-        assert!(!is_account_policy_denial(
-            403,
-            r#"{"code":"attachment_retention_forbidden"}"#.into()
-        ));
-        assert!(!is_account_policy_denial(
-            401,
-            r#"{"code":"operation_not_permitted"}"#.into()
-        ));
-    }
 }

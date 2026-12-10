@@ -145,37 +145,50 @@ fn person_avatar(id: &str) -> ConversationAvatar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct AvatarVectors {
+        seeds: Vec<(String, String, String, usize)>,
+        conversations: Vec<(ConversationInput, String, String, usize)>,
+        initials: Vec<(String, usize, String)>,
+    }
+
+    #[derive(Deserialize)]
+    struct ConversationInput {
+        id: String,
+        name: String,
+        participants: Option<Vec<String>>,
+        #[serde(default)]
+        recipientless: bool,
+    }
+
+    fn vectors() -> AvatarVectors {
+        serde_json::from_str(include_str!(
+            "../../../packages/contracts/fixtures/avatar-vectors.json"
+        ))
+        .expect("valid avatar vectors")
+    }
+
+    #[test]
+    fn conversation_vector_rejects_invalid_recipientless_type() {
+        assert!(
+            serde_json::from_str::<ConversationInput>(
+                r#"{"id":"c","name":"name","recipientless":0}"#
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn seed_keys_hashes_and_palette_indexes_match_contract_vectors() {
-        let vectors = [
-            ("+18015551234", "+18015551234", Some(0x6bbd_46e1), 81),
-            ("(801) 555-1234", "+18015551234", Some(0x6bbd_46e1), 81),
-            ("801-555-1234", "+18015551234", None, 81),
-            ("1 801 555 1234", "+18015551234", None, 81),
-            ("  +1 (801) 555-1234 ", "+18015551234", None, 81),
-            ("5556", "5556", Some(0xd76d_9558), 96),
-            ("+15555550199", "+15555550199", Some(0xb855_db52), 90),
-            ("+44 20 7946 0958", "+442079460958", Some(0x63b4_0aa8), 112),
-            ("020 7946 0958", "02079460958", Some(0x3bec_62f1), 49),
-            ("AMAZON", "amazon", Some(0x0e9c_0ded), 45),
-            ("Amazon", "amazon", None, 45),
-            (
-                "alerts@bank.example",
-                "alerts@bank.example",
-                Some(0x1f64_b798),
-                16,
-            ),
-            ("Ünïcode Name", "Ünïcode name", Some(0xd274_dcaa), 26),
-        ];
-
-        for (input, expected_key, expected_hash, expected_index) in vectors {
-            let key = seed_key(input);
+        let vectors = vectors();
+        for (input, expected_key, hash, expected_index) in vectors.seeds {
+            let expected_hash = u32::from_str_radix(&hash, 16).unwrap();
+            let key = seed_key(&input);
             assert_eq!(key, expected_key, "seed key for {input:?}");
             assert_eq!(palette_index(&key), expected_index, "index for {input:?}");
-            if let Some(expected_hash) = expected_hash {
-                assert_eq!(fnv1a32(&key), expected_hash, "hash for {input:?}");
-            }
+            assert_eq!(fnv1a32(&key), expected_hash, "hash for {input:?}");
         }
         assert_eq!(seed_key(""), "");
         assert_eq!(fnv1a32(""), 0x811c_9dc5);
@@ -184,47 +197,19 @@ mod tests {
 
     #[test]
     fn conversation_avatars_match_contract_vectors() {
-        let cases = [
-            (
-                "c1",
-                "+18015551234",
-                None,
-                false,
-                "+18015551234",
-                AvatarKind::Person,
-                81,
-            ),
-            (
-                "c2",
-                "(801) 555-1234, +15555550199",
-                None,
-                false,
-                "group:+15555550199,+18015551234",
-                AvatarKind::Group,
-                67,
-            ),
-            (
-                "c4",
-                "New message",
-                None,
-                true,
-                "conversation:c4",
-                AvatarKind::Person,
-                115,
-            ),
-            (
-                "c5",
-                "",
-                Some(vec![]),
-                false,
-                "conversation:c5",
-                AvatarKind::Person,
-                56,
-            ),
-        ];
-
-        for (id, name, participants, recipientless, seed, kind, index) in cases {
-            let avatar = conversation_avatar(id, name, participants.as_deref(), recipientless);
+        let vectors = vectors();
+        for (input, seed, kind, index) in vectors.conversations {
+            let kind = match kind.as_str() {
+                "person" => AvatarKind::Person,
+                "group" => AvatarKind::Group,
+                other => panic!("unknown avatar kind: {other}"),
+            };
+            let avatar = conversation_avatar(
+                &input.id,
+                &input.name,
+                input.participants.as_deref(),
+                input.recipientless,
+            );
             assert_eq!(
                 avatar,
                 ConversationAvatar {
@@ -234,18 +219,6 @@ mod tests {
             );
             assert_eq!(palette_index(&avatar.seed), index);
         }
-
-        let c3_participants = vec!["+15555550199".into(), "+18015551234".into()];
-        let c3 = conversation_avatar("c3", "+15555550199", Some(&c3_participants), false);
-        assert_eq!(c3.seed, "group:+15555550199,+18015551234");
-        assert_eq!(c3.kind, AvatarKind::Group);
-        assert_eq!(palette_index(&c3.seed), 67);
-
-        let c6_participants = vec!["😀".into(), "豈".into()];
-        let c6 = conversation_avatar("c6", "x", Some(&c6_participants), false);
-        assert_eq!(c6.seed, "group:豈,😀");
-        assert_eq!(c6.kind, AvatarKind::Group);
-        assert_eq!(palette_index(&c6.seed), 84);
     }
 
     #[test]
@@ -259,20 +232,9 @@ mod tests {
 
     #[test]
     fn initials_match_contract_vectors() {
-        let vectors = [
-            ("Ada Lovelace", "AL"),
-            ("Ada\u{a0}Lovelace", "AL"),
-            ("ß x", "SS"),
-            ("+18016944617", ""),
-            ("  7 Bob  Élodie", "BÉ"),
-            ("李 小龍", "李小"),
-            ("straße", "S"),
-            ("Ada", "A"),
-        ];
-
-        for (name, expected) in vectors {
-            assert_eq!(initials(name, 2), expected, "initials for {name:?}");
+        let vectors = vectors();
+        for (name, max, expected) in vectors.initials {
+            assert_eq!(initials(&name, max), expected, "initials for {name:?}");
         }
-        assert_eq!(initials("Ada Lovelace", 1), "A");
     }
 }
