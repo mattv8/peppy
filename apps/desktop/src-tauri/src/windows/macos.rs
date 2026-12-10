@@ -50,6 +50,43 @@ const TYPING_DOT_LEFT: f64 = 4.0;
 const TYPING_DOT_REST_Y: f64 = 5.0;
 const TYPING_DOT_STATIC_Y: f64 = 7.0;
 const TYPING_DOT_TRAVEL: f64 = 3.0;
+const TYPING_REDUCED_CYCLE_S: f64 = 2.4;
+const TYPING_REDUCED_DELAY_S: f64 = 0.32;
+const TYPING_REDUCED_MIN_OPACITY: f64 = 0.45;
+const TYPING_REDUCED_MAX_OPACITY: f64 = 0.9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypingDotMotion {
+    Bounce { pulse_opacity: bool },
+    PulseOpacity,
+    Static,
+}
+
+fn typing_dot_motion(reduce_motion: bool, increase_contrast: bool) -> TypingDotMotion {
+    match (reduce_motion, increase_contrast) {
+        (false, contrast) => TypingDotMotion::Bounce {
+            pulse_opacity: !contrast,
+        },
+        (true, false) => TypingDotMotion::PulseOpacity,
+        (true, true) => TypingDotMotion::Static,
+    }
+}
+
+fn typing_dot_rest_state(reduce_motion: bool, increase_contrast: bool) -> (f64, f32) {
+    let y = if reduce_motion {
+        TYPING_DOT_STATIC_Y
+    } else {
+        TYPING_DOT_REST_Y
+    };
+    let opacity = if increase_contrast {
+        1.0
+    } else if reduce_motion {
+        0.7
+    } else {
+        0.5
+    };
+    (y, opacity)
+}
 
 type CFTypeRef = *const c_void;
 type CFDataRef = *const c_void;
@@ -1203,21 +1240,63 @@ unsafe fn number_array(values: &[f64]) -> id {
     msg_send![class!(NSArray), arrayWithObjects: numbers.as_ptr() count: numbers.len()]
 }
 
-unsafe fn typing_animation(key_path: &str, values: &[f64]) -> id {
+unsafe fn typing_keyframe_animation(
+    key_path: &str,
+    duration: f64,
+    values: &[f64],
+    key_times: &[f64],
+    timing_names: &[&str],
+) -> id {
     let animation: id =
         msg_send![class!(CAKeyframeAnimation), animationWithKeyPath: ns_string(key_path)];
-    let _: () = msg_send![animation, setDuration: 1.2f64];
+    let _: () = msg_send![animation, setDuration: duration];
     let _: () = msg_send![animation, setValues: number_array(values)];
-    let _: () = msg_send![animation, setKeyTimes: number_array(&[0.0, 0.2, 0.5, 1.0])];
-    let timings: [id; 3] = [
-        msg_send![class!(CAMediaTimingFunction), functionWithName: ns_string("easeOut")],
-        msg_send![class!(CAMediaTimingFunction), functionWithName: ns_string("easeInEaseOut")],
-        msg_send![class!(CAMediaTimingFunction), functionWithName: ns_string("linear")],
-    ];
+    let _: () = msg_send![animation, setKeyTimes: number_array(key_times)];
+    let timings: Vec<id> = timing_names
+        .iter()
+        .map(|name| msg_send![class!(CAMediaTimingFunction), functionWithName: ns_string(name)])
+        .collect();
     let timings: id =
         msg_send![class!(NSArray), arrayWithObjects: timings.as_ptr() count: timings.len()];
     let _: () = msg_send![animation, setTimingFunctions: timings];
     animation
+}
+
+unsafe fn typing_animation(key_path: &str, values: &[f64]) -> id {
+    typing_keyframe_animation(
+        key_path,
+        1.2,
+        values,
+        &[0.0, 0.2, 0.5, 1.0],
+        &["easeOut", "easeInEaseOut", "linear"],
+    )
+}
+
+unsafe fn typing_reduced_opacity_animation() -> id {
+    typing_keyframe_animation(
+        "opacity",
+        TYPING_REDUCED_CYCLE_S,
+        &[
+            TYPING_REDUCED_MIN_OPACITY,
+            TYPING_REDUCED_MAX_OPACITY,
+            TYPING_REDUCED_MIN_OPACITY,
+        ],
+        &[0.0, 0.5, 1.0],
+        &["easeInEaseOut", "easeInEaseOut"],
+    )
+}
+
+unsafe fn add_typing_animation_group(dot: id, animations: &[id], duration: f64, begin_time: f64) {
+    let animations: id =
+        msg_send![class!(NSArray), arrayWithObjects: animations.as_ptr() count: animations.len()];
+    let group: id = msg_send![class!(CAAnimationGroup), animation];
+    let _: () = msg_send![group, setAnimations: animations];
+    let _: () = msg_send![group, setDuration: duration];
+    let _: () = msg_send![group, setRepeatCount: f32::INFINITY];
+    let _: () = msg_send![group, setRemovedOnCompletion: NO];
+    let _: () = msg_send![group, setFillMode: ns_string("backwards")];
+    let _: () = msg_send![group, setBeginTime: begin_time];
+    let _: () = msg_send![dot, addAnimation: group forKey: ns_string("peppy.typing")];
 }
 
 /// Reads `(reduce_motion, increase_contrast)` from the shared workspace.
@@ -1242,41 +1321,33 @@ unsafe fn configure_typing_dots(views: HeadViews) {
     let _: () = msg_send![class!(CATransaction), setDisableActions: YES];
     for (index, dot) in views.typing_dots.into_iter().enumerate() {
         let _: () = msg_send![dot, removeAllAnimations];
-        let y = if reduce_motion {
-            TYPING_DOT_STATIC_Y
-        } else {
-            TYPING_DOT_REST_Y
-        };
+        let (y, opacity) = typing_dot_rest_state(reduce_motion, increase_contrast);
         let _: () = msg_send![dot, setFrame: typing_dot_frame(index, y)];
         let _: () = msg_send![dot, setBackgroundColor: ink];
-        let opacity: f32 = if increase_contrast {
-            1.0
-        } else if reduce_motion {
-            0.7
-        } else {
-            0.5
-        };
         let _: () = msg_send![dot, setOpacity: opacity];
-        if !reduce_motion {
-            let position = typing_animation(
-                "transform.translation.y",
-                &[0.0, TYPING_DOT_TRAVEL, 0.0, 0.0],
-            );
-            let animations = if increase_contrast {
-                vec![position]
-            } else {
-                vec![position, typing_animation("opacity", &[0.5, 1.0, 0.5, 0.5])]
-            };
-            let animations: id = msg_send![class!(NSArray), arrayWithObjects: animations.as_ptr() count: animations.len()];
-            let group: id = msg_send![class!(CAAnimationGroup), animation];
-            let _: () = msg_send![group, setAnimations: animations];
-            let _: () = msg_send![group, setDuration: 1.2f64];
-            let _: () = msg_send![group, setRepeatCount: f32::INFINITY];
-            let _: () = msg_send![group, setRemovedOnCompletion: NO];
-            let _: () = msg_send![group, setFillMode: ns_string("backwards")];
-            let now: f64 = msg_send![dot, convertTime: media_time fromLayer: nil];
-            let _: () = msg_send![group, setBeginTime: now + 0.16 * index as f64];
-            let _: () = msg_send![dot, addAnimation: group forKey: ns_string("peppy.typing")];
+        let now: f64 = msg_send![dot, convertTime: media_time fromLayer: nil];
+        match typing_dot_motion(reduce_motion, increase_contrast) {
+            TypingDotMotion::Bounce { pulse_opacity } => {
+                let position = typing_animation(
+                    "transform.translation.y",
+                    &[0.0, TYPING_DOT_TRAVEL, 0.0, 0.0],
+                );
+                let animations = if pulse_opacity {
+                    vec![position, typing_animation("opacity", &[0.5, 1.0, 0.5, 0.5])]
+                } else {
+                    vec![position]
+                };
+                add_typing_animation_group(dot, &animations, 1.2, now + 0.16 * index as f64);
+            }
+            TypingDotMotion::PulseOpacity => {
+                add_typing_animation_group(
+                    dot,
+                    &[typing_reduced_opacity_animation()],
+                    TYPING_REDUCED_CYCLE_S,
+                    now + TYPING_REDUCED_DELAY_S * index as f64,
+                );
+            }
+            TypingDotMotion::Static => {}
         }
     }
     let _: () = msg_send![class!(CATransaction), commit];
@@ -1523,6 +1594,65 @@ pub fn clear_heads(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_motion_respects_accessibility_options() {
+        assert_eq!(
+            typing_dot_motion(false, false),
+            TypingDotMotion::Bounce {
+                pulse_opacity: true
+            }
+        );
+        assert_eq!(
+            typing_dot_motion(false, true),
+            TypingDotMotion::Bounce {
+                pulse_opacity: false
+            }
+        );
+        assert_eq!(
+            typing_dot_motion(true, false),
+            TypingDotMotion::PulseOpacity
+        );
+        assert_eq!(typing_dot_motion(true, true), TypingDotMotion::Static);
+        assert_eq!(typing_dot_rest_state(false, false), (5.0, 0.5));
+        assert_eq!(typing_dot_rest_state(false, true), (5.0, 1.0));
+        assert_eq!(typing_dot_rest_state(true, false), (7.0, 0.7));
+        assert_eq!(typing_dot_rest_state(true, true), (7.0, 1.0));
+        unsafe {
+            let pool: id = msg_send![class!(NSAutoreleasePool), new];
+            let dot: id = msg_send![class!(CALayer), layer];
+            add_typing_animation_group(
+                dot,
+                &[typing_reduced_opacity_animation()],
+                TYPING_REDUCED_CYCLE_S,
+                0.32,
+            );
+            let group: id = msg_send![dot, animationForKey: ns_string("peppy.typing")];
+            assert_ne!(group, nil);
+            let duration: f64 = msg_send![group, duration];
+            let repeat_count: f32 = msg_send![group, repeatCount];
+            let begin_time: f64 = msg_send![group, beginTime];
+            let animations: id = msg_send![group, animations];
+            let animation_count: usize = msg_send![animations, count];
+            assert_eq!(duration, 2.4);
+            assert_eq!(repeat_count, f32::INFINITY);
+            assert_eq!(begin_time, 0.32);
+            assert_eq!(animation_count, 1);
+            let child: id = msg_send![animations, objectAtIndex: 0usize];
+            let child_duration: f64 = msg_send![child, duration];
+            let values: id = msg_send![child, values];
+            let value_count: usize = msg_send![values, count];
+            let opacities: Vec<f64> = (0..value_count)
+                .map(|index| {
+                    let number: id = msg_send![values, objectAtIndex: index];
+                    msg_send![number, doubleValue]
+                })
+                .collect();
+            assert_eq!(child_duration, 2.4);
+            assert_eq!(opacities, vec![0.45, 0.9, 0.45]);
+            let _: () = msg_send![pool, drain];
+        }
+    }
 
     #[test]
     fn typing_pill_geometry_and_hit_test() {
