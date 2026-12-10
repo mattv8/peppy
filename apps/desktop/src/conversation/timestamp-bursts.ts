@@ -13,6 +13,7 @@ export type BurstMetaOptions<T> = {
   senderKey(message: T): string | undefined;
   timestamp(message: T): string | undefined;
   statusAt?(message: T): string | undefined;
+  orderedAt?(message: T): string | undefined;
   timeShown(message: T): boolean;
   statusKey(message: T): ConsolidatableStatus | undefined;
 };
@@ -50,7 +51,9 @@ export function consolidateBurstMeta<T>(
     const { message } = entry;
     const id = options.id(message);
     const senderKey = options.senderKey(message);
-    const time = toDate(options.timestamp(message))?.getTime() ?? toDate(options.statusAt?.(message))?.getTime();
+    const time = toDate(options.timestamp(message))?.getTime()
+      ?? toDate(options.statusAt?.(message))?.getTime()
+      ?? toDate(options.orderedAt?.(message))?.getTime();
     const beginsBurst = previousMessageId === undefined
       || senderKey === undefined
       || previousSenderKey === undefined

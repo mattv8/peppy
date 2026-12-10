@@ -5,6 +5,7 @@ type Message = {
   id: string;
   timestamp?: string;
   statusAt?: string;
+  orderedAt?: string;
   sender?: string;
   shown?: boolean;
   status?: ConsolidatableStatus;
@@ -28,6 +29,7 @@ function consolidate(entries: readonly BurstTimelineEntry<Message>[]) {
     senderKey: (item) => item.sender,
     timestamp: (item) => item.timestamp,
     statusAt: (item) => item.statusAt,
+    orderedAt: (item) => item.orderedAt,
     timeShown: (item) => item.shown === true,
     statusKey: (item) => item.status,
   });
@@ -161,5 +163,78 @@ describe("consolidateBurstMeta", () => {
       .toEqual(result(["existing"], [], ["appended"]));
     expect(consolidate([entry(message("far", { timestamp: "2026-01-01T10:00:00.000Z" })), entry(existing)]))
       .toEqual(result([], [], ["far", "existing"]));
+  });
+  it("falls back to orderedAt for empty, missing, and invalid timestamps and statusAt", () => {
+    expect(consolidate([
+      entry(message("empty", { timestamp: "", statusAt: "", orderedAt: start })),
+      entry(message("missing", { timestamp: undefined, statusAt: undefined, orderedAt: later })),
+      entry(message("invalid", { timestamp: "invalid", statusAt: "bad", orderedAt: later })),
+    ])).toEqual(result(["empty", "missing"], ["empty", "missing"], ["invalid"]));
+  });
+
+  it("consolidates consecutive read entries anchored only by orderedAt onto the last bubble", () => {
+    const readAt = (id: string, orderedAt: string) =>
+      entry(message(id, { timestamp: undefined, statusAt: undefined, orderedAt, status: "read", shown: false }));
+    expect(consolidate([readAt("a", start), readAt("b", later), readAt("c", later)]))
+      .toEqual(result([], ["a", "b"], ["c"]));
+  });
+
+  it("prioritizes a valid timestamp over a distant statusAt and orderedAt", () => {
+    expect(consolidate([
+      entry(message("first")),
+      entry(message("second", {
+        timestamp: later,
+        statusAt: "2026-01-01T17:00:00.000Z",
+        orderedAt: "2026-01-01T18:00:00.000Z",
+      })),
+    ])).toEqual(result(["first"], ["first"], ["second"]));
+  });
+
+  it("prioritizes a valid statusAt over a distant orderedAt", () => {
+    expect(consolidate([
+      entry(message("first", { timestamp: undefined, statusAt: start, orderedAt: "2026-01-01T06:00:00.000Z" })),
+      entry(message("second", { timestamp: undefined, statusAt: later, orderedAt: "2026-01-01T18:00:00.000Z" })),
+    ])).toEqual(result(["first"], ["first"], ["second"]));
+  });
+
+  it.each([
+    ["2026-01-01T13:00:00.000Z", true],
+    ["2026-01-01T13:00:00.001Z", false],
+    ["2026-01-01T11:00:00.000Z", true],
+    ["2026-01-01T10:59:59.999Z", false],
+  ])("uses absolute orderedAt gaps for %s", (orderedAt, linked) => {
+    const anchorless = { timestamp: undefined, statusAt: undefined };
+    expect(consolidate([entry(message("first", { ...anchorless, orderedAt: start })), entry(message("second", { ...anchorless, orderedAt }))]))
+      .toEqual(linked ? result(["first"], ["first"], ["second"]) : result([], [], ["first", "second"]));
+  });
+
+  it("links orderedAt read entries to adjacent timestamp entries within one hour", () => {
+    expect(consolidate([
+      entry(message("first")),
+      entry(message("second", { timestamp: undefined, orderedAt: later, status: "read", shown: false })),
+      entry(message("third", { timestamp: undefined, orderedAt: "2026-01-01T13:00:00.000Z", status: "read", shown: false })),
+    ])).toEqual(result([], ["second"], ["third"]));
+  });
+
+  it("links orderedAt entries to adjacent statusAt entries within one hour", () => {
+    expect(consolidate([
+      entry(message("statusOnly", { timestamp: undefined, statusAt: start })),
+      entry(message("read", { timestamp: undefined, orderedAt: later, status: "read", shown: false })),
+    ])).toEqual(result([], [], ["read"]));
+  });
+
+  it("splits orderedAt entries beyond one hour from adjacent statusAt entries", () => {
+    expect(consolidate([
+      entry(message("statusOnly", { timestamp: undefined, statusAt: start })),
+      entry(message("read", { timestamp: undefined, orderedAt: "2026-01-01T13:00:00.001Z", status: "read", shown: false })),
+    ])).toEqual(result([], [], ["statusOnly", "read"]));
+  });
+
+  it("makes entries with no usable timestamp, statusAt, or orderedAt singleton bursts", () => {
+    expect(consolidate([
+      entry(message("missing", { timestamp: undefined, statusAt: undefined, orderedAt: undefined })),
+      entry(message("empty", { timestamp: "", statusAt: "", orderedAt: "" })),
+      entry(message("invalid", { timestamp: "bad", statusAt: "bad", orderedAt: "bad" })),
+    ])).toEqual(result([], [], ["missing", "empty", "invalid"]));
   });
 });

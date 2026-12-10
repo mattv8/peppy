@@ -324,6 +324,30 @@ describe("App media wiring", () => {
     expect(document.querySelector('[data-message-meta="second"] time')).toHaveTextContent(formatDateTime(second.timestamp)!);
   });
 
+  it("groups a Peppy-sent image and text read without exposing ordering times", async () => {
+    const sentImage = { ...image("sent-image"), rcsSendStatus: "sent" as const };
+    currentSnapshot = snapshot([
+      { ...message("image", sentImage), sender: "self", transport: "rcs", timestamp: "", status: "read", statusAt: undefined, orderedAt: "1788434460000" },
+      { ...message("text", sentImage), sender: "self", transport: "rcs", body: "I need to...", attachments: [], timestamp: "", status: "read", statusAt: undefined, orderedAt: "1788434490000" },
+      { ...message("delivered", sentImage), sender: "self", transport: "rcs", body: "Delivered", attachments: [], timestamp: "", status: "delivery-confirmed", statusAt: "1788434520000", orderedAt: "1788434520000" },
+    ]);
+    render(<App />);
+    await screen.findByText("I need to...");
+
+    const imageRow = document.querySelector('[data-message-row="image"]')!;
+    expect(imageRow.querySelector("[data-message-read]")).toBeNull();
+    expect(imageRow.querySelector("time")).toBeNull();
+    const imageArticle = document.querySelector('article[data-media-message-content="image"]');
+    expect(imageArticle).toHaveAttribute("title", "Read");
+    expect(imageArticle).not.toHaveAttribute("title", formatDateTime("1788434460000")!);
+    const textRow = document.querySelector('[data-message-row="text"]')!;
+    expect(textRow.querySelector("[data-message-read]")).toHaveTextContent("Read");
+    expect(textRow.querySelector("time")).toBeNull();
+    const delivered = document.querySelector('[data-message-row="delivered"]')!;
+    expect(delivered.querySelector("time")).toHaveTextContent(formatDateTime("1788434520000")!);
+    expect(delivered.querySelector('[aria-label="Delivery confirmed"]')).toBeInTheDocument();
+  });
+
   it("consolidates matching outgoing media statuses and timestamps onto the final slide", async () => {
     const first = { ...message("first", image("first-image")), sender: "self" as const, status: "delivery-confirmed" as const, statusAt: "1788434460000" };
     const second = { ...message("second", image("second-image")), sender: "self" as const, status: "delivery-confirmed" as const, timestamp: "1788434520000", statusAt: "1788434520000" };
