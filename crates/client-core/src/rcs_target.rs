@@ -141,8 +141,15 @@ fn unknown_record_reason(
                 || count != 1)
         {
             "facts_inconsistent"
-        } else {
+        } else if record
+            .participants
+            .iter()
+            .filter(|participant| participant.visible && !participant.self_)
+            .any(|participant| !telephone_peer(participant, region))
+        {
             "eligible_not_phone"
+        } else {
+            "facts_inconsistent"
         }
     }
 }
@@ -542,11 +549,7 @@ fn classify_unidentified_record(
     region: Option<&str>,
     confirmed_own_identity: Option<&str>,
 ) -> UnidentifiedClass {
-    if (record.conversation_type == SMS_CONVERSATION_TYPE
-        && known_conversation_status(record.conversation_status))
-        || (record.conversation_type == RCS_CONVERSATION_TYPE
-            && (2..=8).contains(&record.conversation_status))
-    {
+    if is_non_active_rcs_scope(record) {
         return UnidentifiedClass::Harmless;
     }
     let peers = record
@@ -556,12 +559,13 @@ fn classify_unidentified_record(
         .collect::<Vec<_>>();
     if record.conversation_type == RCS_CONVERSATION_TYPE
         && record.conversation_status == ACTIVE_CONVERSATION_STATUS
-        && participant_facts_consistent(record)
+        && unidentified_participant_facts_consistent(record)
         && self_participants_confirmed(record, region, confirmed_own_identity)
         && peers.len() == record.visible_non_self_count
         && record.group == (peers.len() > 1)
         && (peers.len() > 1
             || (peers.len() == 1
+                && !record.is_group_chat
                 && (non_phone_peer(peers[0], region)
                     || (telephone_peer(peers[0], region)
                         && !peer_blocks_target(peers[0], target, region)))))
@@ -704,6 +708,9 @@ fn classify_record(
     if peers.len() != record.visible_non_self_count || record.group != (peers.len() > 1) {
         return RecordClass::Unknown;
     }
+    if record.is_group_chat && !record.group && !peers.is_empty() {
+        return RecordClass::Unsupported;
+    }
     if peers.len() == 1
         && !record.group
         && record.conversation_type == RCS_CONVERSATION_TYPE
@@ -742,15 +749,42 @@ fn classify_record(
     RecordClass::Unknown
 }
 
-fn participant_facts_consistent(record: &ConversationCandidateRecord) -> bool {
+fn participant_wire_consistent(record: &ConversationCandidateRecord) -> bool {
     record.participants.iter().all(|participant| {
         participant.participant_id_present == !participant.participant_id.is_empty()
             && participant.number_present == !participant.raw_number.is_empty()
             && participant.canonical_address_present == !participant.canonical_address.is_empty()
-            && participant.participant_id_present
-            && participant.number_present
-            && known_identifier_type(participant.identifier_type)
+            && (participant.visible || !participant.canonical_address_present)
     })
+}
+
+fn participant_facts_consistent(record: &ConversationCandidateRecord) -> bool {
+    participant_wire_consistent(record)
+        && record
+            .participants
+            .iter()
+            .filter(|participant| participant.visible)
+            .all(|participant| {
+                participant.participant_id_present
+                    && participant.number_present
+                    && known_identifier_type(participant.identifier_type)
+            })
+}
+
+fn unidentified_participant_facts_consistent(record: &ConversationCandidateRecord) -> bool {
+    participant_wire_consistent(record)
+        && record.participants.iter().all(|p| {
+            p.participant_id_present
+                && p.number_present
+                && (PHONE_IDENTIFIER_TYPE..=23).contains(&p.identifier_type)
+        })
+}
+
+fn is_non_active_rcs_scope(record: &ConversationCandidateRecord) -> bool {
+    (record.conversation_type == SMS_CONVERSATION_TYPE
+        && known_conversation_status(record.conversation_status))
+        || (record.conversation_type == RCS_CONVERSATION_TYPE
+            && (2..=8).contains(&record.conversation_status))
 }
 
 fn known_conversation_type(conversation_type: i32) -> bool {
@@ -767,7 +801,7 @@ fn known_conversation_status(conversation_status: i32) -> bool {
 }
 
 fn known_identifier_type(identifier_type: i32) -> bool {
-    (PHONE_IDENTIFIER_TYPE..=23).contains(&identifier_type)
+    (0..=23).contains(&identifier_type)
 }
 
 fn self_participants_confirmed(
@@ -778,7 +812,7 @@ fn self_participants_confirmed(
     record
         .participants
         .iter()
-        .filter(|participant| participant.self_)
+        .filter(|participant| participant.visible && participant.self_)
         .all(|participant| {
             participant.identifier_type == PHONE_IDENTIFIER_TYPE
                 && confirmed_own_identity.is_some_and(|own_identity| {
@@ -805,9 +839,169 @@ fn non_phone_peer(participant: &ConversationCandidateParticipant, region: Option
         &participant.canonical_address,
         &participant.formatted_number,
     ];
-    fields
-        .iter()
-        .all(|value| !is_valid_phone(&canonical_address(value, region)) && !is_phone_shaped(value))
+    fields.iter().all(|value| !has_phone_reading(value, region))
+}
+
+fn has_phone_reading(value: &str, region: Option<&str>) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.contains('@') {
+        return false;
+    }
+    if is_phone_shaped(value) {
+        return true;
+    }
+    let has_tel = value
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tel:"))
+        && value
+            .get(4..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|ch| {
+                matches!(ch, '+' | '(' | '-' | '.') || is_phonenumber_decimal_digit(ch)
+            });
+    let after_tel = if has_tel { &value[4..] } else { value };
+    let (before_semi, params) = after_tel
+        .split_once(';')
+        .map_or((after_tel, None), |(s, p)| (s, Some(p)));
+    if !before_semi.trim_start().starts_with('+')
+        && let Some(params) = params
+    {
+        for param in params.split(';') {
+            if let Some((key, val)) = param.split_once('=')
+                && key.trim().eq_ignore_ascii_case("phone-context")
+                && (val.trim().is_empty() || val.chars().any(char::is_alphabetic))
+            {
+                return false;
+            }
+        }
+    }
+    let natural = before_semi.trim_end_matches(|ch: char| !ch.is_alphanumeric() && ch != '#');
+    let mut second = None;
+    let mut chars = natural.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '/' || ch == '\\' {
+            while chars.peek().is_some_and(|(_, next)| *next == ' ') {
+                chars.next();
+            }
+            if chars.peek().is_some_and(|(_, next)| *next == 'x') {
+                second = Some(index);
+                break;
+            }
+        }
+    }
+    let subscriber = strip_phone_extension_base(&natural[..second.unwrap_or(natural.len())]);
+    subscriber_has_numeric_base(subscriber)
+        && (is_phone_shaped(subscriber)
+            || is_valid_parsed_phone(subscriber, region)
+            || is_valid_parsed_phone(value, region))
+}
+
+fn is_valid_parsed_phone(value: &str, region: Option<&str>) -> bool {
+    is_valid_phone(&canonical_address(value, region))
+        || parse(None, value).is_ok_and(|number| number.is_valid())
+}
+
+fn is_phonenumber_decimal_digit(ch: char) -> bool {
+    matches!(ch, '0'..='9' | '\u{0660}'..='\u{0669}' | '\u{06f0}'..='\u{06f9}'
+        | '\u{07c0}'..='\u{07c9}' | '\u{0966}'..='\u{096f}' | '\u{09e6}'..='\u{09ef}'
+        | '\u{0a66}'..='\u{0a6f}' | '\u{0ae6}'..='\u{0aef}' | '\u{0b66}'..='\u{0b6f}'
+        | '\u{0be6}'..='\u{0bef}' | '\u{0c66}'..='\u{0c6f}' | '\u{0ce6}'..='\u{0cef}'
+        | '\u{0d66}'..='\u{0d6f}' | '\u{0e50}'..='\u{0e59}' | '\u{0ed0}'..='\u{0ed9}'
+        | '\u{ff10}'..='\u{ff19}')
+}
+
+fn subscriber_has_numeric_base(subscriber: &str) -> bool {
+    let subscriber = subscriber.trim();
+    !subscriber.is_empty()
+        && subscriber.chars().any(is_phonenumber_decimal_digit)
+        && !subscriber.chars().any(char::is_alphabetic)
+}
+
+fn strip_phone_extension_base(value: &str) -> &str {
+    let had_hash = value.ends_with('#');
+    let tail = value.strip_suffix('#').unwrap_or(value);
+    let before_digits = tail.trim_end_matches(is_phonenumber_decimal_digit);
+    let digit_count = tail[before_digits.len()..].chars().count();
+    if had_hash && (1..=5).contains(&digit_count) && before_digits.ends_with(['-', ' ']) {
+        return before_digits.trim_end_matches(['-', ' ']);
+    }
+    if (1..=20).contains(&digit_count)
+        && before_digits
+            .get(before_digits.len().saturating_sub(5)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(";ext="))
+    {
+        return &before_digits[..before_digits.len() - 5];
+    }
+    let before = before_digits.trim_end_matches([' ', '\u{a0}', '\t', ',', '-']);
+    let before = before
+        .strip_suffix([':', '.', '\u{ff0e}'])
+        .unwrap_or(before);
+    for marker in [
+        "extension",
+        "extn",
+        "xtension",
+        "xtensión",
+        "xtensio\u{301}n",
+        "extensión",
+        "extensio\u{301}n",
+        "anexo",
+        "ext",
+        "xtn",
+        "int",
+        "xt",
+        "x",
+        "ｅｘｔｎ",
+        "ｅｘｔ",
+        "ｉｎｔ",
+        "ｘ",
+        ",",
+        ";",
+        "#",
+        "＃",
+        "~",
+        "～",
+    ] {
+        let Some(start) = before.len().checked_sub(marker.len()) else {
+            continue;
+        };
+        let Some(candidate) = before.get(start..) else {
+            continue;
+        };
+        if candidate.to_lowercase() != marker {
+            continue;
+        }
+        let base = &before[..start];
+        let preceding = base.chars().next_back();
+        let delimited = matches!(preceding, Some(' ' | '\u{a0}' | '\t' | ',' | ';'));
+        let allowed = delimited
+            || preceding.is_some_and(|ch| {
+                is_phonenumber_decimal_digit(ch)
+                    || (matches!(marker, "x" | "ｘ" | "," | ";" | "#" | "＃" | "~" | "～")
+                        && ch == ')')
+            });
+        let minimum = if delimited
+            && matches!(
+                marker,
+                "extension"
+                    | "extn"
+                    | "ext"
+                    | "xtension"
+                    | "xtensión"
+                    | "xtensio\u{301}n"
+                    | "extensión"
+                    | "extensio\u{301}n"
+                    | "ｅｘｔｎ"
+                    | "ｅｘｔ"
+            ) {
+            0
+        } else {
+            1
+        };
+        if allowed && (minimum..=7).contains(&digit_count) {
+            return base.trim_end_matches([' ', '\u{a0}', '\t', ',']);
+        }
+    }
+    value
 }
 
 fn is_phone_shaped(value: &str) -> bool {
@@ -847,6 +1041,136 @@ mod tests {
     use super::*;
 
     const TARGET: &str = "+12025550123";
+
+    #[test]
+    fn extension_phone_readings_remain_uncertain() {
+        for value in [
+            "(202) 555-0123 extn. 4567",
+            "+12025550123 ext. 42",
+            "+12025550123x9",
+            "2025550123;ext=45",
+            "tel:+1-202-555-0123;ext=45",
+            "23456 x1",
+            "(202) 555-0123 ext. ４５",
+            "+1 202-555-0123 ext. ٠١",
+            "+12025550123x４",
+            "tel:2034567890;ext=42;phone-context=+64",
+            "+64-3-331-6005;ext=42;phone-context=+64",
+            "tel:+1-202-555-0123;phone-context=+1;ext=45",
+            "(530) 583-6985 x302/x2303",
+            "+1-202-555-0123;42",
+            "202-555-0123;42",
+            "+1-202-555-0123;phone-context=",
+            "tel:+1-202-555-0123;phone-context=",
+            "tel:(202)555-0123;ext=42",
+            "+1 (202) 555-0123;42",
+            "+1 (202) 555-0123 (4);42",
+            "+1 (202) 555-0123;phone-context=",
+            "(202) 555-0123 ext. 42;phone-context=+1",
+        ] {
+            assert!(has_phone_reading(value, Some("US")), "{value}");
+            let mut peer = participant(value, false);
+            peer.identifier_type = 5;
+            peer.canonical_address.clear();
+            peer.canonical_address_present = false;
+            let candidate = record(
+                "extension",
+                CandidateClassification::Unsupported,
+                vec![peer],
+            );
+            assert!(
+                matches!(
+                    classify_record(&candidate, TARGET, Some("US"), None),
+                    RecordClass::Unknown
+                ),
+                "{value}"
+            );
+        }
+        for value in [
+            "CAPITALONE",
+            "CHASEBANKS",
+            "BANKALERT",
+            "BOTX99",
+            "ext123",
+            "x9",
+            "1800FLOWERS",
+            "1800flowers@rbm.goog",
+            "alerts@example.com",
+            "tel:1234;phone-context=example.com",
+            "tel:1234;phone-context=",
+            "1234;phone-context=example.com",
+            "CAPITALONE;42",
+            "tel:1800FLOWERS",
+        ] {
+            assert!(!has_phone_reading(value, Some("US")), "{value}");
+            let mut peer = participant(value, false);
+            peer.identifier_type = 5;
+            peer.canonical_address.clear();
+            peer.canonical_address_present = false;
+            let candidate = record("brand", CandidateClassification::Unsupported, vec![peer]);
+            assert!(
+                matches!(
+                    classify_record(&candidate, TARGET, Some("US"), None),
+                    RecordClass::Unsupported
+                ),
+                "{value}"
+            );
+        }
+        let brand = "A".repeat(32_768);
+        let mut peer = participant(&brand, false);
+        peer.identifier_type = 5;
+        peer.canonical_address.clear();
+        peer.canonical_address_present = false;
+        let candidate = record("brand", CandidateClassification::Unsupported, vec![peer]);
+        assert!(matches!(
+            classify_record(&candidate, TARGET, Some("US"), None),
+            RecordClass::Unsupported
+        ));
+    }
+
+    #[test]
+    fn provider_group_with_one_visible_peer_is_not_a_direct_match() {
+        let exact = record(
+            "exact",
+            CandidateClassification::Eligible,
+            vec![participant(TARGET, false)],
+        );
+        for number in [TARGET, "+12025550124"] {
+            let mut hidden = participant("", true);
+            hidden.visible = false;
+            hidden.participant_id.clear();
+            hidden.participant_id_present = false;
+            let mut group = record(
+                "group",
+                CandidateClassification::Eligible,
+                vec![participant(number, false), hidden],
+            );
+            group.is_group_chat = true;
+            assert!(matches!(
+                classify_record(&group, TARGET, Some("US"), None),
+                RecordClass::Unsupported
+            ));
+            assert!(matches!(
+                classify_records([&exact, &group], TARGET, Some("US"), None),
+                RecordSummary::Found(_)
+            ));
+        }
+        let mut unidentified = record(
+            "",
+            CandidateClassification::Eligible,
+            vec![participant(TARGET, false)],
+        );
+        unidentified.is_group_chat = true;
+        assert!(matches!(
+            classify_unidentified_record(&unidentified, TARGET, Some("US"), None),
+            UnidentifiedClass::BlocksTargetAndAbsence
+        ));
+        unidentified.participants[0] = participant("+12025550124", false);
+        assert!(matches!(
+            classify_unidentified_record(&unidentified, TARGET, Some("US"), None),
+            UnidentifiedClass::BlocksAbsence
+        ));
+    }
 
     #[test]
     fn eligible_conflicting_phone_readings_are_uncertain_for_either_target() {
@@ -1166,6 +1490,154 @@ mod tests {
             read_only: false,
             invisible_participant_count: 0,
             member_digest: String::new(),
+        }
+    }
+
+    #[test]
+    fn non_phone_letter_and_email_peers_do_not_block_decisions() {
+        let exact = record(
+            "exact",
+            CandidateClassification::Eligible,
+            vec![participant(TARGET, false)],
+        );
+        for value in [
+            "CAPITALONE",
+            "CHASEBANKS",
+            "1800flowers@rbm.goog",
+            "1234567890@rbm.goog",
+        ] {
+            assert!(!has_phone_reading(value, Some("US")));
+            let mut peer = participant(value, false);
+            peer.identifier_type = 2;
+            let other = record("other", CandidateClassification::Unsupported, vec![peer]);
+            assert!(matches!(
+                classify_record(&other, TARGET, Some("US"), None),
+                RecordClass::Unsupported
+            ));
+            assert!(matches!(
+                classify_records([&exact, &other], TARGET, Some("US"), None),
+                RecordSummary::Found(_)
+            ));
+            assert!(matches!(
+                classify_records([&other], TARGET, Some("US"), None),
+                RecordSummary::Absent
+            ));
+        }
+        for value in [
+            "2025550123",
+            "(202) 555-0123",
+            "+12025550123",
+            "23456",
+            "+12345",
+            "911",
+        ] {
+            assert!(has_phone_reading(value, Some("US")));
+            let mut peer = participant(value, false);
+            peer.identifier_type = 2;
+            let other = record("other", CandidateClassification::Unsupported, vec![peer]);
+            assert!(matches!(
+                classify_record(&other, TARGET, Some("US"), None),
+                RecordClass::Unknown
+            ));
+        }
+    }
+
+    #[test]
+    fn invisible_participants_do_not_poison_visible_facts() {
+        for self_ in [false, true] {
+            let mut invisible = participant("", self_);
+            invisible.visible = false;
+            invisible.participant_id.clear();
+            invisible.participant_id_present = false;
+            invisible.identifier_type = 0;
+            let eligible = record(
+                "exact",
+                CandidateClassification::Eligible,
+                vec![participant(TARGET, false), invisible.clone()],
+            );
+            assert!(matches!(
+                classify_record(&eligible, TARGET, Some("US"), None),
+                RecordClass::Match
+            ));
+            let unsupported = record(
+                "group",
+                CandidateClassification::Unsupported,
+                vec![
+                    participant(TARGET, false),
+                    participant("+12025550124", false),
+                    invisible.clone(),
+                ],
+            );
+            assert!(matches!(
+                classify_record(&unsupported, TARGET, Some("US"), None),
+                RecordClass::Unsupported
+            ));
+            invisible.canonical_address = TARGET.into();
+            invisible.canonical_address_present = true;
+            let invalid = record(
+                "invalid",
+                CandidateClassification::Eligible,
+                vec![participant(TARGET, false), invisible],
+            );
+            assert!(matches!(
+                classify_record(&invalid, TARGET, Some("US"), None),
+                RecordClass::Unknown
+            ));
+        }
+        for self_ in [false, true] {
+            let invalid = record(
+                "invalid",
+                CandidateClassification::Eligible,
+                vec![participant(TARGET, false), participant("", self_)],
+            );
+            assert!(matches!(
+                classify_record(&invalid, TARGET, Some("US"), None),
+                RecordClass::Unknown
+            ));
+        }
+    }
+
+    #[test]
+    fn non_active_unsupported_records_accept_default_identifier_type() {
+        for (kind, start) in [(SMS_CONVERSATION_TYPE, 1), (RCS_CONVERSATION_TYPE, 2)] {
+            for status in start..=8 {
+                let mut peer = participant(TARGET, false);
+                peer.identifier_type = 0;
+                let mut other = record("other", CandidateClassification::Unsupported, vec![peer]);
+                other.conversation_type = kind;
+                other.conversation_status = status;
+                assert!(matches!(
+                    classify_record(&other, TARGET, Some("US"), None),
+                    RecordClass::Unsupported
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_visible_facts_fail_closed() {
+        for kind in [SMS_CONVERSATION_TYPE, RCS_CONVERSATION_TYPE] {
+            for missing_id in [false, true] {
+                let mut peer = participant(TARGET, false);
+                if missing_id {
+                    peer.participant_id.clear();
+                    peer.participant_id_present = false;
+                } else {
+                    peer.raw_number.clear();
+                    peer.number_present = false;
+                }
+                let mut invalid =
+                    record("invalid", CandidateClassification::Unsupported, vec![peer]);
+                invalid.conversation_type = kind;
+                assert!(matches!(
+                    classify_record(&invalid, TARGET, Some("US"), None),
+                    RecordClass::Unknown
+                ));
+                assert_eq!(
+                    unknown_record_reason(&invalid, Some("US"), None),
+                    "facts_inconsistent"
+                );
+            }
         }
     }
 
