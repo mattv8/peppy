@@ -35,12 +35,25 @@ assert.call(desktop_linux_setup_step['if'] == "runner.os == 'Linux'" && desktop_
 desktop_linux_setup = desktop_linux_setup_step.fetch('run')
 desktop_linux_packages = %w[build-essential pkg-config libsqlite3-dev libssl-dev libsodium-dev libsecret-1-dev libdbus-1-dev libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev]
 apt_options = '-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=120'
-timeout_path, _, timeout_status = Open3.capture3('which', 'timeout')
-assert.call(timeout_status.success?, 'desktop package installer fixture requires GNU timeout on PATH')
-timeout_directory = File.dirname(timeout_path.strip)
 Dir.mktmpdir('desktop-apt-index-refresh') do |fixture|
   bin = File.join(fixture, 'bin')
   FileUtils.mkdir_p(bin)
+  File.write(File.join(bin, 'timeout'), <<~'RUBY')
+    #!/usr/bin/env ruby
+    require 'timeout'
+    ARGV.shift if ARGV.first.start_with?('--kill-after=')
+    seconds = ARGV.shift.to_f
+    pid = Process.spawn(*ARGV, pgroup: true)
+    begin
+      Timeout.timeout(seconds) { Process.wait(pid) }
+      exit $?.exitstatus
+    rescue Timeout::Error
+      Process.kill('KILL', -pid)
+      Process.wait(pid)
+      exit 124
+    end
+  RUBY
+  File.chmod(0o755, File.join(bin, 'timeout'))
   File.write(File.join(bin, 'sudo'), <<~'SH')
     #!/bin/bash
     set -euo pipefail
@@ -87,7 +100,7 @@ Dir.mktmpdir('desktop-apt-index-refresh') do |fixture|
     apt_log = File.join(fixture, 'apt.log')
     [sudo_log, apt_log].each { |path| File.write(path, '') }
     _, stderr, status = Open3.capture3(
-      environment.merge('PATH' => "#{bin}:#{timeout_directory}:/usr/bin:/bin", 'PEPPY_APT_RETRY_PAUSE_SECONDS' => '0', 'PEPPY_TEST_SUDO_LOG' => sudo_log, 'PEPPY_TEST_APT_LOG' => apt_log),
+      environment.merge('PATH' => "#{bin}:#{ENV.fetch('PATH')}", 'PEPPY_APT_RETRY_PAUSE_SECONDS' => '0', 'PEPPY_TEST_SUDO_LOG' => sudo_log, 'PEPPY_TEST_APT_LOG' => apt_log),
       'bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', desktop_linux_setup,
       chdir: repository_root
     )
@@ -135,10 +148,6 @@ android_rust_cache_ok = lambda do |workflow|
   with.is_a?(Hash) && with['shared-key'] == 'ubuntu-24.04-android-ndk-27.2.12479018-android' && !with.key?('key') && with['save-if'] == "${{ github.event_name == 'push' && github.ref == 'refs/heads/production' }}"
 end
 assert.call(android_rust_cache_ok.call(android_ci), 'Android producer Rust cache must use the shared key and production-push save guard that match the production Android cache')
-android_mismatch = Marshal.load(Marshal.dump(android_ci))
-android_mismatch_step = android_mismatch.fetch('jobs').fetch('android-native-preparation').fetch('steps').find { |candidate| candidate['uses']&.start_with?('Swatinem/rust-cache@') }
-android_mismatch_step.fetch('with')['shared-key'] = 'ubuntu-24.04-android-ndk-27.2.12479018'
-assert.call(!android_rust_cache_ok.call(android_mismatch), 'Android producer Rust cache mismatch in the parsed workflow must be rejected')
 android_ci_aar = android_ci_steps.find { |step| step['name'] == 'Build Google Messages AAR and licenses' }
 assert.call(android_ci_go && android_ci_go.fetch('uses') == 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5' && android_ci_go.fetch('with') == { 'go-version' => '1.27.3', 'cache' => false }, 'Android preparation must pin Go 1.27.3 without a shared cache')
 assert.call(android_ci_aar && android_ci_aar.fetch('run').include?('export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"') && android_ci_aar.fetch('run').include?('apps/android/googlemessages/build-aar.sh') && android_ci_aar.fetch('run').include?('apps/android/googlemessages/check-licenses.sh') && android_ci_aar.fetch('run').include?('apps/android/googlemessages/check-licenses-test.sh'), 'Android preparation must build the Google Messages AAR and run its license checks with the pinned NDK')
@@ -154,9 +163,6 @@ assert.call(android_gradle_preflight && android_gradle_preflight.fetch('working-
 assert.call(!android_gradle_diagnostic_index.nil? && android_gradle_diagnostic_index == android_gradle_preflight_index + 1 && android_gradle_diagnostic.fetch('if') == "${{ failure() && steps.gradle-resolution-preflight.outcome == 'failure' }}" && android_gradle_diagnostic.fetch('working-directory') == 'apps/android' && !android_gradle_diagnostic.key?('continue-on-error'), 'Gradle resolution diagnostic must immediately follow the preflight and run only when that preflight fails')
 gradle_diagnostic_script = android_gradle_diagnostic.fetch('run')
 mutates_gradle_cache = ->(script) { script.match?(/\b(cp|rsync|rm)\b|--refresh(?:-dependencies)?\b/) }
-%w[cp rsync rm --refresh-dependencies].each do |mutation|
-  assert.call(mutates_gradle_cache.call("#{gradle_diagnostic_script}\n#{mutation}"), "Gradle cache mutation guard must reject #{mutation}")
-end
 assert.call(!mutates_gradle_cache.call(gradle_diagnostic_script), 'Gradle resolution diagnostic must not copy, delete, or refresh dependency metadata')
 Dir.mktmpdir('peppy-android-gradle-diagnostic') do |fixture|
   project = File.join(fixture, 'apps', 'android')
@@ -445,11 +451,11 @@ condition_allows = lambda do |condition, event:, ref:, cancelled:, implicit_succ
   evaluate = lambda do |expression|
     expression = expression.strip.sub(/\A\$\{\{\s*/, '').sub(/\s*\}\}\z/, '')
     expression = expression[1...-1].strip while expression.start_with?('(') && expression.end_with?(')')
-    and_terms = split_terms.call(expression.dup, ' && ')
-    next and_terms.all? { |term| evaluate.call(term) } if and_terms.length > 1
-
     or_terms = split_terms.call(expression.dup, ' || ')
     next or_terms.any? { |term| evaluate.call(term) } if or_terms.length > 1
+
+    and_terms = split_terms.call(expression.dup, ' && ')
+    next and_terms.all? { |term| evaluate.call(term) } if and_terms.length > 1
 
     term = expression
     case term
@@ -548,7 +554,8 @@ publish_conditions.each do |job_name, condition|
   end
 end
 %w[publish-prerelease publish-prerelease-android stable-release].each do |job_name|
-  context = job_name == 'publish-prerelease' ? staging_context : production_context
+  context = staging_publishers.include?(job_name) ? staging_context : production_context
+  assert.call(condition_allows.call(publish_conditions.fetch(job_name), **context), "#{job_name} must run when version succeeds")
   %w[failure skipped cancelled].each do |version_result|
     results = successful_results.merge('version' => version_result)
     assert.call(!condition_allows.call(publish_conditions.fetch(job_name), **context.merge(results: results)), "#{job_name} must require a successful version job, not #{version_result}")

@@ -17,7 +17,7 @@ trap cleanup EXIT
 health_failure() {
   echo "MCP image health check did not become ready; sanitized container logs follow:" >&2
   docker logs "$name" 2>&1 \
-    | sed -E 's/([[:alnum:]_.-]*(token|key|secret|password)[[:alnum:]_.-]*[=:])[[:graph:]]+/\1[REDACTED]/Ig' \
+    | python3 -c 'import re, sys; sys.stdout.write(re.sub(r"([a-z0-9_.-]*(?:token|key|secret|password)[a-z0-9_.-]*[=:])\S+", r"\1[REDACTED]", sys.stdin.read(), flags=re.I))' \
     | sed -E 's/[[:alnum:]+\/_=-]{20,}/[REDACTED]/g' >&2 \
     || true
   exit 1

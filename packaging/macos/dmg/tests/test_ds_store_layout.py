@@ -4,19 +4,29 @@ import base64
 import tempfile
 import json
 import re
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mac_alias import Alias
-
-from ds_store_layout import APP_POSITION, APPLICATIONS_POSITION, WINDOW_BOUNDS, assert_layout, background_alias, read_layout, write_layout
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    import ds_store
+except ModuleNotFoundError as error:
+    if error.name != "ds_store":
+        raise
+    HAS_DS_STORE = False
+else:
+    HAS_DS_STORE = True
+    from mac_alias import Alias
+    from ds_store_layout import APP_POSITION, APPLICATIONS_POSITION, WINDOW_BOUNDS, assert_layout, background_alias, read_layout, write_layout
 
 PORTABLE_BACKGROUND_ALIAS = base64.b64decode(
     "AAAAAAFWAAIAAAVQZXBweQAAAAAAAAAAAAAAAAAAAAAAAAAAAADm/cXUSCsAAAAAABsPYmFja2dyb3VuZC50aWZmAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHOb9xeIAAAAAAAAAAP////8AAAAAAAAAAAAAAAAAAAAAAAAACy5iYWNrZ3JvdW5kAAAQAAgAAOb9xdQAAAARAAgAAOb9xeIAAAABAAQAAAAbAAIAIlBlcHB5Oi5iYWNrZ3JvdW5kOgBiYWNrZ3JvdW5kLnRpZmYADgAgAA8AYgBhAGMAawBnAHIAbwB1AG4AZAAuAHQAaQBmAGYADwAMAAUAUABlAHAAcAB5ABIAHC8uYmFja2dyb3VuZC9iYWNrZ3JvdW5kLnRpZmYAEwAOL1ZvbHVtZXMvUGVwcHn//wAA"
 )
 
 
+@unittest.skipUnless(HAS_DS_STORE, "ds_store package not installed")
 class DsStoreLayoutTests(unittest.TestCase):
     def test_background_alias_preserves_relative_target_and_normalizes_volume_path(self) -> None:
         alias = Alias.from_bytes(PORTABLE_BACKGROUND_ALIAS)

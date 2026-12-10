@@ -29,7 +29,8 @@ class TtyInput(io.StringIO):
 
 class WorktreeSourceTests(unittest.TestCase):
     def git(self, root, *args):
-        return subprocess.run(["git", *args], cwd=root, check=True, text=True, capture_output=True)
+        return subprocess.run(["git", *args], cwd=root, check=True, text=True, capture_output=True,
+                              stdin=subprocess.DEVNULL, timeout=30)
 
     def create_repository(self):
         directory = tempfile.TemporaryDirectory()
@@ -50,6 +51,8 @@ class WorktreeSourceTests(unittest.TestCase):
         return subprocess.run(
             ["python3", str(PICKER), "--root", str(root)],
             input=input,
+            stdin=subprocess.DEVNULL if input is None else None,
+            timeout=30,
             text=True,
             capture_output=True,
             env=env,

@@ -5,19 +5,29 @@ import os
 import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-import repair_dmg
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dmg_signing
-from ds_store_layout import assert_layout, read_layout
+try:
+    import ds_store
+except ModuleNotFoundError as error:
+    if error.name != "ds_store":
+        raise
+    HAS_DS_STORE = False
+else:
+    HAS_DS_STORE = True
+    import repair_dmg
+    from ds_store_layout import assert_layout, read_layout
 from native_alias_resolution import resolve_alias
 
 
-class RepairDmgTests(unittest.TestCase):
+class DmgSigningTests(unittest.TestCase):
     def test_identity_matching_accepts_only_exact_name_or_fingerprint(self) -> None:
         output = '  1) ABCDEF0123456789ABCDEF0123456789ABCDEF01 "Developer ID Application: Peppy"\n'
         with patch("dmg_signing.security_run", return_value=output):
@@ -94,6 +104,9 @@ class RepairDmgTests(unittest.TestCase):
         self.assertNotIn("certificate-password", str(error.exception))
         self.assertTrue(any(call[:1] == ("delete-keychain",) for call in calls))
 
+
+@unittest.skipUnless(HAS_DS_STORE, "ds_store package not installed")
+class RepairDmgTests(unittest.TestCase):
     def test_parseable_multiple_mounts_detaches_only_returned_roots(self) -> None:
         response = plistlib.dumps({"system-entities": [
             {"dev-entry": "/dev/disk71s1", "mount-point": "/owned/one"},
@@ -194,7 +207,7 @@ class RepairDmgTests(unittest.TestCase):
             self.assertEqual(image.read_bytes(), b"original")
             self.assertFalse(list(Path(temporary).glob(".peppy-dmg-*")))
 
-    @unittest.skipUnless(os.uname().sysname == "Darwin", "requires macOS hdiutil")
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS disk image tools")
     def test_hfs_round_trip_keeps_payload_and_persists_real_layout(self) -> None:
         with tempfile.TemporaryDirectory(prefix="peppy-dmg-test-") as temporary:
             root = Path(temporary)

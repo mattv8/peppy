@@ -37,14 +37,22 @@ def parse_arguments() -> argparse.Namespace:
 
 def run_module(module: str) -> tuple[str, int, float, str]:
     started_at = time.perf_counter()
-    result = subprocess.run(
-        [sys.executable, "-m", "unittest", f"tests.dev.{module}"],
-        cwd=REPOSITORY_ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "unittest", f"tests.dev.{module}"],
+            cwd=REPOSITORY_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired as error:
+        output = error.output or b""
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        return module, 1, time.perf_counter() - started_at, f"{output}\nTimed out after 300 seconds\n"
     return module, result.returncode, time.perf_counter() - started_at, result.stdout
 
 

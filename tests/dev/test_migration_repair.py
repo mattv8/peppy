@@ -237,10 +237,10 @@ class MigrationRepairTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("docker"), "Docker is unavailable")
     def test_existing_local_postgres_volume_reprovisions_roles_without_resetting_data(self):
-        if subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        if subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode:
             self.skipTest("Docker daemon is unavailable")
         image = "postgres:18.1@sha256:1090bc3a8ccfb0b55f78a494d76f8d603434f7e4553543d6e807bc7bd6bbd17f"
-        if subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        if subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode:
             self.skipTest("PostgreSQL test image is unavailable")
         identifier = uuid.uuid4().hex
         container = f"peppy-role-bootstrap-{identifier}"
@@ -267,11 +267,15 @@ class MigrationRepairTests(unittest.TestCase):
                 ]
                 for name, value in environment.items():
                     command.extend(("-e", f"{name}={value}"))
-                subprocess.run(command + [image], check=True, stdout=subprocess.DEVNULL)
-                deadline = time.monotonic() + 30
+                subprocess.run(command + [image], check=True, stdout=subprocess.DEVNULL, timeout=60)
+                deadline = time.monotonic() + 60
                 ready_since = None
                 while time.monotonic() < deadline:
-                    ready = subprocess.run(["docker", "exec", container, "psql", "-X", "-U", environment["POSTGRES_USER"], "-d", environment["POSTGRES_DB"], "-c", "SELECT 1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    try:
+                        ready = subprocess.run(["docker", "exec", container, "psql", "-X", "-U", environment["POSTGRES_USER"], "-d", environment["POSTGRES_DB"], "-c", "SELECT 1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                    except subprocess.TimeoutExpired:
+                        ready_since = None
+                        continue
                     if ready.returncode == 0:
                         ready_since = ready_since or time.monotonic()
                         if time.monotonic() - ready_since >= 1:
@@ -280,16 +284,25 @@ class MigrationRepairTests(unittest.TestCase):
                         ready_since = None
                     time.sleep(0.2)
                 else:
-                    self.fail("PostgreSQL test container did not become ready")
+                    diagnostics = []
+                    for action in ("logs", "inspect"):
+                        try:
+                            result = subprocess.run(["docker", action, container], capture_output=True, text=True, timeout=10)
+                            diagnostics.append(f"docker {action}:\n{result.stdout}\n{result.stderr}")
+                        except subprocess.TimeoutExpired:
+                            diagnostics.append(f"docker {action} timed out")
+                    self.fail("PostgreSQL test container did not become ready\n" + "\n".join(diagnostics))
                 psql = ["docker", "exec", "-i", container, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", environment["POSTGRES_USER"], "-d", environment["POSTGRES_DB"], "-At"]
-                subprocess.run(psql, input="CREATE TABLE preserved_data (value text); INSERT INTO preserved_data VALUES ('kept');", text=True, check=True, stdout=subprocess.DEVNULL)
+                subprocess.run(psql, input="CREATE TABLE preserved_data (value text); INSERT INTO preserved_data VALUES ('kept');", text=True, check=True, stdout=subprocess.DEVNULL, timeout=10)
                 for _ in range(2):
-                    subprocess.run(["docker", "exec", container, "sh", "/docker-entrypoint-initdb.d/10-peppy-roles.sh"], check=True, stdout=subprocess.DEVNULL)
-                result = subprocess.run(psql, input="SELECT value FROM preserved_data; SELECT rolname || ':' || rolbypassrls FROM pg_roles WHERE rolname IN ('peppy_runtime_test', 'peppy_maintenance_test') ORDER BY rolname;", text=True, capture_output=True, check=True)
+                    subprocess.run(["docker", "exec", container, "sh", "/docker-entrypoint-initdb.d/10-peppy-roles.sh"], check=True, stdout=subprocess.DEVNULL, timeout=10)
+                result = subprocess.run(psql, input="SELECT value FROM preserved_data; SELECT rolname || ':' || rolbypassrls FROM pg_roles WHERE rolname IN ('peppy_runtime_test', 'peppy_maintenance_test') ORDER BY rolname;", text=True, capture_output=True, check=True, timeout=10)
                 self.assertEqual(result.stdout.splitlines(), ["kept", "peppy_maintenance_test:true", "peppy_runtime_test:false"])
         finally:
-            subprocess.run(["docker", "rm", "--force", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["docker", "volume", "rm", volume], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                subprocess.run(["docker", "rm", "--force", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            finally:
+                subprocess.run(["docker", "volume", "rm", volume], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
 
     def test_missing_history_table_is_an_empty_history(self):
         missing = type("Result", (), {"returncode": 0, "stdout": "\n", "stderr": ""})()

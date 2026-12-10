@@ -14,6 +14,49 @@ gate = File.join(root, 'scripts', 'ci-gate.sh')
 run = ->(workflow_path = workflow, scope_path = scope, gate_path = gate) { Open3.capture3('ruby', checker, '--workflow', workflow_path, '--scope', scope_path, '--gate', gate_path) }
 _out, error, status = run.call
 abort(error) unless status.success?
+expected_errors = {
+  'missing-root-shard' => 'root integration shards must be exactly 1..4',
+  'unrestricted-reuse' => 'reuse must run only on production push',
+  'shared-nightly-concurrency' => 'nightly and dispatched runs must use their own concurrency groups',
+  'shared-dispatch-concurrency' => 'nightly and dispatched runs must use their own concurrency groups',
+  'root-excludes-shard' => 'root integration matrix must have only shard coverage',
+  'wrong-root-count' => 'root integration runner must use the literal four-way matrix',
+  'literal-desktop-runner' => 'desktop runner must bind each matrix leg index and count',
+  'duplicate-windows-leg' => 'Windows shards must cover four partitions',
+  'duplicate-updater-windows' => 'full updater matrix must run once per desktop OS',
+  'missing-gate-need' => 'gate must need every validation job exactly once',
+  'timing-report-before-gate' => 'timing-report must follow gate',
+  'missing-gate-env' => 'gate result is missing for frontend',
+  'missing-gate-job' => 'ci-gate JOBS must match gate validation jobs',
+  'frontend-overwrite' => 'frontend artifact must be SHA-bound and overwrite on reruns',
+  'missing-shuffle' => 'frontend must run reproducibly seeded shuffled App tests',
+  'missing-shuffle-seed' => 'frontend must run reproducibly seeded shuffled App tests',
+  'missing-icon-test' => 'macOS tooling must run the icon generation test',
+  'missing-testflight-test' => 'release tooling must run the TestFlight script tests',
+  'skipped-required-frontend' => 'frontend must run whenever desktop validation is required',
+  'missing-posix-installer' => 'desktop Linux/macOS legs must install verified cargo-nextest',
+  'missing-windows-installer-test' => 'Windows build must test nextest installer',
+  'updater-cache-saves' => 'desktop-updater Rust cache must be restore-only',
+  'missing-updater-check' => 'desktop-updater must run cargo check before cargo test',
+  'updater-without-bins' => 'desktop-updater must run cargo check before cargo test',
+  'desktop-cache-saves-on-pr' => 'desktop Rust cache must save only from production',
+  'mismatched-updater-shared-key' => 'desktop and desktop-updater must share the desktop Rust cache key',
+  'missing-integration-archive-env' => 'integration shards must run the downloaded archive',
+  'integration-shard-cache' => 'integration shards must not use rust-cache',
+  'missing-integration-doctest' => 'integration-build must run workspace doctests',
+  'integration-upload-no-overwrite' => 'integration-build must upload a short-lived SHA-bound archive',
+  'rust-cache-without-cleanup' => 'rust must clean unpinned toolchains',
+  'windows-archive-env' => 'Windows shards must run archive partitions',
+  'windows-shard-cache' => 'every rust-cache job must be covered by toolchain cleanup checks',
+  'windows-build-overwrite' => 'Windows archive must be short-lived and SHA-bound',
+  'windows-build-cache-key' => 'Windows build must save its shared cache on production',
+  'windows-shard-count' => 'Windows shards must run archive partitions',
+  'desktop-deny-all-platforms' => 'desktop cargo-deny install and check must run only on Linux',
+  'missing-windows-script-test' => 'Windows build must test tests/dev/windows-desktop.Tests.ps1',
+  'missing-windows-expiry-diagnostic' => 'Windows shards must report archive download failure',
+  'windows-check-saves-cache' => 'Windows check cache must be restore-only and match the build cache',
+  'missing-windows-check' => 'Windows check must run cargo check instead of the build job'
+}.freeze
 mutate = lambda do |name, workflow_change: nil, scope_change: nil, gate_change: nil|
   Dir.mktmpdir("ci-topology-#{name}") do |dir|
     workflow_copy = File.join(dir, 'ci.yml')
@@ -22,12 +65,18 @@ mutate = lambda do |name, workflow_change: nil, scope_change: nil, gate_change: 
     FileUtils.cp(workflow, workflow_copy)
     FileUtils.cp(scope, scope_copy)
     FileUtils.cp(gate, gate_copy)
-    File.write(workflow_copy, workflow_change.call(File.read(workflow_copy))) if workflow_change
-    File.write(scope_copy, scope_change.call(File.read(scope_copy))) if scope_change
-    File.write(gate_copy, gate_change.call(File.read(gate_copy))) if gate_change
+    [[workflow_copy, workflow_change], [scope_copy, scope_change], [gate_copy, gate_change]].each do |path, change|
+      next unless change
+
+      original = File.read(path)
+      mutated = change.call(original)
+      abort("topology mutation #{name} did not change #{path}") if mutated == original
+      File.write(path, mutated)
+    end
     YAML.safe_load(File.read(workflow_copy), aliases: true)
-    _stdout, _stderr, mutation_status = run.call(workflow_copy, scope_copy, gate_copy)
+    _stdout, stderr, mutation_status = run.call(workflow_copy, scope_copy, gate_copy)
     abort("topology mutation #{name} unexpectedly passed") if mutation_status.success?
+    abort("topology mutation #{name} produced unexpected stderr: #{stderr}") unless stderr.include?(expected_errors.fetch(name))
   end
 end
 mutate.call('missing-root-shard', workflow_change: ->(text) { text.sub('shard: [1, 2, 3, 4]', 'shard: [1, 2, 3]') })

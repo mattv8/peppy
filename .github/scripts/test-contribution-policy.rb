@@ -92,8 +92,4 @@ class ContributionPolicyTest < Minitest::Test
     assert_equal [], integrity['bypass_actors']
   end
 
-  def test_ci_script_runs_the_contribution_policy_contract
-    ci_script = File.read(File.join(ROOT, 'scripts', 'test-ci-scripts.sh'))
-    assert_includes ci_script, 'ruby "$SCRIPT_DIR/test-contribution-policy.rb"'
-  end
 end

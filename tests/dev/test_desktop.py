@@ -2,6 +2,7 @@ import json
 import os
 import pathlib
 import plistlib
+import re
 import shlex
 import subprocess
 import tempfile
@@ -173,8 +174,10 @@ class DesktopHelperTests(unittest.TestCase):
             probe_cwd = fake_bin / "probe-cwd"
             self.fake_command(fake_bin, "uname", "echo Darwin")
             self.fake_command(fake_bin, "node", f"pwd > '{probe_cwd}'; echo v{self.compatible_node_version()}")
-            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.8.1; fi")
-            self.fake_command(fake_bin, "rustc", "echo 'rustc 1.98.1 (test)'")
+            pnpm_version = json.loads((ROOT / "package.json").read_text())["packageManager"].split("@", 1)[1]
+            rust_version = re.search(r'^channel\s*=\s*"([^"]+)"', (ROOT / "rust-toolchain.toml").read_text(), re.MULTILINE).group(1)
+            self.fake_command(fake_bin, "pnpm", f'if [ "${{1:-}}" = --version ]; then echo {shlex.quote(pnpm_version)}; fi')
+            self.fake_command(fake_bin, "rustc", f"echo 'rustc {rust_version} (test)'")
             result = self.run_helper(
                 "dev",
                 env={"PATH": f"{fake_bin}:{os.environ['PATH']}"}, cwd=fake_bin,

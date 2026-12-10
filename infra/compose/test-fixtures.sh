@@ -2,6 +2,14 @@
 # Behavioral recovery-script fixtures. Uses only randomly named Compose resources.
 set -u
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  else
+    shasum -a 256 "$@"
+  fi
+}
+
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/recovery-hardening.XXXXXX") || exit 1
 suffix=$(openssl rand -hex 4)
@@ -213,7 +221,7 @@ truncated="$fixture/truncated archive"
 cp -R "$archive" "$truncated"
 remove_last_line "$truncated/manifest.sha256"
 target="recoverytruncated${suffix}"; created_projects="$created_projects $target"
-truncated_digest=$(shasum -a 256 "$truncated/manifest.sha256" | awk '{print $1}')
+truncated_digest=$(sha256_file "$truncated/manifest.sha256" | awk '{print $1}')
 run_capture "$fixture/truncated.out" env PEPPY_RESTORE_MANIFEST_SHA256="$truncated_digest" bash -c 'cd "$1" && "$2" "$3" "$4"' _ "$fixture" "$repo/infra/compose/restore.sh" "$truncated" "$target"
 if test "$command_status" != 0 && grep -q 'must list each required artifact exactly once' "$fixture/truncated.out" && test -z "$(docker volume ls --format '{{.Name}}' | grep "^${target}_" || true)"; then
   pass "restore rejects incomplete checksum index before target creation"
@@ -227,7 +235,7 @@ cp -R "$archive" "$duplicated"
 remove_last_line "$duplicated/manifest.sha256"
 head -1 "$duplicated/manifest.sha256" >> "$duplicated/manifest.sha256"
 duplicate_target="recoveryduplicate${suffix}"; created_projects="$created_projects $duplicate_target"
-duplicate_digest=$(shasum -a 256 "$duplicated/manifest.sha256" | awk '{print $1}')
+duplicate_digest=$(sha256_file "$duplicated/manifest.sha256" | awk '{print $1}')
 run_capture "$fixture/duplicate.out" env PEPPY_RESTORE_MANIFEST_SHA256="$duplicate_digest" bash -c 'cd "$1" && "$2" "$3" "$4"' _ "$fixture" "$repo/infra/compose/restore.sh" "$duplicated" "$duplicate_target"
 if test "$command_status" != 0 && grep -q 'must list each required artifact exactly once' "$fixture/duplicate.out" && test -z "$(docker volume ls --format '{{.Name}}' | grep "^${duplicate_target}_" || true)"; then
   pass "restore rejects duplicate checksum entries before target creation"

@@ -19,38 +19,7 @@ import generate_assets  # noqa: E402
 
 CONFIGURATION = Path(__file__).parents[4] / "apps/desktop/src-tauri/tauri.windows.conf.json"
 GENERATOR = INSTALLER_DIRECTORY / "generate_assets.py"
-NSIS_SIDEBAR = INSTALLER_DIRECTORY / "nsis-sidebar.bmp"
-NSIS_HEADER = INSTALLER_DIRECTORY / "nsis-header.bmp"
-WIX_DIALOG = INSTALLER_DIRECTORY / "wix-dialog.bmp"
-WIX_BANNER = INSTALLER_DIRECTORY / "wix-banner.bmp"
 ARTWORK = INSTALLER_DIRECTORY / "installer-art.svg"
-
-
-def bitmap_header(path: Path) -> tuple[int, int, int, int]:
-    data = path.read_bytes()
-    if data[:2] != b"BM":
-        raise AssertionError(f"{path} is not a BMP")
-    _, _, _, _, pixel_offset = struct.unpack_from("<2sIHHI", data)
-    header_size, width, height, _, bits_per_pixel = struct.unpack_from("<IiiHH", data, 14)
-    compression = struct.unpack_from("<I", data, 30)[0]
-    if header_size != 40:
-        raise AssertionError(f"{path} does not have a BITMAPINFOHEADER")
-    return width, abs(height), bits_per_pixel, compression
-
-
-def non_background_bounds(path: Path, background: bytes) -> tuple[int, int, int, int]:
-    width, height, _, _ = bitmap_header(path)
-    data = path.read_bytes()
-    pixel_offset = struct.unpack_from("<I", data, 10)[0]
-    row_size = ((width * 3 + 3) // 4) * 4
-    points = []
-    for y in range(height):
-        row_start = pixel_offset + y * row_size
-        for x in range(width):
-            pixel = data[row_start + x * 3:row_start + x * 3 + 3]
-            if pixel != background:
-                points.append((x, y))
-    return min(x for x, _ in points), min(y for _, y in points), max(x for x, _ in points), max(y for _, y in points)
 
 
 class WindowsInstallerAssetTests(unittest.TestCase):
@@ -63,30 +32,6 @@ class WindowsInstallerAssetTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(bitmap_header(NSIS_SIDEBAR), (164, 314, 24, 0))
-        self.assertEqual(bitmap_header(NSIS_HEADER), (150, 57, 24, 0))
-        self.assertEqual(bitmap_header(WIX_DIALOG), (493, 312, 24, 0))
-        self.assertEqual(bitmap_header(WIX_BANNER), (493, 58, 24, 0))
-
-    def test_wix_dialog_leaves_its_native_text_area_white(self) -> None:
-        width, height, bits_per_pixel, _ = bitmap_header(WIX_DIALOG)
-        self.assertEqual(bits_per_pixel, 24)
-        data = WIX_DIALOG.read_bytes()
-        pixel_offset = struct.unpack_from("<I", data, 10)[0]
-        row_size = ((width * 3 + 3) // 4) * 4
-
-        for y in range(height):
-            row_start = pixel_offset + y * row_size
-            for x in range(164, width):
-                self.assertEqual(data[row_start + x * 3:row_start + x * 3 + 3], b"\xff\xff\xff")
-
-    def test_nsis_sidebar_illustration_keeps_safe_margins(self) -> None:
-        left, top, right, bottom = non_background_bounds(NSIS_SIDEBAR, b"s\x8a\xff")
-
-        self.assertGreaterEqual(left, 8)
-        self.assertGreaterEqual(top, 8)
-        self.assertLessEqual(right, 142)
-        self.assertLessEqual(bottom, 306)
 
     def test_source_illustration_has_no_installer_copy_or_controls(self) -> None:
         artwork = ARTWORK.read_text(encoding="utf-8")

@@ -27,7 +27,7 @@ trap cleanup EXIT
 # Container logs can echo configuration; redact anything that looks like a secret.
 redacted_logs() {
   docker logs "$1" 2>&1 \
-    | sed -E 's/([[:alnum:]_.-]*(token|key|secret|password)[[:alnum:]_.-]*[=:])[[:graph:]]+/\1[REDACTED]/Ig' \
+    | python3 -c 'import re, sys; sys.stdout.write(re.sub(r"([a-z0-9_.-]*(?:token|key|secret|password)[a-z0-9_.-]*[=:])\S+", r"\1[REDACTED]", sys.stdin.read(), flags=re.I))' \
     | sed -E 's/[[:alnum:]+\/_=-]{20,}/[REDACTED]/g' >&2 \
     || true
 }

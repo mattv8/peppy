@@ -9,14 +9,46 @@ temp_dir=$(mktemp -d)
 trap 'rm -rf "$temp_dir"' EXIT
 
 mkdir "$temp_dir/bin"
+REAL_TIMEOUT=$(command -v timeout || command -v gtimeout || :)
+export REAL_TIMEOUT
+cat > "$temp_dir/bin/timeout" <<'SH'
+#!/usr/bin/env bash
+run_with_timeout() {
+  if [[ -n "$REAL_TIMEOUT" ]]; then exec "$REAL_TIMEOUT" "$@"; fi
+  exec python3 - "$@" <<'PY'
+import os, signal, subprocess, sys
+args = sys.argv[1:]
+while args and args[0].startswith('--'):
+    args.pop(0)
+seconds = float(args.pop(0).rstrip('s'))
+process = subprocess.Popen(args, start_new_session=True)
+def terminate(signum, _frame):
+    try:
+        os.killpg(process.pid, signum)
+    except ProcessLookupError:
+        pass
+signal.signal(signal.SIGTERM, terminate)
+try:
+    status = process.wait(timeout=seconds)
+except subprocess.TimeoutExpired:
+    terminate(signal.SIGTERM, None)
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        terminate(signal.SIGKILL, None)
+        process.wait()
+    sys.exit(124)
+sys.exit(status if status >= 0 else 128 - status)
+PY
+}
+run_with_timeout "$@"
+SH
+chmod +x "$temp_dir/bin/timeout"
 cat > "$temp_dir/bin/jcmd" <<'SH'
 #!/usr/bin/env bash
 exit 0
 SH
 chmod +x "$temp_dir/bin/jcmd"
-# The real GNU timeout is required: the stall path depends on it forwarding TERM to the command.
-timeout --version | grep -Fq 'GNU coreutils'
-
 run_case() {
   local expected_status=$1
   local output=$2

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-gradle="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+gradle_arg="${1:-$(cd "$(dirname "$0")/../../apps/android" && pwd)/gradlew}"
+gradle="$(cd "$(dirname "$gradle_arg")" && pwd)/$(basename "$gradle_arg")"
 resolver="$(cd "$(dirname "$0")" && pwd)/gradle-dependency-cache.init.gradle"
 fixture=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/peppy-gradle-cache-test.XXXXXX")
 trap 'rm -rf "$fixture"' EXIT
