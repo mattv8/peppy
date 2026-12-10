@@ -78,6 +78,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_and_canonicalizes_links() {
+        let link = parse_github_link("https://github.com/Owner/repo.git#my-plugin").unwrap();
+        assert_eq!(link.canonical(), "https://github.com/Owner/repo#my-plugin");
+        for value in [
+            "http://github.com/a/b#c",
+            "https://github.com/a/b/tree#c",
+            "https://github.com/a/b?q=1#c",
+            "https://github.com/a/b#C",
+            "https://github.com/a/.git#c",
+            "https://github.com/a/b#c#d",
+        ] {
+            assert!(parse_github_link(value).is_none(), "{value}");
+        }
+    }
+
+    #[test]
     fn canonical_pins_preserve_exact_spelling_and_reject_dot_coordinates() {
         assert!(is_canonical_pin_source(
             "https://github.com/Owner/Repo#package"

@@ -177,11 +177,7 @@ fn rejected_archive_command_discards_candidate_without_retiring_guest() {
         &archive(),
     );
     assert_eq!(
-        call(
-            &mut engine,
-            json!({"op":"discard_stage","extra":true}),
-            &archive()
-        )["error"]["code"],
+        call(&mut engine, json!({"op":"discard_stage"}), &archive())["error"]["code"],
         "invalid_request"
     );
     assert_eq!(
@@ -192,6 +188,37 @@ fn rejected_archive_command_discards_candidate_without_retiring_guest() {
         )["error"]["code"],
         "candidate_mismatch"
     );
+    let staged = call(
+        &mut engine,
+        json!({"op":"stage","key":KEY,"signature":SIGNATURE}),
+        &archive(),
+    );
+    assert_eq!(
+        call(
+            &mut engine,
+            json!({"op":"activate","signer":staged["value"]["signer"],"digest":staged["value"]["digest"],"instance":"1","generation":"1"}),
+            &[]
+        )["value"]["kind"],
+        "initialized"
+    );
+    for (control, bytes) in [
+        (json!({"op":"discard_stage","extra":true}), &[][..]),
+        (json!({"op":"discard_stage"}), &archive()[..]),
+    ] {
+        assert_eq!(
+            call(&mut engine, control, bytes)["error"]["code"],
+            "invalid_request"
+        );
+        assert!(engine.active_mut(1, 1).is_some());
+        assert_eq!(
+            call(
+                &mut engine,
+                json!({"op":"render","instance":"1","generation":"1","context":{"surface":{"kind":"view","id":"inbox"},"locale":"en","theme":"light"}}),
+                &[]
+            )["value"]["result"]["status"],
+            "ok"
+        );
+    }
 }
 
 #[test]

@@ -97,11 +97,22 @@ mod tests {
 
     #[test]
     fn guest_error_text_is_not_exposed_and_invalid_output_is_nonterminal() {
-        let source = include_str!("../../plugin-runtime/tests/fixtures/main.js").replace(
-            "if (event.id === \"storage\")",
-            "if (event.id === \"marker\") throw new Error(\"secret-marker\"); if (event.id === \"storage\")",
-        );
-        let mut engine = engine(&source);
+        let source = r#"
+            peppy.register({views:{inbox:{
+                render(ctx) {
+                    if (ctx.locale === "throw") throw new Error("boom");
+                    if (ctx.locale === "huge") return peppy.ui.tree(peppy.ui.text("x".repeat(300 * 1024)));
+                    return peppy.ui.tree(peppy.ui.text("ok"));
+                },
+                action() { throw new Error("secret-marker"); }
+            }},
+            conversationTabs:{notes:{render() {}, action() {}}},
+            messageActions:{translate:{run() {}}},
+            composerActions:{templates:{render() {}, action() {}}},
+            settings:{render() {}}
+            });
+        "#;
+        let mut engine = engine(source);
         let result = call(&mut engine, render("throw"));
         assert_eq!(result["value"]["result"]["code"], "handler_threw");
         assert!(!result.to_string().contains("boom"));

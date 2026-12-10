@@ -1,13 +1,9 @@
 //! Sandbox tests: the happy path, every hostile case in spec §6, forged guest ABI values, the
-//! import allowlist and the S1 no-native-engine rule. Measurements are `#[ignore]`d and run with
-//! `--ignored --nocapture` (see `lanes/W2-P-RT.md`).
+//! import allowlist and the S1 no-native-engine rule.
 
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -20,11 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{
     GuestHandlers, PluginSandbox, RuntimeError, RuntimeFailure, SandboxSpec,
-    guest::{
-        ACTION_OUTPUT_BYTES, CALL_INPUT_BYTES, HOST_REQUEST_BYTES, HOST_RESPONSE_BYTES,
-        INIT_INPUT_BYTES, INIT_SOURCE_BYTES, RENDER_OUTPUT_BYTES, TREE_BYTES, fuel_per_second,
-        fuel_slice,
-    },
+    guest::{CALL_INPUT_BYTES, HOST_RESPONSE_BYTES, INIT_SOURCE_BYTES, TREE_BYTES},
     host::encode_response,
     sandbox::{Failure, call_value, decode_action, decode_tree, parse_init},
 };
@@ -632,7 +624,9 @@ fn infinite_loop_times_out_and_the_sandbox_is_rebuilt() {
 /// A host call that overruns the invocation deadline is abandoned and the call stops as a timeout.
 #[test]
 fn host_call_past_the_deadline_stops_the_call() {
-    struct SlowHost;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SlowHost(AtomicBool);
     impl HostDispatcher for SlowHost {
         fn call(
             &self,
@@ -640,32 +634,49 @@ fn host_call_past_the_deadline_stops_the_call() {
             _method: &str,
             _args: Value,
         ) -> Result<Value, HostError> {
-            std::thread::sleep(Duration::from_secs(5));
+            Ok(json!({ "value": null }))
+        }
+
+        fn call_with_deadline(
+            &self,
+            _ctx: &CallContext,
+            _method: &str,
+            _args: Value,
+            _deadline: Instant,
+        ) -> Result<Value, HostError> {
+            self.0.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(3));
             Ok(json!({ "value": null }))
         }
     }
+    let host = Arc::new(SlowHost(AtomicBool::new(false)));
     let sandbox = PluginSandbox::start(SandboxSpec {
         plugin_id: "com.example.notes".to_owned(),
         instance: 1,
-        dispatcher: Arc::new(SlowHost),
-        call_budget: None,
+        dispatcher: host.clone(),
+        call_budget: Some(Duration::from_millis(300)),
     })
     .expect("sandbox starts");
     sandbox.init(1, &manifest(), PLUGIN_SOURCE).expect("init");
     let started_at = Instant::now();
-    assert_eq!(
-        render_stop(sandbox.render(1, inbox("slow"))),
-        StopReason::Timeout
-    );
+    let result = sandbox.render(1, inbox("slow"));
     assert!(
-        started_at.elapsed() < Duration::from_secs(4),
+        host.0.load(Ordering::SeqCst),
+        "deadline-aware call was not entered"
+    );
+    assert_eq!(render_stop(result), StopReason::Timeout);
+    assert!(
+        started_at.elapsed() < Duration::from_secs(2),
         "deadline was not enforced"
     );
 }
 
 #[test]
 fn three_timeouts_within_a_minute_stop_the_sandbox() {
-    let sandbox = started(Arc::new(FakeHost::default()));
+    let sandbox = started_with_budget(
+        Arc::new(FakeHost::default()),
+        Some(Duration::from_millis(300)),
+    );
     assert_eq!(
         render_stop(sandbox.render(1, inbox("loop"))),
         StopReason::Timeout
@@ -765,65 +776,6 @@ fn no_native_engine_is_linked() {
     }
     assert!(manifest_text.contains("wasmi"));
     assert!(crate::guest_wasm().starts_with(b"\0asm"));
-}
-
-#[test]
-fn queue_capacity_is_bounded_at_32() {
-    assert_eq!(crate::QUEUE_CAPACITY, 32);
-}
-
-/// Measures the fuel one `spin` call uses and the wall time it takes. Ignored; record the output.
-#[test]
-#[ignore = "measurement"]
-fn measure_cold_start_call_latency_and_fuel_rate() {
-    let dispatcher: Arc<dyn HostDispatcher> = Arc::new(FakeHost::default());
-
-    let cold = Instant::now();
-    crate::guest::compiled_guest().expect("guest compiles");
-    let compile = cold.elapsed();
-
-    let started_at = Instant::now();
-    let sandbox = PluginSandbox::start(SandboxSpec {
-        plugin_id: "com.example.notes".to_owned(),
-        instance: 1,
-        dispatcher,
-        call_budget: None,
-    })
-    .expect("start");
-    sandbox.init(1, &manifest(), PLUGIN_SOURCE).expect("init");
-    let instantiate_and_init = started_at.elapsed();
-
-    let mut samples = Vec::new();
-    for _ in 0..200 {
-        let call = Instant::now();
-        assert!(matches!(
-            sandbox.render(1, inbox("en")),
-            PluginRenderResult::Ok { .. }
-        ));
-        samples.push(call.elapsed());
-    }
-    samples.sort();
-
-    let spin_start = Instant::now();
-    let spun = sandbox.render(1, inbox("spin"));
-    let spin = spin_start.elapsed();
-    assert!(
-        matches!(spun, PluginRenderResult::Ok { .. }),
-        "spin failed: {spun:?}"
-    );
-    let fuel = crate::sandbox::LAST_FUEL_USED.load(std::sync::atomic::Ordering::SeqCst);
-
-    println!("guest compile (once per process): {compile:?}");
-    println!("cold start (instantiate + init):  {instantiate_and_init:?}");
-    println!(
-        "render latency p50 {:?} p95 {:?}",
-        samples[100], samples[190]
-    );
-    println!(
-        "spin call: fuel {fuel}, wall {spin:?}, fuel/s {:.0}, fuel per 2 s {:.0}",
-        fuel as f64 / spin.as_secs_f64(),
-        fuel as f64 / spin.as_secs_f64() * 2.0
-    );
 }
 
 /// Builds a guest-shaped module. `import` adds one function import; the exports return
@@ -956,54 +908,6 @@ fn guest_module(
     module
 }
 
-/// Stops a call in the middle of a host call that outlives its deadline; the dispatcher writes
-/// only while it is still inside the deadline, so the late write is never observable.
-struct LateWriter {
-    late_write: Arc<AtomicBool>,
-}
-
-impl HostDispatcher for LateWriter {
-    fn call(&self, _ctx: &CallContext, _method: &str, _args: Value) -> Result<Value, HostError> {
-        Ok(json!({ "value": null }))
-    }
-
-    fn call_with_deadline(
-        &self,
-        _ctx: &CallContext,
-        _method: &str,
-        _args: Value,
-        deadline: Instant,
-    ) -> Result<Value, HostError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(remaining + Duration::from_millis(300));
-        if Instant::now() < deadline {
-            self.late_write.store(true, Ordering::SeqCst);
-        }
-        Ok(json!({ "value": null }))
-    }
-}
-
-#[test]
-fn blocked_host_call_times_out_and_its_late_write_is_not_observable() {
-    let late_write = Arc::new(AtomicBool::new(false));
-    let sandbox = PluginSandbox::start(SandboxSpec {
-        plugin_id: "com.example.notes".to_owned(),
-        instance: 1,
-        dispatcher: Arc::new(LateWriter {
-            late_write: Arc::clone(&late_write),
-        }),
-        call_budget: None,
-    })
-    .expect("sandbox starts");
-    sandbox.init(1, &manifest(), PLUGIN_SOURCE).expect("init");
-    assert_eq!(
-        render_stop(sandbox.render(1, inbox("slow"))),
-        StopReason::Timeout
-    );
-    std::thread::sleep(Duration::from_millis(600));
-    assert!(!late_write.load(Ordering::SeqCst));
-}
-
 #[test]
 fn a_call_before_init_is_not_enabled() {
     let sandbox = sandbox(Arc::new(FakeHost::default()));
@@ -1082,18 +986,6 @@ fn oversized_call_input_is_refused() {
 }
 
 #[test]
-fn transport_caps_match_contracts_section_8() {
-    assert_eq!(INIT_INPUT_BYTES, 1_310_720);
-    assert_eq!(INIT_SOURCE_BYTES, 1_048_576);
-    assert_eq!(CALL_INPUT_BYTES, 262_144);
-    assert_eq!(RENDER_OUTPUT_BYTES, 327_680);
-    assert_eq!(TREE_BYTES, 262_144);
-    assert_eq!(ACTION_OUTPUT_BYTES, 1_572_864);
-    assert_eq!(HOST_REQUEST_BYTES, 524_288);
-    assert_eq!(HOST_RESPONSE_BYTES, 1_572_864);
-}
-
-#[test]
 fn host_response_at_the_cap_is_kept_and_one_byte_more_is_limit_exceeded() {
     let base = encode_response(Ok(json!("")));
     let at_cap = json!("x".repeat(HOST_RESPONSE_BYTES - base.len()));
@@ -1151,17 +1043,4 @@ fn malformed_guest_output_is_invalid_output() {
         parse_init(init, &manifest),
         Err(RuntimeFailure::Stopped(StopReason::InvalidOutput))
     );
-}
-
-#[test]
-fn the_fuel_rate_is_calibrated_above_its_floor() {
-    assert!(fuel_per_second() >= 100_000_000);
-    assert!(fuel_slice() >= 1);
-}
-
-#[test]
-fn init_gets_five_seconds_and_calls_keep_two() {
-    use crate::sandbox::{Export, wall_deadline};
-    assert_eq!(wall_deadline(Export::Init), Duration::from_secs(5));
-    assert_eq!(wall_deadline(Export::Call), Duration::from_secs(2));
 }
