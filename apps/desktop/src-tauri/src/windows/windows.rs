@@ -60,12 +60,16 @@ const TYPING_DOT_COUNT: usize = 3;
 const TYPING_TIMER_ID: usize = 1;
 const TYPING_TIMER_MS: u32 = 50;
 const TYPING_CYCLE_MS: u64 = 1200;
+const TYPING_REDUCED_CYCLE_MS: u64 = 2400;
+const TYPING_REDUCED_DELAY_MS: u64 = 320;
+const TYPING_REDUCED_MIN_ALPHA: f64 = 0.45;
+const TYPING_REDUCED_MAX_ALPHA: f64 = 0.90;
 const TYPING_DOT_DELAY_MS: u64 = 160;
 const TYPING_PEAK_MS: u64 = 240;
 const TYPING_ACTIVE_MS: u64 = 600;
 const TYPING_INK: [u8; 3] = [28, 28, 30];
 const TYPING_FILL: [u8; 3] = [0xff; 3];
-// Opacity is quantized to sixteenths; reduced motion shows 0.7.
+// Opacity is quantized to sixteenths; idle dots use 0.7.
 const FULL_ALPHA: u8 = 16;
 const STATIC_ALPHA: u8 = 11;
 const DRAG_THRESHOLD: i32 = 4;
@@ -860,7 +864,7 @@ fn typing_frame(geometry: &DotGeometry, elapsed_ms: u64, high_contrast: bool) ->
     frame
 }
 
-// Reduced motion: no movement, centered dots, and 0.7 opacity unless High Contrast.
+// Idle dots are centered and use 0.7 opacity unless High Contrast is enabled.
 fn static_frame(geometry: &DotGeometry, high_contrast: bool) -> DotFrame {
     DotFrame {
         tops: [geometry.static_top; TYPING_DOT_COUNT],
@@ -869,6 +873,44 @@ fn static_frame(geometry: &DotGeometry, high_contrast: bool) -> DotFrame {
         } else {
             STATIC_ALPHA
         }; TYPING_DOT_COUNT],
+    }
+}
+
+fn typing_should_animate(typing: bool, motion: bool, high_contrast: bool) -> bool {
+    typing && (motion || !high_contrast)
+}
+
+fn reduced_typing_dot_alpha(elapsed_ms: u64, dot: usize) -> u8 {
+    let start = dot as u64 * TYPING_REDUCED_DELAY_MS;
+    if elapsed_ms < start {
+        return quantize_alpha(TYPING_REDUCED_MIN_ALPHA);
+    }
+    let local_ms = (elapsed_ms - start) % TYPING_REDUCED_CYCLE_MS;
+    let phase = std::f64::consts::TAU * (local_ms as f64 / TYPING_REDUCED_CYCLE_MS as f64);
+    let mid = (TYPING_REDUCED_MIN_ALPHA + TYPING_REDUCED_MAX_ALPHA) / 2.0;
+    let amp = (TYPING_REDUCED_MAX_ALPHA - TYPING_REDUCED_MIN_ALPHA) / 2.0;
+    quantize_alpha(mid - amp * phase.cos())
+}
+
+fn reduced_typing_frame(geometry: &DotGeometry, elapsed_ms: u64) -> DotFrame {
+    DotFrame {
+        tops: [geometry.static_top; TYPING_DOT_COUNT],
+        alphas: std::array::from_fn(|dot| reduced_typing_dot_alpha(elapsed_ms, dot)),
+    }
+}
+
+fn displayed_typing_frame(
+    geometry: &DotGeometry,
+    elapsed_ms: u64,
+    motion: bool,
+    high_contrast: bool,
+) -> DotFrame {
+    if motion {
+        typing_frame(geometry, elapsed_ms, high_contrast)
+    } else if high_contrast {
+        static_frame(geometry, true)
+    } else {
+        reduced_typing_frame(geometry, elapsed_ms)
     }
 }
 
@@ -1376,12 +1418,8 @@ unsafe fn paint_typing_pill(hdc: HDC, head: &Head, dpi_scale: f64, has_photo: bo
         )
     };
     let geometry = dot_geometry(pill.right - pill.left, dpi_scale);
-    let frame = if head.typing && head.motion {
-        let elapsed = GetTickCount64().saturating_sub(head.typing_started_ms);
-        typing_frame(&geometry, elapsed, head.high_contrast)
-    } else {
-        static_frame(&geometry, head.high_contrast)
-    };
+    let elapsed = GetTickCount64().saturating_sub(head.typing_started_ms);
+    let frame = displayed_typing_frame(&geometry, elapsed, head.motion, head.high_contrast);
     let art = PillArt {
         pill,
         geometry,
@@ -1576,10 +1614,10 @@ fn typing_update_effects(started_typing: bool, shape_changed: bool) -> Vec<Typin
     effects
 }
 
-// The timer runs only while the pill animates: typing shown and motion allowed.
+// The timer runs only while the pill animates.
 unsafe fn sync_typing_timer(hwnd: HWND) {
     let transition = with_head(hwnd, |head| {
-        let wanted = head.typing && head.motion;
+        let wanted = typing_should_animate(head.typing, head.motion, head.high_contrast);
         if wanted == head.timer_running {
             None
         } else {
@@ -1617,11 +1655,11 @@ unsafe fn advance_typing_frame(hwnd: HWND) {
     let pill = badge_rect(TYPING_PILL_UNREAD, dpi_scale);
     let geometry = dot_geometry(pill.right - pill.left, dpi_scale);
     let changed = with_head(hwnd, |head| {
-        if !(head.typing && head.motion) {
+        if !typing_should_animate(head.typing, head.motion, head.high_contrast) {
             return false;
         }
         let elapsed = GetTickCount64().saturating_sub(head.typing_started_ms);
-        let frame = typing_frame(&geometry, elapsed, head.high_contrast);
+        let frame = displayed_typing_frame(&geometry, elapsed, head.motion, head.high_contrast);
         let changed = head.dot_frame != Some(frame);
         head.dot_frame = Some(frame);
         changed
@@ -1916,6 +1954,33 @@ mod tests {
         assert_eq!(still.tops, [7, 7, 7]);
         assert_eq!(still.alphas, [11, 11, 11]);
         assert_eq!(super::static_frame(&geometry, true).alphas, [16, 16, 16]);
+    }
+
+    #[test]
+    fn reduced_typing_pulses_without_moving_and_respects_contrast() {
+        let geometry = super::dot_geometry(26, 1.0);
+        assert!(!super::typing_should_animate(false, true, false));
+        assert!(super::typing_should_animate(true, true, true));
+        assert!(super::typing_should_animate(true, false, false));
+        assert!(!super::typing_should_animate(true, false, true));
+        let start = super::reduced_typing_frame(&geometry, 0);
+        assert_eq!(start.tops, [7, 7, 7]);
+        assert_eq!(start.alphas, [7, 7, 7]);
+        assert_eq!(super::reduced_typing_frame(&geometry, 1200).alphas[0], 14);
+        assert_eq!(super::reduced_typing_frame(&geometry, 2400).alphas[0], 7);
+        assert_eq!(super::reduced_typing_frame(&geometry, 320).alphas[1], 7);
+        assert_eq!(
+            super::displayed_typing_frame(&geometry, 240, true, false),
+            super::typing_frame(&geometry, 240, false)
+        );
+        assert_eq!(
+            super::displayed_typing_frame(&geometry, 1200, false, false),
+            super::reduced_typing_frame(&geometry, 1200)
+        );
+        assert_eq!(
+            super::displayed_typing_frame(&geometry, 1200, false, true),
+            super::static_frame(&geometry, true)
+        );
     }
 
     #[test]
