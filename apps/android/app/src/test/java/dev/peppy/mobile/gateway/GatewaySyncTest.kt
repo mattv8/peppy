@@ -2800,11 +2800,12 @@ class GatewaySyncTest : GatewayTestBase() {
     fun postReceiveRetentionMoreSetsContinuationAndDisablesProducers() {
         retentionCapabilityResponse = LoopbackHttpServer.Response(204)
         val client = live()
+        val (_, wire) = desktopCommandEnvelope(SimRoutes.routeId(3), "post-receive pending work")
+        events = JSONArray().put(record(1, wire))
         var pendingAfterApply = false
-        var prepareCallsAfterApply = 0
         val pendingClient = object : NativeClientInterface by client {
             override fun applyPending(limit: ULong) = client.applyPending(limit).also {
-                pendingAfterApply = true
+                if (it.applied > 0uL) pendingAfterApply = true
             }
 
             override fun attachmentRetentionPreparationPending(): Boolean =
@@ -2812,7 +2813,6 @@ class GatewaySyncTest : GatewayTestBase() {
 
             override fun prepareAttachmentRetentionOperations(limit: ULong): List<NativePendingAttachmentRetentionOperation> =
                 if (pendingAfterApply) {
-                    prepareCallsAfterApply++
                     emptyList()
                 } else {
                     client.prepareAttachmentRetentionOperations(limit)
@@ -2836,7 +2836,7 @@ class GatewaySyncTest : GatewayTestBase() {
         assertTrue("MORE requests another pass", result.more)
         assertFalse("MORE disables producers", result.producersReady)
         assertFalse(http.attachmentProducerReady())
-        assertEquals(4, prepareCallsAfterApply)
+        assertTrue("received record was applied", pendingAfterApply)
         assertFalse(contactsCalled)
         assertFalse(contactPhotosCalled)
         assertTrue(dispatchCalled)
@@ -2940,6 +2940,7 @@ class GatewaySyncTest : GatewayTestBase() {
         ).run()
 
         assertTrue("retention use reached the loopback", useReceived.get())
+        assertTrue("stale response was not applied", client.attachmentRetentionPreparationPending())
         assertNull(result.failure)
         assertFalse(result.more)
         assertFalse(result.producersReady)

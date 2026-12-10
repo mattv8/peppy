@@ -304,7 +304,7 @@ func TestNativeRcsLiveMediaCoreRoundTrip(t *testing.T) {
 		t.Fatalf("media send request has unexpected shape: %#v", sent)
 	}
 	media := infos[0].GetMediaContent()
-	if media == nil || media.GetFormat() != rcsMediaFormat(commit.Media.MIME) || media.GetMediaID() != commit.Media.MediaID || !bytes.Equal(media.GetDecryptionKey(), commit.Media.Key) || media.GetMimeType() != commit.Media.MIME || media.GetSize() != commit.Media.Size || media.GetMediaName() != commit.Media.Name {
+	if media == nil || media.GetFormat() != gmproto.MediaFormats_IMAGE_JPEG || media.GetMediaID() != commit.Media.MediaID || !bytes.Equal(media.GetDecryptionKey(), commit.Media.Key) || media.GetMimeType() != commit.Media.MIME || media.GetSize() != commit.Media.Size || media.GetMediaName() != commit.Media.Name {
 		t.Fatalf("media send request did not preserve Rust media: %#v", sent)
 	}
 	if stage2Code(t, committer(t, link).CommitNativeRcs(prepared.TicketID, commitFrame.Commit)) != "rejected" || phone.countAction("SEND_MESSAGE") != 1 {

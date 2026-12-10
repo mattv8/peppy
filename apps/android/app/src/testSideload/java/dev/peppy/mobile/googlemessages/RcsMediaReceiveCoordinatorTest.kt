@@ -324,7 +324,11 @@ class RcsMediaReceiveCoordinatorTest {
                 "markAttachmentUploaded" -> { events += "uploaded"; attachmentState = NativeAttachmentState.UPLOADED; Unit }
                 "gatewayFinalizeRcsMediaDownload" -> { check(attachmentState == NativeAttachmentState.UPLOADED); events += "finalize"; retentionPending = true; Unit }
                 "gatewayMarkRcsMediaDownloadState" -> { states += args!![2] as String; markWrites }
-                "gatewayPendingRcsMediaReceiveTasks" -> listOf(currentTask)
+                "gatewayPendingRcsMediaReceiveTasks" -> listOf(
+                    currentTask.copy(attachmentIndex = currentTask.attachmentIndex + 1u, mediaRef = "wrong-index"),
+                    currentTask.copy(messageId = "other-message", mediaRef = "wrong-message"),
+                    currentTask,
+                )
                 "attachmentRetentionProtocolEnabled" -> true
                 "prepareAttachmentRetentionOperations" -> if (retentionPending) listOf(NativePendingAttachmentRetentionOperation(NativeAttachmentUseOperationKind.REGISTER, "22222222-2222-2222-2222-222222222222", id, "33333333-3333-3333-3333-333333333333", NativeAttachmentUseKind.MESSAGE_HISTORY)) else emptyList()
                 "applyAttachmentRetentionResponse" -> { retentionPending = false; Unit }

@@ -193,7 +193,7 @@ func TestNativeRcsLiveGroupMediaCoreRoundTrip(t *testing.T) {
 		t.Fatalf("group media message infos=%#v", infos)
 	}
 	media := infos[0].GetMediaContent()
-	if media == nil || media.GetFormat() != rcsMediaFormat(commit.Media.MIME) || media.GetMediaID() != commit.Media.MediaID || !bytes.Equal(media.GetDecryptionKey(), commit.Media.Key) || media.GetMimeType() != commit.Media.MIME || media.GetSize() != commit.Media.Size || media.GetMediaName() != commit.Media.Name {
+	if media == nil || media.GetFormat() != gmproto.MediaFormats_IMAGE_JPEG || media.GetMediaID() != commit.Media.MediaID || !bytes.Equal(media.GetDecryptionKey(), commit.Media.Key) || media.GetMimeType() != commit.Media.MIME || media.GetSize() != commit.Media.Size || media.GetMediaName() != commit.Media.Name {
 		t.Fatalf("group media request did not preserve Rust media: %#v", requests[0])
 	}
 	if stage2Code(t, link.CommitNativeRcs(prepared.TicketID, commitFrame.Commit)) != "rejected" || phone.countAction("SEND_MESSAGE") != 1 {

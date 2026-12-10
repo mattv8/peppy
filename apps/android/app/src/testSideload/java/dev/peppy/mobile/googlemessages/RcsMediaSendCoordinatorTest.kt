@@ -115,6 +115,7 @@ class RcsMediaSendCoordinatorTest {
         val h = Harness(nativeOutcome = RcsNativeSendOutcome.REFUSED)
         h.coordinator.submit(h.attachment.copy(uploadRequired = false)); h.executor.runAll()
 
+        assertEquals(1, h.events.count { it == "native_send" })
         assertTrue(h.outcomes.isEmpty())
         assertEquals(0, h.statusChanges)
     }
@@ -213,6 +214,7 @@ class RcsMediaSendCoordinatorTest {
         val attachment = RcsMediaAttachment("command", "conversation", "recipient", 0u, "attachment", "image/jpeg", "a.jpg", 1u, false)
         val command = RcsNativeCommand("command", "conversation", "recipient")
         var captionQueued = false
+        var captionSubmission: Boolean? = null
         lateinit var coordinator: RcsMediaSendCoordinator
         coordinator = RcsMediaSendCoordinator(
             RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
@@ -228,7 +230,7 @@ class RcsMediaSendCoordinatorTest {
                 events += "status"
                 if (!captionQueued) {
                     captionQueued = true
-                    assertTrue(coordinator.submitCaption(command))
+                    captionSubmission = coordinator.submitCaption(command)
                 }
             },
             sendCaption = { captionCmd, _ ->
@@ -240,6 +242,7 @@ class RcsMediaSendCoordinatorTest {
         assertTrue(coordinator.submit(attachment))
         executor.runAll()
 
+        assertEquals(true, captionSubmission)
         assertEquals(
             listOf("media:0:command/0", "status", "caption:command:command/caption", "status"),
             events,
@@ -286,6 +289,7 @@ class RcsMediaSendCoordinatorTest {
             val executor = QueueExecutor()
             val captionOutcomes = mutableListOf<String>()
             var statusChanges = 0
+            var sends = 0
             val coordinator = RcsMediaSendCoordinator(
                 RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
                 RcsMediaTransferQueue(executor),
@@ -298,12 +302,13 @@ class RcsMediaSendCoordinatorTest {
                 { _, _, _ -> error("unused") },
                 { 1L },
                 statusChanged = { statusChanges++ },
-                sendCaption = { _, _ -> nativeOutcome },
+                sendCaption = { _, _ -> sends++; nativeOutcome },
             )
 
             coordinator.submitCaption(RcsNativeCommand("cmd", "conv", "peer"))
             executor.runAll()
 
+            assertEquals("send attempts for $nativeOutcome", 1, sends)
             assertTrue(captionOutcomes.isEmpty())
             assertEquals(0, statusChanges)
         }

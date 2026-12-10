@@ -484,7 +484,8 @@ class RcsReceiveCoordinatorTest {
         val google = FakeGoogle(emptyMap()).apply {
             fetchHook = { _, _ ->
                 JSONObject().put("code", "ok").put("records", JSONArray().put(JSONObject()
-                    .put("google_message_id", "n").put("google_conversation_id", "google-a").put("sent_at_ms", BASE + 1)))
+                    .put("google_message_id", "n").put("google_conversation_id", "google-a").put("sent_at_ms", BASE + 1)
+                    .put("direction", "incoming").put("body", "").put("status", "delivered").put("rcs_reported", true)))
                     .put("signals", JSONArray()).put("next_cursor", "loop").put("has_more", true).toString()
             }
         }
@@ -1252,6 +1253,8 @@ class RcsReceiveCoordinatorTest {
                 .put("google_conversation_id", "google-a")
                 .put("direction", "incoming")
                 .put("body", "caption")
+                .put("status", "delivered")
+                .put("rcs_reported", true)
                 .put("sent_at_ms", BASE + 1_000))
             .toString()
         val duplicateWithMedia = JSONObject()
@@ -1261,6 +1264,8 @@ class RcsReceiveCoordinatorTest {
                 .put("google_conversation_id", "google-a")
                 .put("direction", "incoming")
                 .put("body", "caption")
+                .put("status", "delivered")
+                .put("rcs_reported", true)
                 .put("sent_at_ms", BASE + 1_000)
                 .put("attachments", JSONArray().put(JSONObject()
                     .put("index", 0)
@@ -1278,6 +1283,15 @@ class RcsReceiveCoordinatorTest {
         assertEquals(2, core.ingestedRecords.size)
     }
 
+    @Test fun `fake ingest rejects records missing required binding fields`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a")))
+        val context = core.context("google-a")!!
+        for (field in listOf("google_message_id", "google_conversation_id", "direction", "body", "sent_at_ms", "status", "rcs_reported")) {
+            val record = JSONObject(liveRecord("google-a")).getJSONObject("record").apply { remove(field) }
+            assertTrue(field, runCatching { core.ingest(context, record.toString(), NativeRcsObservationProvenance.LIVE) }.isFailure)
+        }
+    }
+
     @Test fun `rejected live and historical records with attachments do not wake media receive`() {
         val attachment = JSONObject()
             .put("index", 0)
@@ -1293,6 +1307,8 @@ class RcsReceiveCoordinatorTest {
                 .put("google_conversation_id", "google-a")
                 .put("direction", "incoming")
                 .put("body", "")
+                .put("status", "delivered")
+                .put("rcs_reported", true)
                 .put("sent_at_ms", BASE + 1_000)
                 .put("attachments", JSONArray().put(attachment)))
             .toString()
@@ -1301,6 +1317,8 @@ class RcsReceiveCoordinatorTest {
             .put("google_conversation_id", "google-a")
             .put("direction", "incoming")
             .put("body", "")
+            .put("status", "delivered")
+            .put("rcs_reported", true)
             .put("sent_at_ms", BASE + 2_000)
             .put("attachments", JSONArray().put(attachment))
         val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
@@ -1345,6 +1363,8 @@ class RcsReceiveCoordinatorTest {
             .put("google_conversation_id", "google-a")
             .put("direction", "incoming")
             .put("body", "")
+            .put("status", "delivered")
+            .put("rcs_reported", true)
             .put("sent_at_ms", sentAtMs)
             .put("attachments", JSONArray().put(JSONObject()
                 .put("index", 0)
@@ -1383,6 +1403,8 @@ class RcsReceiveCoordinatorTest {
             .put("google_conversation_id", "google-a")
             .put("direction", "incoming")
             .put("body", "")
+            .put("status", "delivered")
+            .put("rcs_reported", true)
             .put("sent_at_ms", BASE + 1_000)
             .put("attachments", JSONArray().put(JSONObject()
                 .put("index", 0)
@@ -1546,10 +1568,31 @@ private class FakeCore(initial: List<Conv>) : RcsReceiveCore {
         record: String,
         provenance: NativeRcsObservationProvenance,
     ): NativeRcsIngestOutcome = used {
+        val json = JSONObject(record)
+        for (field in listOf("google_message_id", "google_conversation_id", "direction", "body", "status")) {
+            require(json.get(field) is String) { "missing or invalid $field" }
+        }
+        require(json.get("sent_at_ms") is Number)
+        require(json.get("rcs_reported") is Boolean)
+        require(json.getString("direction") in listOf("incoming", "outgoing"))
+        require(json.getString("status") in listOf("", "sending", "sent", "failed", "delivered", "read"))
+        require(!json.has("attachments") || json.get("attachments") is JSONArray)
+        json.optJSONArray("attachments")?.let { attachments ->
+            for (index in 0 until attachments.length()) {
+                val attachment = attachments.getJSONObject(index)
+                val rawIndex = attachment.get("index")
+                require((rawIndex is Int || rawIndex is Long) && (rawIndex as Number).toLong() == index.toLong())
+                require(attachment.get("size") is Number)
+                require(attachment.get("too_large") is Boolean)
+                for (field in listOf("mime", "name", "media_ref")) {
+                    require(attachment.get(field) is String) { "missing or invalid attachment $field" }
+                }
+            }
+        }
         ingestedRecords += record
         provenances += provenance
         onIngest?.let { return@used it(context, record, provenance) }
-        val id = JSONObject(record).getString("google_message_id")
+        val id = json.getString("google_message_id")
         refusals[id]?.let { return@used NativeRcsIngestOutcome("rejected:$it", null) }
         if (messages.add(id)) accepted() else NativeRcsIngestOutcome("duplicate", null)
     }
