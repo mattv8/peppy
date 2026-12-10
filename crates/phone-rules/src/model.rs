@@ -271,6 +271,12 @@ mod tests {
             actions: vec![Action::RecordMatch, Action::RefuseSend],
             ..archive.clone()
         };
+        let hold = Rule {
+            actions: vec![Action::HoldSend],
+            ..archive.clone()
+        };
+        assert!(hold.gates_sends());
+        assert!(RuleSet { rules: vec![hold] }.gates_sends());
         assert!(
             !RuleSet {
                 rules: vec![archive.clone()]
@@ -296,7 +302,17 @@ mod tests {
         )
         .expect("parses");
         assert!(!window_only.reads_content());
-        let address = parse(FULL_SET).expect("parses");
-        assert!(address.reads_content());
+        for condition in [
+            Condition::Address {
+                any_of: vec!["a".into()],
+            },
+            Condition::BodyContains {
+                any_of: vec!["a".into()],
+            },
+        ] {
+            let mut set = window_only.clone();
+            set.rules[0].conditions = vec![condition];
+            assert!(set.reads_content());
+        }
     }
 }

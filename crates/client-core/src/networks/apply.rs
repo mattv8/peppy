@@ -887,6 +887,13 @@ mod tests {
         assert_eq!(waiting(), vec![device]);
         assert_eq!(f.apply_at(cap(2), device, 5, 1, false), Outcome::Applied);
         assert_eq!(waiting(), vec![device]);
+        assert_eq!(f.apply_at(cap(1), device, 9, 1, false), Outcome::Applied);
+        assert_eq!(
+            f.count(&format!(
+                "SELECT key_epoch FROM network_capabilities WHERE device_id='{device}'"
+            )),
+            2
+        );
         assert_eq!(f.apply(cap(3), device, 6), Outcome::Invalid);
     }
 
@@ -1620,21 +1627,5 @@ mod tests {
             2,
         );
         assert_eq!(f.text("SELECT title FROM network_conversations"), "C");
-    }
-
-    #[test]
-    fn capability_keeps_the_newest_epoch_per_device() {
-        let f = fixture();
-        let device = DeviceId::new();
-        let capability =
-            || PrivatePayload::NetworkRecordsCapability(NetworkRecordsCapability { version: 1 });
-        f.apply_at(capability(), device, 1, 2, false);
-        f.apply_at(capability(), device, 9, 1, false);
-        assert_eq!(
-            f.count(&format!(
-                "SELECT key_epoch FROM network_capabilities WHERE device_id='{device}'"
-            )),
-            2
-        );
     }
 }

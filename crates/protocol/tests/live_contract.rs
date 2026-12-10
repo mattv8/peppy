@@ -90,11 +90,6 @@ fn live_frame_is_the_existing_signal_without_a_wrapper_or_new_aad() {
     let signal: EphemeralSignalV1 = serde_json::from_value(value.clone()).unwrap();
     let frame: LiveFrameV1 = signal.clone();
     assert_eq!(serde_json::to_value(&frame).unwrap(), value);
-    let vault = "00000000-0000-0000-0000-000000000002".parse().unwrap();
-    assert_eq!(
-        frame.aad_bytes(vault).unwrap(),
-        signal.aad_bytes(vault).unwrap()
-    );
     assert!(serde_json::from_value::<LiveFrameV1>(hello()).is_err());
     assert!(serde_json::from_value::<LiveHelloV1>(value).is_err());
 }

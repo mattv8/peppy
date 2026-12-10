@@ -586,29 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn testflight_links_are_strict() {
-        assert!(valid_testflight_url(None));
-        assert!(valid_testflight_url(Some(
-            "https://testflight.apple.com/join/aZ09"
-        )));
-        assert!(valid_testflight_url(Some(&format!(
-            "{}{}",
-            TESTFLIGHT_JOIN_PREFIX,
-            "a".repeat(32)
-        ))));
-        for value in [
-            "https://testflight.apple.com/join/",
-            "https://testflight.apple.com/join/a/",
-            "https://testflight.apple.com/join/a?x=1",
-            "http://testflight.apple.com/join/a",
-            "https://example.com/join/a",
-            "https://testflight.apple.com/join/abcdefghijklmnopqrstuvwxyzABCDEFG",
-        ] {
-            assert!(!valid_testflight_url(Some(value)), "{value}");
-        }
-    }
-
-    #[test]
     fn sealed_email_rejects_noncanonical_envelopes() {
         let valid = SealedEmailV1 {
             version: 1,
@@ -753,7 +730,7 @@ mod tests {
         )));
         assert!(valid_testflight_url(Some(&format!(
             "{TESTFLIGHT_JOIN_PREFIX}{}",
-            "a".repeat(MAX_TESTFLIGHT_CODE_BYTES)
+            "a".repeat(32)
         ))));
         for invalid in [
             "http://testflight.apple.com/join/AbC123",
@@ -770,7 +747,7 @@ mod tests {
         }
         assert!(!valid_testflight_url(Some(&format!(
             "{TESTFLIGHT_JOIN_PREFIX}{}",
-            "a".repeat(MAX_TESTFLIGHT_CODE_BYTES + 1)
+            "a".repeat(33)
         ))));
     }
 

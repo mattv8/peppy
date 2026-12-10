@@ -134,6 +134,17 @@ mod tests {
             ),
             Err(CryptoError::AuthenticationFailed)
         );
+        assert_eq!(
+            open_email(
+                &first_keypair,
+                &BetaSeatContext {
+                    program_id: context.program_id,
+                    seat_id: Uuid::from_u128(4),
+                },
+                &sealed,
+            ),
+            Err(CryptoError::AuthenticationFailed)
+        );
         let (wrong_keypair, _) = keypair();
         assert_eq!(
             open_email(&wrong_keypair, &context, &sealed),

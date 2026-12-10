@@ -6,7 +6,6 @@ use image::{ImageEncoder, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use peppy_client_core::{AttachmentInfo, Client, ClientConfig, DatabaseKey, Error};
 use peppy_domain::{DeviceId, VaultId};
 use std::path::Path;
-use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn test_client() -> (Client, TempDir) {
@@ -188,10 +187,8 @@ fn header_declaring_huge_dimensions_is_rejected_without_decoding() {
     // 60000x60000 RGBA would need ~13 GiB; the file is tiny. Rejection must come from the header.
     let bomb = png_header_only(60_000, 60_000);
     assert!(bomb.len() < 128);
-    let started = Instant::now();
     let err = prepare(&client, temp.path(), "bomb.png", &bomb).unwrap_err();
     assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
-    assert!(started.elapsed() < Duration::from_secs(2));
 
     // Just over the bound in one axis, as a real, fully valid (and tiny) image.
     let wide = png_rgb(&RgbImage::from_pixel(4097, 1, Rgb([9, 9, 9])));

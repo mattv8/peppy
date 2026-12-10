@@ -188,7 +188,11 @@ fn queues_read_states_that_other_devices_apply_out_of_order() {
     server.sync(&reader);
     assert_eq!(mark_snapshot(&reader).unwrap(), 1);
     server.upload(&reader);
-    server.sync(&peer);
+    assert_eq!(server.log.len(), 2);
+    peer.ingest(&server.log[1], Cursor(1)).unwrap();
+    peer.apply_pending(100).unwrap();
+    peer.ingest(&server.log[0], Cursor(2)).unwrap();
+    peer.apply_pending(100).unwrap();
 
     assert!(only_message(&peer, message.conversation_id).seen);
     assert_eq!(peer.unread_count(message.conversation_id).unwrap(), 0);

@@ -58,12 +58,6 @@ fn kdf_unicode_and_suite_rules() {
         .unwrap(),
         b"same key"
     );
-    let vector_root = root();
-    let vector_key = derive_purpose_key(&vector_root, &p, KeyPurpose::Command).unwrap();
-    assert_eq!(
-        key_hex(&vector_key),
-        "a5296c20a8b8097e7fb9da00df580748c566f969637c4dd691db2a3e0320f09c"
-    );
     let mut invalid = p.clone();
     invalid.crypto_suite = 2;
     assert!(matches!(

@@ -668,7 +668,10 @@ mod tests {
             )
             .unwrap(),
         };
-        assert!(record.open(&key, &profile, profile.vault_id).is_err());
+        assert!(matches!(
+            record.open(&key, &profile, profile.vault_id),
+            Err(CryptoError::AuthenticationFailed)
+        ));
 
         let mut wrong_vault = hex(ANCHOR);
         let different_vault = Uuid::parse_str("11112233-4455-6677-8899-aabbccddeeff").unwrap();
@@ -685,7 +688,10 @@ mod tests {
             profile: profile.clone(),
             envelope: encrypt(&key, &recovery_aad(&profile).unwrap(), &wrong_vault).unwrap(),
         };
-        assert!(record.open(&key, &profile, profile.vault_id).is_err());
+        assert!(matches!(
+            record.open(&key, &profile, profile.vault_id),
+            Err(CryptoError::InvalidProfile)
+        ));
     }
 
     #[test]

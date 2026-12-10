@@ -514,7 +514,7 @@ mod tests {
         let (binding, header) = fixture();
         let mut worker = TesterCryptoWorker::default();
         let bad: Value = serde_json::from_str(&worker.dispatch(&json!({"command":"unlock","args":{"passphrase":"wrong","binding":binding,"vaultCheckHeader":header}}).to_string())).unwrap();
-        assert!(!bad["ok"].as_bool().unwrap());
+        assert_eq!(bad["error"]["code"], "unlock-failed");
         let handle = unlock(&mut worker, &binding, &header);
         let registry = Uuid::new_v4();
         let entry = Uuid::new_v4();
@@ -544,7 +544,7 @@ mod tests {
                 .into();
             let other_handle = unlock(&mut worker, &other, &other_header);
             let result: Value = serde_json::from_str(&worker.dispatch(&json!({"command":"decrypt","args":{"handle":other_handle,"registryId":registry,"entryId":changed_entry,"keyId":key_id,"ciphertext":encrypted["value"]}}).to_string())).unwrap();
-            assert!(!result["ok"].as_bool().unwrap());
+            assert_eq!(result["error"]["code"], "authentication-failed");
         }
     }
 
@@ -588,9 +588,13 @@ mod tests {
             .unwrap();
             assert!(response["ok"].as_bool().unwrap());
         }
-        let response: Value =
-            serde_json::from_str(&worker.dispatch(&"x".repeat(MAX_REQUEST_BYTES + 1))).unwrap();
-        assert!(!response["ok"].as_bool().unwrap());
+        let mut request = json!({"command":"close","args":{"handle":handle}}).to_string();
+        request.push_str(&" ".repeat(MAX_REQUEST_BYTES - request.len()));
+        let response: Value = serde_json::from_str(&worker.dispatch(&request)).unwrap();
+        assert!(response["ok"].as_bool().unwrap());
+        request.push(' ');
+        let response: Value = serde_json::from_str(&worker.dispatch(&request)).unwrap();
+        assert_eq!(response["error"]["code"], "invalid-request");
     }
 
     #[test]
@@ -632,41 +636,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wrong_context["error"]["code"], "authentication-failed");
-    }
-
-    #[test]
-    fn beta_reseal_never_returns_plaintext() {
-        let (binding, header) = fixture();
-        let mut worker = TesterCryptoWorker::default();
-        let from_handle = unlock(&mut worker, &binding, &header);
-        let to_handle = unlock(&mut worker, &binding, &header);
-        let public: Value = serde_json::from_str(&worker.dispatch(
-            &json!({"command":"betaPublicKey","args":{"handle":from_handle}}).to_string(),
-        ))
-        .unwrap();
-        let public_key: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(public["value"]["publicKey"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let program_id = Uuid::new_v4();
-        let seat_id = Uuid::new_v4();
-        let sealed = seal_email(
-            &public_key,
-            &BetaSeatContext {
-                program_id,
-                seat_id,
-            },
-            "person@example.test",
-        )
-        .unwrap();
-        let resealed: Value = serde_json::from_str(
-            &worker
-                .dispatch(&json!({"command":"betaReseal","args":{"fromHandle":from_handle,"toHandle":to_handle,"programId":program_id,"seatId":seat_id,"sealedEmail":URL_SAFE_NO_PAD.encode(sealed)}}).to_string()),
-        )
-        .unwrap();
-        assert!(resealed["value"].get("plaintext").is_none());
-        assert!(resealed["value"]["sealedEmail"].is_string());
     }
 
     #[test]

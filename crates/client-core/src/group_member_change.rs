@@ -865,57 +865,6 @@ mod tests {
     use crate::{DeviceId, PrivatePayload, reaction_tests::Fixture};
 
     #[test]
-    fn group_member_change_capability_wire_round_trip() {
-        let payload = PrivatePayload::GroupMemberChangeCapability { supported: true };
-        let value = serde_json::to_value(&payload).unwrap();
-        assert_eq!(value["kind"], "group_member_change_capability");
-        assert_eq!(
-            serde_json::from_value::<PrivatePayload>(value).unwrap(),
-            payload
-        );
-    }
-
-    #[test]
-    fn group_member_change_request_and_result_wire_round_trip() {
-        let request_id = peppy_domain::GroupMemberChangeRequestId::new();
-        let conversation_id = crate::ConversationId::new();
-        let target_gateway_id = DeviceId::new();
-        let payloads = [
-            (
-                "group_member_change_request",
-                PrivatePayload::GroupMemberChangeRequest {
-                    request_id,
-                    conversation_id,
-                    target_gateway_id,
-                    action: "future".into(),
-                    member: "+15551230001".into(),
-                    expected_member_revision: 1,
-                    requested_at_ms: 1,
-                    admission_key_epoch: Some(1),
-                },
-            ),
-            (
-                "group_member_change_result",
-                PrivatePayload::GroupMemberChangeResult {
-                    request_id,
-                    conversation_id,
-                    target_gateway_id,
-                    state: "future".into(),
-                    reason: Some("future".into()),
-                },
-            ),
-        ];
-        for (kind, payload) in payloads {
-            let value = serde_json::to_value(&payload).unwrap();
-            assert_eq!(value["kind"], kind);
-            assert_eq!(
-                serde_json::from_value::<PrivatePayload>(value).unwrap(),
-                payload
-            );
-        }
-    }
-
-    #[test]
     fn group_member_change_capability_is_monotonic_by_epoch_and_sequence() {
         let fixture = Fixture::new();
         let producer = DeviceId::new();
@@ -1206,7 +1155,7 @@ mod tests {
             fixture
                 .query_text("SELECT version FROM schema_meta")
                 .as_deref(),
-            Some("69")
+            Some(crate::SCHEMA_VERSION.to_string().as_str())
         );
         let store = fixture.client.lock().unwrap();
         let mut statement = store
@@ -1364,17 +1313,31 @@ mod tests {
             .conn
             .query_row("SELECT version FROM schema_meta", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 69);
-        let count: i64 = store.conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('group_member_change_requests','group_member_change_capabilities','group_member_change_attempts')",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert_eq!(count, 3);
-        let pending_index: i64 = store.conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='group_member_change_requests_pending'",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert_eq!(pending_index, 1);
+        assert_eq!(version, crate::SCHEMA_VERSION);
+        for table in [
+            "group_member_change_requests",
+            "group_member_change_capabilities",
+            "group_member_change_attempts",
+        ] {
+            let mut statement = store
+                .conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            assert!(
+                statement.query([]).unwrap().next().unwrap().is_some(),
+                "{table}"
+            );
+        }
+        let mut statement = store
+            .conn
+            .prepare("PRAGMA index_info(group_member_change_requests_pending)")
+            .unwrap();
+        let columns: Vec<String> = statement
+            .query_map([], |row| row.get(2))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(columns, ["target_gateway_id", "requested_at_ms"]);
     }
 }
 

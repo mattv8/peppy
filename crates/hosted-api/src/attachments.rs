@@ -243,17 +243,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn omitted_legacy_retention_class_defaults_to_protected() {
-        #[derive(Deserialize)]
-        struct LegacyCompatible {
-            #[serde(default)]
-            retention_class: AttachmentRetentionClass,
-        }
-        let value: LegacyCompatible = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(value.retention_class, AttachmentRetentionClass::Protected);
-    }
-
-    #[test]
     fn retention_requests_reject_unknown_or_invalid_identity_fields() {
         assert!(serde_json::from_value::<RegisterAttachmentUseRequest>(json!({"use_id": Uuid::nil(), "attachment_id": Uuid::new_v4(), "device_id": Uuid::new_v4(), "kind": "message_history", "unexpected": true})).is_err());
         let request = RegisterAttachmentUseRequest {

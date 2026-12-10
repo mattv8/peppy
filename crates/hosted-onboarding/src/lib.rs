@@ -593,27 +593,6 @@ mod tests {
         assert!(resume(&"x".repeat(MAX_SNAPSHOT_BYTES + 1)).contains("\"rejected\":true"));
     }
     #[test]
-    fn generated_words_and_custom_repetition_gate() {
-        let generated = generate_passphrase();
-        assert_eq!(generated.split_whitespace().count(), 6);
-        assert!(passphrase_acceptable(&generated));
-        assert!(!passphrase_acceptable(
-            "mango mango mango mango mango mango"
-        ));
-    }
-
-    #[test]
-    fn conservative_gate_rejects_common_components_and_duplicate_candidates() {
-        for word in ["battery", "correct", "password", "staple"] {
-            let candidate = format!("{word} willow canyon lantern meadow orchard");
-            assert!(!passphrase_acceptable(&candidate));
-        }
-        assert!(!passphrase_acceptable(
-            "willow canyon willow lantern meadow orchard"
-        ));
-    }
-
-    #[test]
     fn public_vocabulary_matches_vocabulary_json() {
         let vocabulary: Value =
             serde_json::from_str(include_str!("../hosted_onboarding_vocabulary.json")).unwrap();

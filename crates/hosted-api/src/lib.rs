@@ -421,19 +421,6 @@ mod tests {
     }
 
     #[test]
-    fn test_identity_provider_roundtrip() {
-        let original = json!("apple");
-        let provider: IdentityProvider = serde_json::from_value(original.clone()).unwrap();
-        let serialized = serde_json::to_value(provider).unwrap();
-        assert_eq!(original, serialized);
-
-        let original = json!("google");
-        let provider: IdentityProvider = serde_json::from_value(original.clone()).unwrap();
-        let serialized = serde_json::to_value(provider).unwrap();
-        assert_eq!(original, serialized);
-    }
-
-    #[test]
     fn test_identity_provider_unknown_rejects() {
         let json = json!("unknown_provider");
         let result: Result<IdentityProvider, _> = serde_json::from_value(json);
@@ -470,24 +457,6 @@ mod tests {
             serde_json::to_string(&AccountClassification::Unavailable).unwrap(),
             "\"unavailable\""
         );
-    }
-
-    #[test]
-    fn test_account_classification_roundtrip() {
-        for variant in &[
-            AccountClassification::New,
-            AccountClassification::Existing,
-            AccountClassification::Incomplete,
-            AccountClassification::Provisioning,
-            AccountClassification::Pending,
-            AccountClassification::Lapsed,
-            AccountClassification::Unavailable,
-        ] {
-            let serialized = serde_json::to_value(variant).unwrap();
-            let deserialized: AccountClassification =
-                serde_json::from_value(serialized.clone()).unwrap();
-            assert_eq!(*variant, deserialized);
-        }
     }
 
     #[test]
@@ -530,24 +499,6 @@ mod tests {
     }
 
     #[test]
-    fn test_entitlement_state_roundtrip() {
-        for variant in &[
-            EntitlementState::None,
-            EntitlementState::Active,
-            EntitlementState::Grace,
-            EntitlementState::BillingRetry,
-            EntitlementState::Pending,
-            EntitlementState::Expired,
-            EntitlementState::Revoked,
-        ] {
-            let serialized = serde_json::to_value(variant).unwrap();
-            let deserialized: EntitlementState =
-                serde_json::from_value(serialized.clone()).unwrap();
-            assert_eq!(*variant, deserialized);
-        }
-    }
-
-    #[test]
     fn test_entitlement_state_unknown_rejects() {
         let json = json!("unknown_state");
         let result: Result<EntitlementState, _> = serde_json::from_value(json);
@@ -564,15 +515,6 @@ mod tests {
             serde_json::to_string(&AccessMode::ReadOnly).unwrap(),
             "\"read_only\""
         );
-    }
-
-    #[test]
-    fn test_access_mode_roundtrip() {
-        for variant in &[AccessMode::ReadWrite, AccessMode::ReadOnly] {
-            let serialized = serde_json::to_value(variant).unwrap();
-            let deserialized: AccessMode = serde_json::from_value(serialized.clone()).unwrap();
-            assert_eq!(*variant, deserialized);
-        }
     }
 
     #[test]
@@ -607,21 +549,6 @@ mod tests {
     }
 
     #[test]
-    fn test_error_code_roundtrip() {
-        for variant in &[
-            ErrorCode::Unavailable,
-            ErrorCode::Unauthorized,
-            ErrorCode::Conflict,
-            ErrorCode::InvalidRequest,
-            ErrorCode::EntitlementRequired,
-        ] {
-            let serialized = serde_json::to_value(variant).unwrap();
-            let deserialized: ErrorCode = serde_json::from_value(serialized.clone()).unwrap();
-            assert_eq!(*variant, deserialized);
-        }
-    }
-
-    #[test]
     fn test_error_code_unknown_rejects() {
         let json = json!("unknown_error");
         let result: Result<ErrorCode, _> = serde_json::from_value(json);
@@ -633,16 +560,6 @@ mod tests {
     // ========================================================================
 
     #[test]
-    fn test_login_attempt_request_roundtrip() {
-        let request = LoginAttemptRequest {
-            provider: IdentityProvider::Google,
-        };
-        let json = serde_json::to_string(&request).unwrap();
-        let deserialized: LoginAttemptRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.provider, IdentityProvider::Google);
-    }
-
-    #[test]
     fn test_login_attempt_request_unknown_fields_rejected() {
         let json_str = r#"{"provider":"google","extra":"field"}"#;
         let result: Result<LoginAttemptRequest, _> = serde_json::from_str(json_str);
@@ -650,53 +567,10 @@ mod tests {
     }
 
     #[test]
-    fn test_login_attempt_response_roundtrip() {
-        let attempt_id = Uuid::new_v4();
-        let response = LoginAttemptResponse {
-            attempt_id,
-            nonce: "test_nonce".to_string(),
-            expires_in_seconds: 300,
-        };
-        let json = serde_json::to_string(&response).unwrap();
-        let deserialized: LoginAttemptResponse = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.attempt_id, attempt_id);
-        assert_eq!(deserialized.nonce, "test_nonce");
-        assert_eq!(deserialized.expires_in_seconds, 300);
-    }
-
-    #[test]
-    fn test_session_exchange_request_roundtrip() {
-        let attempt_id = Uuid::new_v4();
-        let request = SessionExchangeRequest {
-            attempt_id,
-            id_token: "eyJhbGc...".to_string(),
-        };
-        let json = serde_json::to_string(&request).unwrap();
-        let deserialized: SessionExchangeRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.attempt_id, attempt_id);
-        assert_eq!(deserialized.id_token, "eyJhbGc...");
-    }
-
-    #[test]
     fn test_session_exchange_request_unknown_fields_rejected() {
         let json_str = r#"{"attempt_id":"00000000-0000-0000-0000-000000000000","id_token":"token","extra":"field"}"#;
         let result: Result<SessionExchangeRequest, _> = serde_json::from_str(json_str);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_session_response_roundtrip() {
-        let account_id = Uuid::new_v4();
-        let response = SessionResponse {
-            session_token: "token_xyz".to_string(),
-            expires_in_seconds: 3600,
-            account_id,
-        };
-        let json = serde_json::to_string(&response).unwrap();
-        let deserialized: SessionResponse = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.session_token, "token_xyz");
-        assert_eq!(deserialized.expires_in_seconds, 3600);
-        assert_eq!(deserialized.account_id, account_id);
     }
 
     #[test]
@@ -722,32 +596,6 @@ mod tests {
     // ========================================================================
     // Account DTO Tests
     // ========================================================================
-
-    #[test]
-    fn test_account_response_full() {
-        let account_id = Uuid::new_v4();
-        let vault_id = Uuid::new_v4();
-        let operation_id = Uuid::new_v4();
-
-        let response = AccountResponse {
-            account_id,
-            classification: AccountClassification::Existing,
-            entitlement: EntitlementState::Active,
-            access: AccessMode::ReadWrite,
-            vault_id: Some(vault_id),
-            operation_id: Some(operation_id),
-        };
-
-        let json = serde_json::to_string(&response).unwrap();
-        let deserialized: AccountResponse = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.account_id, account_id);
-        assert_eq!(deserialized.classification, AccountClassification::Existing);
-        assert_eq!(deserialized.entitlement, EntitlementState::Active);
-        assert_eq!(deserialized.access, AccessMode::ReadWrite);
-        assert_eq!(deserialized.vault_id, Some(vault_id));
-        assert_eq!(deserialized.operation_id, Some(operation_id));
-    }
 
     #[test]
     fn test_account_response_minimal() {
@@ -805,32 +653,10 @@ mod tests {
     // ========================================================================
 
     #[test]
-    fn test_billing_session_request_roundtrip() {
-        let operation_id = Uuid::new_v4();
-        let request = BillingSessionRequest { operation_id };
-        let json = serde_json::to_string(&request).unwrap();
-        let deserialized: BillingSessionRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.operation_id, operation_id);
-    }
-
-    #[test]
     fn test_billing_session_request_unknown_fields_rejected() {
         let json_str = r#"{"operation_id":"00000000-0000-0000-0000-000000000000","extra":"field"}"#;
         let result: Result<BillingSessionRequest, _> = serde_json::from_str(json_str);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_billing_session_response_roundtrip() {
-        let response = BillingSessionResponse {
-            url: "https://checkout.stripe.com/pay/session_xyz".to_string(),
-        };
-        let json = serde_json::to_string(&response).unwrap();
-        let deserialized: BillingSessionResponse = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            deserialized.url,
-            "https://checkout.stripe.com/pay/session_xyz"
-        );
     }
 
     // ========================================================================
@@ -838,69 +664,10 @@ mod tests {
     // ========================================================================
 
     #[test]
-    fn test_provisioning_request_roundtrip() {
-        let operation_id = Uuid::new_v4();
-        let request = ProvisioningRequest { operation_id };
-        let json = serde_json::to_string(&request).unwrap();
-        let deserialized: ProvisioningRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.operation_id, operation_id);
-    }
-
-    #[test]
     fn test_provisioning_request_unknown_fields_rejected() {
         let json_str = r#"{"operation_id":"00000000-0000-0000-0000-000000000000","extra":"field"}"#;
         let result: Result<ProvisioningRequest, _> = serde_json::from_str(json_str);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_provisioning_grant_response_roundtrip() {
-        let response = ProvisioningGrantResponse {
-            grant: "grant_token_123".to_string(),
-            expires_in_seconds: 600,
-        };
-        let json = serde_json::to_string(&response).unwrap();
-        let deserialized: ProvisioningGrantResponse = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.grant, "grant_token_123");
-        assert_eq!(deserialized.expires_in_seconds, 600);
-    }
-
-    #[test]
-    fn test_complete_provisioning_request_roundtrip() {
-        let operation_id = Uuid::new_v4();
-        let device_id = Uuid::new_v4();
-        let credential_digest = "a".repeat(64);
-        let public_key_profile = json!({"curve": "Ed25519", "public_key": "..."});
-        let encrypted_vault_check_header = "aGVsbG8gd29ybGQ=".to_string(); // base64
-        let profile_fingerprint = "fingerprint_123".to_string();
-
-        let request = CompleteProvisioningRequest {
-            operation_id,
-            grant: "grant_xyz".to_string(),
-            device_id,
-            credential_digest: credential_digest.clone(),
-            public_key_profile,
-            encrypted_vault_check_header: encrypted_vault_check_header.clone(),
-            profile_fingerprint: profile_fingerprint.clone(),
-            key_epoch: 1,
-            admission_public_key: "a".repeat(43),
-            signing_public_key: "b".repeat(43),
-            client_kind: enrollment::ClientKind::Desktop,
-            device_name: "Desktop".into(),
-        };
-
-        let json = serde_json::to_string(&request).unwrap();
-        let deserialized: CompleteProvisioningRequest = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.operation_id, operation_id);
-        assert_eq!(deserialized.device_id, device_id);
-        assert_eq!(deserialized.credential_digest, credential_digest);
-        assert_eq!(
-            deserialized.encrypted_vault_check_header,
-            encrypted_vault_check_header
-        );
-        assert_eq!(deserialized.profile_fingerprint, profile_fingerprint);
-        assert_eq!(deserialized.key_epoch, 1);
     }
 
     #[test]
@@ -932,55 +699,44 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_complete_provisioning_response_roundtrip() {
-        let operation_id = Uuid::new_v4();
-        let vault_id = Uuid::new_v4();
-        let device_id = Uuid::new_v4();
-
-        let response = CompleteProvisioningResponse {
-            operation_id,
-            vault_id,
-            device_id,
-            already_provisioned: false,
-        };
-
-        let json = serde_json::to_string(&response).unwrap();
-        let deserialized: CompleteProvisioningResponse = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.operation_id, operation_id);
-        assert_eq!(deserialized.vault_id, vault_id);
-        assert_eq!(deserialized.device_id, device_id);
-        assert!(!deserialized.already_provisioned);
-    }
-
     // ========================================================================
-    // Route Constants Tests
+    // Display and serialization parity
     // ========================================================================
 
     #[test]
-    fn test_route_constants() {
-        assert_eq!(routes::AUTH_ATTEMPTS, "/hosted/v1/auth/attempts");
-        assert_eq!(routes::AUTH_SESSION, "/hosted/v1/auth/session");
-        assert_eq!(
-            routes::AUTH_NATIVE_SESSION,
-            "/hosted/v1/auth/native-session"
-        );
-        assert_eq!(routes::AUTH_SESSION_RENEW, "/hosted/v1/auth/session/renew");
-        assert_eq!(routes::ACCOUNT, "/hosted/v1/account");
-        assert_eq!(routes::BILLING_CHECKOUT, "/hosted/v1/billing/checkout");
-        assert_eq!(routes::BILLING_PORTAL, "/hosted/v1/billing/portal");
-        assert_eq!(routes::BILLING_WEBHOOK, "/hosted/v1/billing/webhook");
-        assert_eq!(routes::PROVISIONING, "/hosted/v1/provisioning");
-        assert_eq!(
-            routes::PROVISIONING_COMPLETE,
-            "/hosted/v1/provisioning/complete"
-        );
-        assert_eq!(routes::ACCOUNT_DELETION, "/hosted/v1/account/deletion");
-        assert_eq!(
-            routes::ACCOUNT_DELETION_CANCEL,
-            "/hosted/v1/account/deletion/cancel"
-        );
+    fn display_matches_serialized_wire_values() {
+        fn check<T: fmt::Display + Serialize>(values: &[T]) {
+            for value in values {
+                assert_eq!(serde_json::to_value(value).unwrap(), value.to_string());
+            }
+        }
+        check(&[IdentityProvider::Apple, IdentityProvider::Google]);
+        check(&[
+            AccountClassification::New,
+            AccountClassification::Existing,
+            AccountClassification::Incomplete,
+            AccountClassification::Provisioning,
+            AccountClassification::Pending,
+            AccountClassification::Lapsed,
+            AccountClassification::Unavailable,
+        ]);
+        check(&[
+            EntitlementState::None,
+            EntitlementState::Active,
+            EntitlementState::Grace,
+            EntitlementState::BillingRetry,
+            EntitlementState::Pending,
+            EntitlementState::Expired,
+            EntitlementState::Revoked,
+        ]);
+        check(&[AccessMode::ReadWrite, AccessMode::ReadOnly]);
+        check(&[
+            ErrorCode::Unavailable,
+            ErrorCode::Unauthorized,
+            ErrorCode::Conflict,
+            ErrorCode::InvalidRequest,
+            ErrorCode::EntitlementRequired,
+        ]);
     }
 
     #[test]

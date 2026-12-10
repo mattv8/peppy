@@ -59,5 +59,7 @@ mod tests {
         assert!(!SendRefusalReason::CreateNotRcs.message_not_sent());
         assert!(SendRefusalReason::CreateUnconfirmed.message_not_sent());
         assert!(SendRefusalReason::MembersChanged.message_not_sent());
+        assert!(SendRefusalReason::UpdateRequired.message_not_sent());
+        assert!(SendRefusalReason::Withdrawn.message_not_sent());
     }
 }

@@ -457,6 +457,11 @@ mod tests {
             resolve_checked(&localhost, &["localHOST".to_owned()]).await,
             Err(UrlError::Blocked)
         );
+        let denied = Url::parse("https://blocked.example").expect("url");
+        assert_eq!(
+            resolve_checked(&denied, &["BLOCKED.EXAMPLE.".to_owned()]).await,
+            Err(UrlError::Blocked)
+        );
     }
 
     #[tokio::test]
@@ -470,6 +475,14 @@ mod tests {
         assert_eq!(
             resolve_checked(&loopback, &[]).await,
             Err(UrlError::Blocked)
+        );
+        assert_eq!(
+            resolve_and_pin_with(&loopback, &[], true)
+                .await
+                .expect("permitted")
+                .addresses()[0]
+                .ip(),
+            "::1".parse::<IpAddr>().expect("ip")
         );
     }
 
