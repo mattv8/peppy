@@ -3154,6 +3154,20 @@ fn native_media_reply_names_the_target_only_on_its_first_image() {
 #[test]
 fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_and_aggregate_status()
  {
+    assert_media_caption_echo_settles("ok", false);
+}
+
+#[test]
+fn unknown_caption_outcome_can_be_verified_sent_and_synced() {
+    assert_media_caption_echo_settles("timeout", false);
+}
+
+#[test]
+fn captured_caption_before_tagged_echo_settles_from_later_receipt() {
+    assert_media_caption_echo_settles("timeout", true);
+}
+
+fn assert_media_caption_echo_settles(outcome: &str, capture_first: bool) {
     let directory = tempfile::TempDir::new().unwrap();
     let vault = Vault::new();
     let sender_config = config(&directory, "split-sender", &vault);
@@ -3364,8 +3378,9 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
         .record_rcs_media_caption_commit(queued.command_id)
         .unwrap();
     gateway
-        .record_rcs_media_caption_outcome(queued.command_id, "ok", 1_060)
+        .record_rcs_media_caption_outcome(queued.command_id, outcome, 1_060)
         .unwrap();
+    assert_eq!(gateway.rcs_message_status(queued.message_id).unwrap(), None);
     assert!(
         !gateway
             .has_pending_rcs_media_caption(queued.command_id)
@@ -3441,6 +3456,40 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
         RcsReceiveOutcome::Rejected(RcsReceiveCode::IdentityConflict)
     );
 
+    let mut capture_snapshot = None;
+    if capture_first {
+        assert_eq!(
+            gateway
+                .ingest_rcs_projected_record(
+                    target.conversation_id,
+                    ownership.ownership_generation,
+                    RcsProjectedRecord {
+                        google_message_id: "gm-cap-0".into(),
+                        google_conversation_id: "conversation-local".into(),
+                        direction: Direction::Outgoing,
+                        body: "two of them".into(),
+                        sent_at_ms: Some(1_120),
+                        tmp_id: None,
+                        alternate_message_ids: vec![],
+                        rcs_reported: true,
+                        e2ee_reported: Some(true),
+                        attachments: vec![],
+                    },
+                )
+                .unwrap(),
+            RcsReceiveOutcome::UnmatchedOutgoing
+        );
+        let conn = encrypted_connection(&gateway_config);
+        capture_snapshot = Some((
+            conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get::<_, i64>(0)).unwrap(),
+            conn.query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get::<_, i64>(0)).unwrap(),
+            conn.query_row(
+                "SELECT message_id FROM rcs_message_identities WHERE google_message_id='gm-cap-0' AND google_conversation_id='conversation-local'",
+                [],
+                |row| row.get::<_, String>(0),
+            ).unwrap(),
+        ));
+    }
     // Caption echo matches with tmp_id, and replay without tmp_id returns Duplicate (never UnmatchedOutgoing).
     assert_eq!(
         gateway
@@ -3454,6 +3503,66 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
                     body: "two of them".into(),
                     sent_at_ms: Some(1_120),
                     tmp_id: Some(caption_tmp_id.clone()),
+                    alternate_message_ids: vec!["gm-cap-alias".into()],
+                    rcs_reported: true,
+                    e2ee_reported: Some(true),
+                    attachments: vec![],
+                },
+            )
+            .unwrap(),
+        if capture_first {
+            RcsReceiveOutcome::Duplicate
+        } else {
+            RcsReceiveOutcome::OutgoingMatched
+        }
+    );
+    if let Some((messages, outbox, identity)) = capture_snapshot {
+        let conn = encrypted_connection(&gateway_config);
+        assert_ne!(identity, queued.message_id.to_string());
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            messages
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            outbox
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT message_id FROM rcs_message_identities WHERE google_message_id='gm-cap-0' AND google_conversation_id='conversation-local'",
+                [],
+                |row| row.get::<_, String>(0),
+            ).unwrap(),
+            identity
+        );
+        let provider_key = format!(
+            "rcs-media-caption-proof-provider:{}",
+            serde_json::json!(["conversation-local", "gm-cap-0"])
+        );
+        assert_eq!(
+            conn.query_row("SELECT v FROM metadata WHERE k=?", [&provider_key], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            caption_tmp_id
+        );
+    }
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                target.conversation_id,
+                ownership.ownership_generation,
+                RcsProjectedRecord {
+                    google_message_id: "gm-cap-conflict".into(),
+                    google_conversation_id: "conversation-local".into(),
+                    direction: Direction::Outgoing,
+                    body: "two of them".into(),
+                    sent_at_ms: Some(1_120),
+                    tmp_id: Some(caption_tmp_id.clone()),
                     alternate_message_ids: vec![],
                     rcs_reported: true,
                     e2ee_reported: Some(true),
@@ -3461,8 +3570,128 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
                 },
             )
             .unwrap(),
-        RcsReceiveOutcome::OutgoingMatched
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::IdentityConflict)
     );
+    if !capture_first {
+        let conn = encrypted_connection(&gateway_config);
+        let count_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let unmatched_before: i64 = conn.query_row(
+            "SELECT COALESCE((SELECT CAST(v AS INTEGER) FROM metadata WHERE k='rcs_unmatched_outgoing_count'),0)",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(
+            gateway
+                .route_rcs_provider_row_result(RcsProviderRow {
+                    provider_row_id: 770,
+                    provider_thread_id: 5,
+                    provider_type: 2,
+                    observed_at_ms: now_ms - 300_000,
+                    transaction_id: Some(mirrored_transaction_id("gm-cap-0")),
+                    addresses: vec!["peer-local".into(), "+12025550100".into()],
+                    restricted: true,
+                    text_only: true,
+                })
+                .unwrap(),
+            RcsProviderRowRouteResult {
+                route: RcsProviderRowRoute::DetectorRecorded,
+                reason: None,
+            }
+        );
+        for (id, text_only) in [
+            ("gm-cap-alias", true),
+            ("gm-cap-0", false),
+            ("unrelated-text", true),
+        ] {
+            assert_eq!(
+                gateway
+                    .route_rcs_provider_row(RcsProviderRow {
+                        provider_row_id: 771,
+                        provider_thread_id: 5,
+                        provider_type: 2,
+                        observed_at_ms: now_ms - 300_000,
+                        transaction_id: Some(mirrored_transaction_id(id)),
+                        addresses: vec!["peer-local".into(), "+12025550100".into()],
+                        restricted: true,
+                        text_only,
+                    })
+                    .unwrap(),
+                RcsProviderRowRoute::Provider
+            );
+        }
+        conn.execute(
+            "INSERT INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?,?,?,?,?)",
+            rusqlite::params![gateway_config.device_id.to_string(), "caption-phone", "android-subscription-7", "caption-thread", target.conversation_id.to_string()],
+        ).unwrap();
+        let acquisition = gateway
+            .begin_mms_acquisition(MmsAcquisitionInput {
+                source: MmsSource {
+                    source_generation: "caption-phone".into(),
+                    subscription_id: "android-subscription-7".into(),
+                    provider_message_id: "caption-provider-row".into(),
+                    provider_thread_id: Some("caption-thread".into()),
+                },
+                direction: Direction::Outgoing,
+                sender_address: None,
+                recipients: vec!["peer-local".into()],
+                subject: None,
+                body: "two of them".into(),
+                imported: false,
+                observed_at_ms: now_ms - 300_000,
+                provider_read: None,
+                transaction_id: Some(mirrored_transaction_id("gm-cap-0")),
+            })
+            .unwrap();
+        let captured = gateway
+            .complete_mms_acquisition(&acquisition.acquisition_id)
+            .unwrap();
+        assert!(captured.duplicate);
+        assert_eq!(captured.message_id, queued.message_id);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            count_before
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COALESCE((SELECT CAST(v AS INTEGER) FROM metadata WHERE k='rcs_unmatched_outgoing_count'),0)",
+                [],
+                |row| row.get::<_, i64>(0),
+            ).unwrap(),
+            unmatched_before
+        );
+        let slot_key = format!("rcs-media-caption-proof-slot:{}", queued.command_id);
+        let slot_proof: String = conn
+            .query_row("SELECT v FROM metadata WHERE k=?", [&slot_key], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        conn.execute("UPDATE metadata SET v='wrong' WHERE k=?", [&slot_key])
+            .unwrap();
+        assert_eq!(
+            gateway
+                .route_rcs_provider_row(RcsProviderRow {
+                    provider_row_id: 772,
+                    provider_thread_id: 5,
+                    provider_type: 2,
+                    observed_at_ms: now_ms - 300_000,
+                    transaction_id: Some(mirrored_transaction_id("gm-cap-0")),
+                    addresses: vec!["peer-local".into(), "+12025550100".into()],
+                    restricted: true,
+                    text_only: true,
+                })
+                .unwrap(),
+            RcsProviderRowRoute::Provider
+        );
+        conn.execute(
+            "UPDATE metadata SET v=? WHERE k=?",
+            rusqlite::params![slot_proof, slot_key],
+        )
+        .unwrap();
+    }
     assert_eq!(
         gateway
             .ingest_rcs_projected_record(
@@ -3528,6 +3757,16 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
     );
     assert_eq!(
         gateway
+            .rcs_message_status(queued.message_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        RcsMessageStatus::Sent
+    );
+    server.upload(&gateway);
+    server.sync(&sender);
+    assert_eq!(
+        sender
             .rcs_message_status(queued.message_id)
             .unwrap()
             .unwrap()
@@ -3900,7 +4139,7 @@ fn accept_media_slot(
 }
 
 #[test]
-fn refused_caption_failed_status_survives_late_attachment_delivered_and_read() {
+fn committed_refused_caption_failed_status_survives_late_attachment_delivered_and_read() {
     for refusal_code in ["rejected", "members_changed"] {
         let directory = tempfile::TempDir::new().unwrap();
         let vault = Vault::new();
@@ -3965,6 +4204,9 @@ fn refused_caption_failed_status_survives_late_attachment_delivered_and_read() {
             .unwrap();
         gateway
             .begin_native_rcs_send(cap_prep, &send_obs, 1_020)
+            .unwrap();
+        gateway
+            .record_rcs_media_caption_commit(queued.command_id)
             .unwrap();
         gateway
             .record_rcs_media_caption_outcome(queued.command_id, refusal_code, 1_030)
@@ -4296,9 +4538,8 @@ fn multi_attachment_members_changed_after_accepted_attachment_refuses_caption_an
         );
     }
 
-    // 2. `admit_native_rcs_media_send` GroupObservationCheck::MembersChanged path:
-    //    Attachment 0 accepted, Attachment 1 prepared then roster changes before begin_native_rcs_send.
-    {
+    // 2. Group refusal at either attachment admission or caption commit.
+    for caption_commit in [false, true] {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use sha2::{Digest, Sha256};
 
@@ -4474,30 +4715,46 @@ fn multi_attachment_members_changed_after_accepted_attachment_refuses_caption_an
         let obs_initial = group_obs(&[alex, sam], 1);
         accept_media_slot(&gateway, queued.command_id, 0, &obs_initial, now);
 
-        // Prepare attachment 1, then observe a changed group roster on begin_native_rcs_send.
-        gateway
-            .mark_rcs_media_uploading(queued.command_id, 1)
-            .unwrap();
-        let ref1 = serde_json::json!({
-            "media_id": "media-grp-1",
-            "key": STANDARD.encode([8_u8; 32]),
-            "mime": "image/png",
-            "size": 256,
-            "name": "grp-1.png",
-        })
-        .to_string();
-        gateway
-            .mark_rcs_media_reference_ready(queued.command_id, 1, &ref1, now)
-            .unwrap();
-        let prep1 = gateway
-            .prepare_native_rcs_media_send(queued.command_id, 1, now)
-            .unwrap();
-        let obs_changed = group_obs(&[alex, sam, lee], 1);
-        let begin_result = gateway.begin_native_rcs_send(prep1, &obs_changed, now);
-        assert!(
-            matches!(begin_result, Err(Error::GroupMembersChanged)),
-            "expected GroupMembersChanged, got {begin_result:?}"
-        );
+        if caption_commit {
+            accept_media_slot(&gateway, queued.command_id, 1, &obs_initial, now);
+            let prep = gateway
+                .prepare_native_rcs_media_caption_send(queued.command_id, now)
+                .unwrap();
+            gateway
+                .begin_native_rcs_send(prep, &obs_initial, now)
+                .unwrap();
+            gateway
+                .record_rcs_media_caption_commit(queued.command_id)
+                .unwrap();
+            gateway
+                .record_rcs_media_caption_outcome(queued.command_id, "members_changed", now)
+                .unwrap();
+        } else {
+            // Observe a changed group roster while admitting attachment 1.
+            gateway
+                .mark_rcs_media_uploading(queued.command_id, 1)
+                .unwrap();
+            let ref1 = serde_json::json!({
+                "media_id": "media-grp-1",
+                "key": STANDARD.encode([8_u8; 32]),
+                "mime": "image/png",
+                "size": 256,
+                "name": "grp-1.png",
+            })
+            .to_string();
+            gateway
+                .mark_rcs_media_reference_ready(queued.command_id, 1, &ref1, now)
+                .unwrap();
+            let prep1 = gateway
+                .prepare_native_rcs_media_send(queued.command_id, 1, now)
+                .unwrap();
+            let obs_changed = group_obs(&[alex, sam, lee], 1);
+            let begin_result = gateway.begin_native_rcs_send(prep1, &obs_changed, now);
+            assert!(
+                matches!(begin_result, Err(Error::GroupMembersChanged)),
+                "expected GroupMembersChanged, got {begin_result:?}"
+            );
+        }
 
         let caption_state: String = encrypted_connection(&gateway_config)
             .query_row(
@@ -4513,6 +4770,14 @@ fn multi_attachment_members_changed_after_accepted_attachment_refuses_caption_an
             .expect("GroupObservationCheck::MembersChanged after accepted slot must emit Failed");
         assert_eq!(status.status, RcsMessageStatus::Failed);
         assert!(status.rcs_reported);
+        let mapping_state: String = encrypted_connection(&gateway_config)
+            .query_row(
+                "SELECT state FROM rcs_group_mapping WHERE google_conversation_id=?",
+                [google_group_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mapping_state, "paused");
     }
 }
 

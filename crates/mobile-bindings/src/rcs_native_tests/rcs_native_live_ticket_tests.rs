@@ -439,10 +439,7 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
                 peppy_client_core::RcsMediaSyncState::OutcomeUnknown
             );
         }
-        assert_eq!(
-            core.rcs_message_status(parent)?.unwrap().status,
-            peppy_client_core::RcsMessageStatus::Failed
-        );
+        assert!(core.rcs_message_status(parent)?.is_none());
         Ok(())
     })
     .unwrap();
@@ -1108,14 +1105,23 @@ fn run_live_media_ticket(fixture: Fixture, go_test: &str, expected_caption: &str
             .unwrap();
     assert_eq!(caption_pending, !expected_caption.is_empty());
     if !expected_caption.is_empty() {
+        write_frame(
+            &mut writer,
+            &serde_json::json!({ "mode": "caption", "caption": expected_caption }),
+        );
         let caption_prep = gateway_prepare_native_rcs_media_caption_send(
             fixture.gateway.clone(),
             fixture.command_id.clone(),
             begin.now_ms,
         )
         .unwrap();
+        write_frame(
+            &mut writer,
+            &serde_json::json!({ "facts": caption_prep.facts_json().unwrap() }),
+        );
+        let caption_begin: GoBeginRequest = read_frame(&mut reader, SNAPSHOT_FRAME_CAP).unwrap();
         let caption_committed = caption_prep
-            .begin(begin.observation.clone(), begin.now_ms)
+            .begin(caption_begin.observation, caption_begin.now_ms)
             .unwrap();
         let caption_commit: serde_json::Value =
             serde_json::from_str(&caption_committed.commit_json()).unwrap();
@@ -1128,11 +1134,23 @@ fn run_live_media_ticket(fixture: Fixture, go_test: &str, expected_caption: &str
             fixture.command_id.clone(),
         )
         .unwrap();
+        write_frame(
+            &mut writer,
+            &serde_json::json!({ "commit": caption_committed.commit_json() }),
+        );
+        let caption_summary: serde_json::Value = read_frame(&mut reader, COMMIT_FRAME_CAP).unwrap();
+        assert_eq!(caption_summary["summary"], "accepted");
+        assert_eq!(caption_summary["mode"], "caption_verified");
+        assert_eq!(caption_summary["caption"], expected_caption);
         gateway_record_rcs_media_caption_outcome(
             fixture.gateway.clone(),
             fixture.command_id.clone(),
-            "ok".into(),
-            begin.now_ms,
+            if caption_summary["summary"] == "accepted" {
+                "ok".into()
+            } else {
+                caption_summary["summary"].as_str().unwrap().into()
+            },
+            caption_begin.now_ms,
         )
         .unwrap();
         assert!(
@@ -1142,6 +1160,10 @@ fn run_live_media_ticket(fixture: Fixture, go_test: &str, expected_caption: &str
             )
             .unwrap()
         );
+    } else {
+        write_frame(&mut writer, &serde_json::json!({ "mode": "no_caption" }));
+        let summary: GoSummary = read_frame(&mut reader, COMMIT_FRAME_CAP).unwrap();
+        assert_eq!(summary.summary, "no_caption");
     }
     let output = child.wait_with_output().unwrap();
     assert!(
@@ -1311,14 +1333,23 @@ fn run_live_group_ticket_with_media(
             )
             .unwrap()
         );
+        write_frame(
+            &mut writer,
+            &serde_json::json!({ "mode": "caption", "caption": "hello group" }),
+        );
         let caption_prep = gateway_prepare_native_rcs_media_caption_send(
             fixture.gateway.clone(),
             fixture.command_id.clone(),
             begin.now_ms,
         )
         .unwrap();
+        write_frame(
+            &mut writer,
+            &serde_json::json!({ "facts": caption_prep.facts_json().unwrap() }),
+        );
+        let caption_begin: GoBeginRequest = read_frame(&mut reader, SNAPSHOT_FRAME_CAP).unwrap();
         let caption_committed = caption_prep
-            .begin(begin.observation.clone(), begin.now_ms)
+            .begin(caption_begin.observation, caption_begin.now_ms)
             .unwrap();
         let caption_commit: serde_json::Value =
             serde_json::from_str(&caption_committed.commit_json()).unwrap();
@@ -1332,11 +1363,23 @@ fn run_live_group_ticket_with_media(
             fixture.command_id.clone(),
         )
         .unwrap();
+        write_frame(
+            &mut writer,
+            &serde_json::json!({ "commit": caption_committed.commit_json() }),
+        );
+        let caption_summary: serde_json::Value = read_frame(&mut reader, COMMIT_FRAME_CAP).unwrap();
+        assert_eq!(caption_summary["summary"], "accepted");
+        assert_eq!(caption_summary["mode"], "caption_verified");
+        assert_eq!(caption_summary["caption"], "hello group");
         gateway_record_rcs_media_caption_outcome(
             fixture.gateway.clone(),
             fixture.command_id.clone(),
-            "ok".into(),
-            begin.now_ms,
+            if caption_summary["summary"] == "accepted" {
+                "ok".into()
+            } else {
+                caption_summary["summary"].as_str().unwrap().into()
+            },
+            caption_begin.now_ms,
         )
         .unwrap();
         assert!(

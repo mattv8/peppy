@@ -200,6 +200,11 @@ func TestNativeRcsLiveGroupMediaCoreRoundTrip(t *testing.T) {
 		t.Fatal("live group media ticket replay dispatched")
 	}
 	writeNativeLiveTicketFrame(t, encoder, nativeLiveTicketFrame{Summary: "accepted"})
+	var originalRoute nativeRcsObservation
+	if err := json.Unmarshal([]byte(route.Observation), &originalRoute); err != nil {
+		t.Fatal(err)
+	}
+	finishLiveMediaCaption(t, scanner, encoder, link, phone, command.CommandID, commit.TmpID, nativeGroupLiveProvedRevision, originalRoute.ObservedAtMS, groupMemberDigest(nativeGroupLiveConversation()))
 }
 
 // TestNativeRcsLiveGroupRosterChangedRoundTrip changes the Google roster after Rust has begun the

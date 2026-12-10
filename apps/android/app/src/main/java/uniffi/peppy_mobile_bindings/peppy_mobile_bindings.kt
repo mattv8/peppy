@@ -3479,7 +3479,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_finalize_rcs_media_download() and 0xFFFF) != 23803) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_import_rcs_media_download() and 0xFFFF) != 49193) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_import_rcs_media_download() and 0xFFFF) != 48256) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_ingest_go_rcs_record_json() and 0xFFFF) != 14275) {
@@ -4936,8 +4936,10 @@ public interface NativeClientInterface {
     fun `gatewayFinalizeRcsMediaDownload`(`messageId`: kotlin.String, `attachmentIndex`: kotlin.UInt)
     
     /**
-     * Encrypts a trusted private download after a held admission. The source must have exactly
-     * the manifest's declared length; the token cannot be reused for another attachment.
+     * Encrypts a trusted private download after a held admission. The source must hold 1 byte
+     * through 32 MiB. If its actual size does not fit the local receive budget once it replaces
+     * the held estimate, nothing is prepared and a retry is recorded; the attempt stays held
+     * until the host marks it. The token cannot be reused for another attachment.
      */
     fun `gatewayImportRcsMediaDownload`(`messageId`: kotlin.String, `attachmentIndex`: kotlin.UInt, `admissionToken`: kotlin.String, `plaintextPath`: kotlin.String): NativeAttachmentInfo
     
@@ -8951,8 +8953,10 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
 
     
     /**
-     * Encrypts a trusted private download after a held admission. The source must have exactly
-     * the manifest's declared length; the token cannot be reused for another attachment.
+     * Encrypts a trusted private download after a held admission. The source must hold 1 byte
+     * through 32 MiB. If its actual size does not fit the local receive budget once it replaces
+     * the held estimate, nothing is prepared and a retry is recorded; the attempt stays held
+     * until the host marks it. The token cannot be reused for another attachment.
      */
     @Throws(MobileBindingsException::class)override fun `gatewayImportRcsMediaDownload`(`messageId`: kotlin.String, `attachmentIndex`: kotlin.UInt, `admissionToken`: kotlin.String, `plaintextPath`: kotlin.String): NativeAttachmentInfo {
             return FfiConverterTypeNativeAttachmentInfo.lift(

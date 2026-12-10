@@ -849,15 +849,6 @@ struct GoMediaReference {
     name: String,
 }
 
-/// Media sends are strictly media-only; captions are sent separately via `rcs_media_caption_ledger`.
-pub(crate) fn planned_content(
-    _conn: &Connection,
-    _command_id: CommandId,
-    _attachment_index: u32,
-) -> Result<String, Error> {
-    Ok(String::new())
-}
-
 pub(crate) fn caption_row(
     conn: &Connection,
     command_id: CommandId,
@@ -1013,6 +1004,19 @@ pub(crate) fn record_caption_outcome(
                 emit_message_failed: false,
             })
         }
+        (CaptionState::Committed, "members_changed" | "rejected") => {
+            set_caption_state(
+                tx,
+                command_id,
+                CaptionState::Committed,
+                CaptionState::Refused,
+            )?;
+            Ok(CaptionOutcomeReport {
+                set_confirmation_at_ms: None,
+                clear_confirmation: true,
+                emit_message_failed: has_accepted_attachment(tx, command_id)?,
+            })
+        }
         (CaptionState::Committed, _) => {
             set_caption_state(
                 tx,
@@ -1023,7 +1027,7 @@ pub(crate) fn record_caption_outcome(
             Ok(CaptionOutcomeReport {
                 set_confirmation_at_ms: None,
                 clear_confirmation: true,
-                emit_message_failed: true,
+                emit_message_failed: false,
             })
         }
         (CaptionState::PermitIssued, "ok") => {
@@ -1052,7 +1056,7 @@ pub(crate) fn record_caption_outcome(
             Ok(CaptionOutcomeReport {
                 set_confirmation_at_ms: None,
                 clear_confirmation: true,
-                emit_message_failed: true,
+                emit_message_failed: false,
             })
         }
         (CaptionState::Pending, "members_changed" | "rejected") => {
@@ -1350,6 +1354,30 @@ fn failed_projection(
         |row| row.get(0),
     )
     .map_err(Into::into)
+}
+
+/// Backfill only legacy sends whose first media slot never obtained send authority.
+pub(crate) fn backfill_legacy_captions(tx: &Transaction<'_>) -> Result<(), Error> {
+    let rows = tx.prepare(
+        "SELECT c.command_id,c.payload FROM command_ledger c \
+         JOIN rcs_media_send_ledger l ON l.command_id=c.command_id AND l.attachment_index=0 \
+         WHERE c.historical=0 AND c.retired=0 AND l.permit_at_ms IS NULL \
+         AND l.state IN ('pending','uploading','reference_ready') \
+         AND NOT EXISTS(SELECT 1 FROM rcs_media_caption_ledger cap WHERE cap.command_id=c.command_id) \
+         AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.command_id=c.command_id)",
+    )?
+    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+    .collect::<Result<Vec<_>, _>>()?;
+    for (command, payload) in rows {
+        let message: MessagePayload = decode(payload.as_bytes())?;
+        if !message.body.is_empty() && message.body.len() <= MAX_RCS_TEXT_BYTES {
+            tx.execute(
+                "INSERT OR IGNORE INTO rcs_media_caption_ledger(command_id,state,tmp_id) VALUES(?,'pending',?)",
+                params![command, uuid::Uuid::new_v4().to_string()],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Crash recovery, run once when the gateway opens its database and never during a live pass:
@@ -1822,17 +1850,54 @@ fn consume_receive_demand(
     Ok(())
 }
 
+pub(crate) struct ReceiveImportDetails {
+    pub media_type: String,
+    pub display_name: String,
+    pub admission_bytes: u64,
+}
+
 pub(crate) fn receive_import_details(
     conn: &Connection,
     message_id: MessageId,
     attachment_index: u32,
     token: &str,
-) -> Result<Option<(String, String, u64)>, Error> {
+) -> Result<Option<ReceiveImportDetails>, Error> {
     conn.query_row(
-        "SELECT media_type,display_name,plaintext_bytes FROM rcs_media_receive_local WHERE message_id=? AND attachment_index=? AND admission_token=? AND prepared_attachment_id IS NULL",
+        "SELECT media_type,display_name,admission_bytes FROM rcs_media_receive_local WHERE message_id=? AND attachment_index=? AND admission_token=? AND prepared_attachment_id IS NULL",
         params![message_id.to_string(), i64::from(attachment_index), token],
-        |row| Ok((row.get(0)?, row.get(1)?, u64::try_from(row.get::<_, i64>(2)?).map_err(|_| rusqlite::Error::InvalidQuery)?)),
+        |row| Ok(ReceiveImportDetails { media_type: row.get(0)?, display_name: row.get(1)?, admission_bytes: u64::try_from(row.get::<_, i64>(2)?).map_err(|_| rusqlite::Error::InvalidQuery)? }),
     ).optional().map_err(Into::into)
+}
+
+pub(crate) fn resize_receive_admission(
+    tx: &Transaction<'_>,
+    message_id: MessageId,
+    attachment_index: u32,
+    token: &str,
+    actual_bytes: u64,
+) -> Result<Option<ReceiveImportDetails>, Error> {
+    let details = receive_import_details(tx, message_id, attachment_index, token)?
+        .ok_or(Error::InvalidRequest("RCS receive admission is not held"))?;
+    let required = admission_bytes(actual_bytes);
+    let usage = local_receive_usage(tx)?.saturating_sub(details.admission_bytes);
+    if usage.saturating_add(required) > RCS_MEDIA_RECEIVE_LOCAL_BUDGET_BYTES {
+        tx.execute(
+            "INSERT OR IGNORE INTO rcs_media_retry_demand(message_id,attachment_index,source_gateway_id) SELECT message_id,attachment_index,source_gateway_id FROM rcs_media_receive_local WHERE message_id=? AND attachment_index=? AND admission_token=?",
+            params![message_id.to_string(), i64::from(attachment_index), token],
+        )?;
+        tx.execute(
+            "UPDATE rcs_media_receive_local SET admission_bytes=0 WHERE message_id=? AND attachment_index=? AND admission_token=?",
+            params![message_id.to_string(), i64::from(attachment_index), token],
+        )?;
+        return Ok(None);
+    }
+    if required > details.admission_bytes {
+        tx.execute(
+            "UPDATE rcs_media_receive_local SET admission_bytes=? WHERE message_id=? AND attachment_index=? AND admission_token=?",
+            params![to_i64(required)?, message_id.to_string(), i64::from(attachment_index), token],
+        )?;
+    }
+    Ok(Some(details))
 }
 
 pub(crate) fn bind_prepared_receive_attachment(
@@ -1842,10 +1907,14 @@ pub(crate) fn bind_prepared_receive_attachment(
     token: &str,
     attachment_id: AttachmentId,
 ) -> Result<bool, Error> {
-    Ok(tx.execute(
+    let changed = tx.execute(
         "UPDATE rcs_media_receive_local SET prepared_attachment_id=?,admission_bytes=0,admission_token=NULL WHERE message_id=? AND attachment_index=? AND admission_token=? AND prepared_attachment_id IS NULL",
         params![attachment_id.to_string(), message_id.to_string(), i64::from(attachment_index), token],
-    )? == 1)
+    )? == 1;
+    if changed {
+        delete_receive_successor(tx, message_id, attachment_index)?;
+    }
+    Ok(changed)
 }
 
 pub(crate) fn finalize_prepared_receive_attachment(
@@ -1876,6 +1945,7 @@ pub(crate) fn finalize_prepared_receive_attachment(
     {
         return Err(Error::Conflict);
     }
+    delete_receive_successor(tx, message_id, attachment_index)?;
     enqueue_state_checkpoint(tx, ctx, message_id, attachment_index)
 }
 
@@ -1891,6 +1961,7 @@ pub(crate) fn mark_receive_state(
         state,
         RcsMediaSyncState::Downloading
             | RcsMediaSyncState::Failed
+            | RcsMediaSyncState::TooLarge
             | RcsMediaSyncState::QuotaFull
             | RcsMediaSyncState::Expired
     ) {
@@ -1909,17 +1980,43 @@ pub(crate) fn mark_receive_state(
         params![message_id.to_string(), i64::from(attachment_index)],
         |row| row.get(0),
     )?;
+    let swapped = if state == RcsMediaSyncState::TooLarge {
+        delete_receive_successor(tx, message_id, attachment_index)?;
+        false
+    } else {
+        swap_receive_successor(tx, message_id, attachment_index)?
+    };
+    if swapped
+        && matches!(
+            state,
+            RcsMediaSyncState::QuotaFull | RcsMediaSyncState::Downloading
+        )
+    {
+        tx.execute(
+            "INSERT OR IGNORE INTO rcs_media_retry_demand(message_id,attachment_index,source_gateway_id) SELECT message_id,attachment_index,source_gateway_id FROM rcs_media_receive_local WHERE message_id=? AND attachment_index=?",
+            params![message_id.to_string(), i64::from(attachment_index)],
+        )?;
+    }
     tx.execute(
         "UPDATE rcs_media_receive_local SET admission_bytes=0,admission_token=NULL WHERE message_id=? AND attachment_index=?",
         params![message_id.to_string(), i64::from(attachment_index)],
     )?;
-    if current == "stored" || current == state.code() {
+    let target = if swapped
+        && matches!(
+            state,
+            RcsMediaSyncState::Failed | RcsMediaSyncState::Expired
+        ) {
+        RcsMediaSyncState::Downloading
+    } else {
+        state
+    };
+    if current == "stored" || current == target.code() {
         return Ok(false);
     }
     tx.execute(
         "UPDATE rcs_media_receive SET state=? WHERE message_id=? AND attachment_index=?",
         params![
-            state.code(),
+            target.code(),
             message_id.to_string(),
             i64::from(attachment_index)
         ],
@@ -2799,7 +2896,61 @@ pub(crate) fn record_receive_manifest(
     {
         return Err(Error::InvalidRequest("RCS receive manifest"));
     }
-    for item in attachments {
+    let mut statement = tx.prepare(
+        "SELECT r.attachment_index, l.source_gateway_id, l.media_ref \
+         FROM rcs_media_receive r LEFT JOIN rcs_media_receive_local l USING(message_id, attachment_index) \
+         WHERE r.message_id=? ORDER BY r.attachment_index",
+    )?;
+    let slots = statement
+        .query_map([message_id.to_string()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if slots.iter().any(|(_, gateway, _)| {
+        gateway
+            .as_ref()
+            .is_some_and(|gateway| gateway != &source_gateway_id.to_string())
+    }) {
+        return Err(Error::Conflict);
+    }
+    let identities = slots
+        .iter()
+        .zip(attachments)
+        .map(|(slot, item)| {
+            (
+                slot.2
+                    .as_deref()
+                    .and_then(|value| serde_json::from_slice::<MediaRefIdentity>(value).ok()),
+                serde_json::from_str::<MediaRefIdentity>(&item.media_ref).ok(),
+            )
+        })
+        .collect::<Vec<_>>();
+    if !slots.is_empty() {
+        if slots.len() != attachments.len() {
+            return Ok(());
+        }
+        for ((item, (index, gateway, media_ref)), (old, new)) in
+            attachments.iter().zip(&slots).zip(&identities)
+        {
+            let Some(old_ref) = media_ref.as_deref() else {
+                return Ok(());
+            };
+            if *index != i64::from(item.original_index) || gateway.is_none() {
+                return Ok(());
+            }
+            if old_ref != item.media_ref.as_bytes()
+                && !same_media_locator(old.as_ref(), new.as_ref())
+                && !same_media_action(old.as_ref(), new.as_ref())
+            {
+                return Ok(());
+            }
+        }
+    }
+    for (position, item) in attachments.iter().enumerate() {
         let state = if item.too_large {
             RcsMediaSyncState::TooLarge
         } else {
@@ -2847,7 +2998,6 @@ pub(crate) fn record_receive_manifest(
             }
             if existing.state == RcsMediaSyncState::Stored.code()
                 || existing.prepared_attachment_id.is_some()
-                || existing.admission_token.is_some()
             {
                 continue;
             }
@@ -2863,23 +3013,45 @@ pub(crate) fn record_receive_manifest(
                 && !item.media_ref.is_empty()
                 && existing.media_ref.as_slice() != item.media_ref.as_bytes()
             {
-                let existing_is_thumbnail = is_thumbnail_only_media_ref(&existing.media_ref);
-                let incoming_is_thumbnail = is_thumbnail_only_media_ref(item.media_ref.as_bytes());
-                if !existing.media_ref.is_empty() && !existing_is_thumbnail && incoming_is_thumbnail
+                let fallback;
+                let (old, new) = if let Some(pair) = identities.get(position) {
+                    (&pair.0, &pair.1)
+                } else {
+                    fallback = (
+                        serde_json::from_slice::<MediaRefIdentity>(&existing.media_ref).ok(),
+                        serde_json::from_str::<MediaRefIdentity>(&item.media_ref).ok(),
+                    );
+                    (&fallback.0, &fallback.1)
+                };
+                let (Some(existing_ref), Some(incoming_ref)) = (old, new) else {
+                    continue;
+                };
+                if same_media_locator(Some(existing_ref), Some(incoming_ref))
+                    || !existing_ref.thumbnail_only
+                    || incoming_ref.thumbnail_only
+                    || !same_media_action(Some(existing_ref), Some(incoming_ref))
                 {
                     continue;
                 }
+                if existing.admission_token.is_some() {
+                    store_receive_successor(tx, message_id, item, existing_ref, incoming_ref)?;
+                    continue;
+                }
+                delete_receive_successor(tx, message_id, item.original_index)?;
                 tx.execute(
-                    "UPDATE rcs_media_receive_local SET media_ref=? WHERE message_id=? AND attachment_index=?",
+                    "UPDATE rcs_media_receive_local SET media_ref=?,media_type=?,display_name=?,plaintext_bytes=? WHERE message_id=? AND attachment_index=?",
                     params![
                         item.media_ref.as_bytes(),
+                        item.media_type,
+                        item.display_name,
+                        item_bytes,
                         message_id.to_string(),
                         i64::from(item.original_index)
                     ],
                 )?;
-                if existing.state == RcsMediaSyncState::Failed.code() {
+                if matches!(existing.state.as_str(), "failed" | "expired") {
                     tx.execute(
-                        "UPDATE rcs_media_receive SET state=? WHERE message_id=? AND attachment_index=? AND state='failed'",
+                        "UPDATE rcs_media_receive SET state=? WHERE message_id=? AND attachment_index=? AND state IN ('failed','expired')",
                         params![
                             RcsMediaSyncState::Downloading.code(),
                             message_id.to_string(),
@@ -2907,16 +3079,148 @@ struct ExistingReceiveSlot {
     plaintext_bytes: i64,
 }
 
-#[derive(Deserialize)]
-struct MediaRefThumbnailFlag {
+#[derive(Serialize, Deserialize)]
+struct ReceiveSuccessor {
+    media_ref: String,
+    media_type: String,
+    display_name: String,
+    plaintext_bytes: u64,
     #[serde(default)]
-    thumbnail_only: bool,
+    staged_media_id: Option<String>,
+    #[serde(default)]
+    staged_key: Option<String>,
 }
 
-fn is_thumbnail_only_media_ref(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<MediaRefThumbnailFlag>(bytes)
-        .map(|flag| flag.thumbnail_only)
-        .unwrap_or(false)
+fn receive_successor_key(message_id: MessageId, index: u32) -> String {
+    format!("rcs-media-receive-successor:{message_id}:{index}")
+}
+
+fn delete_receive_successor(
+    tx: &Transaction<'_>,
+    message_id: MessageId,
+    index: u32,
+) -> Result<(), Error> {
+    tx.execute(
+        "DELETE FROM metadata WHERE k=?",
+        [receive_successor_key(message_id, index)],
+    )?;
+    Ok(())
+}
+
+fn store_receive_successor(
+    tx: &Transaction<'_>,
+    message_id: MessageId,
+    item: &RcsIncomingAttachment,
+    staged: &MediaRefIdentity,
+    incoming: &MediaRefIdentity,
+) -> Result<(), Error> {
+    let key = receive_successor_key(message_id, item.original_index);
+    if let Some(value) = get_meta(tx, &key)? {
+        let previous: ReceiveSuccessor =
+            serde_json::from_str(&value).map_err(|_| Error::Database)?;
+        let old = serde_json::from_str::<MediaRefIdentity>(&previous.media_ref).ok();
+        if same_media_locator(old.as_ref(), Some(incoming))
+            || !same_media_action(old.as_ref(), Some(incoming))
+        {
+            return Ok(());
+        }
+    }
+    let successor = ReceiveSuccessor {
+        media_ref: item.media_ref.clone(),
+        media_type: item.media_type.clone(),
+        display_name: item.display_name.clone(),
+        plaintext_bytes: item.plaintext_bytes,
+        staged_media_id: staged.media_id.clone(),
+        staged_key: staged.key.clone(),
+    };
+    set_meta(tx, &key, &json(&successor)?)
+}
+
+fn swap_receive_successor(
+    tx: &Transaction<'_>,
+    message_id: MessageId,
+    index: u32,
+) -> Result<bool, Error> {
+    let Some(value) = get_meta(tx, &receive_successor_key(message_id, index))? else {
+        return Ok(false);
+    };
+    let successor: ReceiveSuccessor = serde_json::from_str(&value).map_err(|_| Error::Database)?;
+    let current: (String, Option<String>, Vec<u8>) = tx.query_row(
+        "SELECT r.state,l.prepared_attachment_id,l.media_ref FROM rcs_media_receive r JOIN rcs_media_receive_local l USING(message_id,attachment_index) WHERE r.message_id=? AND r.attachment_index=?",
+        params![message_id.to_string(), i64::from(index)],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    delete_receive_successor(tx, message_id, index)?;
+    if current.0 == "stored" || current.1.is_some() {
+        return Ok(false);
+    }
+    let current_ref = serde_json::from_slice::<MediaRefIdentity>(&current.2).ok();
+    let staged_ref = MediaRefIdentity {
+        media_id: successor.staged_media_id,
+        key: successor.staged_key,
+        thumbnail_only: true,
+        action_message_id: None,
+    };
+    if !same_media_locator(Some(&staged_ref), current_ref.as_ref()) {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE rcs_media_receive_local SET media_ref=?,media_type=?,display_name=?,plaintext_bytes=?,admission_bytes=0,admission_token=NULL WHERE message_id=? AND attachment_index=?",
+        params![successor.media_ref.as_bytes(), successor.media_type, successor.display_name, to_i64(successor.plaintext_bytes)?, message_id.to_string(), i64::from(index)],
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn recover_receive_successors(tx: &Transaction<'_>, ctx: &Ctx<'_>) -> Result<(), Error> {
+    let slots = tx.prepare(
+        "SELECT l.message_id,l.attachment_index FROM rcs_media_receive_local l JOIN rcs_media_receive r USING(message_id,attachment_index) JOIN metadata m ON m.k='rcs-media-receive-successor:' || l.message_id || ':' || l.attachment_index WHERE l.prepared_attachment_id IS NULL AND r.state!='stored'"
+    )?.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (message_id, index) in slots {
+        let message_id = parse(&message_id)?;
+        if swap_receive_successor(tx, message_id, index)? {
+            let changed = tx.execute(
+                "UPDATE rcs_media_receive SET state='downloading' WHERE message_id=? AND attachment_index=? AND state!='downloading'",
+                params![message_id.to_string(), i64::from(index)],
+            )?;
+            if changed != 0 {
+                enqueue_state_checkpoint(tx, ctx, message_id, index)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn same_media_action(old: Option<&MediaRefIdentity>, new: Option<&MediaRefIdentity>) -> bool {
+    let (Some(old), Some(new)) = (old, new) else {
+        return false;
+    };
+    matches!(
+        (old.action_message_id.as_deref(), new.action_message_id.as_deref()),
+        (Some(old), Some(new)) if !old.is_empty() && old == new
+    )
+}
+
+fn same_media_locator(old: Option<&MediaRefIdentity>, new: Option<&MediaRefIdentity>) -> bool {
+    let (Some(old), Some(new)) = (old, new) else {
+        return false;
+    };
+    matches!(
+        (old.media_id.as_deref(), old.key.as_deref(), new.media_id.as_deref(), new.key.as_deref()),
+        (Some(a), Some(b), Some(c), Some(d)) if !a.is_empty() && !b.is_empty() && a == c && b == d
+    )
+}
+
+#[derive(Deserialize)]
+struct MediaRefIdentity {
+    #[serde(default)]
+    media_id: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    thumbnail_only: bool,
+    #[serde(default)]
+    action_message_id: Option<String>,
 }
 
 #[cfg(test)]
@@ -4062,6 +4366,1070 @@ mod tests {
     }
 
     #[test]
+    fn receive_admission_grows_for_actual_bytes_with_room() {
+        let (dir, client, device) = client();
+        let id = MessageId::new();
+        {
+            let store = client.lock().unwrap();
+            store.conn.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state) VALUES(?,0,'downloading')", [id.to_string()]).unwrap();
+            store.conn.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes,admission_bytes,admission_token) VALUES(?,0,?,X'00','invalid','a.jpg',1,72,'token')", params![id.to_string(), device.to_string()]).unwrap();
+        }
+        let source = dir.path().join("download");
+        std::fs::write(&source, vec![1; 100]).unwrap();
+        assert!(
+            client
+                .import_rcs_media_download(id, 0, "token", &source)
+                .is_err()
+        );
+        let store = client.lock().unwrap();
+        let held: i64 = store
+            .conn
+            .query_row(
+                "SELECT admission_bytes FROM rcs_media_receive_local WHERE message_id=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(held as u64, admission_bytes(100));
+        store
+            .conn
+            .execute(
+                "UPDATE rcs_media_receive_local SET media_type='image/jpeg' WHERE message_id=?",
+                [id.to_string()],
+            )
+            .unwrap();
+        drop(store);
+        let attachment = client
+            .import_rcs_media_download(id, 0, "token", &source)
+            .unwrap();
+        assert_eq!(attachment.plaintext_bytes, 100);
+        let store = client.lock().unwrap();
+        let prepared: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT prepared_attachment_id FROM rcs_media_receive_local WHERE message_id=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            prepared.as_deref(),
+            Some(attachment.attachment_id.to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn successor_budget_refusal_keeps_hold_and_reopen_promotes() {
+        let (dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let thumb = RcsIncomingAttachment {
+            original_index: 0, media_type: "image/jpeg".into(), display_name: "thumb".into(),
+            plaintext_bytes: 1, too_large: false,
+            media_ref: r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#.into(),
+        };
+        let full = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"full","key":"ZnVsbA==","action_message_id":"a"}"#.into(),
+            display_name: "full".into(),
+            ..thumb.clone()
+        };
+        let config;
+        let token;
+        {
+            let mut store = client.lock().unwrap();
+            config = store.config.clone();
+            let (conn, ctx) = store.parts();
+            insert_message(conn, &message).unwrap();
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, id, device, std::slice::from_ref(&thumb), false, &ctx)
+                .unwrap();
+            token = match admit_receive_download(&tx, device, id, 0, Some(u64::MAX)).unwrap() {
+                ReceiveDownloadAdmission::Held { token } => token,
+                other => panic!("unexpected admission: {other:?}"),
+            };
+            record_receive_manifest(&tx, id, device, std::slice::from_ref(&full), false, &ctx)
+                .unwrap();
+            let other = MessageId::new();
+            tx.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state) VALUES(?,0,'downloading')", [other.to_string()]).unwrap();
+            tx.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes,admission_bytes) VALUES(?,0,?,X'00','image/jpeg','other',1,?)",
+                params![other.to_string(), device.to_string(), RCS_MEDIA_RECEIVE_LOCAL_BUDGET_BYTES as i64 - 100]).unwrap();
+            tx.commit().unwrap();
+        }
+        let source = dir.path().join("budget-download");
+        std::fs::write(&source, [1_u8; 100]).unwrap();
+        assert!(
+            client
+                .import_rcs_media_download(id, 0, &token, &source)
+                .is_err()
+        );
+        let tasks = client.pending_rcs_media_receive_tasks().unwrap();
+        let task = tasks.iter().find(|task| task.message_id == id).unwrap();
+        assert_eq!(task.media_ref, thumb.media_ref);
+        {
+            let store = client.lock().unwrap();
+            let hold: (i64, Option<String>) = store.conn.query_row(
+                "SELECT admission_bytes,admission_token FROM rcs_media_receive_local WHERE message_id=?",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(hold, (0, Some(token)));
+            let demand: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM rcs_media_retry_demand WHERE message_id=?",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(demand, 1);
+            assert!(
+                get_meta(&store.conn, &receive_successor_key(id, 0))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        drop(client);
+        let reopened = Client::open(config, DatabaseKey::new(&[11; 32]).unwrap()).unwrap();
+        let tasks = reopened.pending_rcs_media_receive_tasks().unwrap();
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|task| task.message_id == id)
+                .unwrap()
+                .media_ref,
+            full.media_ref
+        );
+    }
+
+    #[test]
+    fn reopen_promotes_successor_without_hold() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let config;
+        let thumb = RcsIncomingAttachment {
+            original_index: 0, media_type: "image/jpeg".into(), display_name: "thumb".into(),
+            plaintext_bytes: 10, too_large: false,
+            media_ref: r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#.into(),
+        };
+        let full = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"full","key":"ZnVsbA==","action_message_id":"a"}"#.into(),
+            ..thumb.clone()
+        };
+        {
+            let mut store = client.lock().unwrap();
+            config = store.config.clone();
+            let (conn, ctx) = store.parts();
+            insert_message(conn, &message).unwrap();
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, id, device, &[thumb], false, &ctx).unwrap();
+            assert!(matches!(
+                admit_receive_download(&tx, device, id, 0, Some(u64::MAX)).unwrap(),
+                ReceiveDownloadAdmission::Held { .. }
+            ));
+            record_receive_manifest(&tx, id, device, std::slice::from_ref(&full), false, &ctx)
+                .unwrap();
+            tx.execute("UPDATE rcs_media_receive_local SET admission_token=NULL,admission_bytes=0 WHERE message_id=?", [id.to_string()]).unwrap();
+            tx.commit().unwrap();
+        }
+        drop(client);
+        let reopened = Client::open(config, DatabaseKey::new(&[11; 32]).unwrap()).unwrap();
+        assert_eq!(
+            reopened.pending_rcs_media_receive_tasks().unwrap()[0].media_ref,
+            full.media_ref
+        );
+    }
+
+    #[test]
+    fn retry_budget_refusal_keeps_token_and_promotes_newest_on_mark() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        let thumb = RcsIncomingAttachment {
+            original_index: 0, media_type: "image/jpeg".into(), display_name: "thumb".into(),
+            plaintext_bytes: 1, too_large: false,
+            media_ref: r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#.into(),
+        };
+        let full = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"full","key":"ZnVsbA==","action_message_id":"a"}"#.into(),
+            display_name: "full".into(),
+            ..thumb.clone()
+        };
+        let newer = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"new","key":"bmV3","action_message_id":"a"}"#.into(),
+            display_name: "new".into(),
+            ..full.clone()
+        };
+        let tx = conn.transaction().unwrap();
+        record_receive_manifest(&tx, id, device, std::slice::from_ref(&thumb), false, &ctx)
+            .unwrap();
+        mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::Failed).unwrap();
+        let token = match admit_receive_download(&tx, device, id, 0, Some(u64::MAX)).unwrap() {
+            ReceiveDownloadAdmission::Held { token } => token,
+            other => panic!("unexpected admission: {other:?}"),
+        };
+        record_receive_manifest(&tx, id, device, &[full], false, &ctx).unwrap();
+        let other = MessageId::new();
+        tx.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state) VALUES(?,0,'downloading')", [other.to_string()]).unwrap();
+        tx.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes,admission_bytes) VALUES(?,0,?,X'00','image/jpeg','other',1,?)", params![other.to_string(), device.to_string(), RCS_MEDIA_RECEIVE_LOCAL_BUDGET_BYTES as i64 - 100]).unwrap();
+        let before: i64 = tx
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            resize_receive_admission(&tx, id, 0, &token, 100)
+                .unwrap()
+                .is_none()
+        );
+        let hold: (i64, Option<String>, Vec<u8>) = tx.query_row("SELECT admission_bytes,admission_token,media_ref FROM rcs_media_receive_local WHERE message_id=?", [id.to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+        assert_eq!(hold, (0, Some(token), thumb.media_ref.as_bytes().to_vec()));
+        assert_eq!(
+            local_receive_usage(&tx).unwrap(),
+            RCS_MEDIA_RECEIVE_LOCAL_BUDGET_BYTES - 100
+        );
+        assert_eq!(
+            receive_view(&tx, id, 0).unwrap().unwrap().state,
+            RcsMediaSyncState::Failed
+        );
+        assert!(
+            get_meta(&tx, &receive_successor_key(id, 0))
+                .unwrap()
+                .is_some()
+        );
+        let demand: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM rcs_media_retry_demand WHERE message_id=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(demand, 1);
+        assert_eq!(
+            tx.query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            before
+        );
+        let another = MessageId::new();
+        tx.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state) VALUES(?,0,'downloading')", [another.to_string()]).unwrap();
+        tx.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes) VALUES(?,0,?,X'00','image/jpeg','another',1)", params![another.to_string(), device.to_string()]).unwrap();
+        assert!(matches!(
+            admit_receive_download(&tx, device, another, 0, Some(u64::MAX)).unwrap(),
+            ReceiveDownloadAdmission::Held { .. }
+        ));
+        record_receive_manifest(&tx, id, device, std::slice::from_ref(&newer), false, &ctx)
+            .unwrap();
+        assert!(mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::Failed).unwrap());
+        assert_eq!(
+            receive_view(&tx, id, 0).unwrap().unwrap().state,
+            RcsMediaSyncState::Downloading
+        );
+        let local: Vec<u8> = tx
+            .query_row(
+                "SELECT media_ref FROM rcs_media_receive_local WHERE message_id=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(local, newer.media_ref.as_bytes());
+        assert_eq!(
+            tx.query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn refused_reservation_does_not_charge_another_slot() {
+        let (_dir, client, device) = client();
+        let mut store = client.lock().unwrap();
+        let (conn, _) = store.parts();
+        let tx = conn.transaction().unwrap();
+        let first = MessageId::new();
+        let pressure = MessageId::new();
+        let next = MessageId::new();
+        for (id, held, token) in [
+            (first, 72_i64, Some("token")),
+            (
+                pressure,
+                RCS_MEDIA_RECEIVE_LOCAL_BUDGET_BYTES as i64 - 100,
+                None,
+            ),
+            (next, 0, None),
+        ] {
+            tx.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state) VALUES(?,0,'downloading')", [id.to_string()]).unwrap();
+            tx.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes,admission_bytes,admission_token) VALUES(?,0,?,X'00','image/jpeg','image',1,?,?)", params![id.to_string(),device.to_string(),held,token]).unwrap();
+        }
+        assert!(
+            resize_receive_admission(&tx, first, 0, "token", 100)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            admit_receive_download(&tx, device, next, 0, Some(u64::MAX)).unwrap(),
+            ReceiveDownloadAdmission::Held { .. }
+        ));
+    }
+
+    #[test]
+    fn budget_refusal_without_successor_waits_for_failed_mark() {
+        for initial in ["downloading", "failed"] {
+            let (_dir, client, device) = client();
+            let message = rcs_message(device, Direction::Incoming);
+            let id = message.record.message_id;
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            insert_message(conn, &message).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state,media_type,display_name,plaintext_bytes) VALUES(?,0,?,'image/jpeg','thumb',1)", params![id.to_string(), initial]).unwrap();
+            tx.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes,admission_bytes,admission_token) VALUES(?,0,?,X'00','image/jpeg','thumb',1,72,'token')", params![id.to_string(),device.to_string()]).unwrap();
+            let other = MessageId::new();
+            tx.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state) VALUES(?,0,'downloading')", [other.to_string()]).unwrap();
+            tx.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes,admission_bytes) VALUES(?,0,?,X'00','image/jpeg','other',1,?)", params![other.to_string(), device.to_string(), RCS_MEDIA_RECEIVE_LOCAL_BUDGET_BYTES as i64 - 100]).unwrap();
+            let before: i64 = tx
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            assert!(
+                resize_receive_admission(&tx, id, 0, "token", 100)
+                    .unwrap()
+                    .is_none()
+            );
+            let token: Option<String> = tx
+                .query_row(
+                    "SELECT admission_token FROM rcs_media_receive_local WHERE message_id=?",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(token.as_deref(), Some("token"));
+            assert_eq!(
+                tx.query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                before
+            );
+            let changed =
+                mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::Failed).unwrap();
+            assert_eq!(changed, initial == "downloading");
+            assert_eq!(
+                tx.query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                before + i64::from(changed)
+            );
+        }
+    }
+
+    #[test]
+    fn marked_successor_obeys_terminal_and_retry_states() {
+        for (mark, expected_ref, expected_state, changed) in [
+            (
+                RcsMediaSyncState::TooLarge,
+                false,
+                RcsMediaSyncState::TooLarge,
+                true,
+            ),
+            (
+                RcsMediaSyncState::QuotaFull,
+                true,
+                RcsMediaSyncState::QuotaFull,
+                true,
+            ),
+            (
+                RcsMediaSyncState::Downloading,
+                true,
+                RcsMediaSyncState::Downloading,
+                false,
+            ),
+        ] {
+            let (_dir, client, device) = client();
+            let message = rcs_message(device, Direction::Incoming);
+            let id = message.record.message_id;
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            insert_message(conn, &message).unwrap();
+            let thumb = RcsIncomingAttachment {
+                original_index: 0, media_type: "image/jpeg".into(), display_name: "thumb".into(),
+                plaintext_bytes: 10, too_large: false,
+                media_ref: r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#.into(),
+            };
+            let full = RcsIncomingAttachment {
+                media_ref: r#"{"media_id":"full","key":"ZnVsbA==","action_message_id":"a"}"#.into(),
+                display_name: "full".into(),
+                ..thumb.clone()
+            };
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, id, device, std::slice::from_ref(&thumb), false, &ctx)
+                .unwrap();
+            assert!(matches!(
+                admit_receive_download(&tx, device, id, 0, Some(u64::MAX)).unwrap(),
+                ReceiveDownloadAdmission::Held { .. }
+            ));
+            record_receive_manifest(&tx, id, device, std::slice::from_ref(&full), false, &ctx)
+                .unwrap();
+            let before: i64 = tx
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                mark_receive_state(&tx, &ctx, device, id, 0, mark).unwrap(),
+                changed
+            );
+            let after: i64 = tx
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(after - before, i64::from(changed));
+            let local: (Vec<u8>, String, Option<String>) = tx.query_row("SELECT media_ref,display_name,admission_token FROM rcs_media_receive_local WHERE message_id=?", [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+            assert_eq!(
+                local.0,
+                if expected_ref {
+                    full.media_ref.as_bytes()
+                } else {
+                    thumb.media_ref.as_bytes()
+                }
+            );
+            assert_eq!(local.1, if expected_ref { "full" } else { "thumb" });
+            assert!(local.2.is_none());
+            assert_eq!(
+                receive_view(&tx, id, 0).unwrap().unwrap().state,
+                expected_state
+            );
+            assert!(
+                get_meta(&tx, &receive_successor_key(id, 0))
+                    .unwrap()
+                    .is_none()
+            );
+            let demand: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM rcs_media_retry_demand WHERE message_id=?",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(demand, if expected_ref { 1 } else { 0 });
+            tx.commit().unwrap();
+            drop(store);
+            let config = client.lock().unwrap().config.clone();
+            drop(client);
+            let reopened = Client::open(config, DatabaseKey::new(&[11; 32]).unwrap()).unwrap();
+            assert_eq!(
+                reopened
+                    .rcs_media_receive_view(id, 0)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                expected_state
+            );
+            let store = reopened.lock().unwrap();
+            let count: i64 = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, after);
+        }
+    }
+
+    #[test]
+    fn quota_mark_from_failed_swaps_once_without_intermediate_checkpoint() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        let thumb = RcsIncomingAttachment {
+            original_index: 0, media_type: "image/jpeg".into(), display_name: "thumb".into(),
+            plaintext_bytes: 10, too_large: false,
+            media_ref: r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#.into(),
+        };
+        let full = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"full","key":"ZnVsbA==","action_message_id":"a"}"#.into(),
+            display_name: "full".into(),
+            ..thumb.clone()
+        };
+        let tx = conn.transaction().unwrap();
+        record_receive_manifest(&tx, id, device, &[thumb], false, &ctx).unwrap();
+        mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::Failed).unwrap();
+        assert!(matches!(
+            admit_receive_download(&tx, device, id, 0, Some(u64::MAX)).unwrap(),
+            ReceiveDownloadAdmission::Held { .. }
+        ));
+        record_receive_manifest(&tx, id, device, std::slice::from_ref(&full), false, &ctx).unwrap();
+        let before: i64 = tx
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::QuotaFull).unwrap()
+        );
+        assert_eq!(
+            receive_view(&tx, id, 0).unwrap().unwrap().state,
+            RcsMediaSyncState::QuotaFull
+        );
+        let after: i64 = tx
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after, before + 1);
+        let task = pending_receive_tasks(&tx, device).unwrap().remove(0);
+        assert_eq!(task.media_ref, full.media_ref);
+        assert_eq!(task.display_name, full.display_name);
+    }
+
+    #[test]
+    fn stale_successor_never_overwrites_changed_locator() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        let thumb = RcsIncomingAttachment {
+            original_index: 0, media_type: "image/jpeg".into(), display_name: "thumb".into(),
+            plaintext_bytes: 10, too_large: false,
+            media_ref: r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#.into(),
+        };
+        let full = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"full","key":"ZnVsbA==","action_message_id":"a"}"#.into(),
+            ..thumb.clone()
+        };
+        let newer = r#"{"media_id":"new","key":"bmV3","action_message_id":"a"}"#;
+        let tx = conn.transaction().unwrap();
+        record_receive_manifest(&tx, id, device, std::slice::from_ref(&thumb), false, &ctx)
+            .unwrap();
+        assert!(matches!(
+            admit_receive_download(&tx, device, id, 0, Some(u64::MAX)).unwrap(),
+            ReceiveDownloadAdmission::Held { .. }
+        ));
+        record_receive_manifest(&tx, id, device, &[full], false, &ctx).unwrap();
+        tx.execute("UPDATE rcs_media_receive_local SET media_ref=?,admission_token=NULL,admission_bytes=0 WHERE message_id=?", params![newer.as_bytes(), id.to_string()]).unwrap();
+        mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::Failed).unwrap();
+        let current: Vec<u8> = tx
+            .query_row(
+                "SELECT media_ref FROM rcs_media_receive_local WHERE message_id=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(current, newer.as_bytes());
+        assert!(
+            get_meta(&tx, &receive_successor_key(id, 0))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn direct_upgrade_discards_staged_successor() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        let thumb = RcsIncomingAttachment {
+            original_index: 0, media_type: "image/jpeg".into(), display_name: "thumb".into(),
+            plaintext_bytes: 10, too_large: false,
+            media_ref: r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#.into(),
+        };
+        let old = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"old","key":"b2xk","action_message_id":"a"}"#.into(),
+            ..thumb.clone()
+        };
+        let new = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"new","key":"bmV3","action_message_id":"a"}"#.into(),
+            ..thumb.clone()
+        };
+        let tx = conn.transaction().unwrap();
+        record_receive_manifest(&tx, id, device, std::slice::from_ref(&thumb), false, &ctx)
+            .unwrap();
+        assert!(matches!(
+            admit_receive_download(&tx, device, id, 0, Some(u64::MAX)).unwrap(),
+            ReceiveDownloadAdmission::Held { .. }
+        ));
+        record_receive_manifest(&tx, id, device, &[old], false, &ctx).unwrap();
+        tx.execute("UPDATE rcs_media_receive_local SET admission_token=NULL,admission_bytes=0 WHERE message_id=?", [id.to_string()]).unwrap();
+        record_receive_manifest(&tx, id, device, std::slice::from_ref(&new), false, &ctx).unwrap();
+        assert!(
+            get_meta(&tx, &receive_successor_key(id, 0))
+                .unwrap()
+                .is_none()
+        );
+        mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::Failed).unwrap();
+        let current: Vec<u8> = tx
+            .query_row(
+                "SELECT media_ref FROM rcs_media_receive_local WHERE message_id=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(current, new.media_ref.as_bytes());
+    }
+
+    #[test]
+    fn import_rechecks_actual_length_against_local_budget() {
+        let (dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let other = MessageId::new();
+        {
+            let store = client.lock().unwrap();
+            let conn = &store.conn;
+            insert_message(conn, &message).unwrap();
+            for (slot, held, token) in [
+                (id, 72_i64, Some("token")),
+                (
+                    other,
+                    RCS_MEDIA_RECEIVE_LOCAL_BUDGET_BYTES as i64 - 100,
+                    None,
+                ),
+            ] {
+                conn.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state) VALUES(?,0,'downloading')", [slot.to_string()]).unwrap();
+                conn.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes,admission_bytes,admission_token) VALUES(?,0,?,X'00','image/jpeg','a.jpg',1,?,?)", params![slot.to_string(), device.to_string(), held, token]).unwrap();
+            }
+        }
+        let source = dir.path().join("download");
+        std::fs::write(&source, vec![1; 100]).unwrap();
+        assert!(
+            client
+                .import_rcs_media_download(id, 0, "token", &source)
+                .is_err()
+        );
+        let store = client.lock().unwrap();
+        let hold: (i64, Option<String>, Option<String>) = store.conn.query_row("SELECT admission_bytes,admission_token,prepared_attachment_id FROM rcs_media_receive_local WHERE message_id=?", [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+        assert_eq!(hold, (0, Some("token".into()), None));
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM rcs_media_retry_demand WHERE message_id=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let prepared: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM attachments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(prepared, 0);
+    }
+
+    #[test]
+    fn expired_thumbnail_replay_stays_expired_but_upgrade_revives() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        let thumb = RcsIncomingAttachment {
+            original_index: 0,
+            media_type: "image/jpeg".into(),
+            display_name: "old".into(),
+            plaintext_bytes: 10,
+            too_large: false,
+            media_ref: r#"{"thumbnail_only":true,"action_message_id":"part"}"#.into(),
+        };
+        let full = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"full","action_message_id":"part"}"#.into(),
+            ..thumb.clone()
+        };
+        let tx = conn.transaction().unwrap();
+        record_receive_manifest(&tx, id, device, std::slice::from_ref(&thumb), false, &ctx)
+            .unwrap();
+        mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::Expired).unwrap();
+        let before: i64 = tx
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        record_receive_manifest(&tx, id, device, &[thumb], false, &ctx).unwrap();
+        assert_eq!(
+            receive_view(&tx, id, 0).unwrap().unwrap().state,
+            RcsMediaSyncState::Expired
+        );
+        assert_eq!(
+            tx.query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            before
+        );
+        record_receive_manifest(&tx, id, device, &[full], false, &ctx).unwrap();
+        assert_eq!(
+            receive_view(&tx, id, 0).unwrap().unwrap().state,
+            RcsMediaSyncState::Downloading
+        );
+        assert_eq!(
+            tx.query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn legacy_sibling_locator_allows_proven_upgrade() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        let thumb = RcsIncomingAttachment {
+            original_index: 0, media_type: "image/jpeg".into(), display_name: "a".into(),
+            plaintext_bytes: 10, too_large: false,
+            media_ref: r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#.into(),
+        };
+        let sibling = RcsIncomingAttachment {
+            original_index: 1,
+            display_name: "b".into(),
+            media_ref: r#"{"media_id":"b","key":"YmJi"}"#.into(),
+            ..thumb.clone()
+        };
+        let full = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"a","key":"YWFh","action_message_id":"a"}"#.into(),
+            ..thumb.clone()
+        };
+        let sibling_replay = RcsIncomingAttachment {
+            display_name: "resolved".into(),
+            media_ref: r#"{"media_id":"b","key":"YmJi","action_message_id":"b"}"#.into(),
+            ..sibling.clone()
+        };
+        let tx = conn.transaction().unwrap();
+        record_receive_manifest(&tx, id, device, &[thumb, sibling.clone()], false, &ctx).unwrap();
+        mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::Expired).unwrap();
+        record_receive_manifest(
+            &tx,
+            id,
+            device,
+            &[full.clone(), sibling_replay],
+            false,
+            &ctx,
+        )
+        .unwrap();
+        let mut tasks = pending_receive_tasks(&tx, device).unwrap();
+        tasks.sort_by_key(|task| task.attachment_index);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].media_ref, full.media_ref);
+        assert_eq!(tasks[1].media_ref, sibling.media_ref);
+        assert_eq!(tasks[1].display_name, sibling.display_name);
+    }
+
+    #[test]
+    fn held_successor_is_promoted_on_failure_or_expiry() {
+        for state in [RcsMediaSyncState::Failed, RcsMediaSyncState::Expired] {
+            let (_dir, client, device) = client();
+            let message = rcs_message(device, Direction::Incoming);
+            let id = message.record.message_id;
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            insert_message(conn, &message).unwrap();
+            let thumb = RcsIncomingAttachment {
+                original_index: 0,
+                media_type: "image/jpeg".into(),
+                display_name: "thumb".into(),
+                plaintext_bytes: 10,
+                too_large: false,
+                media_ref: r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#.into(),
+            };
+            let full = RcsIncomingAttachment {
+                media_type: "image/png".into(),
+                display_name: "full".into(),
+                plaintext_bytes: 20,
+                media_ref: r#"{"media_id":"full","action_message_id":"a"}"#.into(),
+                ..thumb.clone()
+            };
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, id, device, std::slice::from_ref(&thumb), false, &ctx)
+                .unwrap();
+            assert!(matches!(
+                admit_receive_download(&tx, device, id, 0, Some(u64::MAX)).unwrap(),
+                ReceiveDownloadAdmission::Held { .. }
+            ));
+            record_receive_manifest(&tx, id, device, std::slice::from_ref(&full), false, &ctx)
+                .unwrap();
+            assert_eq!(
+                pending_receive_tasks(&tx, device).unwrap()[0].media_ref,
+                thumb.media_ref
+            );
+            assert!(!mark_receive_state(&tx, &ctx, device, id, 0, state).unwrap());
+            let task = pending_receive_tasks(&tx, device).unwrap().remove(0);
+            assert_eq!(task.media_ref, full.media_ref);
+            assert_eq!(task.display_name, full.display_name);
+            assert_eq!(task.media_type, full.media_type);
+            assert_eq!(task.plaintext_bytes, full.plaintext_bytes);
+            assert_eq!(task.state, RcsMediaSyncState::Downloading);
+        }
+    }
+
+    #[test]
+    fn prepared_thumbnail_discards_held_successor() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        let thumb = RcsIncomingAttachment {
+            original_index: 0,
+            media_type: "image/jpeg".into(),
+            display_name: "thumb".into(),
+            plaintext_bytes: 10,
+            too_large: false,
+            media_ref: r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#.into(),
+        };
+        let full = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"full","action_message_id":"a"}"#.into(),
+            ..thumb.clone()
+        };
+        let tx = conn.transaction().unwrap();
+        record_receive_manifest(&tx, id, device, std::slice::from_ref(&thumb), false, &ctx)
+            .unwrap();
+        let token = match admit_receive_download(&tx, device, id, 0, Some(u64::MAX)).unwrap() {
+            ReceiveDownloadAdmission::Held { token } => token,
+            other => panic!("unexpected admission: {other:?}"),
+        };
+        record_receive_manifest(&tx, id, device, &[full], false, &ctx).unwrap();
+        let key = receive_successor_key(id, 0);
+        assert!(get_meta(&tx, &key).unwrap().is_some());
+        assert!(bind_prepared_receive_attachment(&tx, id, 0, &token, AttachmentId::new()).unwrap());
+        assert!(get_meta(&tx, &key).unwrap().is_none());
+        assert_eq!(
+            pending_receive_tasks(&tx, device).unwrap()[0].media_ref,
+            thumb.media_ref
+        );
+    }
+
+    #[test]
+    fn receive_manifest_rejects_partial_and_mismatched_slot_sets_atomically() {
+        let mut mismatches = Vec::new();
+        for (case, (old_refs, new_refs, expected_refs)) in [
+            (
+                vec![r#"{"media_id":"b","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","mime":"image/jpeg","size":10,"name":"b.jpg"}"#],
+                vec![
+                    r#"{"action_message_id":"a"}"#,
+                    r#"{"action_message_id":"b"}"#,
+                ],
+                vec![r#"{"media_id":"b","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","mime":"image/jpeg","size":10,"name":"b.jpg"}"#],
+            ),
+            (
+                vec![r#"{"thumbnail_only":true,"action_message_id":"b"}"#],
+                vec![
+                    r#"{"action_message_id":"a"}"#,
+                    r#"{"action_message_id":"b"}"#,
+                ],
+                vec![r#"{"thumbnail_only":true,"action_message_id":"b"}"#],
+            ),
+            (
+                vec![
+                    r#"{"thumbnail_only":true,"action_message_id":"a"}"#,
+                    r#"{"thumbnail_only":true,"action_message_id":"b"}"#,
+                ],
+                vec![
+                    r#"{"action_message_id":"a"}"#,
+                    r#"{"action_message_id":"b"}"#,
+                ],
+                vec![
+                    r#"{"action_message_id":"a"}"#,
+                    r#"{"action_message_id":"b"}"#,
+                ],
+            ),
+            (
+                vec![
+                    r#"{"thumbnail_only":true,"action_message_id":"a"}"#,
+                    r#"{"thumbnail_only":true,"action_message_id":"b"}"#,
+                ],
+                vec![
+                    r#"{"action_message_id":"a"}"#,
+                    r#"{"action_message_id":"c"}"#,
+                ],
+                vec![
+                    r#"{"thumbnail_only":true,"action_message_id":"a"}"#,
+                    r#"{"thumbnail_only":true,"action_message_id":"b"}"#,
+                ],
+            ),
+            (
+                vec![r#"{"thumbnail_only":true,"media_id":"a"}"#],
+                vec![r#"{"media_id":"b"}"#],
+                vec![r#"{"thumbnail_only":true,"media_id":"a"}"#],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_dir, client, device) = client();
+            let message = rcs_message(device, Direction::Incoming);
+            let id = message.record.message_id;
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            insert_message(conn, &message).unwrap();
+            let attachments = |refs: Vec<&str>| {
+                refs.into_iter()
+                    .enumerate()
+                    .map(|(index, media_ref)| RcsIncomingAttachment {
+                        original_index: index as u32,
+                        media_type: "image/jpeg".into(),
+                        display_name: "image.jpg".into(),
+                        plaintext_bytes: 10,
+                        too_large: false,
+                        media_ref: media_ref.into(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, id, device, &attachments(old_refs), false, &ctx).unwrap();
+            if case == 0 {
+                tx.execute(
+                    "UPDATE rcs_media_receive SET state='failed' WHERE message_id=?",
+                    [id.to_string()],
+                )
+                .unwrap();
+            }
+            let before: i64 = tx
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            let mut new = attachments(new_refs);
+            if case == 3 {
+                new[0].display_name = "changed.jpg".into();
+            }
+            record_receive_manifest(&tx, id, device, &new, false, &ctx).unwrap();
+            let mut statement = tx
+                .prepare("SELECT media_ref FROM rcs_media_receive_local WHERE message_id=? ORDER BY attachment_index")
+                .unwrap();
+            let actual_refs = statement
+                .query_map([id.to_string()], |row| row.get::<_, Vec<u8>>(0))
+                .unwrap()
+                .map(|value| String::from_utf8(value.unwrap()).unwrap())
+                .collect::<Vec<_>>();
+            if case == 0 {
+                assert_eq!(
+                    receive_view(&tx, id, 0).unwrap().unwrap().state,
+                    RcsMediaSyncState::Failed
+                );
+            }
+            if case == 3 {
+                let name: String = tx
+                    .query_row(
+                        "SELECT display_name FROM rcs_media_receive_local WHERE message_id=? AND attachment_index=0",
+                        [id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(name, "image.jpg");
+            }
+            let after: i64 = tx
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            if actual_refs != expected_refs || before != after {
+                mismatches.push((
+                    expected_refs,
+                    actual_refs,
+                    before,
+                    after,
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "manifest mismatches: {mismatches:?}");
+    }
+
+    #[test]
+    fn receive_manifest_ref_requires_thumbnail_upgrade_identity() {
+        let mut mismatches = Vec::new();
+        for (old_ref, new_ref, old_type, new_type, expected) in [
+            (
+                r#"{"media_id":"old"}"#,
+                r#"{"media_id":"new"}"#,
+                "image/jpeg",
+                "image/jpeg",
+                false,
+            ),
+            (
+                r#"{"thumbnail_only":true,"media_id":"old"}"#,
+                r#"{"thumbnail_only":true,"media_id":"new"}"#,
+                "image/jpeg",
+                "image/jpeg",
+                false,
+            ),
+            (
+                r#"{"thumbnail_only":true,"media_id":"old"}"#,
+                r#"{"media_id":"new"}"#,
+                "image/jpeg",
+                "image/png",
+                false,
+            ),
+            (
+                r#"{"thumbnail_only":true,"action_message_id":"a"}"#,
+                r#"{"action_message_id":"b"}"#,
+                "image/jpeg",
+                "image/jpeg",
+                false,
+            ),
+            (
+                r#"{"thumbnail_only":true,"action_message_id":"a"}"#,
+                r#"{"action_message_id":"a"}"#,
+                "image/jpeg",
+                "image/png",
+                true,
+            ),
+        ] {
+            let (_dir, client, device) = client();
+            let message = rcs_message(device, Direction::Incoming);
+            let id = message.record.message_id;
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            insert_message(conn, &message).unwrap();
+            let old = RcsIncomingAttachment {
+                original_index: 0,
+                media_type: old_type.into(),
+                display_name: "old".into(),
+                plaintext_bytes: 10,
+                too_large: false,
+                media_ref: old_ref.into(),
+            };
+            let new = RcsIncomingAttachment {
+                original_index: 0,
+                media_type: new_type.into(),
+                display_name: "new".into(),
+                plaintext_bytes: 20,
+                too_large: false,
+                media_ref: new_ref.into(),
+            };
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, id, device, &[old], false, &ctx).unwrap();
+            record_receive_manifest(&tx, id, device, &[new], false, &ctx).unwrap();
+            let task = pending_receive_tasks(&tx, device).unwrap().remove(0);
+            if task.media_ref != if expected { new_ref } else { old_ref }
+                || task.media_type != if expected { new_type } else { old_type }
+            {
+                mismatches.push((old_ref, new_ref, old_type, new_type));
+            }
+            let view = receive_view(&tx, id, 0).unwrap().unwrap();
+            assert_eq!(view.media_type, old_type);
+            assert_eq!(view.display_name, "old");
+            assert_eq!(view.plaintext_bytes, 10);
+        }
+        assert!(mismatches.is_empty(), "incorrect upgrades: {mismatches:?}");
+    }
+
+    #[test]
+    fn too_large_receive_mark_releases_hold_and_enqueues_checkpoint() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let id = message.record.message_id;
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        conn.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state,media_type,display_name,plaintext_bytes) VALUES(?,0,'downloading','image/jpeg','a.jpg',42)", [id.to_string()]).unwrap();
+        conn.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes,admission_bytes,admission_token) VALUES(?,0,?,?,'image/jpeg','a.jpg',42,100,'held')", params![id.to_string(), device.to_string(), b"ref".as_slice()]).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert!(mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::TooLarge).unwrap());
+        assert_eq!(
+            receive_view(&tx, id, 0).unwrap().unwrap().state,
+            RcsMediaSyncState::TooLarge
+        );
+        let hold: (i64, Option<String>) = tx.query_row("SELECT admission_bytes,admission_token FROM rcs_media_receive_local WHERE message_id=?", [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(hold, (0, None));
+    }
+
+    #[test]
     fn repeated_receive_state_clears_admission_without_duplicate_checkpoint() {
         for state in [RcsMediaSyncState::Failed, RcsMediaSyncState::QuotaFull] {
             let (_dir, client, device) = client();
@@ -5013,23 +6381,6 @@ mod tests {
     }
 
     #[test]
-    fn planned_content_is_always_empty_for_all_indexes() {
-        let (_dir, client, device) = client();
-        let message = rcs_message(device, Direction::Outgoing);
-        let command = CommandId::new();
-        let store = client.lock().unwrap();
-        let conn = &store.conn;
-        insert_message(conn, &message).unwrap();
-        conn.execute(
-            "INSERT INTO command_ledger(command_id,key_epoch,subscription_id,payload,historical) VALUES(?,1,'',?,0)",
-            params![command.to_string(), json(&message).unwrap()],
-        )
-        .unwrap();
-        assert_eq!(planned_content(conn, command, 0).unwrap(), "");
-        assert_eq!(planned_content(conn, command, 1).unwrap(), "");
-    }
-
-    #[test]
     fn caption_ledger_eligibility_waits_for_all_attachments_and_requires_accepted() {
         let mut conn = ledger();
         let command = CommandId::new();
@@ -5259,8 +6610,13 @@ mod tests {
             assert_eq!(dup.set_confirmation_at_ms, None);
         }
 
-        // PermitIssued + members_changed / rejected -> refused + emit_message_failed.
-        for code in ["members_changed", "rejected"] {
+        // Both pre- and post-commit definite refusals emit failure.
+        for (code, committed) in [
+            ("members_changed", false),
+            ("rejected", false),
+            ("members_changed", true),
+            ("rejected", true),
+        ] {
             let mut conn = ledger();
             let command = CommandId::new();
             let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
@@ -5277,6 +6633,9 @@ mod tests {
                 issue_caption_permit(tx, command, "g-conv", 5_000)
             })
             .unwrap();
+            if committed {
+                step(&mut conn, |tx| record_caption_commit(tx, command)).unwrap();
+            }
             let report = step(&mut conn, |tx| {
                 record_caption_outcome(tx, command, code, 5_100)
             })
@@ -5289,7 +6648,7 @@ mod tests {
             );
         }
 
-        // Committed + failure/timeout -> outcome_unknown + emit_message_failed.
+        // Committed + failure/timeout -> outcome_unknown without a confirmed failure.
         {
             let mut conn = ledger();
             let command = CommandId::new();
@@ -5313,7 +6672,7 @@ mod tests {
             })
             .unwrap();
             assert!(report.clear_confirmation);
-            assert!(report.emit_message_failed);
+            assert!(!report.emit_message_failed);
             assert_eq!(
                 caption_row(&conn, command).unwrap().unwrap().state,
                 CaptionState::OutcomeUnknown
@@ -5440,7 +6799,7 @@ mod tests {
     }
 
     #[test]
-    fn caption_confirmation_expiry_settles_to_outcome_unknown_and_emits_failed_status() {
+    fn caption_confirmation_expiry_settles_to_outcome_unknown_without_failed_status() {
         let (_dir, client, device) = client();
         let config = client.lock().unwrap().config.clone();
         let profile = KeyProfile::new(config.vault_id.0, 1).unwrap();
@@ -5490,12 +6849,12 @@ mod tests {
             client.expire_rcs_media_confirmations_at(121_001).unwrap(),
             0
         );
-        let status = client
-            .rcs_message_status(message.record.message_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(status.status, RcsMessageStatus::Failed);
-        assert!(status.rcs_reported);
+        assert!(
+            client
+                .rcs_message_status(message.record.message_id)
+                .unwrap()
+                .is_none()
+        );
         let store = client.lock().unwrap();
         assert_eq!(
             caption_row(&store.conn, command).unwrap().unwrap().state,
@@ -5523,7 +6882,8 @@ mod tests {
             display_name: "attachment.jpg".into(),
             plaintext_bytes: 249_864,
             too_large: false,
-            media_ref: r#"{"media_id":"thumb-1","thumbnail_only":true}"#.into(),
+            media_ref: r#"{"media_id":"thumb-1","thumbnail_only":true,"action_message_id":"part"}"#
+                .into(),
         };
         let full = RcsIncomingAttachment {
             original_index: 0,
@@ -5531,7 +6891,7 @@ mod tests {
             display_name: "IMG_001.png".into(),
             plaintext_bytes: 500_000,
             too_large: false,
-            media_ref: r#"{"media_id":"full-1"}"#.into(),
+            media_ref: r#"{"media_id":"full-1","action_message_id":"part"}"#.into(),
         };
 
         // 1. Initial manifest writes Downloading row and one checkpoint.
@@ -5586,7 +6946,7 @@ mod tests {
             );
         }
 
-        // 4. Unheld Downloading slot upgrades media_ref ONLY and preserves rcs_media_receive metadata.
+        // 4. The local descriptor upgrades; replicated placeholder metadata remains immutable.
         {
             let tx = conn.transaction().unwrap();
             record_receive_manifest(
@@ -5603,9 +6963,9 @@ mod tests {
         let tasks = pending_receive_tasks(conn, device).unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].media_ref, full.media_ref);
-        assert_eq!(tasks[0].media_type, "image/jpeg");
-        assert_eq!(tasks[0].display_name, "attachment.jpg");
-        assert_eq!(tasks[0].plaintext_bytes, 249_864);
+        assert_eq!(tasks[0].media_type, "image/png");
+        assert_eq!(tasks[0].display_name, "IMG_001.png");
+        assert_eq!(tasks[0].plaintext_bytes, 500_000);
         let view = receive_view(conn, message_id, 0).unwrap().unwrap();
         assert_eq!(view.media_type, "image/jpeg");
         assert_eq!(view.display_name, "attachment.jpg");
@@ -5620,8 +6980,12 @@ mod tests {
             tx.commit().unwrap();
         }
         let before_upgrade = outbox_count(conn);
+        conn.execute(
+            "UPDATE rcs_media_receive_local SET media_ref=?,media_type=? WHERE message_id=? AND attachment_index=0",
+            params![thumb.media_ref.as_bytes(), thumb.media_type, message_id.to_string()],
+        ).unwrap();
         let upgraded2 = RcsIncomingAttachment {
-            media_ref: r#"{"media_id":"full-2"}"#.into(),
+            media_ref: r#"{"media_id":"full-2","action_message_id":"part"}"#.into(),
             ..full.clone()
         };
         {
@@ -5674,11 +7038,11 @@ mod tests {
             upgraded2.media_ref
         );
 
-        // 7. Prepared slot (prepared_attachment_id IS NOT NULL) is a benign no-op.
+        // 7. Prepared slot refuses an otherwise eligible thumbnail-to-full upgrade.
         let prepared_id = AttachmentId::new();
         conn.execute(
-            "UPDATE rcs_media_receive_local SET admission_token=NULL,prepared_attachment_id=? WHERE message_id=? AND attachment_index=0",
-            params![prepared_id.to_string(), message_id.to_string()],
+            "UPDATE rcs_media_receive_local SET admission_token=NULL,prepared_attachment_id=?,media_ref=?,media_type=? WHERE message_id=? AND attachment_index=0",
+            params![prepared_id.to_string(), thumb.media_ref.as_bytes(), thumb.media_type, message_id.to_string()],
         )
         .unwrap();
         {
@@ -5687,7 +7051,7 @@ mod tests {
                 &tx,
                 message_id,
                 device,
-                std::slice::from_ref(&thumb),
+                std::slice::from_ref(&full),
                 false,
                 &ctx,
             )
@@ -5696,10 +7060,11 @@ mod tests {
         }
         assert_eq!(
             pending_receive_tasks(conn, device).unwrap()[0].media_ref,
-            upgraded2.media_ref
+            thumb.media_ref
         );
 
-        // 8. Stored slot is a benign no-op.
+        // 8. Stored guard stands alone even without a prepared ID.
+        conn.execute("UPDATE rcs_media_receive_local SET prepared_attachment_id=NULL WHERE message_id=? AND attachment_index=0", [message_id.to_string()]).unwrap();
         conn.execute(
             "UPDATE rcs_media_receive SET state='stored',attachment_id=? WHERE message_id=? AND attachment_index=0",
             params![prepared_id.to_string(), message_id.to_string()],
@@ -5712,7 +7077,7 @@ mod tests {
                 &tx,
                 message_id,
                 device,
-                std::slice::from_ref(&thumb),
+                std::slice::from_ref(&full),
                 false,
                 &ctx,
             )
@@ -5720,6 +7085,8 @@ mod tests {
             tx.commit().unwrap();
         }
         assert_eq!(outbox_count(conn), before_stored);
+        let local_ref: Vec<u8> = conn.query_row("SELECT media_ref FROM rcs_media_receive_local WHERE message_id=? AND attachment_index=0", [message_id.to_string()], |row| row.get(0)).unwrap();
+        assert_eq!(local_ref, thumb.media_ref.as_bytes());
     }
 
     #[test]
@@ -5913,7 +7280,71 @@ mod tests {
     }
 
     #[test]
-    fn client_open_recovers_in_flight_captions_to_outcome_unknown_and_queues_failed_status() {
+    fn reopen_backfills_only_legacy_captions_without_send_authority() {
+        let (_dir, client, device) = client();
+        let config = client.lock().unwrap().config.clone();
+        let pending = CommandId::new();
+        let permitted = CommandId::new();
+        let mut attachment_tmp = String::new();
+        {
+            let mut store = client.lock().unwrap();
+            let tx = store.conn.transaction().unwrap();
+            for (command, has_permit) in [(pending, false), (permitted, true)] {
+                let mut message = rcs_message(device, Direction::Outgoing);
+                message.provider_message_id = Some(command.to_string());
+                assert_eq!(insert_message(&tx, &message).unwrap(), Inserted::New);
+                record_command(&tx, command, message.record.message_id, device).unwrap();
+                tx.execute(
+                    "INSERT INTO command_ledger(command_id,key_epoch,subscription_id,payload,historical) VALUES(?,1,'sim',?,0)",
+                    params![command.to_string(), json(&message).unwrap()],
+                )
+                .unwrap();
+                let plan = plan_expansion(&message.body, &[AttachmentId::new()]).unwrap();
+                if !has_permit {
+                    attachment_tmp = plan[0].tmp_id.clone();
+                }
+                materialize(&tx, command, &plan).unwrap();
+                if has_permit {
+                    tx.execute(
+                        "UPDATE rcs_media_send_ledger SET state='accepted',permit_at_ms=1 WHERE command_id=?",
+                        [command.to_string()],
+                    )
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        drop(client);
+        let reopened = Client::open(config.clone(), DatabaseKey::new(&[11; 32]).unwrap()).unwrap();
+        let caption_tmp = {
+            let store = reopened.lock().unwrap();
+            let caption = caption_row(&store.conn, pending).unwrap().unwrap();
+            assert_eq!(caption.state, CaptionState::Pending);
+            assert_ne!(caption.tmp_id, attachment_tmp);
+            assert!(caption_row(&store.conn, permitted).unwrap().is_none());
+            caption.tmp_id
+        };
+        drop(reopened);
+        let reopened = Client::open(config, DatabaseKey::new(&[11; 32]).unwrap()).unwrap();
+        let store = reopened.lock().unwrap();
+        assert_eq!(
+            caption_row(&store.conn, pending).unwrap().unwrap().tmp_id,
+            caption_tmp
+        );
+        assert!(caption_row(&store.conn, permitted).unwrap().is_none());
+        assert!(!has_pending_caption(&store.conn, pending).unwrap());
+        store
+            .conn
+            .execute(
+                "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
+                [pending.to_string()],
+            )
+            .unwrap();
+        assert!(has_pending_caption(&store.conn, pending).unwrap());
+    }
+
+    #[test]
+    fn client_open_recovers_in_flight_captions_without_queuing_failed_status() {
         let (_dir, client, device) = client();
         let config = client.lock().unwrap().config.clone();
         let profile = KeyProfile::new(config.vault_id.0, 1).unwrap();
@@ -5926,6 +7357,7 @@ mod tests {
             let attachment = AttachmentId::new();
             let mut message = rcs_message(device, Direction::Outgoing);
             message.body = format!("caption-{caption_state}");
+            message.provider_message_id = Some(format!("provider-{caption_state}"));
             message.record.attachments.push(AttachmentReference {
                 attachment_id: attachment,
                 pending: true,
@@ -5933,7 +7365,7 @@ mod tests {
             let command = CommandId::new();
             let mut store = client.lock().unwrap();
             let tx = store.conn.transaction().unwrap();
-            insert_message(&tx, &message).unwrap();
+            assert_eq!(insert_message(&tx, &message).unwrap(), Inserted::New);
             record_command(&tx, command, message.record.message_id, device).unwrap();
             materialize_with_caption(
                 &tx,
@@ -5970,12 +7402,7 @@ mod tests {
 
         let reopened = Client::open(config, DatabaseKey::new(&[11; 32]).unwrap()).unwrap();
         for (command, message_id) in [(cmd_permit, msg_permit), (cmd_commit, msg_commit)] {
-            let status = reopened
-                .rcs_message_status(message_id)
-                .unwrap()
-                .expect("RcsMessageStatus::Failed should be persisted on reopen");
-            assert_eq!(status.status, RcsMessageStatus::Failed);
-            assert!(status.rcs_reported);
+            assert!(reopened.rcs_message_status(message_id).unwrap().is_none());
 
             let store = reopened.lock().unwrap();
             assert_eq!(
@@ -6008,7 +7435,7 @@ mod tests {
                 })
                 .collect()
         };
-        assert!(queued_failed.contains(&msg_permit));
-        assert!(queued_failed.contains(&msg_commit));
+        assert!(!queued_failed.contains(&msg_permit));
+        assert!(!queued_failed.contains(&msg_commit));
     }
 }

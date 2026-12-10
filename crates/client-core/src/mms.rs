@@ -1642,8 +1642,8 @@ enum Reconciliation {
 }
 
 /// A text row that repeats a chat message the link already delivered to the row's own
-/// conversation. Rows with attachments are never matched, and neither is a link message with a
-/// picture: the two copies can hold different media, so both are kept.
+/// conversation. Rows with attachments are never matched; a link message with a picture matches
+/// only when the row names its separately verified caption.
 fn text_the_link_delivered(
     conn: &rusqlite::Connection,
     input: &MmsAcquisitionInput,
@@ -1660,7 +1660,7 @@ fn text_the_link_delivered(
     let Some(message_id) = crate::rcs_mirror::message(conn, delivered)? else {
         return Ok(None);
     };
-    if !crate::rcs_mirror::is_text_only(conn, message_id)? {
+    if !crate::rcs_receive::text_mirror_delivered(conn, message_id, &mirror_id)? {
         return Ok(None);
     }
     let (conversation_id, source_sequence) =

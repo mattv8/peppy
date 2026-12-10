@@ -2146,6 +2146,163 @@ fn small_receive_admission_uses_its_actual_ciphertext_bound() {
     ));
 }
 
+enum HeldSuccessorOutcome {
+    Expired,
+    Reopen,
+    Stored,
+}
+
+fn held_successor_replication(scenario: HeldSuccessorOutcome) {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let cfg = config(&directory, "successor-gateway", &vault);
+    let desktop_cfg = config(&directory, "successor-desktop", &vault);
+    let gateway = unlocked(&cfg, &vault);
+    let desktop = unlocked(&desktop_cfg, &vault);
+    publish_current_gateway(&gateway, &cfg);
+    let conversation = ConversationId::new();
+    let ownership = gateway.begin_rcs_link_ownership(conversation, 0).unwrap();
+    let mut record = incoming_media_record();
+    let thumb = RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "thumb.jpg".into(),
+        plaintext_bytes: 10,
+        too_large: false,
+        media_ref:
+            r#"{"media_id":"thumb","key":"dGh1bWI=","thumbnail_only":true,"action_message_id":"a"}"#
+                .into(),
+    };
+    let full = RcsIncomingAttachment {
+        media_type: "image/png".into(),
+        display_name: "full.png".into(),
+        plaintext_bytes: 20,
+        media_ref: r#"{"media_id":"full","action_message_id":"a"}"#.into(),
+        ..thumb.clone()
+    };
+    record.attachments = vec![thumb.clone()];
+    gateway
+        .ingest_rcs_projected_record(conversation, ownership.ownership_generation, record.clone())
+        .unwrap();
+    let id = only_message(&gateway, conversation)
+        .payload
+        .record
+        .message_id;
+    let held_token = match gateway
+        .admit_rcs_media_download(id, 0, Some(u64::MAX))
+        .unwrap()
+    {
+        ReceiveDownloadAdmission::Held { token } => token,
+        other => panic!("unexpected admission: {other:?}"),
+    };
+    record.attachments = vec![full.clone()];
+    gateway
+        .ingest_rcs_projected_record(conversation, ownership.ownership_generation, record)
+        .unwrap();
+    assert_eq!(
+        gateway.pending_rcs_media_receive_tasks().unwrap()[0].media_ref,
+        thumb.media_ref
+    );
+    if matches!(scenario, HeldSuccessorOutcome::Stored) {
+        let path = directory.path().join("thumb.jpg");
+        std::fs::write(&path, [1_u8; 10]).unwrap();
+        let attachment = gateway
+            .import_rcs_media_download(id, 0, &held_token, &path)
+            .unwrap();
+        assert_eq!(attachment.display_name, "thumb.jpg");
+        gateway
+            .mark_attachment_uploaded(attachment.attachment_id, &uuid::Uuid::new_v4().to_string())
+            .unwrap();
+        gateway.finalize_rcs_media_download(id, 0).unwrap();
+        drop(gateway);
+        let gateway = unlocked(&cfg, &vault);
+        assert_eq!(
+            gateway
+                .rcs_media_receive_view(id, 0)
+                .unwrap()
+                .unwrap()
+                .state,
+            RcsMediaSyncState::Stored
+        );
+        assert!(
+            gateway
+                .pending_rcs_media_receive_tasks()
+                .unwrap()
+                .is_empty()
+        );
+        let mut server = Server::default();
+        server.upload(&gateway);
+        assert_eq!(server.sync(&desktop).quarantined, 0);
+        assert_eq!(
+            desktop
+                .rcs_media_receive_view(id, 0)
+                .unwrap()
+                .unwrap()
+                .state,
+            RcsMediaSyncState::Stored
+        );
+        return;
+    }
+    let gateway = if matches!(scenario, HeldSuccessorOutcome::Reopen) {
+        drop(gateway);
+        unlocked(&cfg, &vault)
+    } else {
+        assert!(
+            !gateway
+                .mark_rcs_media_download_state(id, 0, RcsMediaSyncState::Expired)
+                .unwrap()
+        );
+        gateway
+    };
+    assert_eq!(
+        gateway.pending_rcs_media_receive_tasks().unwrap()[0].media_ref,
+        full.media_ref
+    );
+    let token = match gateway
+        .admit_rcs_media_download(id, 0, Some(u64::MAX))
+        .unwrap()
+    {
+        ReceiveDownloadAdmission::Held { token } => token,
+        other => panic!("unexpected admission: {other:?}"),
+    };
+    let path = directory.path().join("successor.png");
+    std::fs::write(&path, [5_u8; 20]).unwrap();
+    let attachment = gateway
+        .import_rcs_media_download(id, 0, &token, &path)
+        .unwrap();
+    assert_eq!(attachment.display_name, "full.png");
+    gateway
+        .mark_attachment_uploaded(attachment.attachment_id, &uuid::Uuid::new_v4().to_string())
+        .unwrap();
+    gateway.finalize_rcs_media_download(id, 0).unwrap();
+    let mut server = Server::default();
+    server.upload(&gateway);
+    assert_eq!(server.sync(&desktop).quarantined, 0);
+    assert_eq!(
+        desktop
+            .rcs_media_receive_view(id, 0)
+            .unwrap()
+            .unwrap()
+            .state,
+        RcsMediaSyncState::Stored
+    );
+}
+
+#[test]
+fn held_successor_expiry_reaches_peer() {
+    held_successor_replication(HeldSuccessorOutcome::Expired);
+}
+
+#[test]
+fn held_successor_reopen_reaches_peer() {
+    held_successor_replication(HeldSuccessorOutcome::Reopen);
+}
+
+#[test]
+fn held_thumbnail_stores_without_successor() {
+    held_successor_replication(HeldSuccessorOutcome::Stored);
+}
+
 #[test]
 fn abandoned_admissions_can_be_reacquired_after_reopen() {
     let directory = tempfile::TempDir::new().unwrap();
@@ -2213,7 +2370,7 @@ fn import_rcs_media_download_accepts_mismatched_thumbnail_size_and_rejects_zero_
         original_index: 0,
         media_type: "image/jpeg".into(),
         display_name: "attachment.jpg".into(),
-        plaintext_bytes: 249_864,
+        plaintext_bytes: 1,
         too_large: false,
         media_ref: r#"{"media_id":"thumb-id","thumbnail_only":true}"#.into(),
     }];
@@ -2256,7 +2413,7 @@ fn import_rcs_media_download_accepts_mismatched_thumbnail_size_and_rejects_zero_
         Err(Error::InvalidRequest("RCS receive plaintext size"))
     ));
 
-    // Actual 92,431-byte thumbnail (vs 249,864 reported) is accepted, prepared with actual length,
+    // Actual 92,431-byte thumbnail (vs 1 reported) is accepted, prepared with actual length,
     // finalized, and replicated to desktop without PayloadConflict.
     let thumb_path = directory.path().join("thumb.jpg");
     std::fs::write(&thumb_path, vec![9_u8; 92_431]).unwrap();
@@ -2277,7 +2434,91 @@ fn import_rcs_media_download_accepts_mismatched_thumbnail_size_and_rejects_zero_
         .unwrap();
     assert_eq!(view.state, RcsMediaSyncState::Stored);
     assert_eq!(view.attachment_id, Some(attachment.attachment_id));
-    assert_eq!(view.plaintext_bytes, 249_864);
+    assert_eq!(view.plaintext_bytes, 1);
+}
+
+#[test]
+fn legacy_partial_manifest_is_not_extended_on_peer() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let gateway_config = config(&directory, "partial-gateway", &vault);
+    let desktop_config = config(&directory, "partial-desktop", &vault);
+    let gateway = unlocked(&gateway_config, &vault);
+    let desktop = unlocked(&desktop_config, &vault);
+    publish_current_gateway(&gateway, &gateway_config);
+    let conversation_id = ConversationId::new();
+    let ownership = gateway
+        .begin_rcs_link_ownership(conversation_id, 0)
+        .unwrap();
+    let mut record = incoming_media_record();
+    let b = RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "b.jpg".into(),
+        plaintext_bytes: 10,
+        too_large: false,
+        media_ref: r#"{"media_id":"b","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","mime":"image/jpeg","size":10,"name":"b.jpg"}"#.into(),
+    };
+    record.attachments = vec![b.clone()];
+    gateway
+        .ingest_rcs_projected_record(
+            conversation_id,
+            ownership.ownership_generation,
+            record.clone(),
+        )
+        .unwrap();
+    let message_id = only_message(&gateway, conversation_id)
+        .payload
+        .record
+        .message_id;
+    let mut server = Server::default();
+    server.upload(&gateway);
+    assert_eq!(server.sync(&desktop).quarantined, 0);
+    let before = gateway.pending_outbox().unwrap().len();
+    record.attachments = vec![
+        RcsIncomingAttachment {
+            display_name: "a.jpg".into(),
+            media_ref: r#"{"media_id":"a","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","mime":"image/jpeg","size":10,"name":"a.jpg","action_message_id":"a"}"#.into(),
+            ..b.clone()
+        },
+        RcsIncomingAttachment {
+            original_index: 1,
+            media_ref: r#"{"media_id":"b","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","mime":"image/jpeg","size":10,"name":"b.jpg","action_message_id":"b"}"#.into(),
+            ..b.clone()
+        },
+    ];
+    gateway
+        .ingest_rcs_projected_record(conversation_id, ownership.ownership_generation, record)
+        .unwrap();
+    assert_eq!(gateway.pending_outbox().unwrap().len(), before);
+    let tasks = gateway.pending_rcs_media_receive_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].media_ref, b.media_ref);
+    assert_eq!(tasks[0].display_name, b.display_name);
+    assert_eq!(tasks[0].media_type, b.media_type);
+    assert_eq!(tasks[0].plaintext_bytes, b.plaintext_bytes);
+    assert!(
+        gateway
+            .rcs_media_receive_view(message_id, 1)
+            .unwrap()
+            .is_none()
+    );
+    server.upload(&gateway);
+    assert_eq!(server.sync(&desktop).quarantined, 0);
+    assert_eq!(
+        desktop
+            .rcs_media_receive_view(message_id, 0)
+            .unwrap()
+            .unwrap()
+            .display_name,
+        "b.jpg"
+    );
+    assert!(
+        desktop
+            .rcs_media_receive_view(message_id, 1)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -2329,14 +2570,15 @@ fn duplicate_incoming_record_attaches_late_manifest_upgrades_ref_and_replicates_
         display_name: "attachment.jpg".into(),
         plaintext_bytes: 249_864,
         too_large: false,
-        media_ref: r#"{"media_id":"thumb-late","thumbnail_only":true}"#.into(),
+        media_ref: r#"{"media_id":"thumb-late","thumbnail_only":true,"action_message_id":"part"}"#
+            .into(),
     }];
     assert_eq!(
         gateway
             .ingest_rcs_projected_record(
                 conversation_id,
                 ownership.ownership_generation,
-                with_thumb,
+                with_thumb.clone(),
             )
             .unwrap(),
         RcsReceiveOutcome::Duplicate
@@ -2346,13 +2588,39 @@ fn duplicate_incoming_record_attaches_late_manifest_upgrades_ref_and_replicates_
     assert_eq!(tasks[0].message_id, message_id);
     assert_eq!(
         tasks[0].media_ref,
-        r#"{"media_id":"thumb-late","thumbnail_only":true}"#
+        r#"{"media_id":"thumb-late","thumbnail_only":true,"action_message_id":"part"}"#
     );
     server.upload(&gateway);
     assert_eq!(server.sync(&desktop).quarantined, 0);
+    gateway
+        .mark_rcs_media_download_state(message_id, 0, RcsMediaSyncState::Expired)
+        .unwrap();
+    server.upload(&gateway);
+    assert_eq!(server.sync(&desktop).quarantined, 0);
+    assert_eq!(
+        desktop
+            .rcs_media_receive_view(message_id, 0)
+            .unwrap()
+            .unwrap()
+            .state,
+        RcsMediaSyncState::Expired
+    );
+    let outbox_before = gateway.pending_outbox().unwrap().len();
+    gateway
+        .ingest_rcs_projected_record(conversation_id, ownership.ownership_generation, with_thumb)
+        .unwrap();
+    assert_eq!(
+        gateway
+            .rcs_media_receive_view(message_id, 0)
+            .unwrap()
+            .unwrap()
+            .state,
+        RcsMediaSyncState::Expired
+    );
+    assert_eq!(gateway.pending_outbox().unwrap().len(), outbox_before);
 
     // 3. Another Duplicate update arrives with full-size media_ref (and different name/size);
-    //    upgrades ONLY media_ref while preserving replicated metadata so desktop never quarantines.
+    //    upgrades local metadata while preserving replicated placeholder metadata.
     let mut with_full = skeleton;
     with_full.attachments = vec![RcsIncomingAttachment {
         original_index: 0,
@@ -2360,7 +2628,7 @@ fn duplicate_incoming_record_attaches_late_manifest_upgrades_ref_and_replicates_
         display_name: "full.png".into(),
         plaintext_bytes: 512_000,
         too_large: false,
-        media_ref: r#"{"media_id":"full-late"}"#.into(),
+        media_ref: r#"{"media_id":"full-late","action_message_id":"part"}"#.into(),
     }];
     assert_eq!(
         gateway
@@ -2370,8 +2638,19 @@ fn duplicate_incoming_record_attaches_late_manifest_upgrades_ref_and_replicates_
     );
     let tasks = gateway.pending_rcs_media_receive_tasks().unwrap();
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].media_ref, r#"{"media_id":"full-late"}"#);
-    assert_eq!(tasks[0].display_name, "attachment.jpg");
+    assert_eq!(
+        tasks[0].media_ref,
+        r#"{"media_id":"full-late","action_message_id":"part"}"#
+    );
+    assert_eq!(tasks[0].display_name, "full.png");
+    assert_eq!(
+        gateway
+            .rcs_media_receive_view(message_id, 0)
+            .unwrap()
+            .unwrap()
+            .state,
+        RcsMediaSyncState::Downloading
+    );
 
     let token = match gateway
         .admit_rcs_media_download(message_id, 0, Some(u64::MAX))
@@ -2385,6 +2664,8 @@ fn duplicate_incoming_record_attaches_late_manifest_upgrades_ref_and_replicates_
     let attachment = gateway
         .import_rcs_media_download(message_id, 0, &token, &full_path)
         .unwrap();
+    assert_eq!(attachment.media_type, "image/png");
+    assert_eq!(attachment.display_name, "full.png");
     gateway
         .mark_attachment_uploaded(attachment.attachment_id, &uuid::Uuid::new_v4().to_string())
         .unwrap();
@@ -2398,6 +2679,12 @@ fn duplicate_incoming_record_attaches_late_manifest_upgrades_ref_and_replicates_
         .unwrap();
     assert_eq!(desktop_view.state, RcsMediaSyncState::Stored);
     assert_eq!(desktop_view.attachment_id, Some(attachment.attachment_id));
+    assert_eq!(desktop_view.media_type, "image/jpeg");
+    assert_eq!(desktop_view.display_name, "attachment.jpg");
+    let remote_attachment = desktop.attachment_info(attachment.attachment_id).unwrap();
+    assert_eq!(remote_attachment.media_type, "image/png");
+    assert_eq!(remote_attachment.display_name, "full.png");
+    assert_eq!(remote_attachment.plaintext_bytes, 512_000);
 }
 
 #[test]

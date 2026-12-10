@@ -74,6 +74,7 @@ type rcsMediaReference struct {
 	ThumbnailOnly   bool   `json:"thumbnail_only,omitempty"`
 	MessageID       string `json:"message_id,omitempty"`
 	ActionMessageID string `json:"action_message_id,omitempty"`
+	ConversationID  string `json:"conversation_id,omitempty"`
 }
 
 type preparedRcsTicket struct {
@@ -442,11 +443,11 @@ func validCommitContent(content string, media *rcsMediaReference) bool {
 }
 
 func validNativeMedia(media *rcsMediaReference) bool {
-	return media == nil || (media.MediaID != "" && len(media.MediaID) <= maxOpaqueIDBytes && len(media.Key) != 0 && media.MIME != "" && media.Size > 0 && media.Size <= rcsMediaMaxBytes && media.Name != "" && len(media.MessageID) <= maxMessageIDBytes && len(media.ActionMessageID) <= maxMessageIDBytes)
+	return media == nil || (media.MediaID != "" && len(media.MediaID) <= maxOpaqueIDBytes && len(media.Key) != 0 && media.MIME != "" && media.Size > 0 && media.Size <= rcsMediaMaxBytes && media.Name != "" && len(media.MessageID) <= maxMessageIDBytes && len(media.ActionMessageID) <= maxMessageIDBytes && len(media.ConversationID) <= maxOpaqueIDBytes)
 }
 
 func validOutboundRcsMedia(media *rcsMediaReference) bool {
-	return validNativeMedia(media) && (media == nil || (!media.ThumbnailOnly && media.MessageID == "" && media.ActionMessageID == "" && allowedRcsMIME(media.MIME)))
+	return validNativeMedia(media) && (media == nil || (!media.ThumbnailOnly && media.MessageID == "" && media.ActionMessageID == "" && media.ConversationID == "" && allowedRcsMIME(media.MIME)))
 }
 
 func sendJSON(result rcsSendResult) string {

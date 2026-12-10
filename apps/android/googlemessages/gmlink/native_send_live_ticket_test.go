@@ -28,6 +28,8 @@ type nativeLiveTicketFrame struct {
 	Observation string `json:"observation,omitempty"`
 	Commit      string `json:"commit,omitempty"`
 	Summary     string `json:"summary,omitempty"`
+	Caption     string `json:"caption,omitempty"`
+	Mode        string `json:"mode,omitempty"`
 }
 
 func readNativeLiveTicketFrame(t *testing.T, scanner *bufio.Scanner, maxBytes int) nativeLiveTicketFrame {
@@ -50,6 +52,71 @@ func writeNativeLiveTicketFrame(t *testing.T, encoder *json.Encoder, frame nativ
 	if err := encoder.Encode(frame); err != nil {
 		t.Fatalf("write live ticket frame: %v", err)
 	}
+}
+
+func finishLiveMediaCaption(t *testing.T, scanner *bufio.Scanner, encoder *json.Encoder, link *Link, phone *phoneFixture, commandID, mediaTmpID string, revision, observedAtMS int64, memberDigest string) {
+	t.Helper()
+	frame := readNativeLiveTicketFrame(t, scanner, nativeLiveTicketFrameCap)
+	if frame.Mode == "no_caption" {
+		if frame.Caption != "" || phone.countAction("SEND_MESSAGE") != 1 {
+			t.Fatal("captionless media dispatched another message")
+		}
+		writeNativeLiveTicketFrame(t, encoder, nativeLiveTicketFrame{Summary: "no_caption"})
+		return
+	}
+	if frame.Mode != "caption" || frame.Caption == "" {
+		t.Fatal("missing caption frame")
+	}
+	request := map[string]any{
+		"command_id": commandID, "canonicalizer_revision": 1, "identity_region": "US",
+		"carrier_binding": map[string]any{"carrier_route_id": "android-subscription-1", "android_subscription_id": 1,
+			"own_number_raw": "+12025550101", "own_number_source": "SubscriptionManagerPhoneNumber", "route_observed_at_ms": observedAtMS},
+	}
+	if memberDigest != "" {
+		request["expected_member_digest"] = memberDigest
+	}
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prepared nativeRcsPrepareResult
+	if err := json.Unmarshal([]byte(link.PrepareNativeRcs(string(raw))), &prepared); err != nil || prepared.Code != "prepared" {
+		t.Fatalf("caption prepare failed: %v", err)
+	}
+	if stage2Code(t, link.BindNativeRcsRoute(prepared.TicketID, 11, 17, 23, revision, observedAtMS)) != "route_bound" ||
+		stage2Code(t, link.BindNativeRcsTarget(prepared.TicketID, "synthetic-conversation", preparedSnapshotToken(t, prepared))) != "target_bound" {
+		t.Fatal("caption ticket binding failed")
+	}
+	facts := readNativeLiveTicketFrame(t, scanner, maxNativeRcsFactsJSONBytes+1024)
+	if facts.Facts == "" || stage2Code(t, link.BindNativeRcsFacts(prepared.TicketID, facts.Facts)) != "facts_bound" {
+		t.Fatal("caption facts binding failed")
+	}
+	link.mu.Lock()
+	observation := link.nativeTicket.targetObservationJSON
+	link.mu.Unlock()
+	writeNativeLiveTicketFrame(t, encoder, nativeLiveTicketFrame{Observation: observation, NowMS: time.Now().UnixMilli()})
+	commitFrame := readNativeLiveTicketFrame(t, scanner, maxNativeRcsCommitJSONBytes+1024)
+	commit, valid := decodeNativeRcsCommit(commitFrame.Commit)
+	if !valid || commit.MessageBody != frame.Caption || commit.Media != nil || commit.ReplyToGoogleMessageID != "" || commit.TmpID == mediaTmpID {
+		t.Fatal("invalid caption commit")
+	}
+	result := stage2Code(t, committer(t, link).CommitNativeRcs(prepared.TicketID, commitFrame.Commit))
+	phone.mu.Lock()
+	requests := append([]*gmproto.SendMessageRequest(nil), phone.sendRequests...)
+	phone.mu.Unlock()
+	if result != "accepted" || phone.countAction("SEND_MESSAGE") != 2 || len(requests) != 2 {
+		t.Fatal("caption did not dispatch exactly once")
+	}
+	sent := requests[1]
+	infos := sent.GetMessagePayload().GetMessageInfo()
+	verified := ""
+	if sent.GetTmpID() != commit.TmpID || sent.GetTmpID() == mediaTmpID || sent.GetForceRCS() || sent.GetReply() != nil ||
+		len(infos) != 1 || infos[0].GetMessageContent() == nil || infos[0].GetMessageContent().GetContent() != frame.Caption || infos[0].GetMediaContent() != nil {
+		t.Fatal("caption send has unexpected shape")
+	} else {
+		verified = "caption_verified"
+	}
+	writeNativeLiveTicketFrame(t, encoder, nativeLiveTicketFrame{Summary: result, Caption: infos[0].GetMessageContent().GetContent(), Mode: verified})
 }
 
 func TestNativeRcsLiveCoreRoundTrip(t *testing.T) {
@@ -244,4 +311,5 @@ func TestNativeRcsLiveMediaCoreRoundTrip(t *testing.T) {
 		t.Fatal("live media ticket replay dispatched")
 	}
 	writeNativeLiveTicketFrame(t, encoder, nativeLiveTicketFrame{Summary: "accepted"})
+	finishLiveMediaCaption(t, scanner, encoder, link, phone, command.CommandID, commit.TmpID, 29, now, "")
 }
