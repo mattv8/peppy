@@ -9,6 +9,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import dev.peppy.mobile.diagnostics.SyncDiagnosticStage
@@ -35,6 +36,7 @@ import dev.peppy.mobile.mms.mmsReceiveGranted
 import dev.peppy.mobile.sms.MmsCaptureLifecycle
 import dev.peppy.mobile.sms.RcsProviderRowRouter
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executor
 import kotlinx.coroutines.CancellationException
 import uniffi.peppy_mobile_bindings.NativeClientInterface
 import uniffi.peppy_mobile_bindings.NativeMmsAcquisitionInput
@@ -52,10 +54,48 @@ internal fun interface MmsCaptureRunner {
     fun run(context: Context, manualRecheck: Boolean, providerChanged: Boolean): MmsCaptureSummary
 }
 
+internal class PeriodicWorkRegistration(
+    private val workName: String,
+    private val buildRequest: () -> PeriodicWorkRequest,
+) {
+    private class Claim(val workManager: WorkManager)
+    private val lock = Any()
+    private var current: Claim? = null
+
+    fun ensure(workManager: WorkManager) {
+        val claim = synchronized(lock) {
+            if (current?.workManager === workManager) return
+            Claim(workManager).also { current = it }
+        }
+        val operation = try {
+            workManager.enqueueUniquePeriodicWork(workName, ExistingPeriodicWorkPolicy.KEEP, buildRequest())
+        } catch (t: Throwable) {
+            synchronized(lock) { if (current === claim) current = null }
+            throw t
+        }
+        operation.result.addListener({
+            try {
+                operation.result.get()
+            } catch (_: Throwable) {
+                synchronized(lock) { if (current === claim) current = null }
+            }
+        }, DIRECT_EXECUTOR)
+    }
+
+    private companion object {
+        val DIRECT_EXECUTOR = Executor { it.run() }
+    }
+}
+
 /** Offline-only reconciliation for provider rows. Network upload remains GatewayWork's concern. */
 object MmsCaptureWork {
     const val NAME = "peppy-mms-capture"
     const val PERIODIC_NAME = "peppy-mms-capture-periodic"
+    private val periodicRegistration = PeriodicWorkRegistration(PERIODIC_NAME) {
+        PeriodicWorkRequestBuilder<MmsCaptureWorker>(15, TimeUnit.MINUTES)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
+    }
 
     @Volatile internal var runner = MmsCaptureRunner { context, manualRecheck, providerChanged ->
         MmsCapture.run(context, manualRecheck, providerChanged)
@@ -125,13 +165,7 @@ object MmsCaptureWork {
     }
 
     fun ensurePeriodic(context: Context) {
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            PERIODIC_NAME,
-            ExistingPeriodicWorkPolicy.KEEP,
-            PeriodicWorkRequestBuilder<MmsCaptureWorker>(15, TimeUnit.MINUTES)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-                .build(),
-        )
+        periodicRegistration.ensure(WorkManager.getInstance(context))
     }
 
     private fun schedule(

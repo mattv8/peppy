@@ -940,6 +940,13 @@ pub(crate) fn prepare(
             "attachment retention operation limit",
         ));
     }
+    if !preparation_pending(conn)? {
+        return Ok(Vec::new());
+    }
+    let already = pending_with_limit(conn, Some(limit))?;
+    if already.len() >= limit {
+        return Ok(already);
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let already_pending = pending_with_limit(&tx, Some(limit))?;
     let mut remaining = limit.saturating_sub(already_pending.len());
@@ -1155,6 +1162,15 @@ pub(crate) fn record_nonprojected_restore_generation(
     Ok(())
 }
 
+pub(crate) fn has_staging_restores(conn: &Connection) -> Result<bool, Error> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attachment_retention_restores WHERE state='staging')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(Error::from)
+}
+
 pub(crate) fn complete_processed_restores(conn: &Connection) -> Result<(), Error> {
     conn.execute(
         "UPDATE attachment_retention_restores AS r SET state='completed'
@@ -1242,7 +1258,7 @@ pub(crate) fn state(
     })
 }
 
-pub(crate) fn mark_reconciled(conn: &Connection) -> Result<(), Error> {
+pub(crate) fn reconciliation_pending(conn: &Connection) -> Result<bool, Error> {
     let missing: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM attachment_retention_uses WHERE reconciliation_required=1 AND released=0 AND suppressed=0)",
         [],
@@ -1250,6 +1266,17 @@ pub(crate) fn mark_reconciled(conn: &Connection) -> Result<(), Error> {
     )?;
     if missing {
         return Err(Error::Conflict);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attachment_retention_readiness WHERE id=1 AND reconciliation_required!=0)",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn mark_reconciled(conn: &Connection) -> Result<(), Error> {
+    if !reconciliation_pending(conn)? {
+        return Ok(());
     }
     conn.execute(
         "UPDATE attachment_retention_readiness SET reconciliation_required=0 WHERE id=1",

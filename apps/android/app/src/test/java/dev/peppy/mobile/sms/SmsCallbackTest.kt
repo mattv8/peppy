@@ -33,6 +33,32 @@ import uniffi.peppy_mobile_bindings.NativeSendResult
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class SmsCallbackTest : GatewayTestBase() {
+    @Test fun purgeCommitsOnlyWhenAnEntryIsRemoved() {
+        val prefs = context.getSharedPreferences("peppy-sms-callbacks", android.content.Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        var commits = 0
+        val wrapped = object : android.content.ContextWrapper(context) {
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences {
+                val original = super.getSharedPreferences(name, mode)
+                return object : android.content.SharedPreferences by original {
+                    override fun edit(): android.content.SharedPreferences.Editor {
+                        val editor = original.edit()
+                        return object : android.content.SharedPreferences.Editor by editor {
+                            override fun commit(): Boolean { commits++; return editor.commit() }
+                        }
+                    }
+                }
+            }
+        }
+        val store = SmsCallbackStore(wrapped, now = { 100L })
+        store.purgeOlderThan(10L)
+        assertEquals(0, commits)
+        prefs.edit().putString("command:old", """{"created":1}""").commit()
+        store.purgeOlderThan(10L)
+        store.purgeOlderThan(10L)
+        assertEquals(1, commits)
+    }
+
     private val ok = PartOutcome.OK
     private val failed = PartOutcome.FAILED
     private val unknown = PartOutcome.UNKNOWN

@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.CoroutineWorker
 import androidx.work.Data
-import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
@@ -188,6 +187,11 @@ internal fun interface SmsCaptureRunner {
 object SmsCaptureWork {
     const val NAME = "peppy-sms-capture"
     const val PERIODIC_NAME = "peppy-sms-capture-periodic"
+    private val periodicRegistration = PeriodicWorkRegistration(PERIODIC_NAME) {
+        PeriodicWorkRequestBuilder<SmsCaptureWorker>(15, TimeUnit.MINUTES)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
+    }
 
     @Volatile internal var runner: SmsCaptureRunner? = null
     private val executionMutex = Mutex()
@@ -236,13 +240,7 @@ object SmsCaptureWork {
     }
 
     fun ensurePeriodic(context: Context) {
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            PERIODIC_NAME,
-            ExistingPeriodicWorkPolicy.KEEP,
-            PeriodicWorkRequestBuilder<SmsCaptureWorker>(15, TimeUnit.MINUTES)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-                .build(),
-        )
+        periodicRegistration.ensure(WorkManager.getInstance(context))
     }
 
     private fun schedule(context: Context, policy: ExistingWorkPolicy, source: SmsCaptureRequestSource) {

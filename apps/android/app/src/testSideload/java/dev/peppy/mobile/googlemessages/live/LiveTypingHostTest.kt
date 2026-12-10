@@ -77,6 +77,88 @@ class LiveTypingHostTest {
     private fun await(condition: () -> Boolean) { repeat(100) { if (condition()) return; Thread.sleep(10) }; throw AssertionError("condition not met") }
 
     @Test
+    fun `throwing disabled listener still releases the shared client`() {
+        val initial = LiveTypingHost.defaultClientStateForTest()
+        assertEquals(0, initial.first)
+        val factory = Factory()
+        val host = LiveTypingHost.createForDefaultClientTest(factory::create, Scheduler(), Executor(Runnable::run))
+        val failure = RuntimeException("listener failure")
+        val listener = object : LiveTypingListener {
+            override fun onEnabled(context: LiveTypingEnableContext) {}
+            override fun onFrame(json: String) {}
+            override fun onDisabled(reason: LiveTypingDisabledReason) { throw failure }
+        }
+        host.start(LiveTypingCredentials("https://example.test", "secret", local), listener)
+        assertEquals(failure, runCatching { host.stop() }.exceptionOrNull())
+        assertEquals(0 to initial.second + 1, LiveTypingHost.defaultClientStateForTest())
+        host.stop()
+        assertEquals(0 to initial.second + 1, LiveTypingHost.defaultClientStateForTest())
+    }
+
+    @Test
+    fun `throwing network unregister still notifies disabled and releases the shared client`() {
+        val initial = LiveTypingHost.defaultClientStateForTest()
+        assertEquals(0, initial.first)
+        val listener = Listener()
+        val failure = RuntimeException("unregister failure")
+        val host = LiveTypingHost.createForDefaultClientTest(
+            Factory()::create,
+            Scheduler(),
+            Executor(Runnable::run),
+            registerNetwork = {},
+            unregisterNetwork = { throw failure },
+        )
+        host.start(LiveTypingCredentials("https://example.test", "secret", local), listener)
+        assertEquals(failure, runCatching { host.stop() }.exceptionOrNull())
+        assertEquals(listOf(LiveTypingDisabledReason.STOPPED), listener.disabled)
+        assertFalse(host.send("{}", 0L))
+        assertEquals(0 to initial.second + 1, LiveTypingHost.defaultClientStateForTest())
+        host.stop()
+        assertEquals(listOf(LiveTypingDisabledReason.STOPPED), listener.disabled)
+        assertEquals(0 to initial.second + 1, LiveTypingHost.defaultClientStateForTest())
+    }
+
+    @Test
+    fun `failed connect releases the shared client`() {
+        val initial = LiveTypingHost.defaultClientStateForTest()
+        assertEquals(0, initial.first)
+        val failure = RuntimeException("connect failure")
+        val host = LiveTypingHost.createForDefaultClientTest({ _, _ -> throw failure }, Scheduler(), Executor(Runnable::run))
+        assertEquals(failure, runCatching {
+            host.start(LiveTypingCredentials("https://example.test", "secret", local), Listener())
+        }.exceptionOrNull())
+        assertEquals(0 to initial.second + 1, LiveTypingHost.defaultClientStateForTest())
+    }
+
+    @Test
+    fun `shared client is evicted only after the last host stops and can restart`() {
+        val initial = LiveTypingHost.defaultClientStateForTest()
+        val factory = Factory()
+        val executor = Executor(Runnable::run)
+        val first = LiveTypingHost.createForDefaultClientTest(factory::create, Scheduler(), executor)
+        val second = LiveTypingHost.createForDefaultClientTest(factory::create, Scheduler(), executor)
+        val credentials = LiveTypingCredentials("https://example.test", "secret", local)
+        val listener = Listener()
+        try {
+            first.start(credentials, listener)
+            second.start(credentials, listener)
+            assertEquals(initial.first + 2, LiveTypingHost.defaultClientStateForTest().first)
+            first.stop()
+            assertEquals(initial.second, LiveTypingHost.defaultClientStateForTest().second)
+            second.stop()
+            assertEquals(initial.first, LiveTypingHost.defaultClientStateForTest().first)
+            if (initial.first == 0) assertEquals(initial.second + 1, LiveTypingHost.defaultClientStateForTest().second)
+            first.start(credentials, listener)
+            assertEquals(initial.first + 1, LiveTypingHost.defaultClientStateForTest().first)
+            first.stop()
+            if (initial.first == 0) assertEquals(initial.second + 2, LiveTypingHost.defaultClientStateForTest().second)
+        } finally {
+            first.stop()
+            second.stop()
+        }
+    }
+
+    @Test
     fun `live request uses bearer and exactly one membership capability header`() {
         val request = LiveTypingHost.requestFor(
             LiveTypingCredentials("https://example.test/base", "secret", "00000000-0000-4000-8000-000000000000"),

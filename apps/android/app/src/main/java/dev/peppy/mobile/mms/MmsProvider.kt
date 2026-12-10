@@ -2,6 +2,7 @@ package dev.peppy.mobile.mms
 
 import android.content.ContentResolver
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteException
 import android.net.Uri
 import java.io.File
@@ -63,11 +64,11 @@ class MmsProviderReader(context: Context, private val optionalColumns: MmsOption
     private val resolver: ContentResolver = context.contentResolver
     fun page(afterId: Long, limit: Int): MmsProviderPage {
         require(afterId >= 0); val capped = limit.coerceIn(1, MAX_PAGE); val records = mutableListOf<MmsProviderRecord>(); var through = afterId
-        val cursor = resolver.query(MMS, arrayOf("_id"), "_id > ?", arrayOf(afterId.toString()), "_id ASC LIMIT $capped")
+        val cursor = resolver.query(MMS, optionalColumns.messageProjection(resolver), "_id > ?", arrayOf(afterId.toString()), "_id ASC LIMIT $capped")
             ?: throw MmsProviderException("MMS provider returned no cursor")
         cursor.use { c ->
-            val column = c.getColumnIndexOrThrow("_id")
-            while (c.moveToNext() && records.size < capped) { val id = c.getLong(column); through = id; records += read(id) ?: deleted(id) }
+            val cols = MessageColumns(c)
+            while (c.moveToNext() && records.size < capped) { val id = c.getLong(cols.id); through = id; records += readRow(id, c, cols) }
         }
         return MmsProviderPage(records, through)
     }
@@ -76,11 +77,11 @@ class MmsProviderReader(context: Context, private val optionalColumns: MmsOption
         val capped = limit.coerceIn(1, MAX_PAGE); val records = mutableListOf<MmsProviderRecord>()
         val ceiling = cursor ?: upperBound; val minimum = floor ?: 0L
         val selection = if (cursor == null) "_id <= ? AND _id > ?" else "_id < ? AND _id > ?"
-        val cursorResult = resolver.query(MMS, arrayOf("_id"), selection, arrayOf(ceiling.toString(), minimum.toString()), "_id DESC LIMIT $capped")
+        val cursorResult = resolver.query(MMS, optionalColumns.messageProjection(resolver), selection, arrayOf(ceiling.toString(), minimum.toString()), "_id DESC LIMIT $capped")
             ?: throw MmsProviderException("MMS provider returned no cursor")
         cursorResult.use { c ->
-            val column = c.getColumnIndexOrThrow("_id")
-            while (c.moveToNext() && records.size < capped) { val id = c.getLong(column); if (id > minimum && id <= ceiling) records += read(id) ?: deleted(id) }
+            val cols = MessageColumns(c)
+            while (c.moveToNext() && records.size < capped) { val id = c.getLong(cols.id); if (id > minimum && id <= ceiling) records += readRow(id, c, cols) }
         }
         return MmsProviderPage(records, records.lastOrNull()?.id ?: ceiling)
     }
@@ -89,23 +90,41 @@ class MmsProviderReader(context: Context, private val optionalColumns: MmsOption
         (resolver.query(Uri.withAppendedPath(MMS, "$id"), optionalColumns.messageProjection(resolver), null, null, null)
             ?: throw MmsProviderException("MMS provider returned no message cursor")).use { c ->
             if (!c.moveToFirst()) return null
-            val type = c.long("m_type")?.toInt(); val addresses = addresses(id)
-            val expiryMs = expiryMs(c.long("exp"))
-            var error: String? = when {
-                type == 130 && expiryMs?.let { it <= System.currentTimeMillis() } == true -> "notification_expired"
-                type == 130 -> "provider_content_pending"
-                type !in setOf(128, 132) -> "unsupported_type"
-                else -> null
-            }
-            val trId = c.string("tr_id"); val subject = c.string("sub")
-            val metadata = listOf(trId, subject); if (metadata.any { it != null && exceedsUtf8Limit(it, MAX_STRING) }) error = "metadata_overflow"
-            if (addresses.error != null) error = addresses.error
-            val parts = if (error == null) parts(id) else PartResult(emptyList(), null)
-            if (parts.error != null) error = parts.error
-            if (error == null && parts.value.isEmpty()) error = "provider_content_pending"
-            val sub = c.long("sub_id")?.toInt()?.takeIf { it >= 0 }
-            return MmsProviderRecord(id, c.long("thread_id"), sub, c.long("msg_box")?.toInt(), c.long("date")?.times(SECONDS_TO_MILLIS), bounded(trId), bounded(subject), addresses.from, addresses.to, addresses.cc, addresses.bcc, type, expiryMs, parts.value, error == null, error, c.long("restricted") == 1L, c.long("text_only") == 1L, c.long("read")?.let { it != 0L })
+            return readRow(id, c, MessageColumns(c))
         }
+    }
+    /** Column indices of one message cursor, resolved once rather than per row. */
+    private class MessageColumns(cursor: Cursor) {
+        val id = cursor.getColumnIndexOrThrow("_id")
+        val threadId = cursor.getColumnIndex("thread_id")
+        val subId = cursor.getColumnIndex("sub_id")
+        val msgBox = cursor.getColumnIndex("msg_box")
+        val date = cursor.getColumnIndex("date")
+        val trId = cursor.getColumnIndex("tr_id")
+        val sub = cursor.getColumnIndex("sub")
+        val type = cursor.getColumnIndex("m_type")
+        val exp = cursor.getColumnIndex("exp")
+        val restricted = cursor.getColumnIndex("restricted")
+        val textOnly = cursor.getColumnIndex("text_only")
+        val read = cursor.getColumnIndex("read")
+    }
+    private fun readRow(id: Long, c: Cursor, cols: MessageColumns): MmsProviderRecord {
+        val type = c.longAt(cols.type)?.toInt(); val addresses = addresses(id)
+        val expiryMs = expiryMs(c.longAt(cols.exp))
+        var error: String? = when {
+            type == 130 && expiryMs?.let { it <= System.currentTimeMillis() } == true -> "notification_expired"
+            type == 130 -> "provider_content_pending"
+            type !in setOf(128, 132) -> "unsupported_type"
+            else -> null
+        }
+        val trId = c.stringAt(cols.trId); val subject = c.stringAt(cols.sub)
+        val metadata = listOf(trId, subject); if (metadata.any { it != null && exceedsUtf8Limit(it, MAX_STRING) }) error = "metadata_overflow"
+        if (addresses.error != null) error = addresses.error
+        val parts = if (error == null) parts(id) else PartResult(emptyList(), null)
+        if (parts.error != null) error = parts.error
+        if (error == null && parts.value.isEmpty()) error = "provider_content_pending"
+        val sub = c.longAt(cols.subId)?.toInt()?.takeIf { it >= 0 }
+        return MmsProviderRecord(id, c.longAt(cols.threadId), sub, c.longAt(cols.msgBox)?.toInt(), c.longAt(cols.date)?.times(SECONDS_TO_MILLIS), bounded(trId), bounded(subject), addresses.from, addresses.to, addresses.cc, addresses.bcc, type, expiryMs, parts.value, error == null, error, c.longAt(cols.restricted) == 1L, c.longAt(cols.textOnly) == 1L, c.longAt(cols.read)?.let { it != 0L })
     }
     fun readPartText(part: MmsProviderPart, byteLimit: Int = MAX_TEXT): String? {
         require(byteLimit in 1..MAX_TEXT); valid(part.providerPartId); val charset = charset(part.charset)
@@ -154,10 +173,8 @@ class MmsProviderReader(context: Context, private val optionalColumns: MmsOption
         value.length > limit / 3 && value.toByteArray(Charsets.UTF_8).size > limit
     private fun boundedBytes(input: java.io.InputStream, limit: Int): ByteArray { val out = java.io.ByteArrayOutputStream(); val b = ByteArray(4096); while (true) { val n=input.read(b); if(n<0)break; if(out.size()+n>limit) throw MmsProviderException("part text exceeds budget"); out.write(b,0,n) }; return out.toByteArray() }
     private fun charset(mib: Int?): Charset = when (mib) { null, 106 -> Charsets.UTF_8; 3 -> Charsets.US_ASCII; 4 -> Charsets.ISO_8859_1; 17 -> Charset.forName("Shift_JIS"); 38 -> Charset.forName("EUC-KR"); 1013 -> Charset.forName("UTF-16BE"); 1014 -> Charset.forName("UTF-16LE"); 1015 -> Charsets.UTF_16; 2025 -> Charset.forName("GB2312"); 2026 -> Charset.forName("Big5"); else -> throw MmsProviderException("unsupported_charset") }
-    private fun deleted(id: Long) = MmsProviderRecord(id,null,null,null,null,null,null,emptyList(),emptyList(),emptyList(),emptyList(),null,null,emptyList(),false,"provider_row_deleted")
     private fun valid(id: Long) { require(id > 0) }; private fun partUri(id: Long)=Uri.withAppendedPath(PART,"$id")
-    private fun android.database.Cursor.string(n:String)=getColumnIndex(n).takeIf{it>=0}?.let{getString(it)}; private fun android.database.Cursor.long(n:String)=getColumnIndex(n).takeIf{it>=0&&!isNull(it)}?.let{getLong(it)}
-    private fun android.database.Cursor.stringAt(idx:Int)=if (idx>=0) getString(idx) else null; private fun android.database.Cursor.longAt(idx:Int)=if (idx>=0&&!isNull(idx)) getLong(idx) else null
+    private fun Cursor.stringAt(idx:Int)=if (idx>=0) getString(idx) else null; private fun Cursor.longAt(idx:Int)=if (idx>=0&&!isNull(idx)) getLong(idx) else null
     private data class AddressResult(val from:List<String>,val to:List<String>,val cc:List<String>,val bcc:List<String>,val error:String?); private data class PartResult(val value:List<MmsProviderPart>,val error:String?)
     companion object { private const val SECONDS_TO_MILLIS = 1_000L; internal val MMS=Uri.parse("content://mms"); private val PART=Uri.parse("content://mms/part"); internal val MESSAGE_BASE=arrayOf("_id","thread_id","sub_id","msg_box","date","tr_id","sub","m_type","exp"); internal val OPTIONAL_MESSAGE=arrayOf("restricted","text_only"); internal val READ_COLUMN=arrayOf("read"); private val processColumns = MmsOptionalColumns(); private val PART_COLUMNS=arrayOf("_id","seq","ct","name","fn","chset","text"); const val MAX_PAGE=50; const val MAX_PARTS=10; const val MAX_TEXT=256*1024; const val MAX_PART=32L*1024*1024; const val MAX_STRING=4096; const val MAX_ADDRESSES=100; const val MAX_ADDRESS_ROWS=MAX_ADDRESSES * 2 }
 }

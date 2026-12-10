@@ -13,7 +13,9 @@ import dev.peppy.mobile.googlemessages.live.LiveTypingEnableContext
 import dev.peppy.mobile.googlemessages.live.LiveTypingHost
 import dev.peppy.mobile.googlemessages.live.LiveTypingListener
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
 import uniffi.peppy_mobile_bindings.NativeLiveClock
@@ -71,7 +73,10 @@ private class NativeTypingCore(private val client: uniffi.peppy_mobile_bindings.
 internal class TypingBridge(
     private val context: Context,
     private val host: TypingTransport = AndroidTypingTransport(LiveTypingHost(context)),
-    private val executor: Executor = Executors.newSingleThreadExecutor(),
+    private val executor: Executor = ThreadPoolExecutor(
+        1, 1, 60L, TimeUnit.SECONDS, LinkedBlockingQueue(),
+        { task -> Thread(task, "peppy-typing-bridge").apply { isDaemon = true } },
+    ).apply { allowCoreThreadTimeOut(true) },
     private val client: () -> TypingCore? = { NativeGateway.open(context)?.let(::NativeTypingCore) },
     private val sharing: TypingSharingPreferences = TypingSharingPreferences(context),
     private val googleEffect: (LiveTypingEffectIntent) -> String = { intent -> LinkRuntime.setTyping(context, intent) },

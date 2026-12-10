@@ -237,6 +237,43 @@ class MmsProviderTest {
         assertEquals(1, provider.probes)
     }
 
+    @Test fun pageAndDescendingPageReadRowsWithoutPerRowLookupsMatchingRead() {
+        provider.messages += message(1, 128, sub = 2, subject = "subject", dateSeconds = 5, restricted = true, textOnly = true, read = true)
+        provider.messages += message(2, 128, dateSeconds = null)
+        provider.addresses[1] = listOf("from" to 137, "to" to 151)
+        provider.parts[1] = listOf(part(10)); provider.parts[2] = listOf(part(20))
+
+        provider.rowQueries = 0
+        val ascending = reader.page(0, 50)
+        val descending = reader.descendingPage(cursor = null, upperBound = 2, floor = null, limit = 50)
+        assertEquals(0, provider.rowQueries)
+
+        val expected = listOf(reader.read(1)!!, reader.read(2)!!)
+        assertEquals(expected, ascending.records)
+        assertEquals(expected.reversed(), descending.records)
+        val first = ascending.records.first()
+        assertEquals(listOf("from"), first.sender); assertEquals(listOf("to"), first.toRecipients)
+        assertEquals(2, first.subscriptionId); assertEquals("subject", first.subject); assertEquals(5_000L, first.dateMs)
+        assertTrue(first.restricted); assertTrue(first.textOnly); assertEquals(true, first.read); assertNull(first.error)
+    }
+
+    @Test fun sqlitePageAndDescendingPageMatchRowReads() {
+        SQLiteDatabase.create(null).use { db ->
+            createMmsTables(db, flagColumns = true)
+            db.insertMessage(1, restricted = true, textOnly = true)
+            db.insertMessage(2, restricted = false, textOnly = false)
+            val sqlite = registerSqliteProvider(db)
+            val sqliteReader = MmsProviderReader(ApplicationProvider.getApplicationContext(), MmsOptionalColumns())
+
+            val expected = listOf(sqliteReader.read(1)!!, sqliteReader.read(2)!!)
+
+            assertEquals(expected, sqliteReader.page(0, 50).records)
+            assertEquals(expected.reversed(), sqliteReader.descendingPage(null, 2, null, 50).records)
+            assertTrue(expected[0].restricted); assertTrue(expected[0].textOnly)
+            assertEquals(1, sqlite.optionalProbes)
+        }
+    }
+
     @Test fun optionalColumnsAreProbedOnceWhenProviderLacksThem() {
         provider.optionalColumns = false
         (1..3).forEach { id -> provider.messages += message(id.toLong(), 128); provider.parts[id.toLong()] = listOf(part(id.toLong())) }
@@ -328,6 +365,8 @@ class MmsProviderTest {
         var readColumn = true
         /** Queries of the base URI whose projection names an optional column; the production probe. */
         var probes = 0
+        /** Per-message `MMS/$id` lookups; the page readers must not issue any. */
+        var rowQueries = 0
         override fun onCreate() = true
         override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? {
             if (returnNull) return null
@@ -337,18 +376,17 @@ class MmsProviderTest {
             val isBase = segments.isEmpty()
             val nullCursor = when { isBase -> false; isAddress -> nullAddressCursor; isPart -> nullPartsCursor; else -> nullMessageCursor }
             if (nullCursor) return null
+            if (!isBase && !isAddress && !isPart) rowQueries++
+            val messageColumns = setOf("_id", "thread_id", "sub_id", "msg_box", "date", "tr_id", "sub", "m_type", "exp") +
+                (if (optionalColumns) OPTIONAL_COLUMNS else emptySet()) +
+                (if (readColumn) setOf("read") else emptySet())
             val known = when {
-                isBase -> setOf("_id") +
-                    (if (optionalColumns) OPTIONAL_COLUMNS else emptySet()) +
-                    (if (readColumn) setOf("read") else emptySet())
                 isAddress -> setOf("address", "type")
                 isPart -> setOf("_id", "seq", "ct", "name", "fn", "chset", "text")
-                else -> setOf("_id", "thread_id", "sub_id", "msg_box", "date", "tr_id", "sub", "m_type", "exp") +
-                    (if (optionalColumns) OPTIONAL_COLUMNS else emptySet()) +
-                    (if (readColumn) setOf("read") else emptySet())
+                else -> messageColumns
             }
             val requested = projection?.toList().orEmpty()
-            if (isBase && requested.any { it in OPTIONAL_COLUMNS }) probes++
+            if (isBase && selection == "1=0" && requested.any { it in OPTIONAL_COLUMNS }) probes++
             requested.firstOrNull { it !in known }?.let { throw IllegalArgumentException("Unknown column $it") }
             val rows: List<Map<String, Any?>> = when {
                 isBase -> messages.filter { message ->
@@ -359,7 +397,7 @@ class MmsProviderTest {
                         else -> true
                     }
                 }.let { rows -> if (sortOrder?.contains("DESC") == true) rows.sortedByDescending { it.id } else rows.sortedBy { it.id } }
-                    .map { mapOf("_id" to it.id) }
+                    .map { messageRow(it) }
                 isAddress -> addresses[segments[0].toLong()].orEmpty().map { mapOf("address" to it.first, "type" to it.second) }
                 isPart -> parts[selectionArgs!!.single().toLong()].orEmpty().mapIndexed { i, p -> mapOf("_id" to p.id, "seq" to i, "ct" to p.mediaType, "chset" to 106, "text" to p.text) }
                 else -> messages.find { it.id == segments.single().toLong() }?.let { listOf(messageRow(it)) }.orEmpty()

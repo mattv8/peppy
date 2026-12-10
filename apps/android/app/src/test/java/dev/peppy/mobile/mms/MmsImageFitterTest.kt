@@ -1,6 +1,7 @@
 package dev.peppy.mobile.mms
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -10,6 +11,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowBitmapFactory
+import java.awt.image.BufferedImage
+import javax.imageio.ImageIO
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -127,20 +131,35 @@ class MmsImageFitterTest {
     @Test fun reusesRealDecodedBitmapAcrossLadderSteps() {
         val root = kotlin.io.path.createTempDirectory("mms-fit").toFile()
         val source = File(root, "source.png")
-        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
-        source.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        bitmap.recycle()
+        ImageIO.write(BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB), "png", source)
         source.appendBytes(ByteArray(100_000))
-        var measurements = 0
-        val result = MmsImageFitter(root).fit("command", "fingerprint", 100, listOf(MmsFitPart(source, "image/png", "source.png"))) {
-            measurements++
-            if (measurements == 1) {
-                source.delete()
-                200L
-            } else 50L
+        // Legacy Robolectric 4.18.1 accepts missing files by default; opt into strict decoding.
+        ShadowBitmapFactory.setAllowInvalidImageData(false)
+        try {
+            val decoded = checkNotNull(BitmapFactory.decodeFile(source.path))
+            assertEquals(64, decoded.width)
+            decoded.recycle()
+            var measurements = 0
+            val result = MmsImageFitter(root).fit("command", "fingerprint", 100, listOf(MmsFitPart(source, "image/png", "source.png"))) {
+                measurements++
+                if (measurements == 1) {
+                    assertTrue(source.delete())
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(source.path, bounds)
+                    assertTrue(bounds.outWidth <= 0)
+                    // Force the uncached fit to decode even though a deleted File normally reports length zero.
+                    val deletedSource = object : File(source.path) {
+                        override fun length() = 100_000L
+                    }
+                    assertTrue(MmsImageFitter(root).fit("uncached", "fingerprint", 100, listOf(MmsFitPart(deletedSource, "image/png", "source.png"))) { 50L } is MmsFitResult.Impossible)
+                    200L
+                } else 50L
+            }
+            assertTrue(result is MmsFitResult.Fitted)
+            assertEquals(2, measurements)
+        } finally {
+            ShadowBitmapFactory.setAllowInvalidImageData(true)
         }
-        assertTrue(result is MmsFitResult.Fitted)
-        assertEquals(2, measurements)
     }
 
     @Test

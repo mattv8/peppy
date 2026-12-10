@@ -280,6 +280,16 @@ impl Client {
         to_i64(high_water.0)?;
         to_i64(record_count)?;
         let mut store = self.lock()?;
+        let old_high = get_meta(&store.conn, SNAPSHOT_HIGH_WATER_META)?
+            .and_then(|value| value.parse::<u64>().ok());
+        if old_high.is_some_and(|old| old > high_water.0)
+            || (old_high == Some(high_water.0)
+                && get_meta(&store.conn, SNAPSHOT_COUNT_META)?.as_deref()
+                    == Some(record_count.to_string().as_str())
+                && get_meta(&store.conn, SNAPSHOT_ACKS_META)?.as_deref() == Some("0"))
+        {
+            return Ok(());
+        }
         let tx = store
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2232,6 +2242,50 @@ mod tests {
             .unlock(&profile, &header, "correct horse battery staple")
             .unwrap();
         (directory, client)
+    }
+
+    #[test]
+    fn snapshot_capacity_idle_cuts_do_not_acquire_writer_lock() {
+        let fixture = crate::phone_read::idle_lock_test::Fixture::new();
+        fixture
+            .client
+            .record_recovery_snapshot_capacity(Cursor(20), 10)
+            .unwrap();
+        fixture.idle(|| {
+            fixture
+                .client
+                .record_recovery_snapshot_capacity(Cursor(20), 10)
+                .unwrap();
+            fixture
+                .client
+                .record_recovery_snapshot_capacity(Cursor(19), 10)
+                .unwrap();
+        });
+        let before = fixture.version();
+        fixture
+            .client
+            .record_recovery_snapshot_capacity(Cursor(21), 11)
+            .unwrap();
+        assert_ne!(fixture.version(), before);
+        let store = fixture.client.lock().unwrap();
+        assert_eq!(
+            get_meta(&store.conn, SNAPSHOT_HIGH_WATER_META)
+                .unwrap()
+                .as_deref(),
+            Some("21")
+        );
+        assert_eq!(
+            get_meta(&store.conn, SNAPSHOT_COUNT_META)
+                .unwrap()
+                .as_deref(),
+            Some("11")
+        );
+        assert_eq!(
+            get_meta(&store.conn, SNAPSHOT_ACKS_META)
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
     }
 
     #[test]

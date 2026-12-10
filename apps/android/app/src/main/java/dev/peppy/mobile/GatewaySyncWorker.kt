@@ -56,6 +56,12 @@ import uniffi.peppy_mobile_bindings.NativeClientInterface
 import uniffi.peppy_mobile_bindings.NativePhoneRulesNotice
 import uniffi.peppy_mobile_bindings.NativePhoneRulesReport
 
+internal fun <T : Any> replaySmsAndMmsCallbacks(openClient: () -> T?, replaySms: (T) -> Unit, replayMms: (T) -> Unit) {
+    openClient()?.let(replaySms)
+    // SMS replay can retire the client; reopen before MMS replay to avoid using a disposed client.
+    openClient()?.let(replayMms)
+}
+
 class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     /** Set only when this attempt ran [GatewaySync.run]; a pass that returned earlier has no value. */
     private var passProgress: Boolean? = null
@@ -88,23 +94,27 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
     }
 
     private fun runPass(job: kotlinx.coroutines.Job?): Result {
-        GatewayStateStore(applicationContext).migrateRejectionPolicy(System.currentTimeMillis())
-        GatewayStateStore(applicationContext).clearStaleSetupProgress()
+        val stateStore = GatewayStateStore(applicationContext)
+        stateStore.migrateRejectionPolicy(System.currentTimeMillis())
+        stateStore.clearStaleSetupProgress()
         val captureHint = GatewayWork.beginPass(applicationContext)
-        val result = pass(captureHint, job)
+        val result = pass(captureHint, job, stateStore)
         if (result == Result.success()) GatewayWork.finishPass()
         return result
     }
 
-    private fun pass(captureHint: Boolean, job: kotlinx.coroutines.Job?): Result {
+    private fun pass(captureHint: Boolean, job: kotlinx.coroutines.Job?, stateStore: GatewayStateStore): Result {
         val callbacks = SmsCallbackStore(applicationContext)
         val mmsCallbacks = MmsCallbackStore(applicationContext)
         callbacks.purgeOlderThan(TimeUnit.DAYS.toMillis(7))
         // File cleanup is safe before a session opens: it never deletes a durable core attempt.
         mmsCallbacks.cleanup()
         // Callback aggregates owed to the core (crash between callback and core write).
-        NativeGateway.open(applicationContext)?.let { SmsCallbackReconciler.replay(it, callbacks) }
-        NativeGateway.open(applicationContext)?.let { MmsCallbackReconciler.replay(it, mmsCallbacks) }
+        replaySmsAndMmsCallbacks(
+            openClient = { NativeGateway.open(applicationContext) },
+            replaySms = { SmsCallbackReconciler.replay(it, callbacks) },
+            replayMms = { MmsCallbackReconciler.replay(it, mmsCallbacks) },
+        )
         MmsCaptureWork.ensurePeriodic(applicationContext)
         SmsCaptureWork.ensurePeriodic(applicationContext)
         val smsReadGranted = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.READ_SMS) ==
@@ -138,10 +148,17 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             nowMs = System::currentTimeMillis,
         )
         val sync = GatewaySync(
-            client = session.client,
-            http = gatewayHttp,
-            state = GatewayStateStore(applicationContext),
-            deviceId = session.deviceId,
+            transport = SyncTransport(
+                client = session.client,
+                http = gatewayHttp,
+                state = stateStore,
+                deviceId = session.deviceId,
+                capabilities = org.json.JSONObject(),
+                capabilitiesProvider = {
+                    SimRoutes.capabilityReport(routes, sendGranted, mmsEnabled, mmsReceiveGranted, session.client.mmsContentVersion()) { MmsLimits.forSubscription(applicationContext, it) }
+                },
+            ),
+            effects = SyncEffectRunners(
             dispatch = {
                 revocations.dispatchRetirement(listed = session.client.pendingCommands().isNotEmpty())
                 carrierDispatch.dispatch(
@@ -153,7 +170,6 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
                     } },
                 )
             },
-            capabilities = SimRoutes.capabilityReport(routes, sendGranted, mmsEnabled, mmsReceiveGranted, session.client.mmsContentVersion()) { MmsLimits.forSubscription(applicationContext, it) },
             media = {
                 // Core filters uploads per object; downloads remain eligible for carrier commands.
                 val http = gatewayHttp
@@ -189,10 +205,21 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             },
             messagingApp = { MessagingAppSync.forGateway(applicationContext, session.client).run() },
             phoneRules = { revocations.phoneRules { runPhoneRules(applicationContext, session.client) } },
+            processPendingSendCancellations = { session.client.processPendingSendCancellations() },
+            publishNotificationDismissalStatus = { dismissalStatus.publish(hostPolicy.hostFacts(smsAvailable = sendGranted)) },
+            notificationDismissals = { NotificationMirrorService.runPendingDismissals() },
+            retireSwallowedCommands = {
+                session.client.retireSwallowedCommands()
+                session.client.swallowedRetirementMoreRemains()
+            },
+            ),
+            callbacks = SyncCallbacks(
             sessionCurrent = { NativeGateway.isCurrent(applicationContext, session) },
             commitSessionState = { commit -> NativeGateway.commitForSession(applicationContext, session, commit) },
             effectPermitted = { job?.isActive != false },
-            publishNotificationDismissalStatus = { dismissalStatus.publish(hostPolicy.hostFacts(smsAvailable = sendGranted)) },
+            nowMs = System::currentTimeMillis,
+            elapsedMs = { android.os.SystemClock.elapsedRealtime() },
+            ),
         )
         val result = try {
             sync.run()

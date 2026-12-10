@@ -4,6 +4,7 @@ import android.app.Notification
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -11,6 +12,7 @@ import android.service.notification.StatusBarNotification
 import android.util.Base64
 import androidx.test.core.app.ApplicationProvider
 import dev.peppy.mobile.notifications.NotificationAppMetadata
+import dev.peppy.mobile.notifications.ResolvedNotificationAppMetadata
 import org.junit.Assert.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -20,6 +22,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowApplicationPackageManager
 
 
 @RunWith(RobolectricTestRunner::class)
@@ -111,6 +116,22 @@ class NotificationExtractionTest {
         )
     }
 
+    @Test @Config(shadows = [CountingPackageManager::class])
+    fun metadataUsesOnePackageLookupWithoutApplicationFallback() {
+        CountingPackageManager.reset(false)
+        assertEquals(ResolvedNotificationAppMetadata("Example", null), NotificationAppMetadata.resolve(context.packageManager, "example.counted"))
+        assertEquals(1, CountingPackageManager.packageCalls)
+        assertEquals(0, CountingPackageManager.applicationCalls)
+    }
+
+    @Test @Config(shadows = [CountingPackageManager::class])
+    fun metadataFallsBackToApplicationLookupWhenPackageIsMissing() {
+        CountingPackageManager.reset(true)
+        assertEquals(ResolvedNotificationAppMetadata("Example", null), NotificationAppMetadata.resolve(context.packageManager, "example.counted"))
+        assertEquals(1, CountingPackageManager.packageCalls)
+        assertEquals(1, CountingPackageManager.applicationCalls)
+    }
+
     @Test @Config(sdk = [26]) fun applicationMetadataResolvesInstalledIconOnApi26() {
         val packageName = "example.notification.app"
         val iconResource = android.R.drawable.btn_star
@@ -164,5 +185,38 @@ class NotificationExtractionTest {
     @Test fun missingApplicationLabelUsesThePackageSentinelInsteadOfAGenericTerminalSegment() {
         assertEquals("com.openchamber.app", NotificationAppMetadata.fallbackLabel("com.openchamber.app"))
         assertEquals("android", NotificationAppMetadata.fallbackLabel("android"))
+    }
+}
+
+@Implements(className = "android.app.ApplicationPackageManager", isInAndroidSdk = false)
+class CountingPackageManager : ShadowApplicationPackageManager() {
+    companion object {
+        var packageCalls = 0
+        var applicationCalls = 0
+        var missing = false
+        fun reset(packageMissing: Boolean) {
+            packageCalls = 0
+            applicationCalls = 0
+            missing = packageMissing
+        }
+        fun info() = ApplicationInfo().apply { packageName = "example.counted"; nonLocalizedLabel = "Example" }
+    }
+
+    @Implementation
+    override fun getPackageInfo(packageName: String, flags: Int): PackageInfo {
+        packageCalls++
+        if (missing) throw PackageManager.NameNotFoundException(packageName)
+        return PackageInfo().apply { applicationInfo = info() }
+    }
+
+    @Implementation
+    override fun getApplicationInfo(packageName: String, flags: Int): ApplicationInfo {
+        applicationCalls++
+        return info()
+    }
+
+    @Implementation
+    override fun getApplicationIcon(packageName: String): android.graphics.drawable.Drawable {
+        throw PackageManager.NameNotFoundException(packageName)
     }
 }

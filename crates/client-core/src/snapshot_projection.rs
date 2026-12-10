@@ -2222,6 +2222,19 @@ pub(crate) fn reset_rcs_metadata_supersede_scan(conn: &Connection) -> Result<(),
 /// Whether the supersede scan has unfinished work for the promoted generation: its done latch is
 /// absent and an eligible row lies above the persisted position. This is a bounded existence check
 /// on the same predicate the scan reads, so no wire is decrypted.
+pub(crate) fn has_rcs_metadata_supersede_work(conn: &Connection) -> Result<bool, Error> {
+    let Some(projection) = Suppression::load(conn)? else {
+        return Ok(false);
+    };
+    Ok(projection.state == "promoted"
+        && crate::get_meta(
+            conn,
+            &format!("{RCS_METADATA_SCAN_PREFIX}{}", projection.generation),
+        )?
+        .as_deref()
+            != Some("done"))
+}
+
 pub(crate) fn supersede_scan_pending(conn: &Connection) -> Result<bool, Error> {
     let Some(projection) = Suppression::load(conn)? else {
         return Ok(false);
@@ -2533,6 +2546,9 @@ fn collect_snapshot_origin_garbage(conn: &Connection) -> Result<(), Error> {
             |row| row.get::<_, String>(0),
         )?
         .collect::<Result<Vec<_>, _>>()?;
+    if keys.is_empty() && after == SNAPSHOT_IMPORT_ORIGIN_PREFIX {
+        return Ok(());
+    }
     let next = keys
         .last()
         .cloned()
@@ -2562,6 +2578,81 @@ fn collect_snapshot_origin_garbage(conn: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
+const PROJECTION_STAGE_TABLES: &[&str] = &[
+    "projection_books",
+    "projection_contacts",
+    "projection_deleted_members",
+    "projection_deleted_books",
+    "projection_covered_contacts",
+    "projection_notifications",
+    "projection_tombstones",
+    "projection_filters",
+    "projection_conversation_pins",
+    "projection_conversation_folders",
+    "projection_sender_blocklists",
+    "projection_sender_unblock_requests",
+    "projection_conversation_tones",
+    "projection_notification_preferences",
+    "projection_rcs_message_status",
+    "projection_rcs_conversation_metadata",
+    "projection_legacy_retained",
+];
+
+pub(crate) fn has_active_advance(conn: &Connection) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projection_generations WHERE state IN ('draining','staging'))",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn has_garbage(conn: &Connection) -> Result<bool, Error> {
+    let metadata_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata')",
+        [],
+        |row| row.get(0),
+    )?;
+    if metadata_exists {
+        let observed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata m WHERE m.k GLOB ? AND NOT EXISTS(SELECT 1 FROM snapshot_generations s WHERE s.generation=CAST(m.v AS INTEGER)))",
+            [format!("{SNAPSHOT_IMPORT_OBSERVED_PREFIX}*")],
+            |row| row.get(0),
+        )?;
+        let after: Option<String> = conn
+            .query_row(
+                "SELECT v FROM metadata WHERE k=?",
+                [SNAPSHOT_ORIGIN_GC_POSITION],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let after = after.as_deref().unwrap_or(SNAPSHOT_IMPORT_ORIGIN_PREFIX);
+        if observed
+            || after != SNAPSHOT_IMPORT_ORIGIN_PREFIX
+            || conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM metadata WHERE k>?1 AND k<?2)",
+                params![after, SNAPSHOT_IMPORT_ORIGIN_UPPER_BOUND],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    for table in PROJECTION_STAGE_TABLES {
+        if conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} t WHERE NOT EXISTS(SELECT 1 FROM projection_generations g WHERE g.generation=t.generation) OR EXISTS(SELECT 1 FROM projection_generations g WHERE g.generation=t.generation AND g.state IN ('promoted','failed','superseded')))"),
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projection_retained r JOIN projection_generations g ON g.generation=r.generation WHERE g.state IN ('failed','superseded')) OR EXISTS(SELECT 1 FROM projection_generations WHERE state='superseded')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 /// Bounded removal of stage rows no longer needed (promoted, failed or superseded) and of
 /// retained sets that no longer govern suppression.
 pub(crate) fn collect_garbage(conn: &Connection) -> Result<(), Error> {
@@ -2577,25 +2668,7 @@ pub(crate) fn collect_garbage(conn: &Connection) -> Result<(), Error> {
         )?;
         collect_snapshot_origin_garbage(conn)?;
     }
-    for table in [
-        "projection_books",
-        "projection_contacts",
-        "projection_deleted_members",
-        "projection_deleted_books",
-        "projection_covered_contacts",
-        "projection_notifications",
-        "projection_tombstones",
-        "projection_filters",
-        "projection_conversation_pins",
-        "projection_conversation_folders",
-        "projection_sender_blocklists",
-        "projection_sender_unblock_requests",
-        "projection_conversation_tones",
-        "projection_notification_preferences",
-        "projection_rcs_message_status",
-        "projection_rcs_conversation_metadata",
-        "projection_legacy_retained",
-    ] {
+    for table in PROJECTION_STAGE_TABLES {
         conn.execute(
             &format!("DELETE FROM {table} WHERE rowid IN (SELECT t.rowid FROM {table} t WHERE NOT EXISTS(SELECT 1 FROM projection_generations g WHERE g.generation=t.generation) OR EXISTS(SELECT 1 FROM projection_generations g WHERE g.generation=t.generation AND g.state IN ('promoted','failed','superseded')) LIMIT ?)"),
             params![GC_BATCH],

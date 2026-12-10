@@ -92,6 +92,21 @@ impl Client {
     ) -> Result<(), Error> {
         let mut guard = self.lock()?;
         let (conn, ctx) = guard.parts();
+        let mut unchanged = true;
+        for (key, value) in [
+            ("deferred_mms_enabled", true),
+            ("gateway_media_wifi", wifi_connected),
+            ("gateway_media_wifi_only", media_wifi_only),
+            ("deferred_mms_bootstrap_done", true),
+        ] {
+            unchanged &= get_meta(conn, key)?.as_deref() == Some(if value { "1" } else { "0" });
+        }
+        if unchanged {
+            let mut query = conn.prepare(READY_PREVIEWS_SQL)?;
+            if !query.exists([ctx.device_id.to_string()])? {
+                return Ok(());
+            }
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (k, v) in [
             ("deferred_mms_enabled", true),
@@ -431,12 +446,53 @@ fn bootstrap_capture_candidates(conn: &Connection, ctx: &Ctx) -> Result<(), Erro
     Ok(())
 }
 
+const READY_PREVIEWS_SQL: &str = "SELECT json_extract(CAST(o.plain AS TEXT),'$.message') FROM mms_deferred_candidates c JOIN outbox o ON o.envelope_id=c.envelope_id JOIN messages m ON m.id=c.message_id WHERE o.state='unsealed' AND m.source_device_id=? AND EXISTS(SELECT 1 FROM message_attachments ma JOIN attachments a ON a.attachment_id=ma.attachment_id WHERE ma.message_id=m.id AND a.remote_object_id IS NULL) AND NOT EXISTS(SELECT 1 FROM message_media_meta mm JOIN attachments t ON t.attachment_id=mm.thumbnail_attachment_id WHERE mm.message_id=m.id AND t.remote_object_id IS NULL) ORDER BY o.priority,o.seq LIMIT 32";
+
+#[cfg(test)]
+mod idle_lock_tests {
+    use crate::phone_read::idle_lock_test::Fixture;
+
+    #[test]
+    fn unchanged_deferred_flags_are_read_only_and_changed_flags_persist() {
+        let fixture = Fixture::new();
+        fixture
+            .client
+            .enable_deferred_gateway_media(true, false)
+            .unwrap();
+        fixture.idle(|| {
+            fixture
+                .client
+                .enable_deferred_gateway_media(true, false)
+                .unwrap()
+        });
+        let before = fixture.version();
+        fixture
+            .client
+            .enable_deferred_gateway_media(false, false)
+            .unwrap();
+        assert_ne!(fixture.version(), before);
+        let store = fixture.client.lock().unwrap();
+        assert_eq!(
+            crate::get_meta(&store.conn, "gateway_media_wifi")
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            crate::get_meta(&store.conn, "deferred_mms_bootstrap_done")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+    }
+}
+
 pub(crate) fn publish_ready_previews(conn: &Connection, ctx: &Ctx) -> Result<(), Error> {
     if !flag(conn, "deferred_mms_enabled")? {
         return Ok(());
     }
     let rows = {
-        let mut q=conn.prepare("SELECT json_extract(CAST(o.plain AS TEXT),'$.message') FROM mms_deferred_candidates c JOIN outbox o ON o.envelope_id=c.envelope_id JOIN messages m ON m.id=c.message_id WHERE o.state='unsealed' AND m.source_device_id=? AND EXISTS(SELECT 1 FROM message_attachments ma JOIN attachments a ON a.attachment_id=ma.attachment_id WHERE ma.message_id=m.id AND a.remote_object_id IS NULL) AND NOT EXISTS(SELECT 1 FROM message_media_meta mm JOIN attachments t ON t.attachment_id=mm.thumbnail_attachment_id WHERE mm.message_id=m.id AND t.remote_object_id IS NULL) ORDER BY o.priority,o.seq LIMIT 32")?;
+        let mut q = conn.prepare(READY_PREVIEWS_SQL)?;
         q.query_map([ctx.device_id.to_string()], |r| {
             Ok(r.get::<_, String>(0)?.into_bytes())
         })?

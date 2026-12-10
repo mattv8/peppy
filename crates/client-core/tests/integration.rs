@@ -41,6 +41,7 @@ mod gateway_settings;
 mod history_import_regressions;
 mod history_paging;
 mod history_search_roundtrip;
+mod idle_pass_readonly;
 mod local_search;
 mod mark_all_read;
 mod media_download_priority;

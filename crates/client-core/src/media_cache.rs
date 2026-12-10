@@ -482,7 +482,53 @@ fn mark_gateway_mms_eviction(
     Ok(marked != 0)
 }
 
+#[cfg(test)]
+mod idle_bootstrap_tests {
+    use crate::phone_read::idle_lock_test::Fixture;
+
+    #[test]
+    fn finished_bootstrap_is_read_only_but_unfinished_bootstrap_advances() {
+        let fixture = Fixture::new();
+        {
+            let store = fixture.client.lock().unwrap();
+            store.conn.execute("UPDATE gateway_mms_cleanup_bootstrap SET attachment_rowid=0,finished=0 WHERE id=1", []).unwrap();
+        }
+        let before = fixture.version();
+        fixture
+            .client
+            .cleanup_uploaded_gateway_mms_ciphertext(10)
+            .unwrap();
+        assert_ne!(fixture.version(), before);
+        {
+            let store = fixture.client.lock().unwrap();
+            let finished: bool = store
+                .conn
+                .query_row(
+                    "SELECT finished FROM gateway_mms_cleanup_bootstrap WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(finished);
+        }
+        fixture.idle(|| {
+            fixture
+                .client
+                .cleanup_uploaded_gateway_mms_ciphertext(10)
+                .unwrap();
+        });
+    }
+}
+
 fn bootstrap_gateway_mms_cleanup_queue(conn: &mut Connection) -> Result<(), Error> {
+    let finished: bool = conn.query_row(
+        "SELECT finished FROM gateway_mms_cleanup_bootstrap WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+    if finished {
+        return Ok(());
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (cursor, finished): (i64, bool) = tx.query_row(
         "SELECT attachment_rowid,finished FROM gateway_mms_cleanup_bootstrap WHERE id=1",
