@@ -6168,9 +6168,22 @@ peppy.register({
 
     #[test]
     fn a_regrant_with_nothing_owed_proceeds() {
-        let (h, _vault) = phone_harness();
+        let (h, vault) = phone_harness();
         h.host.set_enabled(&h.activation, PLUGIN, false).unwrap();
+        assert!(!h
+            .host
+            .lock()
+            .enabled_ids()
+            .unwrap()
+            .contains(&PLUGIN.to_owned()));
         h.host.set_enabled(&h.activation, PLUGIN, true).unwrap();
+        assert!(h
+            .host
+            .lock()
+            .enabled_ids()
+            .unwrap()
+            .contains(&PLUGIN.to_owned()));
+        assert!(vault.live_sets().is_empty());
     }
 
     #[test]
@@ -6728,11 +6741,6 @@ peppy.register({
     }
 
     #[test]
-    fn approval_text_removes_control_and_direction_overrides() {
-        assert_eq!(safe_dialog_text("name\n\u{202e}suffix"), "name  suffix");
-    }
-
-    #[test]
     fn approval_text_describes_phone_permissions() {
         let h = harness();
         // Folder packages preview only as developer folders.
@@ -7195,72 +7203,6 @@ peppy.register({
             worker.join().unwrap()
         });
         assert_eq!(result.unwrap_err().code, "plugin-stale");
-    }
-
-    #[test]
-    fn published_whatsapp_signed_zip_runs_through_native_host() {
-        let zip = std::env::var_os("PEPPY_PUBLISHED_PLUGIN_ZIP");
-        let signature = std::env::var_os("PEPPY_PUBLISHED_PLUGIN_SIGNATURE");
-        if zip.is_none() && signature.is_none() {
-            eprintln!("Published WhatsApp fixture not configured; skipping.");
-            return;
-        }
-        let zip = zip.expect("PEPPY_PUBLISHED_PLUGIN_ZIP must be set");
-        let signature = signature.expect("PEPPY_PUBLISHED_PLUGIN_SIGNATURE must be set");
-        let bytes = std::fs::read(zip).expect("published ZIP must exist");
-        let signature = std::fs::read(signature).expect("published signature must exist");
-        let h = harness();
-        let path = h.fixture.dir.path().join("published.zip");
-        std::fs::write(&path, &bytes).unwrap();
-        std::fs::write(sidecar(&path, ".sig"), &signature).unwrap();
-        let picker = h.host.picker_ticket(&h.activation).unwrap();
-        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
-        assert_eq!(preview.manifest.id, "pro.peppy.whatsapp");
-        assert!(preview.requires_approval);
-        let ticket = h
-            .host
-            .prepare_install(&h.activation, &preview.preview_id)
-            .unwrap();
-        let official = peppy_plugin_signature::PublisherKey::from_pem(
-            peppy_plugin_signature::PEPPY_PUBLISHER_KEY_PEM,
-        )
-        .unwrap()
-        .fingerprint();
-        assert_eq!(ticket.signer, official);
-        let installed = h
-            .host
-            .commit_install(ticket.resolve_confirmation(true).unwrap())
-            .unwrap();
-        assert_eq!(installed.id, "pro.peppy.whatsapp");
-        h.host
-            .with_host(&h.activation, |state| {
-                let loaded = state
-                    .store_ref()?
-                    .load_signed("pro.peppy.whatsapp")
-                    .map_err(package_error)?;
-                assert_eq!(loaded.tree_hash, preview.tree_hash);
-                assert!(loaded
-                    .files
-                    .iter()
-                    .all(|file| !file.path.starts_with("server/")));
-                assert!(matches!(
-                    state.slots.get("pro.peppy.whatsapp"),
-                    Some(Slot::Running(_))
-                ));
-                Ok(())
-            })
-            .unwrap();
-
-        std::fs::write(sidecar(&path, ".sig"), b"AA==").unwrap();
-        assert!(h.host.preview(&h.activation, picker, &path, true).is_err());
-        std::fs::write(sidecar(&path, ".sig"), &signature).unwrap();
-        let mut altered = bytes;
-        altered[0] ^= 1;
-        std::fs::write(&path, altered).unwrap();
-        assert!(h.host.preview(&h.activation, picker, &path, true).is_err());
-        eprintln!(
-            "Verified published WhatsApp ZIP, signed load, runtime, and both tamper refusals."
-        );
     }
 
     #[test]

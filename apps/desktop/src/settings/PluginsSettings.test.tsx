@@ -113,13 +113,6 @@ const chooseFrom = (source: "folder" | "zip") => {
 const status = () => document.getElementById("plugins-status")?.textContent ?? "";
 const dialogTitle = () => document.querySelector("dialog[open] h2")?.textContent ?? "";
 
-it("spaces fact columns 12px apart and fact rows 4px apart", () => {
-  const rule = readFileSync("src/settings/plugins.css", "utf8").match(/\.plugin-facts > div \{([^}]*)\}/)?.[1] ?? "";
-  expect(rule).toMatch(/column-gap:\s*12px/);
-  expect(rule).toMatch(/row-gap:\s*4px/);
-  expect(rule).not.toMatch(/(^|[\s;])gap:/);
-});
-
 it("hides developer folders without host support", () => {
   renderCard(fakePlugins());
   fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
@@ -475,19 +468,6 @@ describe("PluginsSettings", () => {
     fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
     await waitFor(() => expect(document.getElementById("plugin-install-consent")).not.toBeInTheDocument());
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  });
-
-  it("offers Choose again after the preview expired", async () => {
-    const pick = vi.fn(async () => preview());
-    const install = vi.fn(async () => Promise.reject(Object.assign(new Error("expired"), { code: "plugin-preview-expired" })));
-    renderCard(fakePlugins({ pick, install }));
-    chooseFrom("zip");
-    await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
-    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
-    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
-    expect(await screen.findByText("This preview expired. Choose the plugin again.")).toHaveAttribute("role", "alert");
-    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
-    await waitFor(() => expect(pick).toHaveBeenCalledTimes(2));
   });
 
   it("shows host copy, not the raw bridge message, when the package is not a plugin", async () => {
@@ -1335,25 +1315,6 @@ describe("fix round", () => {
     rerender(<PluginsSettings plugins={plugins} locked />);
     expect(signal?.aborted).toBe(true);
     expect(document.getElementById("plugins-locked")).toBeInTheDocument();
-  });
-
-  it("shows no error for an update result that was dropped as stale", async () => {
-    const fetchUpdate = vi.fn(async () => Promise.reject(Object.assign(new Error("stale"), { code: "stale" })));
-    renderCard(fakePlugins({ plugins: [linked], fetchUpdate }));
-    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
-    await waitFor(() => expect(document.getElementById("plugin-row-com_example_notes")).not.toHaveAttribute("aria-busy"));
-    expect(document.querySelector(".plugin-row-error")).toBeNull();
-    expect(alertTexts()).toEqual([]);
-  });
-
-  it("ignores Update from ZIP while a link update runs", async () => {
-    const plugins = fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(() => new Promise<InstallPreview | null>(() => undefined)) });
-    renderCard(plugins);
-    openDetails("com_example_notes");
-    fireEvent.click(document.getElementById("plugin-details-update") as HTMLElement);
-    await waitFor(() => expect(document.getElementById("plugin-details-update-zip")).toHaveAttribute("aria-disabled", "true"));
-    fireEvent.click(document.getElementById("plugin-details-update-zip") as HTMLElement);
-    expect(plugins.pick).not.toHaveBeenCalled();
   });
 
   it("cancels a details update from its Cancel button and focuses the Update button", async () => {

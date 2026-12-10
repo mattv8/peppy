@@ -24,6 +24,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[test]
 fn restart_marker_preserves_visible_windows_and_backgrounds_hidden_windows() {
     assert!(!crate::restart_in_background(true));
@@ -260,6 +268,7 @@ async fn gateway_refresh_applies_devices_when_capabilities_fail() {
             get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let _server_guard = AbortOnDrop(server.abort_handle());
     let session = std::sync::Arc::new(open(&fixture, &fixture.binding, &[]));
     session
         .client
@@ -365,6 +374,7 @@ async fn older_gateway_refresh_cannot_overwrite_newer_roster() {
             }),
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let _server_guard = AbortOnDrop(server.abort_handle());
     let session = Arc::new(open(&fixture, &fixture.binding, &[]));
     let older = tokio::spawn({
         let session = session.clone();
@@ -2410,11 +2420,57 @@ mod real_server {
         profile: KeyProfile,
         header: VaultCheckHeader,
         fingerprint: String,
-        admin: sqlx::PgPool,
         pool: sqlx::PgPool,
-        schema: String,
+        schema: TestSchema,
         task: tokio::task::JoinHandle<()>,
+        _task_guard: AbortOnDrop,
         event_reads: EventReads,
+    }
+
+    struct TestSchema {
+        database_url: String,
+        name: String,
+        active: bool,
+    }
+
+    impl Drop for TestSchema {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            let database_url = self.database_url.clone();
+            let name = self.name.clone();
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::Builder::new().spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map(|runtime| {
+                        runtime.block_on(async {
+                            tokio::time::timeout(Duration::from_secs(5), async {
+                                let pool = PgPoolOptions::new()
+                                    .max_connections(1)
+                                    .connect(&database_url)
+                                    .await?;
+                                sqlx::query(&format!("DROP SCHEMA IF EXISTS {name} CASCADE"))
+                                    .execute(&pool)
+                                    .await?;
+                                Ok::<_, sqlx::Error>(())
+                            })
+                            .await
+                        })
+                    });
+                let _ = sender.send(result);
+            });
+            if worker.is_err()
+                || !matches!(
+                    receiver.recv_timeout(Duration::from_secs(6)),
+                    Ok(Ok(Ok(Ok(()))))
+                )
+            {
+                eprintln!("failed to clean up test schema {}", self.name);
+            }
+        }
     }
 
     async fn start() -> Server {
@@ -2431,10 +2487,15 @@ mod real_server {
             .execute(&admin)
             .await
             .unwrap();
+        let schema = TestSchema {
+            database_url: database_url.clone(),
+            name: schema,
+            active: true,
+        };
         let mut isolated: url::Url = database_url.parse().unwrap();
         isolated
             .query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
+            .append_pair("options", &format!("-csearch_path={}", schema.name));
         let pool = PgPoolOptions::new()
             .max_connections(5)
             .connect(isolated.as_str())
@@ -2476,6 +2537,7 @@ mod real_server {
         let task = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
+        let task_guard = AbortOnDrop(task.abort_handle());
         Server {
             url: format!("http://{address}"),
             owner: owner.device_token,
@@ -2483,10 +2545,10 @@ mod real_server {
             profile,
             header,
             fingerprint,
-            admin,
             pool,
             schema,
             task,
+            _task_guard: task_guard,
             event_reads,
         }
     }
@@ -2533,13 +2595,17 @@ mod real_server {
                 .filter(|header| **header == bearer)
                 .count()
         }
-        async fn shutdown(self) {
+        async fn shutdown(mut self) {
             self.task.abort();
             let _ = self.task.await;
-            sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema))
-                .execute(&self.admin)
-                .await
-                .unwrap();
+            sqlx::query(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                self.schema.name
+            ))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            self.schema.active = false;
         }
     }
 

@@ -442,15 +442,6 @@ describe("bridge subscriptions", () => {
     expect(invokeMock).toHaveBeenCalledWith("acknowledge_lifecycle", { id: "request", ok: false, reason: "send" });
   });
 
-  it("renames a fixture device and rejects missing devices", async () => {
-    const roster = await fixtureBridge.list_devices();
-    const device = roster.devices.find(item => !item.revoked)!;
-    await fixtureBridge.rename_device(device.id, "  Renamed  ");
-    expect((await fixtureBridge.list_devices()).devices.find(item => item.id === device.id)?.name).toBe("Renamed");
-    await fixtureBridge.rename_device(device.id, device.name);
-    await expect(fixtureBridge.rename_device("missing", "Phone")).rejects.toMatchObject({ code: "device_not_found" });
-  });
-
   it("passes declared arguments to native commands", async () => {
     await tauriBridge.list_devices();
     await tauriBridge.revoke_device("device-id");

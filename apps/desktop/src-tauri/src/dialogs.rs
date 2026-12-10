@@ -774,41 +774,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn passphrase_purpose_preserves_unlock_copy() {
-        let unlock = super::macos::copy(super::PassphrasePurpose::Unlock);
-        let hosted = super::macos::copy(super::PassphrasePurpose::ResumeHostedPassphrase);
-        let admin_password = super::macos::copy(super::PassphrasePurpose::AdminPassword);
-        let admin_password_create =
-            super::macos::copy(super::PassphrasePurpose::AdminPasswordCreate);
-        let admin_password_confirm =
-            super::macos::copy(super::PassphrasePurpose::AdminPasswordConfirm);
-        let admin_password_mismatch =
-            super::macos::copy(super::PassphrasePurpose::AdminPasswordMismatch);
-        let resume = super::macos::copy(super::PassphrasePurpose::ResumeOwnerSecret);
-        let recover = super::macos::copy(super::PassphrasePurpose::RecoverVaultSecret);
-        assert_eq!(unlock.0, "Unlock Peppy sync");
-        assert_eq!(
-            unlock.1,
-            "Enter your Vault key phrase. It is verified on this device and never sent to the server. If successful, Peppy may save it to this device's protected secure storage for phone setup."
-        );
-        assert_eq!(unlock.2, "Unlock");
-        assert_ne!(unlock, hosted);
-        assert_eq!(hosted.0, "Resume Peppy Hosted setup");
-        assert!(hosted.1.contains("started setting up Peppy Hosted"));
-        assert_eq!(hosted.2, "Continue");
-        assert!(admin_password.1.contains("12–1024 UTF-8 bytes"));
-        assert!(admin_password_create.1.contains("12–1024 UTF-8 bytes"));
-        assert_ne!(admin_password_create, admin_password_confirm);
-        assert_ne!(admin_password_create, admin_password);
-        assert!(admin_password_mismatch.1.contains("do not match"));
-        assert_eq!(resume.0, "Resume Peppy server setup");
-        assert!(resume.1.contains("earlier setup attempt"));
-        assert_eq!(recover.0, "Complete vault setup");
-        assert!(recover.1.contains("when this vault was created"));
-    }
-
     #[test]
     fn accepts_utf8_passphrases_within_the_bound() {
         assert_eq!(

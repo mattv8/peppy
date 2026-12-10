@@ -180,6 +180,10 @@ describe("MarkAllReadAction", () => {
       await act(async () => { await Promise.resolve(); });
       act(() => { vi.advanceTimersByTime(TOAST_DISMISS_MS); });
       expect(toast).toHaveTextContent("Marked 1 message as read.");
+      act(() => { screen.getByRole("button", { name: "Dismiss notification" }).blur(); });
+      await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+      act(() => { vi.advanceTimersByTime(TOAST_DISMISS_MS); });
+      expect(screen.getByRole("status")).toBeEmptyDOMElement();
     });
 
     it("starts the next toast dismissal timer after dismissing a focused toast", async () => {

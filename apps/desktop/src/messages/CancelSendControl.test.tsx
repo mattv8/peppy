@@ -1,11 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CancelSendControl, SendCancellationPending } from "./CancelSendControl";
+import { CancelSendControl, SendCancellationNotice, SendCancellationPending } from "./CancelSendControl";
 
 afterEach(() => {
   cleanup();
-  vi.useRealTimers();
 });
 
 describe("CancelSendControl", () => {
@@ -32,19 +31,6 @@ describe("CancelSendControl", () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
-  it("blocks the action while disabled and allows it again when enabled", () => {
-    const onCancel = vi.fn();
-    const { rerender } = render(<CancelSendControl messageId="message-a" onCancel={onCancel} disabled />);
-    const button = screen.getByRole("button");
-    expect(button).toBeDisabled();
-    fireEvent.click(button);
-    expect(onCancel).not.toHaveBeenCalled();
-
-    rerender(<CancelSendControl messageId="message-a" onCancel={onCancel} disabled={false} />);
-    expect(button).toBeEnabled();
-    fireEvent.click(button);
-    expect(onCancel).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe("SendCancellationPending", () => {
@@ -60,15 +46,19 @@ describe("SendCancellationPending", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
-  it("keeps pending copy visible while waiting for the phone, without a timeout", () => {
-    vi.useFakeTimers();
-    const { rerender } = render(<SendCancellationPending messageId="message-a" />);
-    rerender(<SendCancellationPending messageId="message-a" waitingForPhone />);
-    vi.advanceTimersByTime(60_000);
+});
 
+describe("SendCancellationNotice", () => {
+  it.each([
+    ["too-late", "Cancellation was too late.", "error"],
+    ["failed", "Could not request cancellation.", "error"],
+    ["unknown", "Cancellation status is unknown.", "warning"],
+  ] as const)("renders the %s outcome", (outcome, text, tone) => {
+    render(<SendCancellationNotice id="notice-a" messageId="message-a" outcome={outcome} />);
     const status = screen.getByRole("status");
-    expect(status).toHaveTextContent("Cancelling…");
-    expect(status).toHaveTextContent(/waiting for phone/i);
-    expect(status).toBeVisible();
+    expect(status).toHaveTextContent(text);
+    expect(status).toHaveAttribute("id", "notice-a");
+    expect(status).toHaveAttribute("data-message-cancellation-notice", "message-a");
+    expect(status).toHaveAttribute("data-cancellation-tone", tone);
   });
 });

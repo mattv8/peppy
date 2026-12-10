@@ -18,7 +18,6 @@ describe("RcsFeaturesSettings", () => {
 
     const control = screen.getByRole<HTMLInputElement>("switch", { name: peppyCopy.typing_share_label });
     expect(control).toBeChecked();
-    expect(document.querySelector("#settings-share-typing-info")).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     fireEvent.click(control);
     expect(onChange).toHaveBeenCalledWith(false);

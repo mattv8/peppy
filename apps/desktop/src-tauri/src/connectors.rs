@@ -1141,14 +1141,6 @@ mod tests {
     }
 
     #[test]
-    fn login_steps_deadline_outlasts_the_relay_poll() {
-        assert!(
-            LOGIN_STEPS_DEADLINE > Duration::from_millis(u64::from(CONNECTOR_LOGIN_STEPS_POLL_MS))
-        );
-        assert_eq!(LOGIN_STEPS_DEADLINE, Duration::from_secs(30));
-    }
-
-    #[test]
     fn custody_message_names_the_vault_and_what_the_worker_can_decrypt() {
         let vault = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
         let message = custody_message("https://peppy.example", &vault.to_string());

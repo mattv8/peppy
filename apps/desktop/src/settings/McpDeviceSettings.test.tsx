@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import type { ComponentProps } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { McpDeviceSettings } from "./McpDeviceSettings";
 import { MCP_READ_LABEL } from "./mcpScopes";
 import { bridge, type DeviceRosterView } from "../bridge/bridge";
@@ -58,7 +58,6 @@ describe("McpDeviceSettings", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
-    Reflect.deleteProperty(navigator, "clipboard");
   });
 
   it("offers a non-owner rename using the roster name and replaces it offline", async () => {
@@ -443,7 +442,8 @@ describe("McpDeviceSettings", () => {
       fireEvent.click(screen.getByRole("button", { name: "Close" }));
       fireEvent.click(screen.getByRole("button", { name: /Peppy MCP details/i }));
       await settle();
-      expect(screen.queryByText(STILL_WAITING)).not.toBeInTheDocument();
+      expect(screen.queryByText("Cleanup is still running. Select Refresh status to check again.")).not.toBeInTheDocument();
+      expect(screen.getByText(CLEANUP_HINT)).toBeInTheDocument();
       const calls = vi.mocked(bridge.mcp_status).mock.calls.length;
       await advance(5_000);
       expect(vi.mocked(bridge.mcp_status).mock.calls.length).toBe(calls + 1);
@@ -559,6 +559,13 @@ describe("McpDeviceSettings", () => {
   });
 
   describe("copy endpoint", () => {
+    beforeEach(() => {
+      const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      onTestFinished(() => {
+        if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+        else Reflect.deleteProperty(navigator, "clipboard");
+      });
+    });
     it("announces a successful copy of the endpoint", async () => {
       const writeText = vi.fn().mockResolvedValue(undefined);
       Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });

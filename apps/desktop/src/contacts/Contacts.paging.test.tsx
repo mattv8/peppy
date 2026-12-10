@@ -185,15 +185,14 @@ describe("ContactsView paging", () => {
   });
 
   it("shows count progress only after the load has lasted 500 ms and the loaded count is a valid ratio", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
-    try {
-      vi.mocked(bridge.list_contact_books).mockResolvedValue(bookWithCount(401));
-      const second = deferred<ContactPage>();
-      vi.mocked(bridge.list_contacts_page).mockImplementation((_book, { cursor }) => cursor === undefined ? Promise.resolve({ contacts: contactsFrom(0, PAGE_SIZE), total: 401, nextCursor: "200" }) : second.promise);
-      const { container } = render(<ContactsView />);
-      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-      await screen.findByText("Person 0");
+    vi.mocked(bridge.list_contact_books).mockResolvedValue(bookWithCount(401));
+    const second = deferred<ContactPage>();
+    vi.mocked(bridge.list_contacts_page).mockImplementation((_book, { cursor }) => cursor === undefined ? Promise.resolve({ contacts: contactsFrom(0, PAGE_SIZE), total: 401, nextCursor: "200" }) : second.promise);
+    const { container } = render(<ContactsView />);
+    await screen.findByText("Person 0");
 
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
       await revealSentinel();
       act(() => { vi.advanceTimersByTime(499); });
       expect(container.querySelector("#contacts-count")).toHaveAttribute("data-count-state", "known");

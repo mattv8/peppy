@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AttachmentStorageSettingsHost, HostedAccountSettings } from "./HostedAccountSettings";
 import { bridge, type HostedAccountView } from "../bridge/bridge";
 
@@ -334,6 +334,11 @@ describe("HostedAccountSettings", () => {
 
     // Browsers resolve state updates made in microtasks under the originating discrete
     // event (window.event), so the refresh commit can land before the action's finally clears pending.
+    const eventDescriptor = Object.getOwnPropertyDescriptor(window, "event");
+    onTestFinished(() => {
+      if (eventDescriptor) Object.defineProperty(window, "event", eventDescriptor);
+      else Reflect.deleteProperty(window, "event");
+    });
     Object.defineProperty(window, "event", { configurable: true, value: { type: "click" } });
     try {
       refresh.resolve(account());
@@ -383,6 +388,8 @@ describe("AttachmentStorageSettingsHost", () => {
   beforeEach(() => {
     vi.mocked(bridge.attachment_retention_status!).mockReset();
     vi.mocked(bridge.attachment_retention_status!).mockResolvedValue({ kind: "unsupported" });
+    vi.mocked(bridge.purchase_options).mockReset().mockResolvedValue({ appStore: false, website: true });
+    vi.mocked(bridge.billing_summary).mockReset().mockResolvedValue({ provider: "none", manageableIn: "none", planActive: false, storagePacks: 0, storageRenewsWithoutPlan: false, deletionPending: false });
   });
 
   const status = (overrides: Record<string, unknown> = {}): import("../bridge/bridge").AttachmentRetentionStatusResult => ({
@@ -420,7 +427,7 @@ describe("AttachmentStorageSettingsHost", () => {
     render(<AttachmentStorageSettingsHost onManageStorage={vi.fn()} />);
 
     expect(await screen.findByText(/Storage policy status is unavailable/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Manage storage on the website" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Manage storage on the website" })).toBeInTheDocument();
   });
 
   it("hides website management for Google Play billing", async () => {
@@ -456,13 +463,13 @@ describe("AttachmentStorageSettingsHost", () => {
     render(<AttachmentStorageSettingsHost onManageStorage={vi.fn()} />);
 
     await waitFor(() => expect(document.getElementById("attachment-storage-loading")).not.toBeInTheDocument());
-    expect(screen.getByRole("button", { name: "Manage storage on the website" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Manage storage on the website" })).toBeInTheDocument();
     expect(screen.queryByText("When automatic cleanup is enabled")).not.toBeInTheDocument();
 
     cleanup();
     render(<AttachmentStorageSettingsHost manageStorageUrl="https://account.example.test/billing" />);
     await waitFor(() => expect(document.getElementById("attachment-storage-loading")).not.toBeInTheDocument());
-    expect(screen.getByRole("link", { name: /manage storage on the website/i })).toHaveAttribute("href", "https://account.example.test/billing");
+    expect(await screen.findByRole("link", { name: /manage storage on the website/i })).toHaveAttribute("href", "https://account.example.test/billing");
   });
 
   it("does not announce an unavailable status while the initial storage read is pending", () => {

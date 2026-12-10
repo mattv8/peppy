@@ -101,7 +101,7 @@ sqlx = { version = "=0.8.6", default-features = false, features = ["postgres", "
 axum = "=0.8.9"
 ed25519-dalek = "=3.0.0"
 p256 = { version = "=0.14.0", features = ["ecdsa", "pem"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "test-util"] }
 tokio-rustls = "0.26"
 # Loopback destinations for the plugin fetch tests only; dev-dependency features never reach release builds.
 peppy-egress-policy = { path = "../../../crates/egress-policy", version = "0.1.0", features = ["test-support"] }

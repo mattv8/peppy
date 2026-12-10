@@ -204,7 +204,9 @@ describe("App media wiring", () => {
     const caption = article.querySelector("[data-message-caption]")!;
     const subject = article.querySelector<HTMLElement>(".message-subject")!;
     expect(caption).toContainElement(subject);
-    expect(caption.compareDocumentPosition(subject) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const body = caption.querySelector("p:not(.message-subject)")!;
+    expect(body).toHaveTextContent("Watch this");
+    expect(body.nextElementSibling).toBe(subject);
     expect(subject.querySelector("bdi")?.textContent).toBe(bidiSubject);
   });
 

@@ -464,6 +464,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "subprocess helper"]
     fn child_holds_a_live_owner_until_its_stdin_closes() {
         let Ok(root) = std::env::var("PEPPY_ICON_CHILD_ROOT") else {
             return;
@@ -492,6 +493,7 @@ mod tests {
                     "--exact",
                     "notification_icon::files::tests::child_holds_a_live_owner_until_its_stdin_closes",
                     "--nocapture",
+                    "--ignored",
                 ])
                 .env("PEPPY_ICON_CHILD_ROOT", directory.path())
                 .stdin(Stdio::piped())

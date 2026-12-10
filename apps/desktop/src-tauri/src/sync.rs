@@ -4525,20 +4525,54 @@ mod first_snapshot_tests {
 
     #[tokio::test]
     async fn live_loop_recovers_before_network_replay() {
-        let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let data = Arc::new(std::sync::OnceLock::<(String, Client)>::new());
+        let server_data = data.clone();
+        let (observed, mut observations) = tokio::sync::mpsc::unbounded_channel();
+        let (origin, _) =
+            crate::contacts::tests::mock_server(move |method, path, _| {
+                let (vault, client) = server_data.get().unwrap();
+                match (method, path) {
+                    ("GET", "/v1/vault") => (200, vault.clone()),
+                    ("GET", path) if path.starts_with("/v1/events?") => {
+                        observed
+                            .send(client.decoder_recovery_pending().unwrap().is_none())
+                            .unwrap();
+                        (
+                            200,
+                            r#"{"high_water_cursor":"0","replay_floor_cursor":"0","next_after":null,"events":[]}"#.into(),
+                        )
+                    }
+                    _ => (404, r#"{"code":"not_found"}"#.into()),
+                }
+            })
+            .await;
+        let fixture = crate::tests::fixture_at(&origin);
         let session = Arc::new(crate::tests::open_deferred(&fixture, &fixture.binding, &[]));
         crate::tests::unlock(&session, &fixture);
+        assert!(session.client.decoder_recovery_pending().unwrap().is_some());
+        let vault = serde_json::json!({
+            "vault_id": fixture.binding.vault_id,
+            "device_id": fixture.binding.device_id,
+            "public_key_profile": fixture.profile,
+            "encrypted_vault_check_header": STANDARD.encode(serde_json::to_vec(&fixture.header).unwrap()),
+            "profile_fingerprint": fixture.profile.fingerprint().unwrap(),
+        })
+        .to_string();
+        assert!(data.set((vault, session.client.clone())).is_ok());
         session.mark_first_snapshot_served();
         let task = tokio::spawn(live(session.clone()));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while session.client.decoder_recovery_pending().unwrap().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let recovered_before_replay =
+            tokio::time::timeout(Duration::from_secs(5), observations.recv())
+                .await
+                .expect("no replay request")
+                .expect("recorder closed");
         session.cancel.cancel();
         task.await.unwrap();
+        assert!(
+            recovered_before_replay,
+            "replay started before decoder recovery"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5012,7 +5046,7 @@ mod first_snapshot_tests {
         .unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn first_snapshot_timeout_returns_without_a_window() {
         let session = session();
         let start = tokio::time::Instant::now();
