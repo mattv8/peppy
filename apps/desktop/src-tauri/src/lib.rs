@@ -199,6 +199,7 @@ type ReleasedMediaCapabilities = Vec<(Arc<Session>, AttachmentId)>;
 type StoredMediaCapability = (OpenMediaView, ReleasedMediaCapabilities);
 
 const STAGED_COMPOSER_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const STAGED_COMPOSER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_STAGED_COMPOSER_SNAPSHOTS: usize = 16;
 const DEFERRED_PANEL_STATE_EVENT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(250);
@@ -237,6 +238,7 @@ struct CachedConfig {
 }
 
 struct StagedComposerSnapshot {
+    ticket: u64,
     session: Arc<Session>,
     conversation: ConversationId,
     session_invalidation: u64,
@@ -247,38 +249,60 @@ struct StagedComposerSnapshot {
 #[derive(Default)]
 struct StagedComposerStore {
     next_ticket: u64,
-    tickets: HashMap<String, u64>,
+    pending: HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>,
     entries: HashMap<String, StagedComposerSnapshot>,
-    panel_consumed: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    next_panel_registration: u64,
+    panel_consumed: HashMap<String, (u64, tokio::sync::oneshot::Sender<()>)>,
 }
 
 impl StagedComposerStore {
+    fn register_panel(&mut self, label: &str) -> DeferredPanelWaiter {
+        self.next_panel_registration = self.next_panel_registration.wrapping_add(1).max(1);
+        let id = self.next_panel_registration;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.panel_consumed.insert(label.to_owned(), (id, sender));
+        DeferredPanelWaiter {
+            id,
+            receiver,
+            deadline: tokio::time::Instant::now() + DEFERRED_PANEL_STATE_EVENT_TIMEOUT,
+        }
+    }
+
+    fn remove_panel_registration(&mut self, label: &str, id: u64) {
+        if self
+            .panel_consumed
+            .get(label)
+            .is_some_and(|entry| entry.0 == id)
+        {
+            self.panel_consumed.remove(label);
+        }
+    }
+
     fn evict_expired(&mut self, now: Instant) {
         self.entries.retain(|_, entry| {
             now.saturating_duration_since(entry.staged_at) <= STAGED_COMPOSER_SNAPSHOT_TTL
         });
     }
 
-    fn reserve_ticket(&mut self, label: &str, now: Instant) -> u64 {
+    fn reserve_ticket(&mut self, label: &str, now: Instant) -> Option<u64> {
         self.evict_expired(now);
+        if self.pending.contains_key(label) || self.entries.contains_key(label) {
+            return None;
+        }
         self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
         let ticket = self.next_ticket;
-        self.entries.remove(label);
-        if !self.tickets.contains_key(label) && self.tickets.len() >= MAX_STAGED_COMPOSER_SNAPSHOTS
-        {
-            if let Some(evict) = self.tickets.keys().next().cloned() {
-                self.tickets.remove(&evict);
-            }
+        if self.pending.len() >= MAX_STAGED_COMPOSER_SNAPSHOTS {
+            return None;
         }
-        self.tickets.insert(label.to_owned(), ticket);
-        ticket
+        let (sender, _) = tokio::sync::watch::channel(false);
+        self.pending.insert(label.to_owned(), (ticket, sender));
+        Some(ticket)
     }
 
     fn finish_stage(&mut self, label: &str, ticket: u64, entry: StagedComposerSnapshot) -> bool {
-        if self.tickets.get(label) != Some(&ticket) {
+        if self.pending.get(label).map(|entry| entry.0) != Some(ticket) {
             return false;
         }
-        self.tickets.remove(label);
         self.evict_expired(entry.staged_at);
         if !self.entries.contains_key(label) && self.entries.len() >= MAX_STAGED_COMPOSER_SNAPSHOTS
         {
@@ -302,7 +326,6 @@ impl StagedComposerStore {
         effective_conversation: ConversationId,
         now: Instant,
     ) -> Option<(Snapshot, DeferredHydration)> {
-        self.tickets.remove(label);
         let entry = self.entries.remove(label)?;
         if now.saturating_duration_since(entry.staged_at) > STAGED_COMPOSER_SNAPSHOT_TTL {
             return None;
@@ -320,15 +343,63 @@ impl StagedComposerStore {
     }
 
     fn purge_all(&mut self) {
-        self.tickets.clear();
+        self.pending.clear();
         self.entries.clear();
     }
 
     fn purge_label(&mut self, label: &str) {
-        self.tickets.remove(label);
+        self.pending.remove(label);
         self.entries.remove(label);
         self.panel_consumed.remove(label);
     }
+}
+
+pub(crate) struct DeferredPanelWaiter {
+    id: u64,
+    receiver: tokio::sync::oneshot::Receiver<()>,
+    deadline: tokio::time::Instant,
+}
+
+struct StagedComposerGuard {
+    store: Arc<Mutex<StagedComposerStore>>,
+    label: String,
+    ticket: u64,
+}
+
+impl Drop for StagedComposerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut store) = self.store.lock() {
+            if store.pending.get(&self.label).map(|entry| entry.0) == Some(self.ticket) {
+                store.pending.remove(&self.label);
+            }
+        }
+    }
+}
+
+fn reserve_staged_composer(state: &AppState, label: &str) -> Option<StagedComposerGuard> {
+    let ticket = state
+        .staged_composers
+        .lock()
+        .ok()?
+        .reserve_ticket(label, Instant::now())?;
+    Some(StagedComposerGuard {
+        store: state.staged_composers.clone(),
+        label: label.to_owned(),
+        ticket,
+    })
+}
+
+fn build_with_staged_reservation<T>(
+    state: &AppState,
+    label: &str,
+    reserve: bool,
+    build: impl FnOnce() -> BridgeResult<T>,
+) -> BridgeResult<(T, Option<StagedComposerGuard>)> {
+    let stage = reserve
+        .then(|| reserve_staged_composer(state, label))
+        .flatten();
+    let window = build()?;
+    Ok((window, stage))
 }
 
 pub struct AppState {
@@ -1052,7 +1123,7 @@ impl AppState {
         }
     }
 
-    fn take_staged_composer_snapshot(
+    async fn take_staged_composer_snapshot(
         &self,
         label: &str,
         session: &Arc<Session>,
@@ -1062,41 +1133,91 @@ impl AppState {
             self.purge_staged_composer_snapshots();
             return None;
         }
+        let (ticket, mut receiver) = {
+            let mut store = self.staged_composers.lock().ok()?;
+            if let Some(entry) =
+                store.take_valid(label, session, effective_conversation, Instant::now())
+            {
+                return Some(entry);
+            }
+            let (ticket, sender) = store.pending.get(label)?;
+            (*ticket, sender.subscribe())
+        };
+        let _ = tokio::time::timeout(STAGED_COMPOSER_WAIT, receiver.changed()).await;
+        if self.app_locked.load(Ordering::Acquire) {
+            self.purge_staged_composer_snapshots();
+            return None;
+        }
         let mut store = self.staged_composers.lock().ok()?;
+        if store
+            .pending
+            .get(label)
+            .is_some_and(|entry| entry.0 != ticket)
+            || store
+                .entries
+                .get(label)
+                .is_some_and(|entry| entry.ticket != ticket)
+        {
+            return None;
+        }
+        if store.pending.get(label).map(|entry| entry.0) == Some(ticket) {
+            store.pending.remove(label);
+        }
         store.take_valid(label, session, effective_conversation, Instant::now())
     }
 
-    pub(crate) fn prestage_composer_snapshot_for_window(
+    fn prestage_reserved_composer_snapshot(
         &self,
         label: &str,
         session: Arc<Session>,
         conversation: ConversationId,
+        stage: StagedComposerGuard,
     ) -> BridgeResult<bool> {
+        let ticket = stage.ticket;
+        let operation = match admit_update_operation(self) {
+            Ok(operation) => operation,
+            Err(_) => return Ok(false),
+        };
+        let _work = (stage, operation);
+        if self
+            .staged_composers
+            .lock()
+            .map_err(|_| BridgeError::host_state())?
+            .pending
+            .get(label)
+            .map(|entry| entry.0)
+            != Some(ticket)
+        {
+            return Ok(false);
+        }
         if self.app_locked.load(Ordering::Acquire) || session.cancel.is_cancelled() {
             return Ok(false);
         }
         session.bind_staged_purge(self.staged_purge_hook());
-        let ticket = self
-            .staged_composers
-            .lock()
-            .map_err(|_| BridgeError::host_state())?
-            .reserve_ticket(label, Instant::now());
         let origin = self.config()?.origin;
-        let preferences = session.notification_preferences(&self.notifications)?;
         let invalidation = session.staged_invalidation_generation();
+        if session
+            .client
+            .decoder_recovery_pending()
+            .map_err(error::core_error)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let Some(preferences) = session
+            .client
+            .notification_preferences()
+            .map_err(error::core_error)?
+        else {
+            return Ok(false);
+        };
         if let Some(target) = session.redirected_conversation(conversation)? {
             if target != conversation {
-                if let Ok(mut store) = self.staged_composers.lock() {
-                    if store.tickets.get(label) == Some(&ticket) {
-                        store.tickets.remove(label);
-                    }
-                }
                 return Ok(false);
             }
         }
-        let payload = session.snapshot_scoped(
+        let payload = session.snapshot_scoped_for_staging(
             &conversation.to_string(),
-            None,
             head(),
             origin,
             preferences,
@@ -1105,11 +1226,6 @@ impl AppState {
             || session.cancel.is_cancelled()
             || session.staged_invalidation_generation() != invalidation
         {
-            if let Ok(mut store) = self.staged_composers.lock() {
-                if store.tickets.get(label) == Some(&ticket) {
-                    store.tickets.remove(label);
-                }
-            }
             return Ok(false);
         }
         let stored = self
@@ -1120,6 +1236,7 @@ impl AppState {
                 label,
                 ticket,
                 StagedComposerSnapshot {
+                    ticket,
                     session,
                     conversation,
                     session_invalidation: invalidation,
@@ -1578,13 +1695,14 @@ pub(crate) fn spawn_staged_composer_snapshot(
     app: &tauri::AppHandle,
     session: Arc<Session>,
     conversation: ConversationId,
+    stage: StagedComposerGuard,
 ) {
     let label = format!("{}{}", tray::COMPOSER_PREFIX, conversation);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let _ = blocking(move || {
             let state = app.state::<AppState>();
-            state.prestage_composer_snapshot_for_window(&label, session, conversation)
+            state.prestage_reserved_composer_snapshot(&label, session, conversation, stage)
         })
         .await;
     });
@@ -1593,44 +1711,58 @@ pub(crate) fn spawn_staged_composer_snapshot(
 pub(crate) fn register_deferred_panel_state_event(
     app: &tauri::AppHandle,
     label: &str,
-) -> tokio::sync::oneshot::Receiver<()> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+) -> DeferredPanelWaiter {
     let state = app.state::<AppState>();
-    if let Ok(mut store) = state.staged_composers.lock() {
-        store.panel_consumed.insert(label.to_owned(), tx);
+    let waiter = match state.staged_composers.lock() {
+        Ok(mut store) => store.register_panel(label),
+        Err(_) => {
+            let (_, receiver) = tokio::sync::oneshot::channel();
+            DeferredPanelWaiter {
+                id: 0,
+                receiver,
+                deadline: tokio::time::Instant::now() + DEFERRED_PANEL_STATE_EVENT_TIMEOUT,
+            }
+        }
     };
-    rx
+    waiter
 }
 
 pub(crate) fn spawn_deferred_panel_state_event(
     app: tauri::AppHandle,
     label: String,
-    rx: tokio::sync::oneshot::Receiver<()>,
+    waiter: DeferredPanelWaiter,
 ) {
     tauri::async_runtime::spawn(async move {
+        let DeferredPanelWaiter {
+            id,
+            receiver,
+            deadline,
+        } = waiter;
         tokio::select! {
-            _ = rx => {}
-            _ = tokio::time::sleep(DEFERRED_PANEL_STATE_EVENT_TIMEOUT) => {}
+            _ = receiver => {}
+            _ = tokio::time::sleep_until(deadline) => {}
         }
         if let Some(state) = app.try_state::<AppState>() {
             if let Ok(mut store) = state.staged_composers.lock() {
-                store.panel_consumed.remove(&label);
+                store.remove_panel_registration(&label, id);
             }
         }
         let _ = app.emit(STATE_EVENT, ());
     });
 }
 
-fn notify_panel_initial_load_complete(state: &AppState, label: &str) {
-    if label == tray::MAIN {
+fn notify_panel_initial_load_complete(state: &AppState, label: &str, registration: Option<u64>) {
+    let Some(registration) = registration else {
         return;
-    }
-    let sender = state
-        .staged_composers
-        .lock()
-        .ok()
-        .and_then(|mut store| store.panel_consumed.remove(label));
-    if let Some(tx) = sender {
+    };
+    let sender = state.staged_composers.lock().ok().and_then(|mut store| {
+        if store.panel_consumed.get(label).map(|entry| entry.0) == Some(registration) {
+            store.panel_consumed.remove(label)
+        } else {
+            None
+        }
+    });
+    if let Some((_, tx)) = sender {
         let _ = tx.send(());
     }
 }
@@ -1714,17 +1846,6 @@ pub(crate) async fn load_state_for_window_with_options(
         .await;
     }
     let source = tray::composer_conversation(label).ok_or_else(window_error)?;
-    if !metadata_only && history_from_message_id.is_none() {
-        if let Ok(Some(effective_conversation)) =
-            effective_composer_conversation(state, label, &session, conversation_id.as_deref())
-        {
-            if let Some(staged) =
-                state.take_staged_composer_snapshot(label, &session, effective_conversation)
-            {
-                return Ok(staged);
-            }
-        }
-    }
     let redirected = blocking({
         let session = session.clone();
         move || session.redirected_conversation(source)
@@ -1784,6 +1905,12 @@ async fn load_state(
     metadata_only: Option<bool>,
     conversation_only: Option<bool>,
 ) -> BridgeResult<Snapshot> {
+    let panel_registration = state.staged_composers.lock().ok().and_then(|store| {
+        store
+            .panel_consumed
+            .get(window.label())
+            .map(|entry| entry.0)
+    });
     let result = async {
         let operation = admit_update_operation(&state)?;
         if state.app_locked.load(Ordering::Acquire) {
@@ -1809,7 +1936,7 @@ async fn load_state(
             && !metadata_only_flag
             && history_from_message_id.is_none()
         {
-            effective_composer_conversation(
+            match effective_composer_conversation(
                 &state,
                 window.label(),
                 &session,
@@ -1817,13 +1944,18 @@ async fn load_state(
             )
             .ok()
             .flatten()
-            .and_then(|effective_conversation| {
-                state.take_staged_composer_snapshot(
-                    window.label(),
-                    &session,
-                    effective_conversation,
-                )
-            })
+            {
+                Some(effective_conversation) => {
+                    state
+                        .take_staged_composer_snapshot(
+                            window.label(),
+                            &session,
+                            effective_conversation,
+                        )
+                        .await
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -1884,7 +2016,7 @@ async fn load_state(
             session.notify_deferred_follow_up();
         }
         start_search_index_driver(app, session);
-        notify_panel_initial_load_complete(&state, window.label());
+        notify_panel_initial_load_complete(&state, window.label(), panel_registration);
         Ok(snapshot)
     }
     .await;
@@ -7321,12 +7453,7 @@ async fn new_composer(app: tauri::AppHandle, conversation: Option<String>) -> Br
             (conv, Some(session))
         }
     };
-    let created = tray::open_composer(&app, conversation)?;
-    if created {
-        if let Some(session) = session {
-            spawn_staged_composer_snapshot(&app, session, conversation);
-        }
-    }
+    tray::open_composer(&app, conversation, session)?;
     Ok(())
 }
 

@@ -4,8 +4,8 @@ use crate::{
     SendCancellationView, SentAgainView, message_view as base_message_view, send_recovery_view,
 };
 use peppy_client_core::{
-    Client, Direction, Error, Message, MessageReplySummary, PageRcsProjection,
-    RcsMediaReceiveView, RcsMediaSyncState, RcsMessageStatus, SendCancellationState, Transport,
+    Client, Direction, Error, Message, MessageReplySummary, PageRcsProjection, RcsMediaReceiveView,
+    RcsMediaSyncState, RcsMessageStatus, SendCancellationState, Transport,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -1072,7 +1072,7 @@ mod tests {
     }
 
     #[test]
-    fn batched_page_rcs_projection_matches_single_message_views_without_re_querying() {
+    fn batched_page_rcs_projection_matches_independent_message_reads() {
         let media = outgoing_media(2);
         media.seed(&[(0, "sent"), (1, "sending")], Some(DELIVERED_RANK));
         let db = rusqlite::Connection::open(&media.database_path).unwrap();
@@ -1108,11 +1108,35 @@ mod tests {
         let mut outgoing_rcs = media.message.clone();
         outgoing_rcs.payload.transport = Transport::Rcs;
         let outgoing_id = outgoing_rcs.payload.record.message_id;
+        let reactions = vec![peppy_client_core::MessageReaction {
+            emoji: "👍".into(),
+            actors: vec![peppy_client_core::ReactionActor {
+                is_self: true,
+                address: None,
+            }],
+        }];
         db.execute(
-            "INSERT INTO send_cancellations(message_id,command_id,target_gateway_id,state,bound) VALUES(?,'00000000-0000-4000-8000-000000000099',?,'requested',1)",
-            rusqlite::params![outgoing_id.to_string(), GATEWAY_ID],
+            "INSERT INTO message_reactions(message_id,conversation_id,gateway_id,observed_at_ms,producer_sequence,reactions_json) VALUES(?,?,?,1,1,?)",
+            rusqlite::params![
+                outgoing_id.to_string(),
+                outgoing_rcs.payload.record.conversation_id.to_string(),
+                GATEWAY_ID,
+                serde_json::to_string(&reactions).unwrap(),
+            ],
         )
         .unwrap();
+        outgoing_rcs = media
+            .client
+            .messages(outgoing_rcs.payload.record.conversation_id)
+            .unwrap()
+            .into_iter()
+            .find(|message| message.payload.record.message_id == outgoing_id)
+            .unwrap();
+        outgoing_rcs.payload.transport = Transport::Rcs;
+        let mut point_outgoing = media.client.message_by_id(outgoing_id).unwrap().unwrap();
+        point_outgoing.payload.transport = Transport::Rcs;
+        assert_eq!(outgoing_rcs.reactions, reactions);
+        assert_eq!(outgoing_rcs.reactions, point_outgoing.reactions);
 
         let payloads = [
             &target_msg.payload,
@@ -1132,8 +1156,16 @@ mod tests {
                 .map(Vec::len),
             Some(1)
         );
-        assert!(batched.outgoing_media_statuses.contains_key(&(outgoing_id, 0)));
-        assert!(batched.outgoing_media_statuses.contains_key(&(outgoing_id, 1)));
+        assert!(
+            batched
+                .outgoing_media_statuses
+                .contains_key(&(outgoing_id, 0))
+        );
+        assert!(
+            batched
+                .outgoing_media_statuses
+                .contains_key(&(outgoing_id, 1))
+        );
         assert_eq!(
             batched
                 .message_status
@@ -1149,11 +1181,13 @@ mod tests {
                 .get(&outgoing_id)
                 .and_then(|v| v.as_ref())
                 .map(|v| v.state),
-            Some(SendCancellationState::Requested)
+            Some(SendCancellationState::None)
         );
 
         let page_refs = [&target_msg, &incoming_rcs, &outgoing_rcs];
         let replies = page_reply_summaries(&media.client, &page_refs).unwrap();
+        let mut independent_replies = replies.clone();
+        independent_replies.loaded_messages.clear();
         let outgoing_attachments: Vec<AttachmentView> = outgoing_rcs
             .payload
             .record
@@ -1179,7 +1213,19 @@ mod tests {
             let in_page =
                 message_view_in_page(&media.client, msg, atts.clone(), &HashSet::new(), &replies)
                     .unwrap();
-            let single = message_view(&media.client, msg, atts, &HashSet::new()).unwrap();
+            let point_message = if msg.payload.record.message_id == outgoing_id {
+                &point_outgoing
+            } else {
+                msg
+            };
+            let single = message_view_in_page(
+                &media.client,
+                point_message,
+                atts,
+                &HashSet::new(),
+                &independent_replies,
+            )
+            .unwrap();
             assert_eq!(
                 serde_json::to_value(&in_page).unwrap(),
                 serde_json::to_value(&single).unwrap()

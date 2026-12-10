@@ -349,7 +349,12 @@ pub fn network_conversations(client: &Client) -> Result<Vec<ConversationView>, E
     let accounts: std::collections::HashMap<(String, String), NetworkAccountView> = client
         .network_accounts()?
         .into_iter()
-        .map(|account| ((account.network.clone(), account.account_id.clone()), account))
+        .map(|account| {
+            (
+                (account.network.clone(), account.account_id.clone()),
+                account,
+            )
+        })
         .collect();
     Ok(rows
         .iter()
@@ -360,8 +365,8 @@ pub fn network_conversations(client: &Client) -> Result<Vec<ConversationView>, E
         .collect())
 }
 
-/// `O(1)` lookup of one network conversation as a list row, with its connector account state
-/// attached when available.
+/// Looks up one network conversation as a list row, with its connector account state when available.
+/// Work is independent of other conversations, but counts the selected thread's unread rows.
 pub fn network_conversation(
     client: &Client,
     conversation_id: ConversationId,

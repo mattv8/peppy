@@ -7,18 +7,17 @@ use peppy_client_core::networks::payload::{
     NetworkMessage, NetworkParticipant, NetworkPlaceholder, network_conversation_id,
     network_message_id,
 };
-use peppy_crypto::{KeyPurpose, derive_purpose_key, derive_root_key, encrypt};
+use peppy_crypto::{KeyPurpose, PurposeKey, derive_purpose_key, derive_root_key, encrypt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn sealed_event(
     vault: &Vault,
+    key: &PurposeKey,
     producer: DeviceId,
     sequence: u64,
     payload: PrivatePayload,
 ) -> Envelope {
-    let root = derive_root_key(PASSPHRASE, &vault.profile).unwrap();
-    let key = derive_purpose_key(&root, &vault.profile, KeyPurpose::Event).unwrap();
     let mut envelope = Envelope {
         owner_only: false,
         protocol_version: 1,
@@ -37,7 +36,7 @@ fn sealed_event(
         ciphertext: Vec::new(),
     };
     let plain = serde_json::to_vec(&payload).unwrap();
-    let encrypted = encrypt(&key, &envelope.aad_bytes().unwrap(), &plain).unwrap();
+    let encrypted = encrypt(key, &envelope.aad_bytes().unwrap(), &plain).unwrap();
     envelope.ciphertext = [encrypted.nonce.as_slice(), &encrypted.ciphertext].concat();
     envelope
 }
@@ -97,7 +96,11 @@ fn desktop_cache_size_and_query_plans_eliminate_table_scans() {
     let cfg = config(&dir, "plans", &vault);
     let client = unlocked(&cfg, &vault);
 
-    assert_eq!(current_schema_version(), 69, "SCHEMA_VERSION must remain 69");
+    assert_eq!(
+        current_schema_version(),
+        69,
+        "SCHEMA_VERSION must remain 69"
+    );
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     assert_eq!(
@@ -165,18 +168,18 @@ fn desktop_cache_size_and_query_plans_eliminate_table_scans() {
         "reactions::support_view must not SCAN rcs_link_eligibility_projection: {support_plan:?}"
     );
 
-    let own_request_plan = &plans["reaction_own_request"];
+    let own_request_plan = &plans["reaction_batch_own_request"];
     assert!(
         own_request_plan
             .iter()
             .any(|step| step.contains("reaction_requests_by_message")),
-        "reactions::own_request must use reaction_requests_by_message, got: {own_request_plan:?}"
+        "batch reaction requests must use reaction_requests_by_message, got: {own_request_plan:?}"
     );
     assert!(
         !own_request_plan
             .iter()
             .any(|step| step.starts_with("SCAN reaction_requests")),
-        "reactions::own_request must not SCAN reaction_requests: {own_request_plan:?}"
+        "batch reaction requests must not SCAN reaction_requests: {own_request_plan:?}"
     );
 
     let failed_request_plan = &plans["reaction_latest_failed"];
@@ -611,6 +614,8 @@ fn conversation_projections_and_batched_reactions_match_legacy_reads_across_55_c
     // 6. Five RCS conversations with metadata, eligibility, reactions, and open reaction requests
     //    (including one 52-message RCS conversation to test batched `project_reactions_all`!).
     let mut seq = 10_000_u64;
+    let root = derive_root_key(PASSPHRASE, &vault.profile).unwrap();
+    let event_key = derive_purpose_key(&root, &vault.profile, KeyPurpose::Event).unwrap();
     let mut rcs_rich_conv = ConversationId::new();
     let mut rcs_rich_msg_ids = Vec::new();
     for r in 0..5 {
@@ -630,6 +635,7 @@ fn conversation_projections_and_batched_reactions_match_legacy_reads_across_55_c
         seq += 1;
         let elig = sealed_event(
             &vault,
+            &event_key,
             gw_id,
             seq,
             PrivatePayload::RcsLinkEligibility(RcsLinkEligibilityPayload {
@@ -648,6 +654,7 @@ fn conversation_projections_and_batched_reactions_match_legacy_reads_across_55_c
         seq += 1;
         let meta = sealed_event(
             &vault,
+            &event_key,
             gw_id,
             seq,
             PrivatePayload::RcsConversationMetadata(RcsConversationMetadata {
@@ -707,14 +714,19 @@ fn conversation_projections_and_batched_reactions_match_legacy_reads_across_55_c
                 ordered_at_ms: Some(1_700_000_100_000 + (r as i64 * 1000) + m as i64),
                 mms_context: None,
             };
-            server
-                .log
-                .push(sealed_event(&vault, gw_id, seq, PrivatePayload::Message(payload)));
+            server.log.push(sealed_event(
+                &vault,
+                &event_key,
+                gw_id,
+                seq,
+                PrivatePayload::Message(payload),
+            ));
             if r == 0 {
                 if m % 3 == 0 {
                     seq += 1;
                     let reactions_evt = sealed_event(
                         &vault,
+                        &event_key,
                         gw_id,
                         seq,
                         PrivatePayload::MessageReactions {
@@ -740,7 +752,7 @@ fn conversation_projections_and_batched_reactions_match_legacy_reads_across_55_c
                                     emoji: "❤️".into(),
                                     actors: vec![ReactionActor {
                                         is_self: false,
-                                        address: Some("+14155557000".into()),
+                                        address: Some("+14155557001".into()),
                                     }],
                                 },
                             ],
@@ -754,8 +766,15 @@ fn conversation_projections_and_batched_reactions_match_legacy_reads_across_55_c
     }
 
     // Sync all RCS records to desktop (in batches so apply_pending drains everything).
-    let _ = server.sync(&desktop);
-    while desktop.apply_pending(100).unwrap().applied > 0 {}
+    let report = server.sync(&desktop);
+    assert_eq!(report.quarantined, 0);
+    loop {
+        let report = desktop.apply_pending(100).unwrap();
+        assert_eq!(report.quarantined, 0);
+        if report.applied == 0 {
+            break;
+        }
+    }
     while desktop.converge_conversations(100).unwrap() {}
 
     // Queue a couple of live native reaction requests on `desktop` so `own_reaction_request` is populated!
@@ -767,6 +786,31 @@ fn conversation_projections_and_batched_reactions_match_legacy_reads_across_55_c
         .react_to_message(rcs_rich_msg_ids[2], Some("🔥".into()), true, None)
         .unwrap();
     assert!(react2.accepted);
+    let reacted = desktop.message_by_id(rcs_rich_msg_ids[0]).unwrap().unwrap();
+    assert_eq!(reacted.reactions.len(), 2);
+    assert_eq!(reacted.reactions[0].emoji, "👍");
+    assert!(
+        reacted.reactions[0]
+            .actors
+            .iter()
+            .any(|actor| actor.is_self)
+    );
+    assert!(
+        reacted.reactions[0]
+            .actors
+            .iter()
+            .any(|actor| actor.address.as_deref() == Some("+14155557000"))
+    );
+    assert_eq!(reacted.reactions[1].emoji, "❤️");
+    assert_eq!(
+        reacted.reactions[1].actors[0].address.as_deref(),
+        Some("+14155557001")
+    );
+    assert_eq!(reacted.reactable, Some(ReactionRoute::Native));
+    let request = reacted.own_reaction_request.unwrap();
+    assert_eq!(request.emoji.as_deref(), Some("😂"));
+    assert_eq!(request.previous_emoji.as_deref(), Some("👍"));
+    assert_eq!(request.state, OwnReactionState::Sending);
 
     // 7. Compose drafts: 2 new-compose drafts (`compose_draft_is_new == true`) + 2 reply drafts (`false`).
     let new_draft_1 = desktop.create_compose_draft(None).unwrap();
@@ -844,15 +888,21 @@ fn conversation_projections_and_batched_reactions_match_legacy_reads_across_55_c
         Some((new_draft_2.clone(), true))
     );
     assert_eq!(
-        desktop.compose_draft_for_conversation(sms_convs[0]).unwrap(),
+        desktop
+            .compose_draft_for_conversation(sms_convs[0])
+            .unwrap(),
         Some((existing_draft_1.clone(), false))
     );
     assert_eq!(
-        desktop.compose_draft_for_conversation(sms_convs[2]).unwrap(),
+        desktop
+            .compose_draft_for_conversation(sms_convs[2])
+            .unwrap(),
         Some((existing_draft_2.clone(), false))
     );
     assert_eq!(
-        desktop.compose_draft_for_conversation(sms_convs[1]).unwrap(),
+        desktop
+            .compose_draft_for_conversation(sms_convs[1])
+            .unwrap(),
         None
     );
     assert_eq!(
@@ -1071,7 +1121,9 @@ fn network_conversation_point_lookup_matches_network_conversations_and_returns_n
         placeholder: NetworkPlaceholder::None,
         imported: false,
     };
-    connector.capture_network_message(direct_m1.clone()).unwrap();
+    connector
+        .capture_network_message(direct_m1.clone())
+        .unwrap();
     connector.capture_network_message(direct_m2).unwrap();
     connector.capture_network_message(group_m1).unwrap();
 
@@ -1085,6 +1137,18 @@ fn network_conversation_point_lookup_matches_network_conversations_and_returns_n
 
     let all = desktop.network_conversations().unwrap();
     assert_eq!(all.len(), 2);
+    let direct = desktop
+        .network_conversation(direct_conv.conversation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(direct.unread_count, 1);
+    assert_eq!(direct.preview.as_deref(), Some("Unread follow-up"));
+    let group = desktop
+        .network_conversation(group_conv.conversation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(group.unread_count, 1);
+    assert_eq!(group.preview.as_deref(), Some("Group hello"));
     for expected in &all {
         let single = desktop
             .network_conversation(expected.conversation_id)

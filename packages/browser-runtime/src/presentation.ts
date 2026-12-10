@@ -65,6 +65,7 @@ export type BannerDelivery = (candidate: BannerCandidate) => void;
 export class BannerPresenter {
   private context?: BannerContext;
   private draining?: Promise<void>;
+  private retryNeeded = false;
   private generation = 0;
   private readonly awaitingDisplay = new Set<string>();
   private readonly failedAcknowledgements = new Set<string>();
@@ -81,6 +82,7 @@ export class BannerPresenter {
   ) {}
 
   public setContext(context: BannerContext | undefined): void { this.context = context; }
+  public get needsRetry(): boolean { return this.retryNeeded; }
 
   public drain(): Promise<void> {
     if (this.catchingUp()) return Promise.resolve();
@@ -120,6 +122,7 @@ export class BannerPresenter {
     this.generation += 1;
     this.context = undefined;
     this.draining = undefined;
+    this.retryNeeded = false;
     this.awaitingDisplay.clear();
     this.failedAcknowledgements.clear();
     [...this.displayedNotifications].forEach(notification => this.releaseNotification(notification, true));
@@ -131,6 +134,7 @@ export class BannerPresenter {
     const preferences = await this.settings.load() ?? DEFAULT_NOTIFICATION_PREFERENCES;
     if (!this.readyToPresent(generation)) return;
     const acknowledge: string[] = [];
+    let retryNeeded = candidates.length >= BANNER_LIMIT;
     for (const candidate of candidates) {
       if (!this.current(generation)) return;
       if (this.suppress(candidate, preferences)) {
@@ -158,6 +162,7 @@ export class BannerPresenter {
           acknowledge.push(candidate.id);
         } catch {
           // A failed browser post remains in the core ledger for a later retry.
+          retryNeeded = true;
         }
         continue;
       }
@@ -181,6 +186,7 @@ export class BannerPresenter {
     if (acknowledge.length > 0 && this.current(generation)) {
       await this.acknowledge(acknowledge);
     }
+    if (this.current(generation)) this.retryNeeded = retryNeeded;
   }
 
   private current(generation: number): boolean { return generation === this.generation; }

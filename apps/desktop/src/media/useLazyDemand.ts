@@ -63,12 +63,13 @@ export function usePreviewHydration(ref: RefObject<Element | null>, messageId: s
   const hydratePreview = actions?.hydratePreview;
   const getCachedPreview = actions?.getCachedPreview;
   const setCachedPreview = actions?.setCachedPreview;
+  const generation = actions?.previewGeneration ?? 0;
   const needed = hydratePreview !== undefined && needsPreviewHydration(attachment);
   const attachmentId = attachment.id;
   const sourceKey = previewSourceKey(attachment);
   const [visible, setVisible] = useState(false);
-  const [hydrated, setHydrated] = useState<HydratedPreview>();
-  const [missed, setMissed] = useState<{ messageId: string; attachmentId: string; sourceKey: string; attempt: number }>();
+  const [hydrated, setHydrated] = useState<{ preview: HydratedPreview; generation: number }>();
+  const [missed, setMissed] = useState<{ messageId: string; attachmentId: string; sourceKey: string; attempt: number; generation: number }>();
   const [attempt, setAttempt] = useState(0);
   const [retryTick, setRetryTick] = useState(0);
   // Busy answers are counted in a ref: counting must not re-run the effect that schedules the next attempt.
@@ -78,14 +79,14 @@ export function usePreviewHydration(ref: RefObject<Element | null>, messageId: s
   latestAttachment.current = attachment;
   const currentRequest = { messageId, attachmentId, sourceKey };
   const cachedPreview = needed ? getCachedPreview?.(messageId, attachmentId) : undefined;
-  const effectivePreview = isCurrentHydration(hydrated, currentRequest)
-    ? hydrated
+  const effectivePreview = hydrated?.generation === generation && isCurrentHydration(hydrated.preview, currentRequest)
+    ? hydrated.preview
     : isCurrentHydration(cachedPreview, currentRequest)
       ? cachedPreview
       : undefined;
-  const requestKey = `${messageId}\u0000${attachmentId}\u0000${sourceKey}\u0000${attempt}`;
+  const requestKey = `${messageId}\u0000${attachmentId}\u0000${sourceKey}\u0000${attempt}\u0000${generation}`;
   const hasPreview = effectivePreview !== undefined;
-  const exhausted = !hasPreview && missed !== undefined && missed.messageId === messageId && missed.attachmentId === attachmentId && missed.sourceKey === sourceKey && missed.attempt === attempt;
+  const exhausted = !hasPreview && missed !== undefined && missed.generation === generation && missed.messageId === messageId && missed.attachmentId === attachmentId && missed.sourceKey === sourceKey && missed.attempt === attempt;
 
   useEffect(() => {
     const element = ref.current;
@@ -113,23 +114,23 @@ export function usePreviewHydration(ref: RefObject<Element | null>, messageId: s
       if (outcome.status === "busy") {
         const priorBusy = busy.current.key === requestKey ? busy.current.count : 0;
         busy.current = { key: requestKey, count: priorBusy + 1 };
-        if (priorBusy + 1 >= MAX_BUSY_ATTEMPTS) setMissed({ ...request, attempt });
+        if (priorBusy + 1 >= MAX_BUSY_ATTEMPTS) setMissed({ ...request, attempt, generation });
         else retryTimer = window.setTimeout(() => setRetryTick((tick) => tick + 1), busyRetryDelayMs(priorBusy));
         return;
       }
       const candidates = outcome.status === "settled" ? hydratedPreviewCandidates(request, outcome.view) : [];
       const preview = applicableHydration(latestAttachment.current, messageId, candidates);
       if (preview) {
-        setCachedPreview?.(preview);
-        setHydrated(preview);
-      } else setMissed({ ...request, attempt });
+        setCachedPreview?.(preview, generation);
+        setHydrated({ preview, generation });
+      } else setMissed({ ...request, attempt, generation });
     });
     return () => {
       live = false;
       controller.abort();
       window.clearTimeout(retryTimer);
     };
-  }, [attachmentId, attempt, exhausted, hasPreview, hydratePreview, messageId, needed, requestKey, retryTick, setCachedPreview, sourceKey, visible]);
+  }, [attachmentId, attempt, exhausted, generation, hasPreview, hydratePreview, messageId, needed, requestKey, retryTick, setCachedPreview, sourceKey, visible]);
 
   const retry = useCallback(() => setAttempt((count) => count + 1), []);
   return { preview: effectivePreview, exhausted, retry };

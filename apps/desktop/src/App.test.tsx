@@ -1663,6 +1663,96 @@ describe("lazy conversation history", () => {
     expect(screen.getByRole("button", { name: "Load newer messages" })).not.toBeDisabled();
   });
 
+  it("rejects an old detached newer page while the new scope latest read fails", async () => {
+    const conversation = host.conversations[0];
+    const target = conversation.messages[0];
+    const newer = deferred<Awaited<ReturnType<typeof bridge.load_message_window>>>();
+    const latest = deferred<DesktopSnapshot>();
+    vi.spyOn(bridge, "search_local").mockResolvedValue({
+      query: "target", items: [{ kind: "message", conversationId: conversation.id, messageId: target.id, title: "Aurora", snippet: target.body, timestamp: target.timestamp }],
+      indexState: "ready", hasMore: { conversation: false, message: false, contact: false },
+    });
+    vi.spyOn(bridge, "load_message_window")
+      .mockResolvedValueOnce({ conversationId: conversation.id, messages: [target], hasOlder: true, hasNewer: true })
+      .mockReturnValueOnce(newer.promise);
+    render(<App />);
+    await screen.findByText(target.body);
+    fireEvent.change(screen.getByRole("combobox", { name: "Search Peppy" }), { target: { value: "target" } });
+    const result = await waitFor(() => {
+      const hit = document.querySelector<HTMLElement>("[data-search-hit]");
+      expect(hit).not.toBeNull();
+      return hit!;
+    });
+    fireEvent.click(result);
+    fireEvent.click(await screen.findByRole("button", { name: "Load newer messages" }));
+    const replacement = host.load(conversation.id);
+    replacement.sessionScopeId = "replacement-scope";
+    replacement.conversations = replacement.conversations.map(item => item.id === conversation.id ? { ...item, messages: [] } : item);
+    vi.mocked(bridge.load_state).mockResolvedValueOnce(replacement).mockReturnValueOnce(latest.promise);
+    await act(async () => hint?.());
+    await waitFor(() => expect(bridge.load_state).toHaveBeenLastCalledWith(conversation.id));
+    await act(async () => newer.resolve({ conversationId: conversation.id, messages: [{ ...target, id: "old-newer", body: "Old newer page" }], hasOlder: true, hasNewer: false }));
+    await act(async () => latest.reject(new Error("offline")));
+    expect(screen.queryByText("Old newer page")).not.toBeInTheDocument();
+    expect(screen.queryByText(target.body)).not.toBeInTheDocument();
+  });
+
+  it("loads the latest page after a scope change in detached metadata", async () => {
+    const conversation = host.conversations[0];
+    const target = conversation.messages[0];
+    vi.spyOn(bridge, "search_local").mockResolvedValue({
+      query: "target", items: [{ kind: "message", conversationId: conversation.id, messageId: target.id, title: "Aurora", snippet: target.body, timestamp: target.timestamp }],
+      indexState: "ready", hasMore: { conversation: false, message: false, contact: false },
+    });
+    vi.spyOn(bridge, "load_message_window").mockResolvedValue({
+      conversationId: conversation.id, messages: [target], hasOlder: true, hasNewer: true,
+    });
+    render(<App />);
+    await screen.findByText(target.body);
+    fireEvent.change(screen.getByRole("combobox", { name: "Search Peppy" }), { target: { value: "target" } });
+    const result = await waitFor(() => {
+      const hit = document.querySelector<HTMLElement>("[data-search-hit]");
+      expect(hit).not.toBeNull();
+      return hit!;
+    });
+    fireEvent.click(result);
+    await screen.findByRole("button", { name: "Load newer messages" });
+    const replacement = host.load(conversation.id);
+    replacement.sessionScopeId = "replacement-scope";
+    replacement.conversations = replacement.conversations.map(item => item.id === conversation.id ? { ...item, messages: [] } : item);
+    vi.mocked(bridge.load_state).mockResolvedValueOnce(replacement);
+    conversation.messages = [{ ...target, id: "latest-scope", body: "Latest scoped page" }];
+    await act(async () => hint?.());
+    await screen.findByText("Latest scoped page");
+  });
+
+  it("discards a detached older page after a scope-only replacement", async () => {
+    const conversation = host.conversations[0];
+    const target = conversation.messages[0];
+    const older = deferred<Awaited<ReturnType<typeof bridge.load_message_window>>>();
+    vi.spyOn(bridge, "search_local").mockResolvedValue({
+      query: "target", items: [{ kind: "message", conversationId: conversation.id, messageId: target.id, title: "Aurora", snippet: target.body, timestamp: target.timestamp }],
+      indexState: "ready", hasMore: { conversation: false, message: false, contact: false },
+    });
+    vi.spyOn(bridge, "load_message_window")
+      .mockResolvedValueOnce({ conversationId: conversation.id, messages: [target], hasOlder: true, hasNewer: true })
+      .mockReturnValueOnce(older.promise);
+    render(<App />);
+    await screen.findByText(target.body);
+    fireEvent.change(screen.getByRole("combobox", { name: "Search Peppy" }), { target: { value: "target" } });
+    const result = await waitFor(() => {
+      const hit = document.querySelector<HTMLElement>("[data-search-hit]");
+      expect(hit).not.toBeNull();
+      return hit!;
+    });
+    fireEvent.click(result);
+    fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
+    vi.mocked(bridge.load_state).mockResolvedValueOnce({ ...host.load(conversation.id), sessionScopeId: "replacement-scope" });
+    await act(async () => hint?.());
+    await act(async () => older.resolve({ conversationId: conversation.id, messages: [{ ...target, id: "old-detached", body: "Old detached page" }], hasOlder: false, hasNewer: true }));
+    expect(screen.queryByText("Old detached page")).not.toBeInTheDocument();
+  });
+
   it("keeps keyboard focus in history controls while loading and returns it to the list at exhaustion", async () => {
     const conversation = host.conversations[0];
     conversation.hasOlderMessages = true;
@@ -2499,6 +2589,21 @@ describe("lazy conversation history", () => {
     expect(document.getElementById("history-beginning-marker")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Load older messages" })).toBeInTheDocument();
     expect(document.querySelector('#history-load-band[data-history-state="idle"]')).toBeInTheDocument();
+  });
+
+  it("uses replacement history exhaustion when the host omits the requested anchor", async () => {
+    const conversation = host.conversations[0];
+    conversation.hasOlderMessages = true;
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    const refreshed = host.load(conversation.id);
+    refreshed.conversations[0].messages = [{ ...conversation.messages[0], id: "newest", body: "Replacement page" }];
+    refreshed.conversations[0].hasOlderMessages = false;
+    vi.mocked(bridge.load_state).mockResolvedValueOnce(refreshed);
+    await act(async () => hint?.());
+    expect(await screen.findByText("Replacement page")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Load older messages" })).not.toBeInTheDocument();
+    expect(document.getElementById("history-beginning-marker")).toBeInTheDocument();
   });
 
   it("keeps the beginning marker when a subscription refresh confirms history is exhausted", async () => {
@@ -3822,6 +3927,34 @@ describe("draft durability", () => {
     await waitFor(() => expect(document.querySelector("[data-pending-send-id]")).toBeNull());
   });
 
+  it("keeps a pending send visible after switching during draft flush", async () => {
+    host.conversations[0].messages.push({
+      id: "old-self", revision: "1", sender: "self", body: "old self message",
+      timestamp: "unparseable", attachments: [],
+    });
+    const response = delayAcceptedSend();
+    const saved = deferred<Draft>();
+    let saveInput: Parameters<typeof bridge.save_draft>[0] | undefined;
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    await chooseGateway(SMS_ONLY);
+    vi.mocked(bridge.save_draft).mockImplementationOnce((input) => {
+      saveInput = input;
+      return saved.promise;
+    });
+    type("queued after switch");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(saveInput).toBeDefined());
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
+    await screen.findByText("Hello from River");
+    await act(async () => saved.resolve(host.save(saveInput!)));
+    await waitFor(() => expect(bridge.send_draft).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: /^Aurora/ }));
+    await screen.findByText("old self message");
+    await waitFor(() => expect(document.querySelector("[data-pending-send-id]")).toHaveTextContent("queued after switch"));
+    response.resolve();
+  });
+
   it.each([
     ["main window", () => undefined],
     ["composer window", () => openComposerWindow("aurora")],
@@ -5058,6 +5191,45 @@ describe("draft durability", () => {
     expect(vi.mocked(bridge.save_draft).mock.calls.map(([draft]) => draft.expectedRevision)).toEqual(["2"]);
   });
 
+  it("does not reuse old-scope messages in a redirected conflict recovery row", async () => {
+    host.gateways = [MMS_SIM];
+    host.drafts.set("aurora", { id: "draft-aurora", conversationId: "aurora", text: "original", recipientIds: [], attachmentIds: [], gatewayId: MMS_SIM.id, simId: MMS_SIM.simId, revision: "1" });
+    host.drafts.set("river", { id: "draft-river", conversationId: "river", text: "destination draft", recipientIds: [], attachmentIds: [], gatewayId: MMS_SIM.id, simId: MMS_SIM.simId, revision: "1" });
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
+    await waitFor(() => expect(message()).toHaveValue("destination draft"));
+    fireEvent.click(screen.getByRole("button", { name: /^Aurora/ }));
+    await waitFor(() => expect(message()).toHaveValue("original"));
+    const pending = deferred<Awaited<ReturnType<typeof bridge.send_draft>>>();
+    const saveGate = deferred<void>();
+    vi.mocked(bridge.send_draft).mockReturnValueOnce(pending.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(bridge.send_draft).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Add attachment" }));
+    await waitFor(() => expect(document.querySelector('[data-attachment-id="file-1"]')).toBeInTheDocument());
+    vi.mocked(bridge.save_draft).mockImplementationOnce(async () => {
+      await saveGate.promise;
+      throw { code: "draft-moved", details: { conversationId: "river" } };
+    });
+    vi.mocked(bridge.load_state).mockImplementation(async (id) => {
+      const state = host.load(id === "aurora" ? "river" : id);
+      return { ...state, conversations: state.conversations.filter(item => item.id !== "aurora"), ...(id === "aurora" ? { requestedRedirect: { from: "aurora", to: "river" } } : {}) };
+    });
+    await act(async () => pending.reject({ code: "draft-send-unconfirmed" }));
+    await act(async () => saveGate.resolve());
+    await waitFor(() => expect(document.querySelector("[data-draft-error='send-clear-conflict']")).toBeInTheDocument());
+    expect(screen.getByText("Hello from Aurora")).toBeInTheDocument();
+    const incoming = host.load("river");
+    incoming.sessionScopeId = "replacement-scope";
+    incoming.conversations = incoming.conversations.filter(item => item.id !== "aurora");
+    incoming.requestedRedirect = { from: "aurora", to: "river" };
+    vi.mocked(bridge.load_state).mockResolvedValueOnce(incoming);
+    await act(async () => hint?.());
+    await waitFor(() => expect(screen.queryByText("Hello from Aurora")).not.toBeInTheDocument());
+    expect(document.querySelector("[data-draft-error='send-clear-conflict']")).toBeInTheDocument();
+  });
+
   it("keeps an attachment-only uncertain successor accessible across a redirected refresh until discarded", async () => {
     host.gateways = [MMS_SIM];
     host.conversations.push({ ...host.conversations[1], id: "third", name: "Third", messages: [{ ...host.conversations[1].messages[0], id: "m-third", body: "Hello from Third" }] });
@@ -5393,6 +5565,27 @@ describe("draft durability", () => {
 
     await waitFor(() => expect(message()).toHaveValue("ready remote"));
     expect(document.getElementById("desktop-loading-state")).not.toBeInTheDocument();
+  });
+
+  it("does not reuse a consumed startup hint when a later draft subscription fails", async () => {
+    const startup = deferred<void>();
+    const reinstall = deferred<void>();
+    const draftBridge = bridge as typeof bridge & { subscribe_drafts(listener: (draft: Draft) => void): (() => void) & { ready?: Promise<void> } };
+    vi.mocked(draftBridge.subscribe_drafts)
+      .mockImplementationOnce(() => Object.assign(vi.fn(), { ready: startup.promise }))
+      .mockImplementationOnce(() => Object.assign(vi.fn(), { ready: reinstall.promise }));
+    render(<App />);
+    await act(async () => hint?.());
+    await act(async () => startup.resolve());
+    await screen.findByText("Hello from Aurora");
+    const next = host.load("aurora");
+    next.connection = { ...next.connection, origin: "https://another.example" };
+    vi.mocked(bridge.load_state).mockResolvedValueOnce(next);
+    await act(async () => hint?.());
+    await waitFor(() => expect(draftBridge.subscribe_drafts).toHaveBeenCalledTimes(2));
+    const reads = vi.mocked(bridge.load_state).mock.calls.length;
+    await act(async () => reinstall.reject(new Error("listener unavailable")));
+    expect(bridge.load_state).toHaveBeenCalledTimes(reads);
   });
 
   it("P3 binds remote draft events after retrying an initial refresh failure", async () => {

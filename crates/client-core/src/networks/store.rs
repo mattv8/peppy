@@ -166,10 +166,9 @@ pub(crate) fn account_for(
     conn.prepare_cached(
         "SELECT state,display_name FROM network_accounts WHERE network=? AND account_id=?",
     )?
-    .query_row(
-        params![network, account_id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    )
+    .query_row(params![network, account_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })
     .optional()?
     .map(|(state, display_name)| {
         Ok(NetworkAccountView {
@@ -598,16 +597,14 @@ impl Client {
             .collect()
     }
 
-    /// Single-lock `O(1)` lookup of one projected network conversation by primary key, with its
-    /// unread count and latest message preview.
+    /// Single-lock lookup of one projected network conversation with unread count and preview.
+    /// Work is proportional to its rows, independent of other conversations.
     pub fn network_conversation(
         &self,
         conversation_id: ConversationId,
     ) -> Result<Option<NetworkConversationView>, Error> {
         let guard = self.lock()?;
-        let mut statement = guard
-            .conn
-            .prepare_cached(SINGLE_NETWORK_CONVERSATION_SQL)?;
+        let mut statement = guard.conn.prepare_cached(SINGLE_NETWORK_CONVERSATION_SQL)?;
         statement
             .query_row([conversation_id.to_string()], network_conversation_row)
             .optional()?

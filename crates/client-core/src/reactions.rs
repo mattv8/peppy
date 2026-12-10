@@ -1086,8 +1086,9 @@ pub(crate) fn project_messages(
             let support = match support_by_survivor.get(&survivor) {
                 Some(&cached) => cached,
                 None => {
-                    let computed =
-                        support_ctx.support_view(conn, epoch, survivor, false)?.support;
+                    let computed = support_ctx
+                        .support_view(conn, epoch, survivor, false)?
+                        .support;
                     support_by_survivor.insert(survivor, computed);
                     computed
                 }
@@ -1123,10 +1124,7 @@ pub(crate) fn project_messages(
     let mut best_requests: std::collections::HashMap<MessageId, BestRequest> =
         std::collections::HashMap::new();
     {
-        let sql = format!(
-            "SELECT message_id,request_id,emoji,state,refusal,requested_at_ms,rowid FROM reaction_requests
-             WHERE message_id IN (SELECT value FROM json_each(?1)) AND requester_device_id=?2 AND state IN {OPEN_REQUEST_STATES}"
-        );
+        let sql = batch_own_request_sql();
         let mut stmt = conn.prepare_cached(&sql)?;
         let device_str = device.to_string();
         let rows = stmt.query_map(params![&ids_json, &device_str], |row| {
@@ -1147,9 +1145,7 @@ pub(crate) fn project_messages(
             let id: MessageId = parse(&id_str)?;
             let replace = match best_requests.get(&id) {
                 None => true,
-                Some((best_rowid, best_row)) => {
-                    (req_row.4, rowid) > (best_row.4, *best_rowid)
-                }
+                Some((best_rowid, best_row)) => (req_row.4, rowid) > (best_row.4, *best_rowid),
             };
             if replace {
                 best_requests.insert(id, (rowid, req_row));
@@ -1220,48 +1216,11 @@ fn displayed_state(state: &str, requested_at_ms: i64, now: i64) -> OwnReactionSt
     }
 }
 
-pub(crate) fn own_request_sql() -> String {
+pub(crate) fn batch_own_request_sql() -> String {
     format!(
-        "SELECT request_id,emoji,state,refusal,requested_at_ms FROM reaction_requests
-         WHERE message_id=? AND requester_device_id=? AND state IN {OPEN_REQUEST_STATES}
-         ORDER BY requested_at_ms DESC,rowid DESC LIMIT 1"
+        "SELECT message_id,request_id,emoji,state,refusal,requested_at_ms,rowid FROM reaction_requests
+         WHERE message_id IN (SELECT value FROM json_each(?1)) AND requester_device_id=?2 AND state IN {OPEN_REQUEST_STATES}"
     )
-}
-
-#[allow(dead_code)]
-fn own_request(
-    conn: &Connection,
-    device: DeviceId,
-    message_id: MessageId,
-    previous_emoji: Option<String>,
-) -> Result<Option<OwnReactionRequest>, Error> {
-    let sql = own_request_sql();
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let row: Option<OwnRequestRow> = stmt
-        .query_row(
-            params![message_id.to_string(), device.to_string()],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((request, emoji, state, refusal, requested_at_ms)) = row else {
-        return Ok(None);
-    };
-    let state = displayed_state(&state, requested_at_ms, notifications::now_ms());
-    Ok(Some(OwnReactionRequest {
-        request_id: parse(&request)?,
-        emoji,
-        previous_emoji,
-        state,
-        refusal: refusal.as_deref().and_then(reaction_refusal_from_code),
-    }))
 }
 
 /// The quoted text of a reaction: NFC first, then whitespace runs collapsed to one space. A quote

@@ -650,16 +650,21 @@ pub struct SnapshotContacts {
     pub books: Option<Vec<Value>>,
     pub pending_count: Option<u64>,
     pub sync: Option<Value>,
+    pub deferred_avatar: bool,
 }
 
 fn resolve_contact_avatar(
     session: &Session,
     budget: &mut usize,
     id: AttachmentId,
+    cached_only: bool,
 ) -> Option<String> {
     session.check_attachment_distribution(id).ok()?;
     if let Some(cached) = session.cached_avatar(&id) {
         return cached;
+    }
+    if cached_only {
+        return None;
     }
     if !session
         .client
@@ -671,27 +676,55 @@ fn resolve_contact_avatar(
     session_avatar(session, budget, id)
 }
 
+#[cfg(test)]
+mod staging_avatar_tests {
+    use super::*;
+
+    #[test]
+    fn cold_avatar_is_not_read_in_cached_only_mode() {
+        let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
+        let session = crate::tests::open(&fixture, &fixture.binding, &[]);
+        crate::tests::unlock(&session, &fixture);
+        let path = fixture.dir.path().join("cold-avatar.png");
+        std::fs::write(&path, crate::media::tests::sample_png(2, 2)).unwrap();
+        let attachment = session.prepare_attachment(&path).unwrap();
+        let id = attachment.id.parse().unwrap();
+        session.invalidate_cached_attachment(&id);
+        session.client.test_make_downloaded_attachment(id).unwrap();
+        let before = session.client.test_attachment_cache_state(id).unwrap();
+        assert!(resolve_contact_avatar(&session, &mut 1, id, true).is_none());
+        assert_eq!(
+            session.client.test_attachment_cache_state(id).unwrap(),
+            before
+        );
+        assert!(resolve_contact_avatar(&session, &mut 1, id, false).is_some());
+    }
+}
+
 pub fn snapshot_contacts(
     session: &Session,
     addresses: &[(String, Option<String>)],
 ) -> SnapshotContacts {
-    snapshot_contacts_projected(session, addresses, true)
+    snapshot_contacts_projected(session, addresses, true, false)
 }
 
 pub(crate) fn snapshot_contacts_resolution_only(
     session: &Session,
     addresses: &[(String, Option<String>)],
+    cached_only: bool,
 ) -> SnapshotContacts {
-    snapshot_contacts_projected(session, addresses, false)
+    snapshot_contacts_projected(session, addresses, false, cached_only)
 }
 
 fn snapshot_contacts_projected(
     session: &Session,
     addresses: &[(String, Option<String>)],
     include_books_and_sync: bool,
+    cached_only: bool,
 ) -> SnapshotContacts {
     let (resolved, conflicts) = resolve_addresses_and_conflicts(&session.client, addresses);
     let mut budget = SNAPSHOT_AVATARS;
+    let mut deferred_avatar = false;
     let resolution = resolved
         .into_iter()
         .map(|(address, contact)| {
@@ -705,10 +738,19 @@ fn snapshot_contacts_projected(
             if let Some(basis) = contact.basis {
                 view["nameBasis"] = json!(basis);
             }
-            if let Some(url) = contact
-                .photo
-                .and_then(|id| resolve_contact_avatar(session, &mut budget, id))
-            {
+            if let Some(url) = contact.photo.and_then(|id| {
+                if cached_only
+                    && session.cached_avatar(&id).is_none()
+                    && session.check_attachment_distribution(id).is_ok()
+                    && session
+                        .client
+                        .attachment_info(id)
+                        .is_ok_and(|info| info.state.is_local())
+                {
+                    deferred_avatar = true;
+                }
+                resolve_contact_avatar(session, &mut budget, id, cached_only)
+            }) {
                 view["photoDataUrl"] = json!(url);
             }
             (address, view)
@@ -732,6 +774,7 @@ fn snapshot_contacts_projected(
         books,
         pending_count,
         sync,
+        deferred_avatar,
     }
 }
 
@@ -813,7 +856,7 @@ pub fn search_recipients(
         .flatten()
         .filter_map(|row| {
             shared::recipient_view(row, &mut |id| {
-                resolve_contact_avatar(session, &mut budget, id)
+                resolve_contact_avatar(session, &mut budget, id, false)
             })
         })
         .collect())

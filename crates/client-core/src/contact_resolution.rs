@@ -83,20 +83,34 @@ END;
 INSERT OR IGNORE INTO metadata(k,v) VALUES('contact_resolution_dirty','1');
 ";
 
-fn dirty_flag(conn: &Connection) -> Result<Option<(bool, Option<String>)>, Error> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dirtiness {
+    Untracked,
+    Clean,
+    Dirty,
+}
+
+fn dirty_flag(conn: &Connection) -> Result<Dirtiness, Error> {
     match conn.prepare_cached("SELECT v FROM metadata WHERE k='contact_resolution_dirty'") {
-        Ok(mut stmt) => Ok(Some((true, stmt.query_row([], |row| row.get(0)).optional()?))),
+        Ok(mut stmt) => {
+            let flag: Option<String> = stmt.query_row([], |row| row.get(0)).optional()?;
+            Ok(if flag.as_deref() == Some("0") {
+                Dirtiness::Clean
+            } else {
+                Dirtiness::Dirty
+            })
+        }
         Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
             if msg.contains("no such table: metadata") =>
         {
-            Ok(None)
+            Ok(Dirtiness::Untracked)
         }
         Err(err) => Err(err.into()),
     }
 }
 
-fn mark_clean_if_tracked(conn: &Connection, tracked: bool) -> Result<(), Error> {
-    if tracked {
+fn mark_clean_if_tracked(conn: &Connection, dirtiness: Dirtiness) -> Result<(), Error> {
+    if dirtiness == Dirtiness::Dirty {
         crate::set_meta(conn, DIRTY_META_KEY, "0")?;
     }
     Ok(())
@@ -308,15 +322,14 @@ fn refresh_page(
 }
 
 pub(crate) fn refresh(conn: &mut Connection) -> Result<bool, Error> {
-    let tracked = match dirty_flag(conn)? {
-        Some((_, Some(flag))) if flag == "0" => return Ok(false),
-        Some((tracked, _)) => tracked,
-        None => false,
-    };
+    let dirtiness = dirty_flag(conn)?;
+    if dirtiness == Dirtiness::Clean {
+        return Ok(false);
+    }
     let prepared = prepare_refresh(conn)?;
     let (has_more, _) = refresh_page(conn, &prepared, None)?;
     if !has_more {
-        mark_clean_if_tracked(conn, tracked)?;
+        mark_clean_if_tracked(conn, dirtiness)?;
     }
     Ok(has_more)
 }
@@ -336,8 +349,9 @@ struct Book {
 }
 
 fn books(conn: &Connection, visible_book_ids: &BTreeSet<String>) -> Result<Vec<Book>, Error> {
-    let mut statement = conn
-        .prepare_cached("SELECT id,owner_device_id,state,body FROM contact_books WHERE forgotten=0")?;
+    let mut statement = conn.prepare_cached(
+        "SELECT id,owner_device_id,state,body FROM contact_books WHERE forgotten=0",
+    )?;
     let rows = statement
         .query_map([], |row| {
             let body: String = row.get(3)?;
@@ -599,17 +613,16 @@ pub(crate) fn display_resolver(conn: &Connection) -> Result<DisplayResolver<'_>,
 pub(crate) fn current_display_resolver(
     conn: &mut Connection,
 ) -> Result<Option<DisplayResolver<'_>>, Error> {
-    let tracked = match dirty_flag(conn)? {
-        Some((_, Some(flag))) if flag == "0" => return display_resolver(conn).map(Some),
-        Some((tracked, _)) => tracked,
-        None => false,
-    };
+    let dirtiness = dirty_flag(conn)?;
+    if dirtiness == Dirtiness::Clean {
+        return display_resolver(conn).map(Some);
+    }
     let prepared = prepare_refresh(conn)?;
     let mut after = None;
     for _ in 0..MAX_DISPLAY_REFRESH_PAGES {
         let (has_more, next) = refresh_page(conn, &prepared, after.as_ref())?;
         if !has_more {
-            mark_clean_if_tracked(conn, tracked)?;
+            mark_clean_if_tracked(conn, dirtiness)?;
             return display_resolver(conn).map(Some);
         }
         after = next;

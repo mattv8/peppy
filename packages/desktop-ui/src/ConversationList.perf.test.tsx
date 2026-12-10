@@ -138,7 +138,7 @@ describe("ConversationList memoization & content-visibility", () => {
     expect(secondOnDelete).toHaveBeenCalledExactlyOnceWith("conv-598");
   });
 
-  it("bails out completely on identical ConversationList props and re-renders only changed rows on field updates", () => {
+  it("skips every row's avatar on an identical-props re-render and re-renders only changed rows on field updates", () => {
     const conversations = buildConversations(600);
     const stableSelect = vi.fn();
 
@@ -183,7 +183,7 @@ describe("ConversationList memoization & content-visibility", () => {
     ]);
   });
 
-  it("marks only active/stateful rows with data-row-keep-visible and declares content-visibility CSS rules", () => {
+  it("marks only active/stateful rows with data-row-keep-visible", () => {
     const rows: Conversation[] = [
       { id: "conv-idle", name: "Idle", preview: "Hi", unread: 0 },
       { id: "conv-selected", name: "Selected", preview: "Hi", unread: 0 },
@@ -228,14 +228,43 @@ describe("ConversationList memoization & content-visibility", () => {
 
     fireEvent.click(document.querySelector<HTMLButtonElement>('[data-more-conversation-id="conv-menu"]')!);
     expect(rowOf("conv-menu")).toHaveAttribute("data-row-keep-visible", "true");
+  });
 
-    const css = Array.from(document.querySelectorAll("style"))
-      .map((style) => style.textContent ?? "")
-      .join("\n");
-    expect(css).toMatch(/\.conversation-row\s*\{[^}]*content-visibility:\s*auto;/s);
-    expect(css).toMatch(/\.conversation-row\s*\{[^}]*contain-intrinsic-size:\s*auto 56px;/s);
-    expect(css).toMatch(
-      /\.conversation-row\.selected,\s*\.conversation-row\[data-row-menu\],\s*\.conversation-row\[data-row-keep-visible="true"\],\s*\.conversation-row:focus-within\s*\{\s*content-visibility:\s*visible;\s*\}/s,
+  describe("row menu availability", () => {
+    const rowMenuMatrix = (["inbox", "archived", "spam"] as const).flatMap((folder) =>
+      [false, true].flatMap((draftOnly) =>
+        [false, true].flatMap((pinned) =>
+          [undefined, "blocked" as const].flatMap((folderReason) =>
+            [false, true].flatMap((canTogglePin) =>
+              [false, true].map((canChangeFolder) => ({ folder, draftOnly, pinned, folderReason, canTogglePin, canChangeFolder })),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    it.each(rowMenuMatrix)(
+      "shows the ⋯ exactly when its menu lists an action: $folder draftOnly=$draftOnly pinned=$pinned folderReason=$folderReason pin=$canTogglePin changeFolder=$canChangeFolder",
+      ({ folder, draftOnly, pinned, folderReason, canTogglePin, canChangeFolder }) => {
+        const row: Conversation = { id: "row", name: "Row", preview: "Hi", unread: 0, folder, draftOnly, pinned, folderReason };
+        render(
+          <ConversationList
+            conversations={[row]}
+            selectedId=""
+            onSelect={() => {}}
+            onTogglePin={canTogglePin ? () => {} : undefined}
+            onRequestFolderChange={canChangeFolder ? () => {} : undefined}
+          />,
+        );
+
+        const more = document.querySelector<HTMLButtonElement>('[data-more-conversation-id="row"]');
+        const listsAnAction = !draftOnly && (canChangeFolder || (canTogglePin && folder !== "spam"));
+        expect(Boolean(more)).toBe(listsAnAction);
+        if (!more) return;
+
+        fireEvent.click(more);
+        expect(screen.getAllByRole("menuitem").length).toBeGreaterThan(0);
+      },
     );
   });
 

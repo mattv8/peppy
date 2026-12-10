@@ -10,7 +10,7 @@ export type CachedConversationWindow = {
   readonly historyExhausted?: boolean;
 };
 
-export function previewCacheKey(messageId: string, attachmentId: string): string {
+function previewCacheKey(messageId: string, attachmentId: string): string {
   return `${messageId}\u0000${attachmentId}`;
 }
 
@@ -39,10 +39,6 @@ export class ConversationWindowCache {
   peek(sessionKey: string, conversationId: string): CachedConversationWindow | undefined {
     if (!sessionKey || !conversationId || this.sessionKey !== sessionKey) return undefined;
     return this.entries.get(conversationId);
-  }
-
-  has(sessionKey: string, conversationId: string): boolean {
-    return this.peek(sessionKey, conversationId) !== undefined;
   }
 
   get(sessionKey: string, conversationId: string): CachedConversationWindow | undefined {
@@ -113,24 +109,22 @@ export class ConversationWindowCache {
  */
 export class HydratedPreviewCache {
   private sessionKey: string | undefined = undefined;
+  private scopeGeneration = 0;
   private readonly entries = new Map<string, HydratedPreview>();
 
   constructor(private readonly maxEntries: number = MAX_CACHED_PREVIEWS) {}
 
   syncSession(sessionKey: string | undefined): void {
-    if (!sessionKey) {
-      this.clear();
-      return;
-    }
-    if (this.sessionKey !== sessionKey) {
+    const nextKey = sessionKey || undefined;
+    if (this.sessionKey !== nextKey) {
       this.entries.clear();
-      this.sessionKey = sessionKey;
+      this.sessionKey = nextKey;
+      this.scopeGeneration += 1;
     }
   }
 
-  peek(messageId: string, attachmentId: string): HydratedPreview | undefined {
-    if (!this.sessionKey || !messageId || !attachmentId) return undefined;
-    return this.entries.get(previewCacheKey(messageId, attachmentId));
+  get generation(): number {
+    return this.scopeGeneration;
   }
 
   get(messageId: string, attachmentId: string): HydratedPreview | undefined {
@@ -143,8 +137,8 @@ export class HydratedPreviewCache {
     return existing;
   }
 
-  set(preview: HydratedPreview): void {
-    if (!this.sessionKey) return;
+  set(preview: HydratedPreview, generation?: number): void {
+    if (!this.sessionKey || (generation !== undefined && generation !== this.scopeGeneration)) return;
     const key = previewCacheKey(preview.messageId, preview.attachmentId);
     this.entries.delete(key);
     this.entries.set(key, preview);
@@ -166,6 +160,7 @@ export class HydratedPreviewCache {
   clear(): void {
     this.entries.clear();
     this.sessionKey = undefined;
+    this.scopeGeneration += 1;
   }
 
   get size(): number {

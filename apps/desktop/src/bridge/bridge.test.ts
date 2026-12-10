@@ -159,7 +159,11 @@ describe("bridge subscriptions", () => {
     const listener = vi.fn();
     const dispose = tauriBridge.subscribe(listener);
     await vi.dynamicImportSettled();
+    expect(dispose.ready).toBeInstanceOf(Promise);
+    await expect(dispose.ready).resolves.toBeUndefined();
+    expect(listener).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1000);
+    expect(listener).toHaveBeenCalledOnce();
     expect(eventMock.listen).toHaveBeenCalledTimes(2);
     expect(eventMock.handler).toEqual(expect.any(Function));
     eventMock.handler?.({ payload: null });
@@ -173,6 +177,8 @@ describe("bridge subscriptions", () => {
     const dispose = tauriBridge.subscribe(listener);
     await vi.waitFor(() => expect(eventMock.listen).toHaveBeenCalledOnce());
     await vi.dynamicImportSettled();
+    expect(dispose.ready).toBeInstanceOf(Promise);
+    await expect(dispose.ready).resolves.toBeUndefined();
     expect(listener).not.toHaveBeenCalled();
     eventMock.handler?.({ payload: null });
     expect(listener).toHaveBeenCalledOnce();
@@ -198,11 +204,11 @@ describe("bridge subscriptions", () => {
 
   it("forwards conversationOnly and metadataOnly options through tauriBridge.load_state and supports conversationOnly in fixtureBridge", async () => {
     invokeMock.mockResolvedValueOnce({});
-    await tauriBridge.load_state("conv-aurora", "message-aurora-1", { conversationOnly: true });
+    await tauriBridge.load_state("conv-aurora", "message-aurora-1", { conversationOnly: true, metadataOnly: true });
     expect(invokeMock).toHaveBeenCalledWith("load_state", {
       conversationId: "conv-aurora",
       historyFromMessageId: "message-aurora-1",
-      metadataOnly: undefined,
+      metadataOnly: true,
       conversationOnly: true,
     });
 

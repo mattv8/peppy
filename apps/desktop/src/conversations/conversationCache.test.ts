@@ -124,6 +124,20 @@ describe("ConversationWindowCache", () => {
 });
 
 describe("HydratedPreviewCache", () => {
+  it("rejects writes from a previous scope generation", () => {
+    const cache = new HydratedPreviewCache();
+    cache.syncSession("one");
+    const old = cache.generation;
+    cache.syncSession("two");
+    expect(cache.generation).toBeGreaterThan(old);
+    cache.set(makePreview("m", "a"), old);
+    expect(cache.get("m", "a")).toBeUndefined();
+    cache.set(makePreview("m", "a"), cache.generation);
+    expect(cache.get("m", "a")).toBeDefined();
+    const current = cache.generation;
+    cache.clear();
+    expect(cache.generation).toBeGreaterThan(current);
+  });
   it("stores, promotes, and evicts previews at MAX_CACHED_PREVIEWS within a session", () => {
     const cache = new HydratedPreviewCache();
     cache.syncSession("session-1");

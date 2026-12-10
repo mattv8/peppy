@@ -91,6 +91,7 @@ export class BrowserSession {
   private phaseValue: BrowserSessionPhase = "closed";
   private generationValue = 0;
   private files: readonly string[] = [];
+  private committedPaths = new Set<string>();
   private wrappedIdentity?: string;
   private transportToken?: string;
   private publicIdentityValue?: BrowserPublicIdentity;
@@ -120,6 +121,7 @@ export class BrowserSession {
       restoreFilesystemCheckpoint(loaded.checkpoint, options.filesystem);
       session.generationValue = loaded.checkpoint.manifest.generation;
       session.files = [...loaded.checkpoint.manifest.files];
+      session.committedPaths = new Set(session.files);
       session.wrappedIdentity = decodeWrappedIdentity(loaded.checkpoint.manifest.wrappedCredentials);
       session.createRuntime();
       session.phaseValue = "locked";
@@ -248,7 +250,10 @@ export class BrowserSession {
     return this.runtime.read(async () => {
       this.requireReady();
       try {
-        if (command === "snapshot") await this.hydrateDraftMediaInRuntime();
+        if (command === "snapshot") {
+          const conversationId = args.conversationOnly === true && typeof args.conversationId === "string" ? args.conversationId : undefined;
+          await this.hydrateDraftMediaInRuntime(conversationId);
+        }
         return await this.options.core.invoke({ command, args });
       } catch (error: unknown) {
         if (!(error instanceof CoreRejectedError)) this.fatal(asError(error));
@@ -634,8 +639,6 @@ export class BrowserSession {
     this.phaseValue = "closed";
     this.transportToken = undefined;
     this.publicIdentityValue = undefined;
-    this.previews.clear();
-    this.previewedIds.clear();
   }
 
   private async withPreview(value: CoreResult): Promise<CoreResult> {
@@ -782,12 +785,12 @@ export class BrowserSession {
     });
   }
 
-  private async hydrateDraftMediaInRuntime(): Promise<void> {
-    const result = await this.options.core.invoke({ command: "_worker_draft_attachment_ids", args: {} });
+  private async hydrateDraftMediaInRuntime(conversationId?: string): Promise<void> {
+    const args = conversationId === undefined ? {} : { conversationId };
+    const result = await this.options.core.invoke({ command: "_worker_draft_attachment_ids", args });
     const attachmentIds = draftAttachmentIds(result);
-    const committed = new Set(this.files);
     for (const id of attachmentIds) {
-      if (committed.has(`client.db.media/cipher/${id}.ppss`) && !hasHydratedCipher(id, this.options.filesystem)) {
+      if (this.committedPaths.has(`client.db.media/cipher/${id}.ppss`) && !hasHydratedCipher(id, this.options.filesystem)) {
         await hydrateCipher(id, this.generationValue, this.options.checkpoint, this.options.filesystem);
       }
     }
@@ -801,6 +804,7 @@ export class BrowserSession {
     if (!checkpoint) throw new CheckpointError("storage-unavailable");
     this.generationValue = generation;
     this.files = [...checkpoint.files.map(file => file.path), ...(checkpoint.retainedCipherPaths ?? [])];
+    this.committedPaths = new Set(this.files);
     this.wrappedIdentity = decodeWrappedIdentity(checkpoint.wrappedCredentials);
   }
 

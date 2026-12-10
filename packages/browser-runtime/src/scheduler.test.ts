@@ -3430,18 +3430,22 @@ describe("idle poll replay head observation", () => {
     });
 
     await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
-    const baselineMutations = scheduler.mutationCount;
+    const baselineMutations = scheduler.mutationAttemptCount;
     const baselineKey = scheduler.observableStatusKey();
 
     presenceAgeSeconds = nextAgeSeconds;
     await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
-    expect(scheduler.mutationCount).toBe(baselineMutations);
+    expect(scheduler.mutationAttemptCount).toBe(baselineMutations);
     expect(scheduler.observableStatusKey()).toBe(baselineKey);
+
+    presenceAgeSeconds = 60;
+    await scheduler.poll();
+    expect(scheduler.observableStatusKey()).not.toBe(baselineKey);
 
     presenceAgeSeconds = postRevokeAgeSeconds;
     peerRevokedAt = "2026-12-09T21:00:00Z";
     await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
-    expect(scheduler.mutationCount).toBe(baselineMutations);
+    expect(scheduler.mutationAttemptCount).toBe(baselineMutations);
     expect(scheduler.observableStatusKey()).not.toBe(baselineKey);
   });
 
@@ -3516,25 +3520,25 @@ describe("idle poll replay head observation", () => {
     });
 
     await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
-    const baselineMutations = scheduler.mutationCount;
+    const baselineMutations = scheduler.mutationAttemptCount;
 
     draftSyncFailing = true;
     await expect(scheduler.poll()).resolves.toEqual({ connection: "error" });
     expect(contexts.at(-1)).toMatchObject({ connection: "error", devices: rosterDevices });
-    expect(scheduler.mutationCount).toBe(baselineMutations);
+    expect(scheduler.mutationAttemptCount).toBe(baselineMutations);
     const errorWithRosterKey = scheduler.observableStatusKey();
 
     replayFailing = true;
     await expect(scheduler.poll()).resolves.toEqual({ connection: "error" });
     expect(contexts.at(-1)).toMatchObject({ connection: "error", devices: null });
-    expect(scheduler.mutationCount).toBe(baselineMutations);
+    expect(scheduler.mutationAttemptCount).toBe(baselineMutations);
     const errorWithoutRosterKey = scheduler.observableStatusKey();
     expect(errorWithoutRosterKey).not.toBe(errorWithRosterKey);
 
     replayFailing = false;
     await expect(scheduler.poll()).resolves.toEqual({ connection: "error" });
     expect(contexts.at(-1)).toMatchObject({ connection: "error", devices: rosterDevices });
-    expect(scheduler.mutationCount).toBe(baselineMutations);
+    expect(scheduler.mutationAttemptCount).toBe(baselineMutations);
     const restoredRosterKey = scheduler.observableStatusKey();
     expect(restoredRosterKey).not.toBe(errorWithoutRosterKey);
     expect(restoredRosterKey).toBe(errorWithRosterKey);

@@ -256,6 +256,33 @@ describe("RCS conversation route", () => {
     expect(textarea).toHaveValue("Keep this draft");
     expect(sendDraft).not.toHaveBeenCalled();
   });
+
+  it("blocks a history-only RCS send after switching while its draft saves", async () => {
+    const activeId = snapshot.activeConversationId!;
+    snapshot.conversations = snapshot.conversations.map((row) => row.id === activeId
+      ? { ...row, rcsEncryption: undefined, messages: row.messages.map((message) => ({ ...message, transport: "rcs" as const })) }
+      : row);
+    const other = snapshot.conversations.find((row) => row.id !== activeId)!;
+    let release!: () => void;
+    const saved = new Promise<void>((resolve) => { release = resolve; });
+    const save = vi.spyOn(bridge, "save_draft").mockImplementation(async (input) => {
+      await saved;
+      return { ...input, id: "draft-current", revision: "2" };
+    });
+    const send = vi.spyOn(bridge, "send_draft");
+    render(<App />);
+    const textarea = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    fireEvent.change(textarea, { target: { value: "RCS pending" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    snapshot.rcsStatus!.eligibilities[0].eligibility = "unknown";
+    fireEvent.click(document.querySelector<HTMLElement>(`[data-conversation-id="${other.id}"]`)!);
+    await waitFor(() => expect(document.querySelector(`[data-conversation-id="${other.id}"]`)).toHaveAttribute("aria-current", "location"));
+    await act(async () => release());
+    await waitFor(() => expect(document.querySelector(`[data-conversation-id="${other.id}"]`)).toHaveAttribute("aria-current", "location"));
+    fireEvent.click(document.querySelector<HTMLElement>(`[data-conversation-id="${activeId}"]`)!);
+    expect(send).not.toHaveBeenCalled();
+  });
 });
 
 describe("RCS conversation metadata", () => {

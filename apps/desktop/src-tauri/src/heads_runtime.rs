@@ -944,6 +944,23 @@ fn change_pins_in<T>(
     result.map_err(|message| BridgeError::new("heads", message))
 }
 
+fn saved_pins_at_epoch(
+    state_lock: &Mutex<RuntimeState>,
+    pins: &PinStore,
+    binding: &Binding,
+) -> BridgeResult<(u64, Vec<Pin>)> {
+    read_pins_at_epoch(state_lock, || pins.pins(binding))
+}
+
+fn read_pins_at_epoch(
+    state_lock: &Mutex<RuntimeState>,
+    read: impl FnOnce() -> Result<Vec<Pin>, String>,
+) -> BridgeResult<(u64, Vec<Pin>)> {
+    let state = state_lock.lock().map_err(|_| BridgeError::host_state())?;
+    let saved = read().map_err(|message| BridgeError::new("heads", message))?;
+    Ok((state.pin_epoch, saved))
+}
+
 fn change_pins<T>(
     app: &AppHandle,
     change: impl FnOnce(&PinStore) -> Result<T, String>,
@@ -2761,12 +2778,9 @@ async fn activate(
                 ),
             }
         } else {
-            let opened = tray::open_head_panel(app, conversation).map(|created| {
+            let opened = tray::open_head_panel(app, conversation, Some(stage_session)).map(|_| {
                 if let Some(frame) = frame.as_ref() {
                     tray::place_head_panel(app, &id, frame);
-                }
-                if created {
-                    crate::spawn_staged_composer_snapshot(app, stage_session, conversation);
                 }
             });
             ActivationUi::Expand(opened)
@@ -2862,26 +2876,17 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
         })
         .await?;
     }
-    // Read pin epoch before resolving without holding `rt.state` across disk I/O, so any pin move
-    // or membership change meanwhile bumps `pin_epoch` and triggers `pin_at_commit` revalidation.
-    let saved_pin_epoch = runtime(app)
-        .state
-        .lock()
-        .map_err(|_| BridgeError::host_state())?
-        .pin_epoch;
     let conversation_id = conversation.to_string();
     let photos = runtime(app).photos.clone();
-    let (saved, head) = crate::sync::blocking({
+    let (saved_pin_epoch, saved, head) = crate::sync::blocking({
         let app = app.clone();
         let binding = binding.clone();
         let session = session.clone();
         move || {
-            let saved = runtime(&app)
-                .pins
-                .pins(&binding)
-                .map_err(|message| BridgeError::new("heads", message))?;
+            let rt = runtime(&app);
+            let (epoch, saved) = saved_pins_at_epoch(&rt.state, &rt.pins, &binding)?;
             let head = resolve_one(&session, conversation, &photos)?;
-            Ok::<_, BridgeError>((saved, head))
+            Ok::<_, BridgeError>((epoch, saved, head))
         }
     })
     .await?;
@@ -3020,13 +3025,10 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
     };
     if let Some(message) = native_error {
         restore_prior(app, &spec.conversation_id, prior);
-        let fallback_opened = on_main_if_current(app, token, move |app| {
-            tray::open_composer(app, conversation)
+        let _fallback_opened = on_main_if_current(app, token, move |app| {
+            tray::open_composer(app, conversation, Some(session))
         })
         .await?;
-        if matches!(fallback_opened, Some(Ok(true))) {
-            crate::spawn_staged_composer_snapshot(app, session.clone(), conversation);
-        }
         return Ok(PopoutResult {
             head_created: false,
             warning: Some(format!(
@@ -3076,8 +3078,7 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
     }
 
     let id = spec.conversation_id.clone();
-    let panel_label = format!("{}{}", tray::COMPOSER_PREFIX, spec.conversation_id);
-    let panel_label_for_main = panel_label.clone();
+    let panel_label_for_main = format!("{}{}", tray::COMPOSER_PREFIX, spec.conversation_id);
     let stage_session = session.clone();
     let frame = runtime(app)
         .state
@@ -3085,21 +3086,18 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
         .ok()
         .and_then(|state| state.heads.get(&id).and_then(|head| head.frame.clone()));
     let panel = on_main_if_current(app, token.clone(), move |app| {
-        let created_window = tray::open_head_panel(app, conversation)?;
+        let created_window = tray::open_head_panel(app, conversation, Some(stage_session))?;
         if let Some(frame) = frame.as_ref() {
             tray::place_head_panel(app, &id, frame);
         }
-        let deferred_rx = if created_window {
+        if created_window {
             let rx = crate::register_deferred_panel_state_event(app, &panel_label_for_main);
-            crate::spawn_staged_composer_snapshot(app, stage_session, conversation);
-            Some(rx)
-        } else {
-            None
-        };
-        Ok::<_, BridgeError>((created_window, deferred_rx))
+            crate::spawn_deferred_panel_state_event(app.clone(), panel_label_for_main, rx);
+        }
+        Ok::<_, BridgeError>(created_window)
     })
     .await?;
-    let (_created_window, deferred_state_rx) = match panel {
+    let created_window = match panel {
         Some(Ok(opened)) => opened,
         _ => {
             set_panel(app, &spec.conversation_id, false);
@@ -3116,9 +3114,7 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
     app.state::<AppState>()
         .record_recent(&binding, &spec.conversation_id);
     update_tray_menu(app, Some(&token)).await;
-    if let Some(rx) = deferred_state_rx {
-        crate::spawn_deferred_panel_state_event(app.clone(), panel_label, rx);
-    } else {
+    if !created_window {
         let _ = app.emit(STATE_EVENT, ());
     }
     Ok(PopoutResult {
@@ -5166,6 +5162,44 @@ mod tests {
         assert!(pin_at_commit(&pins, &fixture.binding, other, None, 0, 1)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn paired_pin_read_fences_dismissals() {
+        let (fixture, _, _) = locally_saved_draft_without_sync_unlock();
+        let id = "00000000-0000-0000-0000-000000000001";
+        let (_root, pins) = persisted_pin_store(&fixture.binding, id);
+        let state_lock = Mutex::new(RuntimeState::new(1));
+        read_pins_at_epoch(&state_lock, || {
+            assert!(state_lock.try_lock().is_err());
+            pins.pins(&fixture.binding)
+        })
+        .unwrap();
+        let (read_epoch, saved) =
+            saved_pins_at_epoch(&state_lock, &pins, &fixture.binding).unwrap();
+        change_pins_in(&state_lock, &pins, |pins| pins.remove(&fixture.binding, id)).unwrap();
+        let current_epoch = state_lock.lock().unwrap().pin_epoch;
+        assert!(pin_at_commit(
+            &pins,
+            &fixture.binding,
+            id,
+            saved.into_iter().next(),
+            read_epoch,
+            current_epoch,
+        )
+        .is_err());
+        let (epoch, saved) = saved_pins_at_epoch(&state_lock, &pins, &fixture.binding).unwrap();
+        assert_eq!(epoch, current_epoch);
+        assert!(pin_at_commit(
+            &pins,
+            &fixture.binding,
+            id,
+            saved.into_iter().next(),
+            epoch,
+            epoch
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]

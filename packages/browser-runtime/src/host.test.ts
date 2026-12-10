@@ -116,6 +116,127 @@ function familyHost(enrollment: BrowserEnrollment): BrowserWorkerHost {
 describe("browser host RPC", () => {
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
+  it("omits the worker-only expiry from a direct contact snapshot", async () => {
+    const session = new FakeSession();
+    session.query = async () => ({ contacts: [{ id: "contact" }], nextContactEditExpiryMs: 123456 });
+    await expect(dispatchBrowserRpc(session, { id: 1, command: "contact_snapshot", args: { addresses: [] } }))
+      .resolves.toEqual({ id: 1, ok: true, value: { contacts: [{ id: "contact" }] } });
+  });
+
+  it.each([
+    ["replaces a later contact expiry with an earlier one", 20_000, 5_000],
+    ["keeps an earlier contact expiry when a later one is reported", 5_000, 20_000],
+  ])("%s", async (_name, firstOffset, secondOffset) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const start = Date.now();
+    let expiry = start + firstOffset;
+    const session = new FakeSession();
+    const query = session.query.bind(session);
+    session.query = async (command, args) => command === "contact_snapshot"
+      ? { nextContactEditExpiryMs: expiry }
+      : query(command, args);
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => session });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "load_state", args: {} });
+    await vi.waitFor(() => expect(response(attached, 1)).toBeDefined());
+    expiry = start + secondOffset;
+    attached.emit({ id: 2, command: "load_state", args: {} });
+    await vi.waitFor(() => expect(response(attached, 2)).toBeDefined());
+    const changed = () => attached.messages.filter(message => (message as { event?: string }).event === "changed");
+    const deadline = start + Math.min(firstOffset, secondOffset) + 1_000;
+    await vi.advanceTimersByTimeAsync(deadline - Date.now() - 1);
+    expect(changed()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(changed()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(changed()).toHaveLength(1);
+    await host.stop();
+  });
+
+  it("refreshes a distant contact expiry at the six-hour clamp", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const start = Date.now();
+    let reportedAt = start;
+    const session = new FakeSession();
+    const query = session.query.bind(session);
+    session.query = async (command, args) => {
+      if (command !== "contact_snapshot") return query(command, args);
+      reportedAt = Date.now();
+      return { nextContactEditExpiryMs: start + 7 * 60 * 60 * 1_000 };
+    };
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => session });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "load_state", args: {} });
+    await vi.waitFor(() => expect(response(attached, 1)).toBeDefined());
+    const changed = () => attached.messages.filter(message => (message as { event?: string }).event === "changed");
+    await vi.advanceTimersByTimeAsync(reportedAt + 6 * 60 * 60 * 1_000 - Date.now() - 1);
+    expect(changed()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(changed()).toHaveLength(1);
+    await host.stop();
+  });
+
+  it("retries a full banner batch after an unchanged poll without broadcasting", async () => {
+    const session = new BannerLedgerSession();
+    session.candidates = Array.from({ length: 21 }, (_, index) => ledgerCandidate(String(index), Date.now()));
+    let changed: (() => void) | undefined;
+    let settled: (() => void) | undefined;
+    const shown: string[] = [];
+    const host = new BrowserWorkerHost({
+      locks: locks(), boot: async () => session,
+      notification: { available: true, permission: "granted", show: notification => { shown.push(notification.tag); } },
+      network: {
+        start: async () => undefined, stop: async () => undefined,
+        subscribeChanges: (listener: () => void) => { changed = listener; return () => {}; },
+        subscribePollSettled: (listener: () => void) => { settled = listener; return () => {}; },
+      } as unknown as import("./host.js").BrowserNetwork,
+    });
+    const attached = port();
+    await host.attach(attached);
+    changed?.();
+    await eventually(() => session.candidates.length === 1);
+    const broadcasts = attached.messages.filter(message => (message as { event?: string }).event === "changed").length;
+    settled?.();
+    await eventually(() => session.candidates.length === 0);
+    expect(shown).toHaveLength(21);
+    expect(attached.messages.filter(message => (message as { event?: string }).event === "changed")).toHaveLength(broadcasts);
+    const queries = session.calls.filter(call => call.command === "pending_banner_candidates").length;
+    settled?.();
+    await Promise.resolve();
+    expect(session.calls.filter(call => call.command === "pending_banner_candidates")).toHaveLength(queries);
+    await host.stop();
+  });
+
+  it("keeps contact expiry worker-private and broadcasts at expiry, clearing the timer on stop", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const session = new FakeSession();
+    const query = session.query.bind(session);
+    session.query = async (command, args) => command === "contact_snapshot"
+      ? { contacts: [], nextContactEditExpiryMs: 1_005_000 }
+      : query(command, args);
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => session });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "load_state", args: {} });
+    await vi.waitFor(() => expect(response(attached, 1)).toBeDefined());
+    expect(response(attached, 1)).toMatchObject({ ok: true, value: { contacts: [] } });
+    expect((response(attached, 1) as { value: Record<string, unknown> }).value).not.toHaveProperty("nextContactEditExpiryMs");
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(attached.messages.filter(message => (message as { event?: string }).event === "changed")).toHaveLength(1);
+    attached.emit({ id: 2, command: "load_state", args: {} });
+    await vi.waitFor(() => expect(response(attached, 2)).toBeDefined());
+    const clearTimer = vi.spyOn(globalThis, "clearTimeout");
+    await host.stop();
+    expect(clearTimer).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(attached.messages.filter(message => (message as { event?: string }).event === "changed")).toHaveLength(1);
+  });
+
   it("routes validated typing RPCs and rejects private fields", async () => {
     const sendTyping = vi.fn(async () => {});
     const setTypingSharing = vi.fn(async () => {});

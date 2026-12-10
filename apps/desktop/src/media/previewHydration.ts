@@ -88,8 +88,9 @@ export function createPreviewHydrator(hydrate: HydratePreview, concurrency = NAT
 
   const release = (job: HydrationJob) => {
     job.waiters -= 1;
-    if (job.waiters > 0 || job.started) return;
+    if (job.waiters > 0) return;
     forget(job);
+    if (job.started) return;
     const index = queue.indexOf(job);
     if (index >= 0) queue.splice(index, 1);
     job.resolve({ status: "cancelled" });

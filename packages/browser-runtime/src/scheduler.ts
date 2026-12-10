@@ -71,7 +71,7 @@ export class BrowserScheduler {
   private epochValue?: VaultRefresh;
   private targetHighWater?: string;
   private lastObservedReplayHead: string | undefined;
-  private mutationCountValue = 0;
+  private mutationAttemptCountValue = 0;
   private appliedContextFingerprint = "";
   private readonly historyAttempts = new Set<string>();
   private lastPublishedProgress?: string;
@@ -95,7 +95,7 @@ export class BrowserScheduler {
     this.session = {
       query: (command, args) => session.query(command, args),
       mutate: async (command, args) => {
-        this.mutationCountValue += 1;
+        this.mutationAttemptCountValue += 1;
         return session.mutate(command, args);
       },
       hydrate: id => session.hydrate(id),
@@ -105,11 +105,11 @@ export class BrowserScheduler {
 
   public get status(): SchedulerStatus { return this.statusValue; }
   public get epochStatus(): VaultRefresh | undefined { return this.epochValue; }
-  public get mutationCount(): number { return this.mutationCountValue; }
+  public get mutationAttemptCount(): number { return this.mutationAttemptCountValue; }
 
   public observableStatusKey(): string {
     return JSON.stringify({
-      mutationCount: this.mutationCountValue,
+      mutationAttemptCount: this.mutationAttemptCountValue,
       connection: this.statusValue.connection,
       epoch: this.epochValue ?? null,
       producersReady: this.retentionNegotiationResolved,
@@ -129,7 +129,7 @@ export class BrowserScheduler {
 
   public async unlockNewEpoch(passphrase: string): Promise<void> {
     if (!this.protocol || !this.options.rotateEpoch) throw new TransportError("invalid");
-    this.mutationCountValue += 1;
+    this.mutationAttemptCountValue += 1;
     this.epochValue = await this.protocol.unlockNewEpoch(passphrase, this.options.rotateEpoch, this.controller?.signal);
     this.options.onEpochUnlocked?.();
   }
@@ -781,8 +781,8 @@ export class BrowserScheduler {
       syncCurrent: contextArgs.syncCurrent === true,
       snapshotTooLarge: contextArgs.snapshotTooLarge === true,
       hasRoster: contextArgs.devices !== null && contextArgs.devices !== undefined,
-      roster: stripVolatilePresenceAges(contextArgs.devices ?? null),
-      context: stripVolatilePresenceAges(result),
+      roster: bucketPresenceAges(contextArgs.devices ?? null),
+      context: bucketPresenceAges(result),
     });
   }
 
@@ -982,13 +982,16 @@ function isTerminalHistoryStatus(value: unknown): boolean {
 }
 function decimal(value: unknown): bigint { const text = requiredString(value); if (!/^(?:0|[1-9][0-9]*)$/.test(text)) throw new TransportError("invalid"); return BigInt(text); }
 function throwIfAborted(signal: AbortSignal): void { if (signal.aborted) throw new TransportError("cancelled"); }
-function stripVolatilePresenceAges(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stripVolatilePresenceAges);
+function bucketPresenceAges(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(bucketPresenceAges);
   if (typeof value !== "object" || value === null) return value;
   const cleaned: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
-    if (key === "lastSeenAgeSeconds" || key === "last_seen_age_seconds") continue;
-    cleaned[key] = stripVolatilePresenceAges(entry);
+    if ((key === "lastSeenAgeSeconds" || key === "last_seen_age_seconds") && typeof entry === "number") {
+      cleaned[key] = entry < 60 ? "under-minute" : entry < 3_600 ? `${Math.floor(entry / 60)}m` : `${Math.floor(entry / 3_600)}h`;
+    } else {
+      cleaned[key] = bucketPresenceAges(entry);
+    }
   }
   return cleaned;
 }

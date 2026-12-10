@@ -365,7 +365,7 @@
   },
   {
     "command": "load_state",
-    "args": ["conversationId", "historyFromMessageId", "metadataOnly"]
+    "args": ["conversationId", "conversationOnly", "historyFromMessageId", "metadataOnly"]
   },
   {
     "command": "mark_all_read",

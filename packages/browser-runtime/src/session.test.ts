@@ -734,6 +734,32 @@ describe("BrowserSession", () => {
     expect(fs.readdir("/peppy/client.db.media/cipher")).toContain(`${id}.ppss`);
   });
 
+  it("hydrates only the selected draft for a conversation snapshot and all drafts for a full snapshot", async () => {
+    const other = previewIds[0];
+    const { core, fs, session } = await unlockedAttachmentSession("ready", [
+      { path: "client.db", bytes: encoder.encode("encrypted database") },
+      { path: cipherPath, bytes: encoder.encode("selected") },
+      { path: cipherPathFor(other), bytes: encoder.encode("other") },
+    ], [other, id]);
+    const invoke = core.invoke.bind(core);
+    const requested: Record<string, unknown>[] = [];
+    core.invoke = async request => {
+      if (request.command === "_worker_draft_attachment_ids") {
+        requested.push(request.args);
+        return { attachmentIds: request.args.conversationId === id ? [id] : [id, other] };
+      }
+      return invoke(request);
+    };
+
+    await session.query("snapshot", { conversationOnly: true, conversationId: id });
+    expect(requested).toEqual([{ conversationId: id }]);
+    expect(fs.readdir("/peppy/client.db.media/cipher")).toContain(`${id}.ppss`);
+    expect(fs.readdir("/peppy/client.db.media/cipher")).not.toContain(`${other}.ppss`);
+    await session.query("snapshot", {});
+    expect(requested[1]).toEqual({});
+    expect(fs.readdir("/peppy/client.db.media/cipher")).toContain(`${other}.ppss`);
+  });
+
   it.each(["begin_compose_intent", "end_compose_intent"])("hydrates committed draft ciphertext before %s runs in the core", async command => {
     const { core, fs, session } = await unlockedAttachmentSession("ready", [
       { path: "client.db", bytes: encoder.encode("encrypted database") },
@@ -1460,6 +1486,31 @@ describe("BrowserSession", () => {
     expect(upload).not.toHaveBeenCalled();
   });
 
+  it("does not return or cache a preview that finishes during shutdown", async () => {
+    const readGate = deferred();
+    const teardownGate = deferred();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit(checkpoint(0, "envelope-1", [
+      { path: "client.db", bytes: encoder.encode("encrypted database") },
+      { path: cipherPath, bytes: encoder.encode("cipher") },
+    ]));
+    const fs = new MemoryFs();
+    const core = new AttachmentCore(fs);
+    core.attachmentIds = [id];
+    const session = await BrowserSession.boot({ ...sessionOptions(core, fs, store), liveTeardown: () => teardownGate.promise });
+    await session.unlock("passphrase");
+    core.attachmentInfoGate = readGate.promise;
+    const preview = session.previewAttachment(id);
+    await vi.waitFor(() => expect(core.attachmentCommands).toContain("attachment_info"));
+    const shutdown = session.shutdown();
+    readGate.release();
+    await expect(preview).resolves.toBeUndefined();
+    expect((session as unknown as { previews: Map<string, string> }).previews.size).toBe(0);
+    expect((session as unknown as { previewedIds: Set<string> }).previewedIds.size).toBe(0);
+    teardownGate.release();
+    await shutdown;
+  });
+
   it("retains up to 256 attachment previews with LRU promotion on hit and clears them on shutdown", async () => {
     const ids = Array.from({ length: 257 }, (_, index) => `123e4567-e89b-12d3-a456-${String(index + 1).padStart(12, "0")}`);
     const files = [
@@ -1498,6 +1549,8 @@ describe("BrowserSession", () => {
     let lastSeenAgeSeconds = 5;
     let eventsCalls = 0;
     let contextCalls = 0;
+    let bannerCandidates: Array<{ id: string; kind: "message"; title: string; body: string; createdAt: number }> = [];
+    const shownBanners: string[] = [];
     const observedHeads: string[] = [];
     const nextTurn = (): Promise<void> => new Promise(resolve => {
       const channel = new MessageChannel();
@@ -1549,7 +1602,13 @@ describe("BrowserSession", () => {
         }
         if (command === "search_local") return { indexState: "ready", hits: [] };
         if (command === "_worker_typing_context_key") return { contextKey: null };
-        if (command === "pending_banner_candidates") return [];
+        if (command === "pending_banner_candidates") return bannerCandidates.slice(0, 20);
+        if (command === "notification_preferences") return { messageBanners: true, mirroredBanners: true, preview: "full" };
+        if (command === "ack_banner_candidates") {
+          const acknowledged = new Set(args.ids as string[]);
+          bannerCandidates = bannerCandidates.filter(candidate => !acknowledged.has(candidate.id));
+          return {};
+        }
         return super.invoke(request);
       }
     }
@@ -1588,6 +1647,7 @@ describe("BrowserSession", () => {
     }));
 
     const deps = browserHostDependencies(locks(), () => undefined);
+    deps.notification = { available: true, permission: "granted", show: notification => { shownBanners.push(notification.tag); } };
     let networkChanges = 0;
     let unsubscribe: (() => void) | undefined;
     const host = new BrowserWorkerHost(deps);
@@ -1632,6 +1692,23 @@ describe("BrowserSession", () => {
       expect(commitSpy.mock.calls.length).toBe(commitsAfterPoll1 + 1);
       expect(networkChanges).toBe(2);
       expect(changedCount()).toBe(changesAfterPoll1 + 1);
+
+      bannerCandidates = Array.from({ length: 21 }, (_, index) => ({
+        id: `idle-banner-${index}`, kind: "message" as const, title: "Title", body: "Body", createdAt: Date.now(),
+      }));
+      attached.emit({ id: 2, command: "set_notification_context", args: { view: "settings", notificationPermission: "granted" } });
+      await flushAsync(() => bannerCandidates.length === 1 && attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 2));
+      await commitSpy.mock.results.at(-1)?.value;
+      await nextTurn();
+      expect(shownBanners).toHaveLength(20);
+      const changesBeforeRetry = changedCount();
+      const networkChangesBeforeRetry = networkChanges;
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushAsync(() => contextCalls === 4 && bannerCandidates.length === 0);
+      await nextTurn();
+      expect(shownBanners).toHaveLength(21);
+      expect(networkChanges).toBe(networkChangesBeforeRetry);
+      expect(changedCount()).toBe(changesBeforeRetry);
     } finally {
       unsubscribe?.();
       await host.stop();

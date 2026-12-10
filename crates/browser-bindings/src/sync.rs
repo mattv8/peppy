@@ -286,9 +286,33 @@ impl BrowserCore {
                 Ok(json!({"required": self.client()?.draft_bootstrap_required().map_err(core)?}))
             }
             "_worker_draft_attachment_ids" => {
-                require_empty(args)?;
+                let object = args.as_object().ok_or_else(invalid)?;
                 let client = self.client()?;
-                let drafts = client.compose_drafts().map_err(core)?;
+                let drafts = if object.is_empty() {
+                    client.compose_drafts().map_err(core)?
+                } else if object.len() == 1 {
+                    let conversation: ConversationId = required_string(&args, "conversationId")?
+                        .parse()
+                        .map_err(|_| invalid())?;
+                    let mut drafts = Vec::new();
+                    if let Some((draft, _)) = client
+                        .compose_draft_for_conversation(conversation)
+                        .map_err(core)?
+                    {
+                        drafts.push(draft);
+                    }
+                    if let Some(survivor) =
+                        client.conversation_redirect(conversation).map_err(core)?
+                        && let Some((draft, _)) = client
+                            .compose_draft_for_conversation(survivor)
+                            .map_err(core)?
+                    {
+                        drafts.push(draft);
+                    }
+                    drafts
+                } else {
+                    return Err(invalid());
+                };
                 let mut ids = Vec::new();
                 for draft in drafts {
                     ids.extend(
@@ -991,6 +1015,63 @@ fn hex_digest(value: &str) -> Result<[u8; 32], Failure> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn draft_attachment_scope_accepts_conversation_and_rejects_extra_fields() {
+        let mut fixture = open_core();
+        let selected_id = peppy_client_core::AttachmentId::new();
+        let other_id = peppy_client_core::AttachmentId::new();
+        let client = fixture.core.client().unwrap();
+        let selected = client
+            .save_new_compose_draft(peppy_client_core::ComposeDraftUpdate {
+                recipients: vec!["+14155552671".into()],
+                attachment_ids: vec![selected_id],
+                ..Default::default()
+            })
+            .unwrap();
+        let other = client
+            .save_new_compose_draft(peppy_client_core::ComposeDraftUpdate {
+                recipients: vec!["+14155552672".into()],
+                attachment_ids: vec![other_id],
+                ..Default::default()
+            })
+            .unwrap();
+        let conversation = selected.conversation_id;
+        let scoped = response(
+            &mut fixture.core,
+            "_worker_draft_attachment_ids",
+            json!({"conversationId": conversation}),
+        );
+        assert_eq!(scoped["value"]["attachmentIds"], json!([selected_id]));
+        let full = response(&mut fixture.core, "_worker_draft_attachment_ids", json!({}));
+        let all = full["value"]["attachmentIds"].as_array().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&json!(selected_id)));
+        assert!(all.contains(&json!(other_id)));
+
+        let source = peppy_client_core::ConversationId::new();
+        let connection =
+            rusqlite::Connection::open(fixture._root.path().join("client.db")).unwrap();
+        connection.execute_batch("PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\"; PRAGMA cipher_compatibility = 4;").unwrap();
+        connection
+            .execute(
+                "INSERT INTO conversation_merges(source_id,target_id) VALUES(?,?)",
+                [source.to_string(), other.conversation_id.to_string()],
+            )
+            .unwrap();
+        let redirected = response(
+            &mut fixture.core,
+            "_worker_draft_attachment_ids",
+            json!({"conversationId": source}),
+        );
+        assert_eq!(redirected["value"]["attachmentIds"], json!([other_id]));
+        let invalid = response(
+            &mut fixture.core,
+            "_worker_draft_attachment_ids",
+            json!({"conversationId": conversation, "extra": true}),
+        );
+        assert_eq!(invalid["error"]["code"], "invalid-request");
+    }
+
     #[test]
     fn manifest_commands_validate_flags_and_report_manifest_progress() {
         // Captured rows are sealed (and so listed as outbox envelopes) only once the vault is unlocked.

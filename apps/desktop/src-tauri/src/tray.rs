@@ -772,6 +772,7 @@ pub fn open_composer_mode(
     app: &AppHandle,
     conversation: ConversationId,
     head_panel: bool,
+    session: Option<std::sync::Arc<crate::session::Session>>,
 ) -> BridgeResult<bool> {
     let effective_panel =
         head_panel || crate::heads_runtime::conversation_is_panel(app, &conversation.to_string());
@@ -785,9 +786,16 @@ pub fn open_composer_mode(
     let config = composer_window_config(conversation, effective_panel);
     let builder = WebviewWindowBuilder::from_config(app, &config)
         .map_err(|_| BridgeError::new("window", "Could not open the composer window."))?;
-    let window = builder
-        .build()
-        .map_err(|_| BridgeError::new("window", "Could not open the composer window."))?;
+    let state = app.state::<crate::AppState>();
+    let (window, stage) =
+        crate::build_with_staged_reservation(&state, &label, session.is_some(), || {
+            builder
+                .build()
+                .map_err(|_| BridgeError::new("window", "Could not open the composer window."))
+        })?;
+    if let (Some(session), Some(stage)) = (session, stage) {
+        crate::spawn_staged_composer_snapshot(app, session, conversation, stage);
+    }
     #[cfg(target_os = "macos")]
     let _ = crate::window_level::set_floating(&window.as_ref().window(), effective_panel);
     crate::window_chrome::prepare_material(&window, effective_panel);
@@ -796,12 +804,20 @@ pub fn open_composer_mode(
     Ok(true)
 }
 
-pub fn open_composer(app: &AppHandle, conversation: ConversationId) -> BridgeResult<bool> {
-    open_composer_mode(app, conversation, false)
+pub fn open_composer(
+    app: &AppHandle,
+    conversation: ConversationId,
+    session: Option<std::sync::Arc<crate::session::Session>>,
+) -> BridgeResult<bool> {
+    open_composer_mode(app, conversation, false, session)
 }
 
-pub fn open_head_panel(app: &AppHandle, conversation: ConversationId) -> BridgeResult<bool> {
-    open_composer_mode(app, conversation, true)
+pub fn open_head_panel(
+    app: &AppHandle,
+    conversation: ConversationId,
+    session: Option<std::sync::Arc<crate::session::Session>>,
+) -> BridgeResult<bool> {
+    open_composer_mode(app, conversation, true, session)
 }
 
 pub fn set_head_panel(app: &AppHandle, conversation_id: &str, panel: bool) {
