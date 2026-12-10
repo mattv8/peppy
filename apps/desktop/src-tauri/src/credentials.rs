@@ -10,9 +10,10 @@ use crate::{
     secure_store::SecretStore,
 };
 use peppy_client_core::{Client, ClientConfig, DatabaseKey, DeviceId, Error as CoreError, VaultId};
+#[cfg(test)]
+use peppy_hosted_client::device_credentials::serialize_portable_credential;
 use peppy_hosted_client::device_credentials::{
-    parse_portable_credential, serialize_portable_credential, serialize_portable_credential_v2,
-    PortableCredentialError,
+    parse_portable_credential, serialize_portable_credential_v2, PortableCredentialError,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -155,7 +156,7 @@ fn portable_import_error(error: PortableCredentialError) -> BridgeError {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn serialize_credential(credential: &ImportedCredential) -> BridgeResult<Zeroizing<Vec<u8>>> {
     let portable = peppy_hosted_client::device_credentials::PortableDeviceCredential::new(
         credential.origin.clone(),

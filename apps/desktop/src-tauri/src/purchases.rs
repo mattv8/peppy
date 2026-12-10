@@ -17,7 +17,7 @@ use peppy_hosted_api::{
     billing_web::{BillingManageableIn, BillingProvider},
 };
 use serde::Serialize;
-use std::{collections::HashSet, time::Duration};
+use std::collections::HashSet;
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 
@@ -125,16 +125,7 @@ pub(crate) fn require_website_billing(options: PurchaseOptions) -> BridgeResult<
     }
 }
 
-fn http(origin: &str) -> BridgeResult<reqwest::Client> {
-    crate::tls::http_builder(origin)?
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(!crate::origin::is_loopback_http(origin))
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
-        .user_agent("Peppy-Desktop")
-        .build()
-        .map_err(|_| BridgeError::new("network", "Could not create the native network client."))
-}
+use crate::net::origin_http_client as http;
 
 async fn response_json<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
@@ -161,6 +152,17 @@ async fn catalog(state: &AppState, hosted: &HostedState) -> BridgeResult<Billing
         ));
     }
     response_json(response).await
+}
+
+fn map_catalog_error(error: BridgeError) -> BridgeError {
+    if error.code == "hosted-session-required" {
+        error
+    } else {
+        BridgeError::new(
+            "store-unavailable",
+            "Purchases are unavailable right now. Try again.",
+        )
+    }
 }
 
 fn catalog_allows_apple_actions(catalog: &BillingCatalogResponse) -> bool {
@@ -458,16 +460,7 @@ pub(crate) async fn store_products(
     if Distribution::detect() != Distribution::AppStore {
         return Err(unsupported());
     }
-    let catalog = catalog(&state, &hosted).await.map_err(|error| {
-        if error.code == "hosted-session-required" {
-            error
-        } else {
-            BridgeError::new(
-                "store-unavailable",
-                "Purchases are unavailable right now. Try again.",
-            )
-        }
-    })?;
+    let catalog = catalog(&state, &hosted).await.map_err(map_catalog_error)?;
     if !catalog_allows_apple_actions(&catalog) {
         return Err(BridgeError::new(
             "store-unavailable",
@@ -519,16 +512,7 @@ pub(crate) async fn store_purchase(
     if Distribution::detect() != Distribution::AppStore {
         return Err(unsupported());
     }
-    let catalog = catalog(&state, &hosted).await.map_err(|error| {
-        if error.code == "hosted-session-required" {
-            error
-        } else {
-            BridgeError::new(
-                "store-unavailable",
-                "Purchases are unavailable right now. Try again.",
-            )
-        }
-    })?;
+    let catalog = catalog(&state, &hosted).await.map_err(map_catalog_error)?;
     if !catalog_allows_apple_purchase(&catalog, &product_id) {
         return Err(BridgeError::new(
             "store-unavailable",
@@ -585,16 +569,7 @@ pub(crate) async fn store_restore(
             .map_err(storekit_error)?,
     );
     if !transactions.is_empty() {
-        let catalog = catalog(&state, &hosted).await.map_err(|error| {
-            if error.code == "hosted-session-required" {
-                error
-            } else {
-                BridgeError::new(
-                    "store-unavailable",
-                    "Purchases are unavailable right now. Try again.",
-                )
-            }
-        })?;
+        let catalog = catalog(&state, &hosted).await.map_err(map_catalog_error)?;
         if !catalog_allows_apple_actions(&catalog) {
             return Err(BridgeError::new(
                 "store-unavailable",

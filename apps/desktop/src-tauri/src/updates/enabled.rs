@@ -585,42 +585,30 @@ impl UpdateManager {
     }
 
     pub fn set_installing(&self, expected_version: &str) -> BridgeResult<()> {
-        let (_root, _version) = {
-            let mut inner = self.0.lock().map_err(|_| BridgeError::host_state())?;
-            let version = inner
-                .staged
-                .as_ref()
-                .ok_or_else(|| {
-                    BridgeError::new("update-not-ready", "No verified update is ready.")
-                })?
-                .update
-                .version
-                .clone();
-            if version != expected_version {
-                return Err(BridgeError::new(
-                    "update-not-ready",
-                    "The verified update changed; try restarting it again.",
-                ));
-            }
-            if inner.operation != Operation::Idle {
-                return Err(BridgeError::new(
-                    "update-busy",
-                    "An update operation is already in progress.",
-                ));
-            }
-            let root = inner.root.clone().ok_or_else(|| {
-                BridgeError::new("update-cache", "Update cache is not initialized.")
-            })?;
-            inner.operation = Operation::Installing;
-            (root, version)
-        };
         let mut inner = self.0.lock().map_err(|_| BridgeError::host_state())?;
-        if inner.operation != Operation::Installing {
+        let version = &inner
+            .staged
+            .as_ref()
+            .ok_or_else(|| BridgeError::new("update-not-ready", "No verified update is ready."))?
+            .update
+            .version;
+        if version != expected_version {
+            return Err(BridgeError::new(
+                "update-not-ready",
+                "The verified update changed; try restarting it again.",
+            ));
+        }
+        if inner.operation != Operation::Idle {
             return Err(BridgeError::new(
                 "update-busy",
                 "An update operation is already in progress.",
             ));
         }
+        inner
+            .root
+            .as_ref()
+            .ok_or_else(|| BridgeError::new("update-cache", "Update cache is not initialized."))?;
+        inner.operation = Operation::Installing;
         inner.status.phase = UpdatePhase::Installing;
         inner.status.message = Some("Installing verified update…".into());
         Ok(())

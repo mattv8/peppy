@@ -399,23 +399,12 @@ pub async fn mcp_enable(
         header.clone(),
     )
     .map_err(|_| BridgeError::new("enrollment", "Could not prepare MCP enrollment."))?;
-    let owner_device_id = Uuid::from_str(&binding.device_id).map_err(|_| {
-        BridgeError::new(
-            "credential-mismatch",
-            "The active device identity is invalid.",
-        )
-    })?;
-    owner_client
-        .configure_computer_owner_device(owner_device_id)
-        .map_err(|_| BridgeError::new("enrollment", "Could not prepare MCP enrollment."))?;
-    let create: serde_json::Value = serde_json::from_str(
-        &owner_client
-            .scan_computer_qr(
-                serde_json::to_string(&prepared.pairing).map_err(|_| BridgeError::host_state())?,
-            )
-            .map_err(|_| BridgeError::new("enrollment", "Could not prepare MCP enrollment."))?,
-    )
-    .map_err(|_| BridgeError::host_state())?;
+    let create = crate::connectors::prepare_computer_enrollment(
+        &mut owner_client,
+        &binding.device_id,
+        &prepared.pairing,
+        || BridgeError::new("enrollment", "Could not prepare MCP enrollment."),
+    )?;
     let invitation_id = prepared.pairing.invitation_id;
     let created: ComputerEnrollmentCreated = mcp_account_post(
         &state,

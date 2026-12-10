@@ -308,6 +308,65 @@ pub async fn passphrase(
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 const MAX_PASSPHRASE_BYTES: usize = 4 * 1024;
 
+/// Native prompt title and message for each purpose, shared by the macOS, Windows and Linux dialogs.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn passphrase_prompt_copy(purpose: PassphrasePurpose) -> (&'static str, &'static str) {
+    match purpose {
+        PassphrasePurpose::Unlock => (
+            "Unlock Peppy sync",
+            "Enter your Vault key phrase. It is verified on this device and never sent to the server. If successful, Peppy may save it to this device's protected secure storage for phone setup.",
+        ),
+        PassphrasePurpose::ResumeOwnerSecret => (
+            "Resume Peppy server setup",
+            "Enter the Vault key phrase you saved during your earlier setup attempt. This is not your account or admin password. It is verified only on this device and is never sent to the server.",
+        ),
+        PassphrasePurpose::RecoverVaultSecret => (
+            "Complete vault setup",
+            "Enter the Vault key phrase you saved when this vault was created. This is not your account or admin password. It is verified only on this device and is never sent to the server.",
+        ),
+        PassphrasePurpose::ResumeHostedPassphrase => (
+            "Resume Peppy Hosted setup",
+            "Enter the Vault key phrase you used when you started setting up Peppy Hosted on this computer. It is verified only on this device and is never sent to Peppy.",
+        ),
+        PassphrasePurpose::AppLockCreate => (
+            "Require a password to open Peppy",
+            "Choose a password required when Peppy opens on this computer.",
+        ),
+        PassphrasePurpose::AppLockConfirm => (
+            "Confirm Peppy password",
+            "Enter the same password again.",
+        ),
+        PassphrasePurpose::AppLockUnlock => (
+            "Unlock Peppy",
+            "Enter the password required to open Peppy on this computer.",
+        ),
+        PassphrasePurpose::AppLockDisable => (
+            "Turn off Peppy app lock",
+            "Enter your current Peppy password to turn off the app lock.",
+        ),
+        PassphrasePurpose::SetupToken => (
+            "Claim Peppy server",
+            "Enter the server setup token. It is sent only to this server and is never exposed to the Peppy window.",
+        ),
+        PassphrasePurpose::AdminPassword => (
+            "Peppy server administrator",
+            "Enter the server administrator password. It must be 12–1024 UTF-8 bytes. It is sent only to this server and is never exposed to the Peppy window.",
+        ),
+        PassphrasePurpose::AdminPasswordCreate => (
+            "Set server administrator password",
+            "Choose the administrator password for this server. It must be 12–1024 UTF-8 bytes. It is sent only to this server and is never exposed to the Peppy window.",
+        ),
+        PassphrasePurpose::AdminPasswordConfirm => (
+            "Confirm server administrator password",
+            "Enter the same administrator password again.",
+        ),
+        PassphrasePurpose::AdminPasswordMismatch => (
+            "Passwords do not match",
+            "The administrator passwords you entered do not match. Try again.",
+        ),
+    }
+}
+
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 fn passphrase_from_utf8(mut bytes: Vec<u8>) -> BridgeResult<Zeroizing<String>> {
     if bytes.len() > MAX_PASSPHRASE_BYTES {
@@ -356,7 +415,7 @@ mod windows_dialog {
         MAX_PASSPHRASE_BYTES,
     };
     use windows::{
-        core::w,
+        core::{w, PCWSTR},
         Win32::{
             Foundation::{ERROR_CANCELLED, HWND, WIN32_ERROR},
             Graphics::Gdi::HBITMAP,
@@ -379,84 +438,24 @@ mod windows_dialog {
     // Every accepted UTF-16 passphrase must fit the shared UTF-8 bound after conversion.
     const _: () = assert!(CREDUI_MAX_PASSWORD_LENGTH * 3 <= MAX_PASSPHRASE_BYTES);
 
+    /// Null-terminated UTF-16 buffer for a CredUI string; the caller keeps it alive for the call.
+    fn wide_nul(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
     pub fn secure_passphrase(
         purpose: PassphrasePurpose,
     ) -> BridgeResult<Option<Zeroizing<String>>> {
         let mut username = Zeroizing::new([0u16; USERNAME_BUFFER]);
         let mut password = Zeroizing::new([0u16; PASSWORD_BUFFER]);
-        let (message, caption) = match purpose {
-            PassphrasePurpose::Unlock => (
-                w!(
-                    "Enter your Vault key phrase. It is verified on this device and never sent to the server. If successful, Peppy may save it to this device's protected secure storage for phone setup."
-                ),
-                w!("Unlock Peppy sync"),
-            ),
-            PassphrasePurpose::ResumeOwnerSecret => (
-                w!(
-                    "Enter the Vault key phrase you saved during your earlier setup attempt. This is not your account or admin password. It is verified only on this device and is never sent to the server."
-                ),
-                w!("Resume Peppy server setup"),
-            ),
-            PassphrasePurpose::RecoverVaultSecret => (
-                w!(
-                    "Enter the Vault key phrase you saved when this vault was created. This is not your account or admin password. It is verified only on this device and is never sent to the server."
-                ),
-                w!("Complete vault setup"),
-            ),
-            PassphrasePurpose::ResumeHostedPassphrase => (
-                w!(
-                    "Enter the Vault key phrase you used when you started setting up Peppy Hosted on this computer. It is verified only on this device and is never sent to Peppy."
-                ),
-                w!("Resume Peppy Hosted setup"),
-            ),
-            PassphrasePurpose::AppLockCreate => (
-                w!("Choose a password required when Peppy opens on this computer."),
-                w!("Require a password to open Peppy"),
-            ),
-            PassphrasePurpose::AppLockConfirm => (
-                w!("Enter the same password again."),
-                w!("Confirm Peppy password"),
-            ),
-            PassphrasePurpose::AppLockUnlock => (
-                w!("Enter the password required to open Peppy on this computer."),
-                w!("Unlock Peppy"),
-            ),
-            PassphrasePurpose::AppLockDisable => (
-                w!("Enter your current Peppy password to turn off the app lock."),
-                w!("Turn off Peppy app lock"),
-            ),
-            PassphrasePurpose::SetupToken => (
-                w!(
-                    "Enter the server setup token. It is sent only to this server and is never exposed to the Peppy window."
-                ),
-                w!("Claim Peppy server"),
-            ),
-            PassphrasePurpose::AdminPassword => (
-                w!(
-                    "Enter the server administrator password. It must be 12–1024 UTF-8 bytes. It is sent only to this server and is never exposed to the Peppy window."
-                ),
-                w!("Peppy server administrator"),
-            ),
-            PassphrasePurpose::AdminPasswordCreate => (
-                w!(
-                    "Choose the administrator password for this server. It must be 12–1024 UTF-8 bytes. It is sent only to this server and is never exposed to the Peppy window."
-                ),
-                w!("Set server administrator password"),
-            ),
-            PassphrasePurpose::AdminPasswordConfirm => (
-                w!("Enter the same administrator password again."),
-                w!("Confirm server administrator password"),
-            ),
-            PassphrasePurpose::AdminPasswordMismatch => (
-                w!("The administrator passwords you entered do not match. Try again."),
-                w!("Passwords do not match"),
-            ),
-        };
+        let (title, message) = super::passphrase_prompt_copy(purpose);
+        let caption_text = wide_nul(title);
+        let message_text = wide_nul(message);
         let info = CREDUI_INFOW {
             cbSize: std::mem::size_of::<CREDUI_INFOW>() as u32,
             hwndParent: HWND::default(),
-            pszMessageText: message,
-            pszCaptionText: caption,
+            pszMessageText: PCWSTR(message_text.as_ptr()),
+            pszCaptionText: PCWSTR(caption_text.as_ptr()),
             hbmBanner: HBITMAP::default(),
         };
         // DO_NOT_PERSIST prevents Credential Manager storage; PASSWORD_ONLY_OK retains the
@@ -534,64 +533,10 @@ mod linux {
         process::{Command, Stdio},
     };
 
-    const UNLOCK_TITLE: &str = "Unlock Peppy sync";
-    const UNLOCK_MESSAGE: &str = "Enter your Vault key phrase. It is verified on this device and never sent to the server. If successful, Peppy may save it to this device's protected secure storage for phone setup.";
-    const RESUME_OWNER_SECRET_TITLE: &str = "Resume Peppy server setup";
-    const RESUME_OWNER_SECRET_MESSAGE: &str = "Enter the Vault key phrase you saved during your earlier setup attempt. This is not your account or admin password. It is verified only on this device and is never sent to the server.";
-    const RECOVER_VAULT_SECRET_TITLE: &str = "Complete vault setup";
-    const RECOVER_VAULT_SECRET_MESSAGE: &str = "Enter the Vault key phrase you saved when this vault was created. This is not your account or admin password. It is verified only on this device and is never sent to the server.";
-    const RESUME_HOSTED_PASSPHRASE_TITLE: &str = "Resume Peppy Hosted setup";
-    const RESUME_HOSTED_PASSPHRASE_MESSAGE: &str = "Enter the Vault key phrase you used when you started setting up Peppy Hosted on this computer. It is verified only on this device and is never sent to Peppy.";
-    const APP_LOCK_MESSAGE: &str = "Enter the password required to open Peppy on this computer.";
-
     pub fn secure_passphrase(
         purpose: PassphrasePurpose,
     ) -> BridgeResult<Option<Zeroizing<String>>> {
-        let (title, message) = match purpose {
-            PassphrasePurpose::Unlock => (UNLOCK_TITLE, UNLOCK_MESSAGE),
-            PassphrasePurpose::ResumeOwnerSecret => {
-                (RESUME_OWNER_SECRET_TITLE, RESUME_OWNER_SECRET_MESSAGE)
-            }
-            PassphrasePurpose::RecoverVaultSecret => {
-                (RECOVER_VAULT_SECRET_TITLE, RECOVER_VAULT_SECRET_MESSAGE)
-            }
-            PassphrasePurpose::ResumeHostedPassphrase => (
-                RESUME_HOSTED_PASSPHRASE_TITLE,
-                RESUME_HOSTED_PASSPHRASE_MESSAGE,
-            ),
-            PassphrasePurpose::AppLockCreate => (
-                "Require a password to open Peppy",
-                "Choose a password required when Peppy opens on this computer.",
-            ),
-            PassphrasePurpose::AppLockConfirm => {
-                ("Confirm Peppy password", "Enter the same password again.")
-            }
-            PassphrasePurpose::AppLockUnlock => ("Unlock Peppy", APP_LOCK_MESSAGE),
-            PassphrasePurpose::AppLockDisable => (
-                "Turn off Peppy app lock",
-                "Enter your current Peppy password to turn off the app lock.",
-            ),
-            PassphrasePurpose::SetupToken => (
-                "Claim Peppy server",
-                "Enter the server setup token. It is sent only to this server and is never exposed to the Peppy window.",
-            ),
-            PassphrasePurpose::AdminPassword => (
-                "Peppy server administrator",
-                "Enter the server administrator password. It must be 12–1024 UTF-8 bytes. It is sent only to this server and is never exposed to the Peppy window.",
-            ),
-            PassphrasePurpose::AdminPasswordCreate => (
-                "Set server administrator password",
-                "Choose the administrator password for this server. It must be 12–1024 UTF-8 bytes. It is sent only to this server and is never exposed to the Peppy window.",
-            ),
-            PassphrasePurpose::AdminPasswordConfirm => (
-                "Confirm server administrator password",
-                "Enter the same administrator password again.",
-            ),
-            PassphrasePurpose::AdminPasswordMismatch => (
-                "Passwords do not match",
-                "The administrator passwords you entered do not match. Try again.",
-            ),
-        };
+        let (title, message) = super::passphrase_prompt_copy(purpose);
         for (program, arguments) in [
             (
                 "zenity",
@@ -819,73 +764,12 @@ mod macos {
     pub(super) fn copy(
         purpose: super::PassphrasePurpose,
     ) -> (&'static str, &'static str, &'static str) {
-        match purpose {
-            super::PassphrasePurpose::Unlock => (
-                "Unlock Peppy sync",
-                "Enter your Vault key phrase. It is verified on this device and never sent to the server. If successful, Peppy may save it to this device's protected secure storage for phone setup.",
-                "Unlock",
-            ),
-            super::PassphrasePurpose::ResumeOwnerSecret => (
-                "Resume Peppy server setup",
-                "Enter the Vault key phrase you saved during your earlier setup attempt. This is not your account or admin password. It is verified only on this device and is never sent to the server.",
-                "Continue",
-            ),
-            super::PassphrasePurpose::RecoverVaultSecret => (
-                "Complete vault setup",
-                "Enter the Vault key phrase you saved when this vault was created. This is not your account or admin password. It is verified only on this device and is never sent to the server.",
-                "Continue",
-            ),
-            super::PassphrasePurpose::ResumeHostedPassphrase => (
-                "Resume Peppy Hosted setup",
-                "Enter the Vault key phrase you used when you started setting up Peppy Hosted on this computer. It is verified only on this device and is never sent to Peppy.",
-                "Continue",
-            ),
-            super::PassphrasePurpose::SetupToken => (
-                "Claim Peppy server",
-                "Enter the server setup token. It is sent only to this server and is never exposed to the Peppy window.",
-                "Continue",
-            ),
-            super::PassphrasePurpose::AdminPassword => (
-                "Peppy server administrator",
-                "Enter the server administrator password. It must be 12–1024 UTF-8 bytes. It is sent only to this server and is never exposed to the Peppy window.",
-                "Continue",
-            ),
-            super::PassphrasePurpose::AdminPasswordCreate => (
-                "Set server administrator password",
-                "Choose the administrator password for this server. It must be 12–1024 UTF-8 bytes. It is sent only to this server and is never exposed to the Peppy window.",
-                "Continue",
-            ),
-            super::PassphrasePurpose::AdminPasswordConfirm => (
-                "Confirm server administrator password",
-                "Enter the same administrator password again.",
-                "Continue",
-            ),
-            super::PassphrasePurpose::AdminPasswordMismatch => (
-                "Passwords do not match",
-                "The administrator passwords you entered do not match. Try again.",
-                "Continue",
-            ),
-            super::PassphrasePurpose::AppLockCreate => (
-                "Require a password to open Peppy",
-                "Choose a password required when Peppy opens on this computer.",
-                "Continue",
-            ),
-            super::PassphrasePurpose::AppLockConfirm => (
-                "Confirm Peppy password",
-                "Enter the same password again.",
-                "Continue",
-            ),
-            super::PassphrasePurpose::AppLockUnlock => (
-                "Unlock Peppy",
-                "Enter the password required to open Peppy on this computer.",
-                "Unlock",
-            ),
-            super::PassphrasePurpose::AppLockDisable => (
-                "Turn off Peppy app lock",
-                "Enter your current Peppy password to turn off the app lock.",
-                "Continue",
-            ),
-        }
+        let (title, message) = super::passphrase_prompt_copy(purpose);
+        let primary = match purpose {
+            super::PassphrasePurpose::Unlock | super::PassphrasePurpose::AppLockUnlock => "Unlock",
+            _ => "Continue",
+        };
+        (title, message, primary)
     }
 
     pub unsafe fn secure_passphrase_alert(

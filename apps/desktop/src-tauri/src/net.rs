@@ -120,15 +120,19 @@ fn builder(origin: &str) -> Result<reqwest::ClientBuilder, BridgeError> {
     })
 }
 
+pub(crate) fn origin_http_client(origin: &str) -> Result<reqwest::Client, BridgeError> {
+    builder(origin)?
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| BridgeError::new("network", "Could not create the native network client."))
+}
+
 impl Api {
     /// `origin` must already be validated (see `origin::validate_origin`).
     pub fn new(origin: &str, token: &str) -> Result<Self, BridgeError> {
         let failed = |_| BridgeError::new("network", "Could not create the native network client.");
         Ok(Self {
-            http: builder(origin)?
-                .timeout(Duration::from_secs(20))
-                .build()
-                .map_err(failed)?,
+            http: origin_http_client(origin)?,
             transfer: builder(origin)?
                 .read_timeout(Duration::from_secs(30))
                 .build()

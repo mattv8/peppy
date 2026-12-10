@@ -3,7 +3,7 @@ use super::{
     windows_codec::{self, ActivationAction},
     ActionAvailability, PostError,
 };
-use crate::notification_icon::{self, Icon, Lease};
+use crate::notification_icon::{self, Lease};
 use tauri::{AppHandle, Manager};
 use windows::{
     core::{IInspectable, Interface, HSTRING},
@@ -77,29 +77,11 @@ impl Backend {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn post(
         &mut self,
-        id: &str,
-        presentation_generation: u64,
-        title: &str,
-        body: &str,
-        sound: bool,
-        icon: Option<&Icon>,
-        actions: ActionAvailability,
-        signal: Signal,
+        request: super::owner::NativePostRequest<'_>,
     ) -> Result<Item, PostError> {
-        self.post_inner(
-            id,
-            presentation_generation,
-            title,
-            body,
-            sound,
-            icon,
-            actions,
-            signal,
-        )
-        .map_err(|_| PostError::Failed)
+        self.post_inner(request).map_err(|_| PostError::Failed)
     }
 
     pub fn ensure_authorized(&mut self) -> Result<(), PostError> {
@@ -110,18 +92,20 @@ impl Backend {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn post_inner(
         &mut self,
-        id: &str,
-        _: u64,
-        title: &str,
-        body: &str,
-        sound: bool,
-        icon: Option<&Icon>,
-        actions: ActionAvailability,
-        signal: Signal,
+        request: super::owner::NativePostRequest<'_>,
     ) -> windows::core::Result<Item> {
+        let super::owner::NativePostRequest {
+            id,
+            title,
+            body,
+            sound,
+            icon,
+            actions,
+            signal,
+            ..
+        } = request;
         let icon = icon.and_then(|icon| notification_icon::materialize(&self.app, icon));
         let icon_uri = icon
             .as_ref()

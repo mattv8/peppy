@@ -35,6 +35,31 @@ const CUSTODY_ACCEPT: &str = "Connect";
 const LOGIN_STEPS_DEADLINE: Duration = Duration::from_secs(30);
 const _: () = assert!(LOGIN_STEPS_DEADLINE.as_millis() > CONNECTOR_LOGIN_STEPS_POLL_MS as u128);
 
+pub(crate) fn prepare_computer_enrollment(
+    owner_client: &mut EnrollmentClient,
+    device_id: &str,
+    pairing: &peppy_hosted_api::computer_enrollment::ComputerPairingQr,
+    error: impl Fn() -> BridgeError,
+) -> BridgeResult<serde_json::Value> {
+    let owner_device_id = Uuid::from_str(device_id).map_err(|_| {
+        BridgeError::new(
+            "credential-mismatch",
+            "The active device identity is invalid.",
+        )
+    })?;
+    owner_client
+        .configure_computer_owner_device(owner_device_id)
+        .map_err(|_| error())?;
+    serde_json::from_str(
+        &owner_client
+            .scan_computer_qr(
+                serde_json::to_string(pairing).map_err(|_| BridgeError::host_state())?,
+            )
+            .map_err(|_| error())?,
+    )
+    .map_err(|_| BridgeError::host_state())
+}
+
 /// The custody prompt names the vault and says what the connector worker will be able to read.
 fn custody_message(origin: &str, vault_id: &str) -> String {
     format!(
@@ -497,23 +522,12 @@ async fn enroll(
         header,
     )
     .map_err(|_| enrollment_error())?;
-    let owner_device_id = Uuid::from_str(&binding.device_id).map_err(|_| {
-        BridgeError::new(
-            "credential-mismatch",
-            "The active device identity is invalid.",
-        )
-    })?;
-    owner_client
-        .configure_computer_owner_device(owner_device_id)
-        .map_err(|_| enrollment_error())?;
-    let create: serde_json::Value = serde_json::from_str(
-        &owner_client
-            .scan_computer_qr(
-                serde_json::to_string(&prepared.pairing).map_err(|_| BridgeError::host_state())?,
-            )
-            .map_err(|_| enrollment_error())?,
-    )
-    .map_err(|_| BridgeError::host_state())?;
+    let create = prepare_computer_enrollment(
+        &mut owner_client,
+        &binding.device_id,
+        &prepared.pairing,
+        enrollment_error,
+    )?;
     let invitation_id = prepared.pairing.invitation_id;
     let created: ComputerEnrollmentCreated = account_post(
         state,

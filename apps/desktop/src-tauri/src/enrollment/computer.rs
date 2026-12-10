@@ -7,6 +7,7 @@ use cap_std::fs::MetadataExt as WindowsMetadataExt;
 use cap_std::fs::{Dir, Metadata};
 use peppy_hosted_api::enrollment::EnrollmentState;
 use std::io::{Read, Write};
+use tauri::State;
 
 const COMPUTER_STATUS_PATH: &str = "/v1/enrollment/computers";
 
@@ -1298,27 +1299,18 @@ async fn confirm_computer_claimant(
                 return Ok(status_view);
             }
             let status = status.ok_or_else(enrollment_error)?;
-            let request = state
-                .enrollment
-                .lock()
-                .map_err(|_| BridgeError::host_state())?
+            let request = lock_enrollment(&state.enrollment)?
                 .client
                 .as_mut()
                 .ok_or_else(enrollment_error)?
                 .confirm_computer_enrollment(status)
                 .map_err(|_| enrollment_error())?;
-            state
-                .enrollment
-                .lock()
-                .map_err(|_| BridgeError::host_state())?
+            lock_enrollment(&state.enrollment)?
                 .computer_claimant
                 .as_mut()
                 .ok_or_else(enrollment_error)?
                 .confirm_request = Some(Zeroizing::new(request));
-            state
-                .enrollment
-                .lock()
-                .map_err(|_| BridgeError::host_state())?
+            lock_enrollment(&state.enrollment)?
                 .computer_claimant
                 .as_ref()
                 .and_then(|claimant| claimant.confirm_request.as_ref())
