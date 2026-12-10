@@ -81,74 +81,8 @@ function sectionOption(section: SettingsSection) {
   return <option key={section.id} value={section.id}>{section.label}</option>;
 }
 
-export function SettingsView({
-  storageRequest = 0,
-  mode,
-  configuredOrigin,
-  origin,
-  onOrigin,
-  onAction,
-  onOpenAccount,
-  encryption,
-  canUnlock,
-  theme,
-  onTheme,
-  accentColor,
-  onAccentColor,
-  accentError,
-  navigationPosition,
-  onNavigationPosition,
-  popoutMode,
-  onPopoutMode,
-  compactTimestamps,
-  onCompactTimestamps,
-  attachmentLayout,
-  onAttachmentLayout,
-  groupSenderAvatars,
-  onGroupSenderAvatars,
-  showReactions,
-  onShowReactions,
-  desktop,
-  onStartAtLogin,
-  notifications,
-  filters,
-  sources,
-  preferences,
-  onPreferences,
-  onMute,
-  onPermission,
-  onOpenSettings,
-  headsSupported,
-  writesPaused,
-  pauseNoticeVisible,
-  onLock,
-  appLock,
-  onAppLock,
-  browserHost = false,
-  accountUrl,
-  hostedDeployment = false,
-  sessionScopeId,
-  canRevealVaultSecret = false,
-  serverOffline = false,
-  accountReadOnly = false,
-  typingShare,
-  typingShareError = false,
-  onTypingShare,
-  diagnostics,
-  requestedSection,
-  onRequestedSectionConsumed,
-  onAddDevice,
-  onAccountDeleted,
-  onDeletionCanceled,
-  extraSections,
-  pluginRequest,
-  onPluginRequestHandled,
-  connectorSigninRequest,
-  onConnectorSigninRequestHandled,
-  plugins,
-}: {
-  /** The one plugin store, owned by App, so the rail, tabs and this card always agree. */
-  plugins: PluginsApi;
+/** Server, sync encryption and unlock state, shared by the Server, Sync and Account cards. */
+export type SettingsSyncProps = {
   /** Changes each time "Free up space" asks for the storage card; 0 when nothing was requested. */
   storageRequest?: number;
   mode: "hosted" | "self-hosted";
@@ -156,9 +90,42 @@ export function SettingsView({
   origin: string;
   onOrigin(value: string): void;
   onAction(action: Exclude<SettingsAction, "account">): Promise<void>;
-  onOpenAccount(): Promise<void>;
   encryption: DesktopSnapshot["encryption"]["state"];
   canUnlock: boolean;
+  writesPaused: boolean;
+  pauseNoticeVisible: boolean;
+  browserHost?: boolean;
+  serverOffline?: boolean;
+  canRevealVaultSecret?: boolean;
+};
+
+/** Hosted account and billing state, and the account deletion outcome callbacks. */
+export type SettingsAccountProps = {
+  onOpenAccount(): Promise<void>;
+  hostedDeployment?: boolean;
+  accountUrl?: string;
+  sessionScopeId?: string;
+  accountReadOnly?: boolean;
+  onAccountDeleted(result: { outcome: "deleted" | "pending"; provider: BillingProvider; executeAfter?: string | null; cancellable?: boolean }): void;
+  onDeletionCanceled(): void;
+};
+
+/** This device: startup, app lock, lock now, typing share, diagnostics and adding a device. */
+export type SettingsDeviceProps = {
+  desktop?: DesktopSnapshot["desktop"];
+  onStartAtLogin(enabled: boolean): Promise<void>;
+  onLock?: () => Promise<void>;
+  appLock: AppLockStatus | null;
+  onAppLock(enabled: boolean): Promise<boolean>;
+  typingShare?: boolean;
+  typingShareError?: boolean;
+  onTypingShare(enabled: boolean): void;
+  /** Undefined when the host lacks any diagnostics method; the section is then absent. */
+  diagnostics?: DiagnosticsBridge;
+  onAddDevice?(): void;
+};
+
+export type SettingsAppearanceProps = {
   theme: Theme;
   onTheme(theme: Theme): void;
   accentColor: number | null;
@@ -176,8 +143,9 @@ export function SettingsView({
   onGroupSenderAvatars(enabled: boolean): void;
   showReactions: boolean;
   onShowReactions(show: boolean): void;
-  desktop?: DesktopSnapshot["desktop"];
-  onStartAtLogin(enabled: boolean): Promise<void>;
+};
+
+export type SettingsNotificationProps = {
   notifications: DesktopSnapshot["notifications"];
   filters: AppFilter[];
   sources: { id: string; name: string }[];
@@ -187,37 +155,109 @@ export function SettingsView({
   onPermission(): Promise<NotificationCheck | void>;
   onOpenSettings(): Promise<void>;
   headsSupported: boolean;
-  writesPaused: boolean;
-  pauseNoticeVisible: boolean;
-  onLock?: () => Promise<void>;
-  appLock: AppLockStatus | null;
-  onAppLock(enabled: boolean): Promise<boolean>;
-  browserHost?: boolean;
-  accountUrl?: string;
-  hostedDeployment?: boolean;
-  sessionScopeId?: string;
-  canRevealVaultSecret?: boolean;
-  serverOffline?: boolean;
-  accountReadOnly?: boolean;
-  typingShare?: boolean;
-  typingShareError?: boolean;
-  onTypingShare(enabled: boolean): void;
-  /** Undefined when the host lacks any diagnostics method; the section is then absent. */
-  diagnostics?: DiagnosticsBridge;
-  requestedSection?: RequestedSettingsSection;
-  onRequestedSectionConsumed?(): void;
-  onAddDevice?(): void;
-  onAccountDeleted(result: { outcome: "deleted" | "pending"; provider: BillingProvider; executeAfter?: string | null; cancellable?: boolean }): void;
-  onDeletionCanceled(): void;
-  extraSections?: SettingsSection[];
+};
+
+export type SettingsPluginProps = {
+  /** The one plugin store, owned by App, so the rail, tabs and this card always agree. */
+  plugins: PluginsApi;
   /** From a plugin frame menu: opens that plugin's details (or remove) in Settings → Plugins. A new object each request. */
   pluginRequest?: PluginSettingsRequest;
   /** Called once a request has been delivered to this card, so the owner does not replay it on the next mount. */
   onPluginRequestHandled?(nonce: number): void;
+};
+
+export type SettingsMcpProps = {
   /** From the composer's "Sign in again": Connected apps opens that account's sign-in when it can be managed. */
   connectorSigninRequest?: ConnectorSigninRequest;
   onConnectorSigninRequestHandled?(nonce: number): void;
-}) {
+};
+
+export type SettingsViewProps = {
+  syncProps: SettingsSyncProps;
+  accountProps: SettingsAccountProps;
+  deviceProps: SettingsDeviceProps;
+  appearanceProps: SettingsAppearanceProps;
+  notificationProps: SettingsNotificationProps;
+  pluginProps: SettingsPluginProps;
+  mcpProps: SettingsMcpProps;
+  requestedSection?: RequestedSettingsSection;
+  onRequestedSectionConsumed?(): void;
+  extraSections?: SettingsSection[];
+};
+
+export function SettingsView({
+  syncProps: {
+    storageRequest = 0,
+    mode,
+    configuredOrigin,
+    origin,
+    onOrigin,
+    onAction,
+    encryption,
+    canUnlock,
+    writesPaused,
+    pauseNoticeVisible,
+    browserHost = false,
+    serverOffline = false,
+    canRevealVaultSecret = false,
+  },
+  accountProps: {
+    onOpenAccount,
+    accountUrl,
+    hostedDeployment = false,
+    sessionScopeId,
+    accountReadOnly = false,
+    onAccountDeleted,
+    onDeletionCanceled,
+  },
+  deviceProps: {
+    desktop,
+    onStartAtLogin,
+    onLock,
+    appLock,
+    onAppLock,
+    typingShare,
+    typingShareError = false,
+    onTypingShare,
+    diagnostics,
+    onAddDevice,
+  },
+  appearanceProps: {
+    theme,
+    onTheme,
+    accentColor,
+    onAccentColor,
+    accentError,
+    navigationPosition,
+    onNavigationPosition,
+    popoutMode,
+    onPopoutMode,
+    compactTimestamps,
+    onCompactTimestamps,
+    attachmentLayout,
+    onAttachmentLayout,
+    groupSenderAvatars,
+    onGroupSenderAvatars,
+    showReactions,
+    onShowReactions,
+  },
+  notificationProps: {
+    notifications,
+    filters,
+    sources,
+    preferences,
+    onPreferences,
+    onMute,
+    onPermission,
+    onOpenSettings,
+    headsSupported,
+  },
+  pluginProps: { plugins, pluginRequest, onPluginRequestHandled },
+  mcpProps: { connectorSigninRequest, onConnectorSigninRequestHandled },
+  requestedSection,
+  onRequestedSectionConsumed,
+  extraSections,
+}: SettingsViewProps) {
   const platform = detectPlatform();
   const [startupStatus, setStartupStatus] = useState<{ state: "on" | "off" | "approval_needed" | "unavailable"; background: boolean }>();
   const noLinuxTray = platform === "linux" && !desktop?.trayAvailable;
@@ -458,15 +498,15 @@ export function SettingsView({
         {browserHost ? <p className="settings-note">This browser host uses its fixed server.</p> : mode === "self-hosted" ? <details className="settings-disclosure" id="settings-server-editor">
           <summary>Change server</summary>
           <div className="settings-control-row">
-            <label>Server URL<input aria-label="Server URL" value={origin} onChange={(event) => onOrigin(event.target.value)} placeholder="https://server.example" disabled={Boolean(pendingAction)} /></label>
-            <button className="primary-button" disabled={Boolean(pendingAction)} aria-busy={actionPending("origin") || undefined} onClick={() => void runAction("origin")}>Configure server</button>
+            <label>Server URL<input id="settings-server-url-input" aria-label="Server URL" value={origin} onChange={(event) => onOrigin(event.target.value)} placeholder="https://server.example" disabled={Boolean(pendingAction)} /></label>
+            <button id="settings-server-configure" type="button" className="primary-button" disabled={Boolean(pendingAction)} aria-busy={actionPending("origin") || undefined} onClick={() => void runAction("origin")}>Configure server</button>
           </div>
         </details> : null}
         {actionAlert("origin")}
       </section>
       <section id="settings-sync" className="settings-card" data-settings-section="sync">
         <h2>Sync encryption</h2>
-        <p className="settings-sync-state">
+        <p id="settings-sync-state" className="settings-sync-state">
           {encryption === "unlocked" ? (
             <LockOpen size={14} aria-hidden />
           ) : (
@@ -478,6 +518,7 @@ export function SettingsView({
         {canUnlock && (
           <button
             id={browserHost ? "settings-sync-unlock" : undefined}
+            data-action="unlock-sync"
             className="secondary-button"
             disabled={Boolean(pendingAction)} aria-busy={actionPending("unlock") || undefined}
             onClick={() => void runAction("unlock")}
@@ -527,6 +568,7 @@ export function SettingsView({
           <label>
             Theme
             <select
+              id="settings-theme-select"
               value={theme}
               onChange={(event) => onTheme(event.target.value as Theme)}
             >

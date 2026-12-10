@@ -1,192 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import QRCode from "qrcode";
-import { BillingElsewhereNotice, BusyIndicator, StorePlanOptions } from "@peppy/desktop-ui";
+import { BusyIndicator } from "@peppy/desktop-ui";
 import { bridge, discardComputerClaimant as discardNativeComputerClaimant, type BillingSummaryView, type ComputerClaimantView, type EnrollmentView, type HostedAccountView, type PurchaseOptions, type StoreProduct } from "../bridge/bridge";
-import { peppyCopy, type PeppyCopyKey } from "../generated/peppyCopy";
+import type { PeppyCopyKey } from "../generated/peppyCopy";
 import { errorCode } from "../bridge/bridgeErrors";
-import { PRIVACY_POLICY_URL } from "../settings/PrivacySettings";
+import { checkSelfHostedUrl, COMPUTER_TRANSIENT_ERRORS, computerDiscardFailureMessage, computerFailureMessage, copy, diagnosticErrorCode, enrollmentErrorMessage, invitePollBackoffMs, maxOwnerStatusRetries, ownerReconcileRetryMs, pollIntervalMs, pollingStages, qrOptions, reconciliationStages, thrownErrorCode, type EnrollmentOperation, type HostedPath, type InvitationAttempt, type Method, type Mode, type PendingOperation, type Route, type SignInProvider, type Stage } from "./setupHelpers";
+import { ConnectComputerFlow } from "./ConnectComputerFlow";
+import { ConnectPhoneFlow, isPhoneStage } from "./ConnectPhoneFlow";
+import { CommunitySetupShell, EnrollmentStageFlow } from "./CommunitySetupFlow";
+import { HostedSessionRecoveryPanel, HostedSetupFlow } from "./HostedSetupFlow";
 import "./setup-landing.css";
 
-type Mode = "hosted" | "self-hosted";
-type HostedPath = "chooser" | "existing" | "new";
-type Route = "checking" | "chooser" | "new" | "enrollment" | "lapsed" | "billing" | "provisioning" | "passphrase";
-type Method = "transfer" | "shared_secret";
-type Stage = EnrollmentView["stage"] | ComputerClaimantView["stage"] | "computer_claim_error";
-type InvitationAttempt = "idle" | "starting" | "active" | "stopped";
-type PendingOperation = { id: number; label: PeppyCopyKey };
-type SignInProvider = "apple" | "google";
-type EnrollmentOperation = { action: (isCurrent: () => boolean) => Promise<EnrollmentView>; retry: () => void; label: PeppyCopyKey; startOver?: boolean; reconcileCreateOwner?: boolean };
-
-const copy = (key: PeppyCopyKey) => peppyCopy[key];
-const TERMS_OF_USE_URL = "https://peppy.pro/terms";
-const COMPUTER_TRANSIENT_ERRORS = ["offline", "network", "server-rejected", "server-response", "computer_transient"];
-const openExternal = async (url: string) => {
-  if (!bridge.open_external_url) throw new Error("External links are unavailable.");
-  await bridge.open_external_url(url);
-};
-const pollingStages = new Set<Stage>(["waiting_phone", "verify_phone", "phone_approved"]);
-const reconciliationStages = new Set<Stage>(["server", "setup", "signin"]);
-const pollIntervalMs = 4_000;
-const ownerReconcileRetryMs = 1_000;
-const maxOwnerStatusRetries = 15;
-const invitePollBackoffMs = [1_000, 2_000, 5_000, 10_000];
-const qrOptions = { errorCorrectionLevel: "M" as const, margin: 4, width: 512 };
-const methodHints: Record<Method, string> = {
-  transfer: "Approve only after the codes match. Your phone then receives this device's vault keys directly.",
-  shared_secret: "After scanning, your phone asks for the vault key phrase. Enter it there, then compare the codes.",
-};
-
-const nativeSetupPromptHint = (mode: "open" | "protected") => {
-  const native = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-  if (native) {
-    return copy(mode === "open" ? "setup_self_hosted_prompts_hint_open" : "setup_self_hosted_prompts_hint_protected");
-  }
-  return mode === "open"
-    ? "Your admin password and vault key phrase will be requested separately."
-    : "Your setup code, admin password, and vault key phrase will be requested separately.";
-};
-
-// Native transport/host codes and the enrollment domain codes that have their own message.
-// Anything outside this list is reported as "unavailable" so arbitrary text never reaches the UI.
-const diagnosticErrorCodes = new Set<string>([
-  "offline", "network", "local-tls-config", "secure-store-unavailable", "enrollment", "server-rejected",
-  "response-too-large", "host-state", "invalid-origin", "https-required",
-  "server-required",
-  "hosted-session-required", "credentials-required", "database-key-missing", "database-key-mismatch", "credential-mismatch", "origin-binding",
-  "host-config", "server-response", "revoked", "wrong-passphrase", "vault-secret-mismatch", "credential-changed", "enrollment-state", "database-key-conflict",
-  "invalid_setup_token", "instance_already_claimed", "setup_window_closed", "invite_invalid", "vault_owner_required",
-  "username_taken", "invalid_username", "vault_request_completed", "request_completed_without_material", "vault-secret-unavailable", "hosted-checkpoint-invalid",
-  "vault_not_found", "request_not_found", "request_not_approved", "operation_conflict", "admin-password-length",
-  "owner-status-pending", "identity-preserved", "computer-discard-ownership-unproven", "session-draining", "filesystem", "computer_transient",
-]);
-const diagnosticErrorCode = (code: unknown): string => typeof code === "string" && diagnosticErrorCodes.has(code) ? code : "unavailable";
-const thrownErrorCode = (error: unknown): string => diagnosticErrorCode(errorCode(error));
-const computerFailureMessage = (errorCode: string, finishing: boolean) => {
-  if (COMPUTER_TRANSIENT_ERRORS.includes(errorCode)) return copy(finishing ? "computer_finishing_retry_body" : "computer_approved_transient_body");
-  if (errorCode === "identity-preserved") return copy("computer_error_identity_preserved");
-  if (errorCode === "secure-store-unavailable") return copy("computer_error_secure_store");
-  if (errorCode === "hosted-session-required") return copy("computer_error_hosted_session_required");
-  return enrollmentErrorMessage(errorCode);
-};
-const computerDiscardFailureMessage = (errorCode: string) => copy(errorCode === "computer-discard-ownership-unproven" ? "computer_discard_error_ownership"
-  : errorCode === "session-draining" ? "computer_discard_error_draining"
-    : errorCode === "secure-store-unavailable" ? "computer_discard_error_secure_store"
-      : ["host-state", "host-config", "filesystem"].includes(errorCode) ? "computer_discard_error_filesystem" : "computer_discard_error_generic");
-
-const enrollmentErrorMessage = (errorCode: EnrollmentView["errorCode"]) => {
-  if (errorCode === "offline") return "Peppy could not connect to the server. Check the server address, that the server is running, and its HTTPS certificate, then try again.";
-  if (errorCode === "network") return "Peppy could not start a network connection to your server. Try again.";
-  if (errorCode === "local-tls-config") return "This Peppy build's local HTTPS certificate authority is invalid, so it cannot secure the connection. Rebuild the development app; the server does not need to change.";
-  if (errorCode === "secure-store-unavailable") return "Secure storage could not be used: a protected record is invalid or the operating system denied access. Setup stopped to protect your keys.";
-  if (errorCode === "server-rejected") return "The server refused this request. Check the server address, then try again.";
-  if (errorCode === "response-too-large") return "The server sent a response that is too large for Peppy to accept.";
-  if (errorCode === "host-state") return "Peppy's local state is unavailable. Restart Peppy, then try again.";
-  if (errorCode === "invalid-origin") return "That server address is not allowed. Check it, then try again.";
-  if (errorCode === "server-required") return "This device has no server selected. Choose Peppy Hosted or enter your server address, then try again.";
-  if (errorCode === "host-config") return "Peppy's native host configuration could not be read or saved. Try again.";
-  if (errorCode === "server-response") return "The server's response could not be read or verified by this device. Check the server and this Peppy build, then try again.";
-  if (errorCode === "revoked") return "The server no longer accepts this device's saved credential. It was revoked or is invalid.";
-  if (errorCode === "wrong-passphrase") return "That vault key phrase does not match the pending vault. Check it and try again.";
-  if (errorCode === "vault-secret-mismatch") return "The vault key phrase saved on this device does not match this vault, so the phone was not approved. The saved phrase was not changed.";
-  if (errorCode === "credential-changed") return "The saved credential changed while setup was running. Try again.";
-  if (errorCode === "enrollment-state") return "The phone has not finished its connection request yet. Wait for it to finish, then try again.";
-  if (errorCode === "database-key-conflict") return "A protected database key already exists on this device and was not replaced. Try again.";
-  if (errorCode === "credential-mismatch") return "The saved credential, the server, or this device's local database do not match each other. Check that this device is linked to the right server, then try again.";
-  if (errorCode === "credentials-required") return "No saved device credential was found for this server, so this device cannot open its saved data. No local data was changed.";
-  if (errorCode === "database-key-missing") return "The protected key for this device's local database is missing. Peppy did not create a new key or change the database.";
-  if (errorCode === "database-key-mismatch") return "The protected key does not open this device's local database. No local data was changed.";
-  if (errorCode === "origin-binding") return "The saved credential is bound to a different server address than this one. No local data was changed.";
-  if (errorCode === "enrollment") return "Enrollment could not be matched to this device's local state or to the server's response. Check this device and the server, then try again.";
-  if (errorCode === "invalid_setup_token") return copy("enrollment_error_invalid_setup_token");
-  if (errorCode === "instance_already_claimed") return copy("enrollment_error_already_claimed");
-  if (errorCode === "setup_window_closed") return "Setup window closed. Restart the server to continue setup.";
-  if (errorCode === "https-required") return "Use HTTPS to set up Peppy in a browser.";
-  if (errorCode === "invite_invalid") return copy("enrollment_error_invite_invalid");
-  if (errorCode === "vault_owner_required") return copy("enrollment_error_vault_owner_required");
-  if (errorCode === "username_taken") return "That username is already in use. Choose another.";
-  if (errorCode === "invalid_username") return "Choose a valid username.";
-  if (errorCode === "vault_request_completed") return "This vault request was already completed. Contact an owner if you need access.";
-  if (errorCode === "request_completed_without_material") return "This vault request was already completed. Start a new request to try again.";
-  if (errorCode === "admin-password-length") return copy("admin_password_length");
-  if (errorCode === "vault-secret-unavailable") return "This device's vault key phrase is not stored. Open Settings, choose Unlock sync natively in Sync encryption, then retry phone approval.";
-  if (errorCode === "owner-status-pending") return "This device is set up, but its status is still being confirmed. Try again.";
-  return "Peppy could not complete this step. Your server address was kept.";
-};
-
-type SelfHostedUrlError = "setup_self_hosted_url_invalid" | "setup_self_hosted_url_credentials" | "setup_self_hosted_url_path" | "setup_self_hosted_url_https_required";
-type SelfHostedUrlCheck = { origin: string | null; error: SelfHostedUrlError | null };
-
-const loopbackIpv4Host = /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
-const isLoopbackHost = (host: string) => host === "localhost" || host === "[::1]" || loopbackIpv4Host.test(host);
-const rejectSelfHostedUrl = (error: SelfHostedUrlError): SelfHostedUrlCheck => ({ origin: null, error });
-
-// Mirrors the native origin policy: HTTPS anywhere, plain HTTP only for explicit loopback hosts,
-// and origin-only values (no credentials, path, query, or fragment) for every scheme.
-function checkSelfHostedUrl(value: string): SelfHostedUrlCheck {
-  if (!value.trim()) return { origin: null, error: null };
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    return rejectSelfHostedUrl("setup_self_hosted_url_invalid");
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return rejectSelfHostedUrl("setup_self_hosted_url_invalid");
-  if (url.username || url.password) return rejectSelfHostedUrl("setup_self_hosted_url_credentials");
-  if (url.pathname !== "/" || url.search || url.hash || /[?#]/.test(value.trim())) return rejectSelfHostedUrl("setup_self_hosted_url_path");
-  if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) return rejectSelfHostedUrl("setup_self_hosted_url_https_required");
-  return { origin: url.origin, error: null };
-}
-
-export const savedSetupMode = (): Mode => window.localStorage.getItem("peppy.setup.mode") === "self-hosted" ? "self-hosted" : "hosted";
-
-function Heading({ children }: { children: ReactNode }) {
-  return <h2 tabIndex={-1}>{children}</h2>;
-}
-
-function Stage({ stage, setupMode, children }: { stage: Stage; setupMode?: "open" | "protected"; children: ReactNode }) {
-  return <div id={`enrollment-${stage}`} className="enrollment-stage" data-stage={stage} data-setup-mode={setupMode}>{children}</div>;
-}
-
-function PaywallControls({ options, summary, products, state, subscribeLabel, onRefresh }: { options: PurchaseOptions; summary: BillingSummaryView; products: StoreProduct[]; state: "loading" | "ready" | "unavailable"; subscribeLabel?: string; onRefresh(): Promise<unknown> }) {
-  const [legalError, setLegalError] = useState("");
-  const openLegal = async (url: string, error: string) => {
-    setLegalError("");
-    try {
-      await openExternal(url);
-    } catch {
-      setLegalError(error);
-    }
-  };
-  if (summary.provider === "stripe" && options.appStore) return <BillingElsewhereNotice variant={options.website ? "website" : "other"} provider="stripe" copy={peppyCopy} onManageWebsite={options.website ? bridge.hosted_open_billing : undefined} />;
-  if (summary.provider === "google_play") return <BillingElsewhereNotice variant="google_play" provider="google_play" copy={peppyCopy} onManageGooglePlay={bridge.open_play_subscriptions} />;
-  if (summary.provider === "apple" && !options.appStore) return <BillingElsewhereNotice variant="apple" provider="apple" copy={peppyCopy} onManageAppStore={bridge.open_store_subscriptions} />;
-  if (!options.appStore) return null;
-  return <>
-    <StorePlanOptions
-      purchaseOptions={options}
-      billingProvider={summary.provider}
-      products={products}
-      state={state}
-      copy={peppyCopy}
-      subscribeLabel={subscribeLabel}
-      onPurchase={bridge.store_purchase}
-      onPurchased={onRefresh}
-      onRestore={async () => { await bridge.store_restore(); await onRefresh(); }}
-      onRetry={() => void onRefresh()}
-      onOpenTerms={() => void openLegal(TERMS_OF_USE_URL, peppyCopy.store_terms_open_failed)}
-      onOpenPrivacy={() => void openLegal(PRIVACY_POLICY_URL, peppyCopy.store_privacy_open_failed)}
-    />
-    {legalError && <p id="hosted-paywall-legal-error" role="alert">{legalError}</p>}
-  </>;
-}
-
-function DiscardComputerClaimant({ confirming, busy, onConfirming, onDiscard }: { confirming: boolean; busy: boolean; onConfirming(value: boolean): void; onDiscard(): Promise<void> }) {
-  const safeButton = useRef<HTMLButtonElement>(null);
-  useEffect(() => { if (confirming) safeButton.current?.focus(); }, [confirming]);
-  const cancel = () => { if (busy) return; onConfirming(false); requestAnimationFrame(() => document.getElementById("computer-discard-button")?.focus()); };
-  if (confirming) return <div id="computer-discard-confirm" role="group" aria-label={copy("computer_discard_confirm_label")} onKeyDown={event => { if (event.key === "Escape") cancel(); }}><p id="computer-discard-confirm-body">{copy("computer_discard_confirm_body")}</p><button id="computer-discard-confirm-button" className="destructive-button" aria-describedby="computer-discard-confirm-body" disabled={busy} onClick={() => void onDiscard()}>{copy("computer_discard_confirm_yes")}</button><button ref={safeButton} id="computer-discard-cancel-button" className="secondary-button" aria-describedby="computer-discard-confirm-body" disabled={busy} onClick={cancel}>{copy("computer_discard_confirm_no")}</button></div>;
-  return <button id="computer-discard-button" className="secondary-button" disabled={busy} onClick={() => onConfirming(true)}>{copy("computer_discard_cta")}</button>;
-}
+export { savedSetupMode } from "./setupHelpers";
 
 export function SetupLanding({ mode, onMode, enrolledWithoutPhone, enrollmentEstablished = false, addingPhone = false, connectionPending = false, onExit, onDeferPhone, onJoined, onInitialEnrollmentStart, fixedOrigin, accountUrl, newIdentity = false, hostKind = "native", reenrol = false }: {
   mode: Mode;
@@ -1188,258 +1013,115 @@ export function SetupLanding({ mode, onMode, enrolledWithoutPhone, enrollmentEst
       : null;
     return (
       <>
-        {computerClaimant ? renderComputerClaimant(computerClaimant) : computerClaimantError ? <Stage stage="computer_claim_error"><Heading>{copy("computer_error_heading")}</Heading><p id="computer-claimant-error" role="alert">{computerClaimantError}</p><div className="enrollment-actions">{computerClaimantErrorCode !== "identity-preserved" && <button id="computer-retry-button" className="primary-button" disabled={busy} onClick={() => void beginComputerClaimant()}>{copy("computer_retry_cta")}</button>}{computerClaimantErrorCode !== "enrollment-state" && <button id="computer-use-phrase-button" className={computerClaimantErrorCode === "identity-preserved" ? "primary-button" : "secondary-button"} disabled={busy} onClick={() => void useComputerPhraseInstead()}>{copy("computer_use_phrase_cta")}</button>}</div></Stage> : view ? renderStage(view) : <p id="enrollment-checking" role="status">Checking this server…</p>}
+        {computerClaimant || computerClaimantError ? (
+          <ConnectComputerFlow
+            claimant={computerClaimant}
+            connectHeading={connectHeading}
+            qrState={qrState}
+            qr={qr}
+            computerPollError={computerPollError}
+            hostKind={hostKind}
+            busy={busy}
+            computerClaimantError={computerClaimantError}
+            computerClaimantErrorCode={computerClaimantErrorCode}
+            computerClaimantCanDiscard={computerClaimantCanDiscard}
+            computerDiscardConfirming={computerDiscardConfirming}
+            pendingOperationLabel={pendingOperation?.label}
+            onRetryQr={() => setQrRetry(current => current + 1)}
+            onRetryStatus={() => void retryComputerStatus()}
+            onCancel={() => void cancelComputerClaimant()}
+            onUsePhrase={() => void useComputerPhraseInstead()}
+            onFinish={() => void finishComputerClaimant()}
+            onSetDiscardConfirming={setComputerDiscardConfirming}
+            onDiscard={discardComputerClaimant}
+            onRetryConnected={retryConnectedComputer}
+            onReopen={reopenComputerClaimant}
+            onBegin={() => void beginComputerClaimant()}
+          />
+        ) : view ? renderStage(view) : <p id="enrollment-checking" role="status">Checking this server…</p>}
         {computerClaimantErrorCode && <p id="computer-error-code" className="setup-hint" data-error-code={computerClaimantErrorCode}>Error code: {computerClaimantErrorCode}</p>}
         {back}
       </>
     );
   };
 
-  const renderInviteRequestFields = () => {
-    const inviteLinkDescription = inviteError ? "enrollment-invite-link-error enrollment-invite-link-hint" : "enrollment-invite-link-hint";
-    return <>
-      <div id="enrollment-invite-link-field" className="setup-url-field">
-        <label>{copy("enrollment_invite_link_label")}<input ref={inviteLinkInput} id="enrollment-invite-link" type="url" autoComplete="off" value={inviteLink} onChange={event => setInviteLink(event.target.value)} aria-invalid={inviteError ? "true" : undefined} aria-describedby={inviteLinkDescription} /></label>
-        {inviteError && <span id="enrollment-invite-link-error" className="setup-field-error" aria-live="polite">{inviteError}</span>}
-        <span id="enrollment-invite-link-hint" className="setup-hint">{copy("enrollment_invite_link_hint")}</span>
-      </div>
-      <div id="enrollment-display-name-field" className="setup-url-field">
-        <label>{copy("enrollment_display_name_label")}<input id="enrollment-display-name" type="text" maxLength={64} autoComplete="name" value={displayName} onChange={event => setDisplayName(event.target.value)} aria-describedby="enrollment-display-name-hint" /></label>
-        <span id="enrollment-display-name-hint" className="setup-hint">{copy("enrollment_display_name_hint")}</span>
-      </div>
-    </>;
-  };
-
-  const renderComputerClaimant = (claimant: ComputerClaimantView): ReactNode => {
-    if (claimant.stage === "computer_waiting") return <Stage stage={claimant.stage}><Heading>{connectHeading}</Heading><p>{copy("computer_waiting_instructions")}</p>{qrState === "generating" && <BusyIndicator id="computer-qr-generating" label={copy("computer_qr_generating")} />}{qrState === "error" && <p id="computer-qr-error" role="alert">{copy("computer_qr_error")} <button className="secondary-button" onClick={() => setQrRetry(current => current + 1)}>{copy("computer_retry_cta")}</button></p>}{computerPollError && <p id="computer-status-error" role="alert">{copy("computer_status_error")} <button className="secondary-button" onClick={() => void retryComputerStatus()}>Retry</button></p>}{qr && <div id="computer-qr-hero"><img id="computer-qr-image" src={qr} alt="" aria-hidden="true" /><span className="visually-hidden" role="img" aria-label={copy("computer_qr_accessibility")} />{(claimant.expiresInSeconds ?? 0) > 0 && <span id="computer-countdown" role="timer" aria-live="off">{copy("computer_expires_in")} {claimant.expiresInSeconds}s</span>}</div>}<p className="setup-hint">{copy("computer_qr_hint")}</p>{hostKind === "browser" && <p id="computer-browser-restart-notice" className="setup-notice">{copy("computer_browser_phrase_hint")}</p>}<div className="enrollment-actions"><button id="computer-cancel-button" className="secondary-button" disabled={busy} onClick={() => void cancelComputerClaimant()}>{copy("computer_cancel_cta")}</button><button id="computer-use-phrase-button" className="secondary-button" disabled={busy} onClick={() => void useComputerPhraseInstead()}>{copy("computer_use_phrase_cta")}</button></div></Stage>;
-    if (claimant.stage === "computer_approved") {
-      const retry = claimant.errorCode === "computer_transient" || Boolean(computerClaimantError);
-      return <Stage stage={claimant.stage}>
-        <Heading>{copy("computer_approved_heading")}</Heading>
-        <p>{copy("computer_approved_body")}</p>
-        {claimant.verificationCode && <div id="computer-verification" role="group" aria-labelledby="computer-verification-caption">
-          <p id="computer-verification-caption" className="setup-hint">Verification code</p>
-          <output id="computer-verification-code" aria-label={`Verification code: ${claimant.verificationCode}`}>{claimant.verificationCode}</output>
-        </div>}
-        {claimant.errorCode === "computer_transient" && <p id="computer-approved-transient" role="alert">{copy("computer_approved_transient_body")}</p>}
-        {computerClaimantError && <p id="computer-confirm-error" role="alert">{computerClaimantError}</p>}
-        <div className="enrollment-actions">
-          <button id="computer-finish-button" className="primary-button" disabled={busy} onClick={() => void finishComputerClaimant()}>{copy(retry ? "computer_finishing_retry_cta" : "computer_finish_cta")}</button>
-          {computerClaimantCanDiscard && <DiscardComputerClaimant confirming={computerDiscardConfirming} busy={busy} onConfirming={setComputerDiscardConfirming} onDiscard={discardComputerClaimant} />}
-        </div>
-      </Stage>;
-    }
-    if (claimant.stage === "computer_finishing") return <Stage stage={claimant.stage}><Heading>{copy("computer_finishing_heading")}</Heading>{busy && <BusyIndicator id="computer-finishing-status" label={copy(pendingOperation?.label ?? "production_pairing_finishing")} />}{!busy && !computerClaimantError && <p>{copy("computer_finishing_retry_body")}</p>}{computerClaimantError && <p id="computer-finishing-error" role="alert">{computerClaimantError}</p>}<div className="enrollment-actions"><button id="computer-finishing-retry-button" className="primary-button" disabled={busy} onClick={() => void finishComputerClaimant()}>{copy("computer_finishing_retry_cta")}</button>{computerClaimantCanDiscard && <DiscardComputerClaimant confirming={computerDiscardConfirming} busy={busy} onConfirming={setComputerDiscardConfirming} onDiscard={discardComputerClaimant} />}</div></Stage>;
-    if (claimant.stage === "computer_connected") return <Stage stage={claimant.stage}><Heading>{copy("computer_connected_heading")}</Heading><p role="status">{copy("computer_connected_body")}</p>{computerClaimantError && <><p id="computer-connected-error" role="alert">{computerClaimantError}</p><button id="computer-connected-retry-button" className="primary-button" disabled={busy} onClick={retryConnectedComputer}>{copy("computer_retry_cta")}</button></>}</Stage>;
-    if (claimant.stage === "computer_error") {
-      const recovery = claimant.errorCode === "computer_reopen_required";
-      const errorKey = claimant.errorCode === "foreign_vault" ? "computer_error_foreign_vault"
-        : claimant.errorCode === "computer_reopen_required" ? "computer_error_reopen_required"
-          : claimant.errorCode === "computer_remote_consumed" ? "computer_error_remote_consumed"
-            : "computer_error_verification_failed";
-      return <Stage stage={claimant.stage}><Heading>{copy("computer_error_heading")}</Heading><p id="computer-stage-error" role="alert">{copy(errorKey)}</p><div className="enrollment-actions"><button id="computer-error-action" className="primary-button" disabled={busy} onClick={recovery ? reopenComputerClaimant : () => void beginComputerClaimant()}>{copy(recovery ? "computer_reopen_cta" : "computer_restart_cta")}</button>{!recovery && <button id="computer-use-phrase-button" className="secondary-button" disabled={busy} onClick={() => void useComputerPhraseInstead()}>{copy("computer_use_phrase_cta")}</button>}</div></Stage>;
-    }
-    const denied = claimant.stage === "computer_denied";
-    return <Stage stage={claimant.stage}><Heading>{copy(denied ? "computer_denied_heading" : "computer_expired_heading")}</Heading><p role="alert">{copy(denied ? "computer_denied_body" : "computer_expired_body")}</p><div className="enrollment-actions"><button id="computer-restart-button" className="primary-button" disabled={busy} onClick={() => void beginComputerClaimant()}>{copy("computer_restart_cta")}</button><button id="computer-use-phrase-button" className="secondary-button" disabled={busy} onClick={() => void useComputerPhraseInstead()}>{copy("computer_use_phrase_cta")}</button></div></Stage>;
-  };
-
   const renderStage = (view: EnrollmentView): ReactNode => {
-    const hosted = view.mode === "hosted";
-    switch (view.stage) {
-      case "server":
-        return hosted ? (
-          <Stage stage="server">
-            <Heading>Connecting to Peppy Hosted</Heading>
-            <div className="enrollment-actions"><button className="secondary-button" disabled={busy} onClick={() => void discoverHosted()}>{copy("try_again")}</button></div>
-          </Stage>
-        ) : null;
-      case "setup":
-        return hosted ? (
-          <Stage stage="setup">
-            <Heading>Create your vault</Heading>
-            <p>Peppy will create your vault and a vault key phrase. Follow the prompts to confirm them.</p>
-            <div className="enrollment-actions">
-              <button id="enrollment-create-owner-button" className="primary-button" disabled={busy} onClick={() => void createOwner()}>Create vault</button>
-              <button id="enrollment-cancel-setup-button" className="secondary-button" disabled={busy} onClick={changeServer}>Cancel</button>
-            </div>
-          </Stage>
-        ) : (
-          <Stage stage="setup" setupMode={view.setupCodeRequired === false ? "open" : "protected"}>
-            <Heading>Set up your server</Heading>
-            {view.setupCodeRequired === false ? (
-              <>
-                <p className="setup-hint">{nativeSetupPromptHint("open")}</p>
-              </>
-            ) : (
-              <>
-                <p>{copy("enrollment_setup_protected")}</p>
-                <p className="setup-hint">{nativeSetupPromptHint("protected")}</p>
-              </>
-            )}
-            {view.ownerResumePending && <>
-              <p id="enrollment-resume-notice" className="setup-hint">{copy("setup_owner_resume_body")}</p>
-              {startOverConfirming ? (
-                <div id="enrollment-start-over-confirm" role="group" aria-label={copy("setup_owner_resume_confirm_label")}>
-                  <p id="enrollment-start-over-confirm-body" className="setup-hint">{copy("setup_owner_resume_confirm_body")}</p>
-                  <div className="enrollment-actions">
-                    <button ref={startOverConfirmButton} id="enrollment-start-over-confirm-button" className="primary-button" disabled={busy} aria-describedby="enrollment-start-over-confirm-body" onClick={() => void startOver()}>{copy("setup_owner_resume_confirm_yes")}</button>
-                    <button id="enrollment-start-over-cancel-button" className="secondary-button" disabled={busy} onClick={cancelStartOver}>{copy("setup_owner_resume_confirm_no")}</button>
-                  </div>
-                </div>
-              ) : <button ref={startOverButton} id="enrollment-start-over-button" className="secondary-button" disabled={busy} onClick={() => setStartOverConfirming(true)}>{copy("setup_owner_resume_start_over")}</button>}
-            </>}
-            <div id="enrollment-setup-username-field" className="setup-url-field"><label>{copy("enrollment_username_label")}<input id="enrollment-setup-username" type="text" autoComplete="username" value={username} onChange={event => setUsername(event.target.value)} aria-describedby="enrollment-setup-username-hint" /></label><span id="enrollment-setup-username-hint" className="setup-hint">{copy("enrollment_setup_username_hint")}</span></div>
-            <div className="enrollment-actions">
-              <button ref={createOwnerButton} id="enrollment-create-owner-button" className="primary-button" disabled={busy} onClick={() => void createOwner()}>Create server</button>
-              <button id="enrollment-cancel-setup-button" className="secondary-button" disabled={busy} onClick={changeServer}>Cancel</button>
-            </div>
-          </Stage>
-        );
-      case "signin":
-        if (!hosted && signinPath === "password") return <Stage stage="signin"><Heading>Sign in to your server</Heading><div id="enrollment-signin-username-field" className="setup-url-field"><label>{copy("enrollment_username_label")}<input id="enrollment-signin-username" type="text" autoComplete="username" value={username} onChange={event => setUsername(event.target.value)} aria-describedby="enrollment-signin-username-hint" /></label><span id="enrollment-signin-username-hint" className="setup-hint">{copy("enrollment_signin_username_hint")}</span></div><div className="enrollment-actions"><button id="enrollment-signin-button" className="primary-button" disabled={busy} onClick={() => void signInEnrollment()}>{copy("enrollment_signin_cta")}</button><button id="enrollment-signin-back-button" className="secondary-button" onClick={() => setSigninPath("chooser")}>{copy("back")}</button></div></Stage>;
-        if (!hosted && signinPath === "invite") return <Stage stage="invite_request"><Heading>{copy("enrollment_invite_request_headline")}</Heading><p>{copy("enrollment_invite_request_body")}</p>{renderInviteRequestFields()}<div className="enrollment-actions"><button id="enrollment-invite-submit-button" className="primary-button" disabled={busy || !inviteLink || !displayName} onClick={() => void beginVaultRequest()}>{copy("enrollment_invite_request_cta")}</button><button id="enrollment-invite-cancel-button" className="secondary-button" onClick={() => setSigninPath("chooser")}>{copy("enrollment_invite_cancel_cta")}</button></div></Stage>;
-        return (
-          <Stage stage="signin">
-            <Heading>{hosted ? "Sign in to your Peppy account" : "Sign in to your server"}</Heading>
-            <p>{hosted ? "Sign in to your Peppy account to continue. Signing in does not unlock your vault." : copy("enrollment_signin_body")}</p>
-            <div className={hosted ? "enrollment-actions" : "chooser-buttons"}>
-              {!hosted && view.ownerResumePending && <button id="enrollment-signin-resume-button" className="chooser-button" disabled={busy} onClick={() => void createOwner()}><span className="chooser-button-label">{copy("setup_owner_resume_signin_label")}</span><span className="chooser-button-hint">{copy("setup_owner_resume_signin_hint")}</span></button>}
-              <button id="enrollment-signin-password-button" className={hosted ? "primary-button" : "chooser-button"} disabled={busy} onClick={() => hosted ? void signInEnrollment() : setSigninPath("password")}>{hosted ? "Sign in" : <><span className="chooser-button-label">{copy("enrollment_signin_password_label")}</span><span className="chooser-button-hint">{copy("enrollment_signin_password_hint")}</span></>}</button>
-              {!hosted && <button id="enrollment-signin-connect-button" className="chooser-button" disabled={busy} onClick={() => void connectSharedSecret()}><span className="chooser-button-label">{copy("enrollment_signin_connect_label")}</span><span className="chooser-button-hint">{copy("enrollment_signin_connect_hint")}</span></button>}
-              {!hosted && <button id="enrollment-signin-invite-button" className="chooser-button" disabled={busy} onClick={() => setSigninPath("invite")}><span className="chooser-button-label">{copy("enrollment_signin_invite_label")}</span><span className="chooser-button-hint">{copy("enrollment_signin_invite_hint")}</span></button>}
-            </div>
-          </Stage>
-        );
-      case "locked":
-        if (newIdentity && hostKind === "browser" && narrowBrowser && !continueInBrowser) return (
-          <Stage stage="locked">
-            <Heading>Use Peppy in this browser</Heading>
-            <p>To continue here, use an unlocked owner device to approve this browser. This browser cannot scan its own connection code.</p>
-            <div className="enrollment-actions">
-              <button id="browser-continue-button" className="primary-button" onClick={() => setContinueInBrowser(true)}>Continue in this browser</button>
-              {accountUrl && <a id="browser-downloads-link" className="secondary-button" href={accountUrl} target="_blank" rel="noopener noreferrer">Peppy downloads (computers)<span className="visually-hidden"> (opens in a new tab)</span></a>}
-            </div>
-          </Stage>
-        );
-        return (
-          <Stage stage="locked">
-            <Heading>{(newIdentity || view.canConnectComputer) ? connectHeading : copy("computer_unlock_heading")}</Heading>
-            <p>{(newIdentity || view.canConnectComputer) ? "An unlocked owner device must approve this connection. A connected phone may not be an owner." : "Enter the Vault key phrase you saved when the vault was created. It is not your account or admin password."}</p>
-            {view.vaultOwnerRequired && <div id="enrollment-vault-owner-field" className="setup-url-field"><label>{copy("enrollment_vault_owner_label")}<input id="enrollment-vault-owner" type="text" autoComplete="username" value={vaultOwner} onChange={event => setVaultOwner(event.target.value)} /></label><span className="setup-hint">{copy("enrollment_vault_owner_hint")}</span></div>}
-            <div className="enrollment-actions">
-              {(newIdentity || view.canConnectComputer) && <button id="computer-connect-button" className="primary-button" disabled={busy} onClick={() => void beginComputerClaimant()}>{connectHeading}</button>}
-              <button id="enrollment-shared-secret-button" className={(newIdentity || view.canConnectComputer) ? "secondary-button" : "primary-button"} disabled={busy} onClick={() => void connectSharedSecret()}>Enter Vault key phrase</button>
-            </div>
-            {(newIdentity || view.canConnectComputer) && <p id="enrollment-shared-secret-hint" className="setup-hint">Use the Vault key phrase you saved when you set up Peppy. It is usually six words, and a custom phrase also works. It is not your account or admin password.</p>}
-          </Stage>
-        );
-      case "invite_request":
-        return <Stage stage="invite_request"><Heading>{copy("enrollment_invite_request_headline")}</Heading><p>{copy("enrollment_invite_request_body")}</p>{renderInviteRequestFields()}<div className="enrollment-actions"><button id="enrollment-invite-submit-button" className="primary-button" disabled={busy || !inviteLink || !displayName} onClick={() => void beginVaultRequest()}>{copy("enrollment_invite_request_cta")}</button><button id="enrollment-invite-cancel-button" className="secondary-button" onClick={() => void cancelPairing()}>{copy("enrollment_invite_cancel_cta")}</button></div></Stage>;
-      case "invite_waiting":
-        return <Stage stage="invite_waiting"><Heading>{copy("enrollment_invite_waiting_headline")}</Heading><p>{copy("enrollment_invite_waiting_body")}</p><p className="setup-hint">{copy("enrollment_invite_waiting_hint")}</p><div id="enrollment-invite-waiting-status" className="visually-hidden" aria-live="polite" aria-atomic="true">{copy("enrollment_invite_poll_status")}</div><div className="enrollment-actions"><button id="enrollment-invite-cancel-button" className="secondary-button" disabled={busy} onClick={() => void cancelPairing()}>{copy("enrollment_invite_cancel_cta")}</button></div></Stage>;
-      case "invite_approved":
-        return <Stage stage="invite_approved"><Heading>{copy("enrollment_invite_approved_headline")}</Heading><p>{copy("enrollment_invite_approved_body")}</p>{view.errorCode && <p id="enrollment-vault-error" role="alert">{enrollmentErrorMessage(view.errorCode)}</p>}<div id="enrollment-vault-username-field" className="setup-url-field"><label>{copy("enrollment_username_label")}<input id="enrollment-vault-username" type="text" autoComplete="username" value={vaultUsername} onChange={event => setVaultUsername(event.target.value)} aria-describedby="enrollment-vault-username-hint" /></label><span id="enrollment-vault-username-hint" className="setup-hint">{copy("enrollment_vault_username_hint")}</span></div><p className="setup-hint">{copy("enrollment_invite_approved_secure_hint")}</p><div className="enrollment-actions"><button id="enrollment-create-vault-button" className="primary-button" disabled={busy || !vaultUsername} onClick={() => void createVault()}>{copy("enrollment_create_vault_cta")}</button><button id="enrollment-invite-cancel-button" className="secondary-button" disabled={busy} onClick={() => void cancelPairing()}>{copy("enrollment_invite_cancel_cta")}</button></div></Stage>;
-      case "invite_denied":
-      case "invite_expired": {
-        const denied = view.stage === "invite_denied";
-        return <Stage stage={view.stage}><Heading>{copy(denied ? "enrollment_invite_denied_headline" : "enrollment_invite_expired_headline")}</Heading><p role="alert">{copy(denied ? "enrollment_invite_denied_body" : "enrollment_invite_expired_body")}</p><div className="enrollment-actions"><button id="enrollment-invite-restart-button" className="secondary-button" onClick={() => void cancelPairing()}>{copy("enrollment_invite_restart_cta")}</button></div></Stage>;
-      }
-      case "ready":
-        if (view.hasGateway && !addingPhone) return <Stage stage="ready"><p role="status">Phone connected.</p></Stage>;
-        if (!view.owner) {
-          return (
-            <Stage stage="ready">
-              <Heading>Waiting for an owner</Heading>
-              <p>An owner of this server can connect a phone. Ask them to add your phone from Peppy.</p>
-            </Stage>
-          );
-        }
-        return (
-          <Stage stage="ready">
-            <Heading>Connect your phone</Heading>
-            <p>Connect a phone to start sending messages. Permissions are granted on the phone, not here.</p>
-            {invitationCanStart && !automaticPhoneInvitationPending && !busy && <p id="enrollment-idle-status">{copy("production_pairing_idle")}</p>}
-            {invitationCanStart && !automaticPhoneInvitationPending && (view.hasGateway !== undefined || addingPhone) && !mutationInFlight.current && !connectionPending && !busy && <div className="enrollment-actions">
-              <button id="enrollment-show-connection-code-button" className="primary-button" disabled={busy} onClick={() => addPhone(method)}>Show connection code</button>
-              <button id="enrollment-ready-defer-phone-button" className="secondary-button" disabled={busy} onClick={() => void deferPhone()}>Set up phone later</button>
-            </div>}
-            {invitationAttempt === "idle" && !addingPhone && view.hasGateway === undefined && onDeferPhone && !connectionPending && !busy && <div className="enrollment-actions">
-              <button id="enrollment-unknown-roster-defer-phone-button" className="secondary-button" disabled={busy} onClick={() => void deferPhone()}>Set up phone later</button>
-            </div>}
-          </Stage>
-        );
-      case "waiting_phone":
-        return (
-          <Stage stage="waiting_phone">
-            <Heading>Connect your phone</Heading>
-            <p>Open Peppy on your phone and scan this code.</p>
-            {qrState === "generating" && <BusyIndicator id="enrollment-qr-generating" label={copy("production_pairing_qr_generating")} />}
-            {qrState === "error" && <p id="enrollment-qr-error" className="setup-field-error" role="alert">{copy("production_pairing_qr_error")} <button className="secondary-button" disabled={busy} onClick={() => setQrRetry(current => current + 1)}>{copy("try_again")}</button></p>}
-            {qr && (
-              <div id="enrollment-qr-hero">
-                <img id="enrollment-qr-image" src={qr} alt="" aria-hidden="true" />
-                <span className="visually-hidden" role="img" aria-label={copy("production_pairing_qr_accessibility")} />
-                {view.expiresInSeconds !== undefined && <span id="enrollment-countdown" role="timer" aria-live="off" aria-label={`${view.expiresInSeconds} seconds remaining`}>Expires in {view.expiresInSeconds}s</span>}
-              </div>
-            )}
-            <p className="setup-hint">{methodHints[method]}</p>
-            {sharedSecretError && <p id="enrollment-shared-secret-error" className="setup-field-error" role="alert">{sharedSecretError}</p>}
-            <p className="setup-hint">This QR connects your phone to this server. It does not grant any permissions by itself.</p>
-            <div className="enrollment-actions">
-              <button id="enrollment-cancel-button" className="secondary-button" disabled={busy} onClick={() => void cancelPairing()}>Cancel</button>
-              <button id="enrollment-shared-secret-phone-button" className="secondary-button" disabled={busy} onClick={useSharedSecretPhone}>Enter Vault key phrase on phone</button>
-              <button id="enrollment-defer-phone-button" className="secondary-button" disabled={busy} onClick={deferPhone}>Set up phone later</button>
-            </div>
-          </Stage>
-        );
-      case "verify_phone":
-        return (
-          <Stage stage="verify_phone">
-            <Heading>Verify the code</Heading>
-            <p>Compare this code with the code shown in Peppy on your phone. Approve only if they match.</p>
-            <output id="enrollment-verification-code" aria-label={`Verification code: ${view.verificationCode ?? ""}`}>{view.verificationCode}</output>
-            <label className="settings-check">
-              <input ref={verifyCheckbox} id="enrollment-verify-checkbox" type="checkbox" checked={verified} disabled={busy} onChange={event => setVerified(event.target.checked)} /> The codes match on both devices.
-            </label>
-            <div className="enrollment-actions">
-              <button id="enrollment-approve-button" className="primary-button" disabled={!verified || busy} onClick={approve}>Confirm and approve</button>
-              <button id="enrollment-cancel-button" className="secondary-button" disabled={busy} onClick={() => void cancelPairing()}>Cancel</button>
-            </div>
-          </Stage>
-        );
-      case "phone_approved":
-        return <Stage stage="phone_approved"><Heading>Phone approved</Heading><BusyIndicator id="enrollment-phone-approved-status" label={copy("owner_phone_approved_body")} />{onExit && <div className="enrollment-actions"><button id="enrollment-approved-close-button" className="secondary-button" disabled={busy} onClick={onExit}>Close</button></div>}</Stage>;
-      case "phone_connected":
-        return <Stage stage="phone_connected"><Heading>Phone connected</Heading><p role="status">Finish setup on your phone.</p></Stage>;
-      case "expired":
-        return (
-          <Stage stage="expired">
-            <Heading>Code expired</Heading>
-            <p role="alert">This code expired. Start again to get a new one.</p>
-            <div className="enrollment-actions">
-              <button id="enrollment-restart-button" className="primary-button" disabled={busy} onClick={() => addPhone(method)}>Start again</button>
-              <button id="enrollment-cancel-button" className="secondary-button" disabled={busy} onClick={() => void cancelPairing()}>Cancel</button>
-            </div>
-          </Stage>
-        );
-      case "error":
-        if (view.errorCode === "vault_request_completed" || view.errorCode === "request_completed_without_material") {
-          return <Stage stage="error"><Heading>Vault request completed</Heading><p id="enrollment-error" role="alert">{enrollmentErrorMessage(view.errorCode)}</p><div className="enrollment-actions"><button id="enrollment-invite-restart-button" className="secondary-button" disabled={busy} onClick={() => void cancelPairing()}>{copy("enrollment_invite_restart_cta")}</button></div></Stage>;
-        }
-        return (
-          <Stage stage="error">
-            <Heading>Something went wrong</Heading>
-            <p id="enrollment-error" role="alert">{startOverAttempted && view.errorCode === "instance_already_claimed" ? copy("setup_owner_resume_claimed") : startOverAttempted && view.errorCode === "operation_conflict" ? copy("setup_owner_resume_conflict") : enrollmentErrorMessage(view.errorCode)}</p>
-            <p id="enrollment-error-code" className="setup-hint" data-error-code={diagnosticErrorCode(view.errorCode)}>Error code: {diagnosticErrorCode(view.errorCode)}</p>
-            <div className="enrollment-actions">
-              <button id="enrollment-retry-button" className="primary-button" disabled={busy} onClick={() => retryRef.current()}>Retry</button>
-            </div>
-          </Stage>
-        );
-      default:
-        return null;
+    if (isPhoneStage(view.stage)) {
+      return (
+        <ConnectPhoneFlow
+          view={view}
+          addingPhone={addingPhone}
+          connectionPending={connectionPending}
+          automaticPhoneInvitationPending={automaticPhoneInvitationPending}
+          invitationCanStart={invitationCanStart}
+          invitationAttempt={invitationAttempt}
+          mutationInFlight={mutationInFlight.current}
+          busy={busy}
+          method={method}
+          qrState={qrState}
+          qr={qr}
+          sharedSecretError={sharedSecretError}
+          verified={verified}
+          verifyCheckbox={verifyCheckbox}
+          deferPhoneAvailable={Boolean(onDeferPhone)}
+          onAddPhone={next => addPhone(next)}
+          onDeferPhone={deferPhone}
+          onRetryQr={() => setQrRetry(current => current + 1)}
+          onCancelPairing={cancelPairing}
+          onUseSharedSecretPhone={useSharedSecretPhone}
+          onSetVerified={setVerified}
+          onApprove={approve}
+          onExit={onExit}
+        />
+      );
     }
+    return (
+      <EnrollmentStageFlow
+        view={view}
+        busy={busy}
+        username={username}
+        setUsername={setUsername}
+        startOverConfirming={startOverConfirming}
+        setStartOverConfirming={setStartOverConfirming}
+        startOverAttempted={startOverAttempted}
+        startOverButton={startOverButton}
+        startOverConfirmButton={startOverConfirmButton}
+        createOwnerButton={createOwnerButton}
+        onStartOver={startOver}
+        onCancelStartOver={cancelStartOver}
+        onCreateOwner={createOwner}
+        onChangeServer={changeServer}
+        onDiscoverHosted={discoverHosted}
+        signinPath={signinPath}
+        setSigninPath={setSigninPath}
+        onSignInEnrollment={signInEnrollment}
+        onConnectSharedSecret={connectSharedSecret}
+        onBeginVaultRequest={beginVaultRequest}
+        inviteLinkInput={inviteLinkInput}
+        inviteLink={inviteLink}
+        setInviteLink={setInviteLink}
+        displayName={displayName}
+        setDisplayName={setDisplayName}
+        inviteError={inviteError}
+        onCancelPairing={cancelPairing}
+        onCreateVault={createVault}
+        vaultUsername={vaultUsername}
+        setVaultUsername={setVaultUsername}
+        vaultOwner={vaultOwner}
+        setVaultOwner={setVaultOwner}
+        newIdentity={newIdentity}
+        hostKind={hostKind}
+        narrowBrowser={narrowBrowser}
+        continueInBrowser={continueInBrowser}
+        onContinueInBrowser={() => setContinueInBrowser(true)}
+        accountUrl={accountUrl}
+        connectHeading={connectHeading}
+        onBeginComputer={beginComputerClaimant}
+        onRetry={() => retryRef.current()}
+      />
+    );
   };
+
 
   const statusMessage = pendingOperation || hostedOperation || ownerStatusChecking ? "" : recoveryActive ? "Sign in again to continue."
     : stage === "setup" && view?.ownerResumePending ? copy("setup_owner_resume_status")
@@ -1454,62 +1136,78 @@ export function SetupLanding({ mode, onMode, enrolledWithoutPhone, enrollmentEst
           : stage === "error" ? "Something went wrong."
             : "";
 
-  const recoveryPanel = (
-    <section id="hosted-session-recovery-panel">
-      <Heading>Sign in again to continue</Heading>
-      <p id="hosted_session_recovery_body">{copy("hosted_session_recovery_body")}</p>
-      <div id="hosted-session-recovery-options" role="group" aria-label={copy("hosted_sign_in_group_label")}>
-        {(account?.providers ?? []).map(provider => <button key={provider} id={`hosted-session-recovery-${provider}-button`} className="secondary-button provider-button" data-provider={provider} disabled={busy || recoveryPending} aria-busy={recoveryProvider === provider || undefined} onClick={() => void recoverHostedSession(provider)}>{provider === "apple" ? copy("hosted_sign_in_apple") : copy("hosted_sign_in_google")}</button>)}
-      </div>
-      <div id="hosted-session-recovery-actions" className="enrollment-actions">
-        {onExit && <button id="hosted-session-recovery-close-button" className="secondary-button" onClick={exitRecovery}>Close</button>}
-      </div>
-      {signInError && <p id="hosted-session-recovery-error" role="alert">{copy("production_signin_failed")}</p>}
-      <p id="hosted-session-recovery-code" className="setup-hint" data-error-code="hosted-session-required">Error code: hosted-session-required</p>
-    </section>
-  );
-
-  const hostedPanels = (
-    <>
-      {route === "checking" && <section id="hosted-account-checking" aria-busy="true"><h2 tabIndex={-1}>{copy("hosted_account_checking")}</h2></section>}
-      {route === "chooser" && <div id="hosted-path-chooser">{accountError && <p id="hosted-account-check-error" role="alert">{copy("hosted_account_check_failed")} <button className="secondary-button" onClick={() => void refreshAccount()}>{copy("try_again")}</button></p>}<div className="chooser-buttons"><button ref={choice} id="hosted-choice-existing" className="chooser-button" onClick={chooseExisting}><span className="chooser-button-label">{copy("setup_choice_existing")}</span><span className="chooser-button-hint">{copy("setup_choice_existing_hint")}</span></button><button id="hosted-choice-new" className="chooser-button" onClick={chooseNew}><span className="chooser-button-label">{copy("setup_choice_new")}</span><span className="chooser-button-hint">{copy("setup_choice_new_hint")}</span></button></div></div>}
-      {route === "new" && <section id="hosted-signin-panel" data-section="signin"><h2 tabIndex={-1}>Sign in to your Peppy account</h2><p>{copy("hosted_sign_in_body")} Signing in does not unlock your vault.</p>{account?.available && (account.providers ?? []).length ? <div id="hosted-signin-options" role="group" aria-label={copy("hosted_sign_in_group_label")}>{(account.providers ?? []).map(provider => <button key={provider} id={`hosted-signin-${provider}-button`} className="secondary-button provider-button" data-provider={provider} disabled={busy} aria-busy={signInProvider === provider || undefined} onClick={() => void signIn(provider)}>{provider === "apple" ? copy("hosted_sign_in_apple") : copy("hosted_sign_in_google")}</button>)}<p id="hosted-signin-status" role="status">{signInProvider ? copy("hosted_sign_in_waiting") : ""}</p></div> : <p id="hosted-signin-unavailable" role="alert">Sign-in is not available.</p>}{accountError && <p id="hosted-account-check-error" role="alert">{copy("hosted_account_check_failed")} <button className="secondary-button" onClick={() => void refreshAccount()}>{copy("try_again")}</button></p>}{signInError && <p id="hosted-signin-error" role="alert">{copy("production_signin_failed")} <button className="secondary-button" onClick={() => { const provider = signInProvider ?? account?.providers?.[0]; if (provider) void signIn(provider); }}>{copy("try_again")}</button></p>}<button id="setup-back-button" className="secondary-button" onClick={backToChooser}>{copy("back")}</button></section>}
-      {route === "enrollment" && <div id="enrollment-panel">{renderEnrollment()}</div>}
-      {route === "lapsed" && <section id="hosted-lapsed-card" data-purchase-mode={purchaseOptions?.appStore ? purchaseOptions.website ? "both" : "iap" : undefined}><h2 tabIndex={-1}>{copy("hosted_lapsed_headline")}</h2><p>{copy("hosted_lapsed_body")}</p>{purchaseOptions && <PaywallControls options={purchaseOptions} summary={billingSummary} products={storeProducts} state={storeState} subscribeLabel={copy("hosted_lapsed_resubscribe")} onRefresh={refreshAccount} />}{purchaseOptions?.website && (billingSummary.provider !== "apple" && billingSummary.provider !== "google_play" && (!purchaseOptions.appStore || billingSummary.provider !== "stripe")) && <button id="hosted-website-button" className="secondary-button" onClick={() => void bridge.hosted_open_billing()}>{copy("production_billing_open")}</button>}<button id="hosted-billing-check" className="secondary-button" onClick={() => void refreshAccount()}>{copy("production_billing_check")}</button><button className="secondary-button" disabled={signingOut} onClick={() => void signOut()}>{copy("settings_server_sign_out")}</button>{signOutError && <p id="hosted-signout-error" role="alert">{copy("hosted_account_check_failed")}</p>}</section>}
-      {route === "billing" && <section id="hosted-billing-card" data-purchase-mode={purchaseOptions?.appStore ? purchaseOptions.website ? "both" : "iap" : undefined}><h2 tabIndex={-1}>{copy("hosted_subscribe_headline")}</h2>{purchaseOptions?.website && (billingSummary.provider !== "apple" && billingSummary.provider !== "google_play" && (!purchaseOptions.appStore || billingSummary.provider !== "stripe")) && <p>{copy("production_billing_body")}</p>}{purchaseOptions && <PaywallControls options={purchaseOptions} summary={billingSummary} products={storeProducts} state={storeState} onRefresh={refreshAccount} />}<div className="enrollment-actions">{purchaseOptions?.website && (billingSummary.provider !== "apple" && billingSummary.provider !== "google_play" && (!purchaseOptions.appStore || billingSummary.provider !== "stripe")) && <button id="hosted-website-button" className="secondary-button" onClick={() => void bridge.hosted_open_billing()}>{copy("production_billing_open")}</button>}<button id="hosted-billing-check" className="secondary-button" onClick={() => void refreshAccount()}>{copy("production_billing_check")}</button></div></section>}
-      {route === "provisioning" && <section id="hosted-provisioning-card"><h2 tabIndex={-1}>{copy("provisioning_headline")}</h2><div role="progressbar" aria-label={copy("provisioning_headline")} /><p>{copy("setup_provisioning_body")}</p>{provisionError !== null && <p id="hosted-provision-error" role="alert">{copy("production_provision_retry")}</p>}{provisionError !== null && <p id="hosted-provision-error-code" className="setup-hint" data-error-code={provisionError}>Error code: {provisionError}</p>}{provisionError !== null && <button id="hosted-provision-retry-button" className="secondary-button" disabled={busy} onClick={startProvisioning}>{copy("production_provision_resume")}</button>}</section>}
-      {route === "passphrase" && <section id="hosted-passphrase-card"><h2 tabIndex={-1}>{copy("hosted_create_vault_headline")}</h2><p>{copy("hosted_create_vault_body")}</p><button id="passphrase-native-cta-button" className="primary-button" disabled={busy} onClick={startProvisioning}>{copy(provisionError === null ? "production_create_vault" : "try_again")}</button>{provisionError !== null && <p id="hosted-passphrase-error" role="alert">{copy("hosted_create_vault_error")}</p>}{provisionError !== null && <p id="hosted-passphrase-error-code" className="setup-hint" data-error-code={provisionError}>Error code: {provisionError}</p>}</section>}
-    </>
-  );
-
   let content: ReactNode;
   if (reenrol) {
     content = <section id="reenrol-setup"><div id="enrollment-panel">{renderEnrollment()}</div></section>;
   } else if (recoveryActive) {
-    content = recoveryPanel;
+    content = (
+      <HostedSessionRecoveryPanel
+        providers={account?.providers ?? []}
+        busy={busy}
+        recoveryPending={recoveryPending}
+        recoveryProvider={recoveryProvider}
+        signInError={signInError}
+        canClose={Boolean(onExit)}
+        onRecover={provider => void recoverHostedSession(provider)}
+        onClose={exitRecovery}
+      />
+    );
   } else if (community) {
     const headline = hostedBrowser ? "Connect this device" : copy("self_hosted_headline");
     const body = fixedOrigin ? copy("setup_choice_existing_hint") : copy("setup_self_hosted_join_body");
     content = (
-      <section id="self-hosted-panel" aria-label={headline}>
-        {!enrolledWithoutPhone && !enrollmentEstablished && <><h2 tabIndex={-1}>{headline}</h2><p>{body}</p></>}
-        {fixedOrigin && <p id="fixed-self-hosted-origin">{hostedBrowser && <span className="setup-hint">Server: </span>}{fixedOrigin}</p>}
-        {showUrlForm && (
-          <>
-            <div id="self-hosted-url-field" className="setup-url-field">
-              <label>Server URL<input id="self-hosted-url-input" type="url" value={selfHostedUrl} placeholder="https://server.example" aria-invalid={selfHostedUrlError ? "true" : undefined} aria-describedby={selfHostedUrlError ? "self-hosted-url-error self-hosted-url-hint" : "self-hosted-url-hint"} onChange={event => setSelfHostedUrl(event.target.value)} onBlur={() => setSelfHostedUrlBlurred(true)} /></label>
-              {selfHostedUrlError && <span id="self-hosted-url-error" className="setup-field-error" aria-live="polite">{copy(selfHostedUrlError)}</span>}
-              <span id="self-hosted-url-hint" className="setup-hint">{copy("setup_self_hosted_url_hint")}</span>
-            </div>
-            <button id="self-hosted-connect-button" className="primary-button" disabled={!validOrigin || busy} onClick={connectSelfHosted}>Connect</button>
-          </>
-        )}
-        {(view !== null || fixedOrigin || enrolledWithoutPhone || enrollmentEstablished) && <div id="enrollment-panel">{renderEnrollment()}</div>}
-        {hostedBrowser && <p id="setup-account-billing-hint" className="setup-hint"><a id="setup-account-billing-link" href={accountUrl} target="_blank" rel="noopener noreferrer">Manage account &amp; billing<span className="visually-hidden"> (opens in a new tab)</span></a></p>}
-      </section>
+      <CommunitySetupShell
+        headline={headline}
+        body={body}
+        fixedOrigin={fixedOrigin}
+        hostedBrowser={hostedBrowser}
+        accountUrl={accountUrl}
+        enrolledWithoutPhone={enrolledWithoutPhone}
+        enrollmentEstablished={enrollmentEstablished}
+        showUrlForm={showUrlForm}
+        showEnrollmentPanel={view !== null || Boolean(fixedOrigin) || enrolledWithoutPhone || enrollmentEstablished}
+        selfHostedUrl={selfHostedUrl}
+        selfHostedUrlError={selfHostedUrlError}
+        validOrigin={validOrigin}
+        busy={busy}
+        onSelfHostedUrlChange={setSelfHostedUrl}
+        onSelfHostedUrlBlur={() => setSelfHostedUrlBlurred(true)}
+        onConnect={connectSelfHosted}
+        enrollmentContent={renderEnrollment()}
+      />
     );
   } else {
-    content = hostedPanels;
+    content = (
+      <HostedSetupFlow
+        route={route}
+        account={account}
+        accountError={accountError}
+        busy={busy}
+        signingOut={signingOut}
+        signOutError={signOutError}
+        signInProvider={signInProvider}
+        signInError={signInError}
+        purchaseOptions={purchaseOptions}
+        billingSummary={billingSummary}
+        storeProducts={storeProducts}
+        storeState={storeState}
+        provisionError={provisionError}
+        choice={choice}
+        enrollmentContent={renderEnrollment()}
+        onRefreshAccount={refreshAccount}
+        onChooseExisting={chooseExisting}
+        onChooseNew={chooseNew}
+        onSignIn={provider => void signIn(provider)}
+        onRetrySignIn={() => {
+          const provider = signInProvider ?? account?.providers?.[0];
+          if (provider) void signIn(provider);
+        }}
+        onBack={backToChooser}
+        onSignOut={() => void signOut()}
+        onStartProvisioning={startProvisioning}
+        onOpenBilling={() => void bridge.hosted_open_billing()}
+      />
+    );
   }
 
   return (

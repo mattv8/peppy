@@ -84,7 +84,7 @@ export function BrowserUnlockModal(props: Props) {
       {bridge.unlock_with_passphrase && <><label htmlFor="browser-unlock-modal-passphrase">Vault key phrase</label>
       <input ref={input} id="browser-unlock-modal-passphrase" type="password" name="passphrase" autoComplete="current-password" autoCapitalize="off" spellCheck={false} disabled={busy} aria-invalid={fieldError || undefined} aria-describedby={error ? "browser-unlock-modal-error" : undefined} onInput={() => { setError(""); setFieldError(false); }} /></>}
       <p id="browser-unlock-modal-error" className="settings-error">{error}</p>
-      {anotherUnlock && <p role="status">Another unlock is in progress…</p>}
+      {anotherUnlock && <p id="browser-unlock-modal-busy-status" role="status">Another unlock is in progress…</p>}
       {variant === "locked" && bridge.unlock_with_passphrase && <div id="browser-unlock-modal-remember-group">
         <input id="browser-unlock-modal-remember" type="checkbox" checked={remember} onChange={event => setRemember(event.target.checked)} disabled={busy} aria-describedby="browser-unlock-modal-remember-warning" />
         <label id="browser-unlock-modal-remember-label" htmlFor="browser-unlock-modal-remember">Remember on this browser</label>

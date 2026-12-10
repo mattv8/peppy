@@ -22,6 +22,7 @@ const UNSAFE_SCHEMES = new Set(["data", "file", "ftp", "javascript", "mailto", "
 const TRAILING_PUNCTUATION = new Set([".", ",", "!", "?", ";", ":", "…", "。", "、", "，", "！", "？", "：", "；"]);
 const CANDIDATE_DELIMITERS = new Set(["<", ">", "\"", "'", "`", "“", "”", "‘", "’", "«", "»", "‹", "›", "「", "」", "『", "』", "。", "．", "、", "，", "！", "？", "：", "；"]);
 const CLOSING_DELIMITERS = new Map([[")", "("], ["]", "["], ["}", "{"], ["）", "（"], ["］", "［"], ["】", "【"], ["〉", "〈"], ["》", "《"]]);
+const OPENING_DELIMITER_SET = new Set(CLOSING_DELIMITERS.values());
 const DOT_LIKE_DELIMITERS = new Set(["。", "．"]);
 
 type PrefixState = {
@@ -293,7 +294,7 @@ function trimTrailingPunctuation(candidate: string): string {
   const delimiterCounts = new Map<string, number>();
 
   for (const character of characters) {
-    if (CLOSING_DELIMITERS.has(character) || [...CLOSING_DELIMITERS.values()].includes(character)) {
+    if (CLOSING_DELIMITERS.has(character) || OPENING_DELIMITER_SET.has(character)) {
       delimiterCounts.set(character, (delimiterCounts.get(character) ?? 0) + 1);
     }
   }

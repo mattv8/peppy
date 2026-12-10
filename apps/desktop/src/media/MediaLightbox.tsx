@@ -149,7 +149,9 @@ export function MediaLightbox({ items: initialItems, initialAttachmentId, initia
       setPaging(false);
     }
   };
-  useEffect(() => { const onKeyDown = (event: KeyboardEvent) => { if (event.target instanceof HTMLMediaElement) return; if (event.key === "ArrowLeft") void navigate(-1); if (event.key === "ArrowRight") void navigate(1); }; document.addEventListener("keydown", onKeyDown); return () => document.removeEventListener("keydown", onKeyDown); });
+  const navigateRef = useRef(navigate);
+  useEffect(() => { navigateRef.current = navigate; });
+  useEffect(() => { const onKeyDown = (event: KeyboardEvent) => { if (event.target instanceof HTMLMediaElement) return; if (event.key === "ArrowLeft") void navigateRef.current(-1); if (event.key === "ArrowRight") void navigateRef.current(1); }; document.addEventListener("keydown", onKeyDown); return () => document.removeEventListener("keydown", onKeyDown); }, []);
   const save = async (target = item?.attachment.id, generation = navigationGeneration.current) => {
     if (!target) return;
     saveTargetId.current = target;
@@ -215,11 +217,11 @@ export function MediaLightbox({ items: initialItems, initialAttachmentId, initia
         {showPending && <>{imagePreviewUrl && <img className="lightbox-backdrop" src={imagePreviewUrl} alt="" aria-hidden="true" />}<div data-lightbox-pending data-has-backdrop={imagePreviewUrl ? true : undefined} role="status"><Loader2 className="lightbox-spinner" data-motion="live" size={28} aria-hidden="true" /><span>Downloading from phone…</span>{stillWaiting && <small>Still waiting — make sure your phone is online.</small>}</div></>}
         {showLoading && <div data-lightbox-loading><Loader2 className="lightbox-spinner" data-motion="live" size={28} aria-label="Loading image" /></div>}
         {failed && <div data-lightbox-failure><ImageOff size={28} aria-hidden="true" /><span>Couldn't load this image</span><button ref={retryButtonRef} id="lightbox-retry-btn" type="button" onClick={() => void request()}><RotateCw size={14} aria-hidden="true" />Retry</button></div>}
-        {(state === "unsupported" || state === "preview-unavailable") && <p role="status">Preview unavailable. Save the original to view it in another app.</p>}
+        {(state === "unsupported" || state === "preview-unavailable") && <p data-lightbox-unavailable role="status">Preview unavailable. Save the original to view it in another app.</p>}
       </div>
       <button id="lightbox-next-btn" type="button" data-lightbox-nav="next" aria-label="Older image" title="Older image" disabled={nextDisabled} aria-busy={paging || undefined} onClick={() => void navigate(1)}><ChevronRight size={22} aria-hidden="true" /></button>
     </div>
-    {actionError && <p role="alert">{actionError}</p>}
+    {actionError && <p id="lightbox-action-error" role="alert">{actionError}</p>}
     {removedWithLocalCopy && <p data-attachment-storage-local-copy role="status">{attachmentStorageRemovalText(true, peppyCopy).body}</p>}
     <div id="lightbox-meta" {...drag}>{formatDateTime(item.message.timestamp)}</div>
   </>;

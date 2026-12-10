@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Clock, ContactAvatar, Pencil, TriangleAlert, UPDATE_PAUSED_DESCRIPTION, X, contactSeed, formatPhoneNumber } from "@peppy/desktop-ui";
 import { bridge, type ContactBookView, type ContactEditOutcome, type ContactView } from "../bridge/bridge";
+import { handleMenuKeyDown } from "../shared/menuKeyboard";
 import { contactErrorText, editStateLabel } from "./contact-labels";
 import { formatContactName, type ContactNameFormat } from "./contact-name-format";
 import { useContactPhotoChange } from "./useContactPhotoChange";
@@ -172,20 +173,14 @@ export function ContactDetail({
     startPick();
   };
 
-  const onPhotoMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
-    const current = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (event.key === "Escape") {
+  const onPhotoMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => handleMenuKeyDown(event, {
+    navigationKeys: ["ArrowDown", "ArrowUp"],
+    onEscape: () => {
       event.preventDefault();
       closeMenu(true);
-    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      items[(current + step + items.length) % items.length]?.focus();
-    } else if (event.key === "Tab") {
-      closeMenu();
-    }
-  };
+    },
+    onTab: () => closeMenu(),
+  });
 
   const stableKeys = <T extends { id?: string }>(items: T[], fallback: (item: T) => string) => {
     const occurrences = new Map<string, number>();

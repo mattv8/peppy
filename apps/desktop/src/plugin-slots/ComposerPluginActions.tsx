@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type 
 import { createPortal } from "react-dom";
 import type { ActionResult, PluginSummary } from "@peppy/generated/plugins";
 import { PluginSurface, pluginIcon, domId } from "@peppy/desktop-ui/plugin-ui";
+import { handleMenuKeyDown } from "../shared/menuKeyboard";
 import { actionEffect, type ComposerActionEntry } from "./pluginSlots";
 import type { PluginSurfaceCalls } from "./PluginViewPane";
 import type { DraftIdentity } from "../drafts/DraftStore";
@@ -24,6 +25,7 @@ export type ComposerPluginActionsProps = {
 };
 
 const POPOVER_ID = "composer-action-popover";
+const MENU_ITEM = "[role=menuitem]";
 const OverflowIcon = pluginIcon(undefined);
 /** Popover width and the margin kept from the window edge (ux.md §6.4). */
 const POPOVER_WIDTH_PX = 360;
@@ -31,13 +33,12 @@ const WINDOW_MARGIN_PX = 8;
 const POPOVER_GAP_PX = 6;
 const POPOVER_MAX_HEIGHT_PX = 360;
 const MIN_SPACE_ABOVE_PX = 160;
-const MENU_ITEM = "[role=menuitem]";
 /** With this many actions or more, they share one overflow button (ux.md §6.4). */
 const OVERFLOW_FROM = 3;
 
-const fileFrom = (result: Extract<ActionResult, { kind: "attach" }>): File => {
-  const bytes = Uint8Array.from(atob(result.bytesBase64), character => character.charCodeAt(0));
-  return new File([bytes], result.name, { type: result.mediaType });
+const fileFrom = (attachment: { name: string; mediaType: string; bytesBase64: string }): File => {
+  const bytes = Uint8Array.from(atob(attachment.bytesBase64), character => character.charCodeAt(0));
+  return new File([bytes], attachment.name, { type: attachment.mediaType });
 };
 
 /** Buttons after Add attachment, or one overflow menu. Each action opens an anchored popover. Plugins never press Send. */
@@ -86,20 +87,13 @@ export function ComposerPluginActions(props: ComposerPluginActionsProps) {
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [menuOpen]);
 
-  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
+  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => handleMenuKeyDown(event, {
+    onEscape: () => {
       event.stopPropagation();
       setMenuOpen(false);
       overflowRef.current?.focus();
-      return;
-    }
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    const items = Array.from(menuRef.current?.querySelectorAll<HTMLElement>(MENU_ITEM) ?? []);
-    const index = items.indexOf(document.activeElement as HTMLElement);
-    event.preventDefault();
-    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : index + (event.key === "ArrowDown" ? 1 : -1);
-    items[(next + items.length) % items.length]?.focus();
-  };
+    },
+  });
 
   useEffect(() => {
     if (!openKey) return;
@@ -156,7 +150,7 @@ export function ComposerPluginActions(props: ComposerPluginActionsProps) {
       if (onInsert(effect.text, identityAtOpen.current)) setAnnouncement(`Added text from ${open?.title ?? "plugin"}.`);
       close();
     } else if (effect.kind === "attach") {
-      if (onAttach(fileFrom(result as Extract<ActionResult, { kind: "attach" }>), identityAtOpen.current)) setAnnouncement(`Attached ${effect.name}.`);
+      if (onAttach(fileFrom(effect), identityAtOpen.current)) setAnnouncement(`Attached ${effect.name}.`);
       close();
     } else if (effect.kind === "select-conversation") {
       onOpenConversation(effect.conversationId);

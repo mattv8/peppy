@@ -1,6 +1,7 @@
 import { useEffect, useRef, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { pluginIcon } from "@peppy/desktop-ui/plugin-ui";
+import { handleMenuKeyDown } from "../shared/menuKeyboard";
 import "./plugin-slots.css";
 import type { PluginViewEntry } from "./pluginSlots";
 
@@ -38,20 +39,13 @@ export function PluginOverflowMenu({ entries, anchor, onSelect, onClose }: Plugi
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [anchor, onClose]);
 
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => handleMenuKeyDown(event, {
+    onEscape: () => {
       event.preventDefault();
       anchor.focus();
       onClose();
-      return;
-    }
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    const items = Array.from(menuRef.current?.querySelectorAll<HTMLElement>(ITEM) ?? []);
-    const index = items.indexOf(document.activeElement as HTMLElement);
-    event.preventDefault();
-    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : index + (event.key === "ArrowDown" ? 1 : -1);
-    items[(next + items.length) % items.length]?.focus();
-  };
+    },
+  });
 
   return createPortal(
     <div ref={menuRef} id="rail-plugin-overflow-menu" className="rail-plugin-overflow-menu" role="menu" aria-label="More plugin views" style={placement(anchor)} onKeyDown={onKeyDown}>

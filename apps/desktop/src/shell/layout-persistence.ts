@@ -50,20 +50,12 @@ export function readAccentColor(): number | null {
 }
 
 export function persistAccentColor(value: number | null): boolean {
-  try {
-    const stored: unknown = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? "{}");
-    const layout: StoredLayout = typeof stored === "object" && stored !== null && !Array.isArray(stored)
-      ? stored as StoredLayout
-      : {};
+  return updateLayout((layout) => {
     const accentColor = parseAccentColor(value);
     if (accentColor === null) delete layout.accentColor;
     else layout.accentColor = accentColor;
-    // localStorage has no atomic read/merge/write operation across windows.
-    localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
-    return true;
-  } catch {
-    return false;
-  }
+    return layout;
+  });
 }
 
 export function readStoredLayout(): StoredLayout | undefined {

@@ -29,7 +29,7 @@ export function RestorePanel({
       aria-modal="true"
       aria-label="Recently deleted contacts"
     >
-      <header>
+      <header id="contacts-restore-header">
         <button
           ref={closeRef}
           data-action="close-restore"

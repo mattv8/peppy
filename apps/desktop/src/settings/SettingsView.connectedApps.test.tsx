@@ -1,9 +1,8 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import { cloneElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bridge, type DesktopSnapshot } from "../bridge/bridge";
-import { SettingsView, type RequestedSettingsSection } from "./SettingsView";
+import { SettingsView, type RequestedSettingsSection, type SettingsAccountProps, type SettingsSyncProps } from "./SettingsView";
 import type { PluginsApi } from "./PluginsSettings";
 
 const distribution = vi.hoisted(() => ({ value: "direct" as "direct" | "app_store" | undefined }));
@@ -15,60 +14,77 @@ vi.mock("../updates/updates", async importOriginal => ({
 
 const plugins = { supported: false, plugins: [] } as unknown as PluginsApi;
 
-async function renderSettings(requestedSection?: RequestedSettingsSection, overrides: Partial<Parameters<typeof SettingsView>[0]> = {}) {
+type SettingsOverrides = { sync?: Partial<SettingsSyncProps>; account?: Partial<SettingsAccountProps> };
+
+async function renderSettings(requestedSection?: RequestedSettingsSection, overrides: SettingsOverrides = {}) {
   const snapshot: DesktopSnapshot = await bridge.load_state();
   const onRequestedSectionConsumed = vi.fn();
-  const element = (
+  const syncBase: SettingsSyncProps = {
+    mode: "self-hosted",
+    configuredOrigin: "https://peppy.rivera.home",
+    origin: "https://peppy.rivera.home",
+    onOrigin: vi.fn(),
+    onAction: vi.fn(),
+    encryption: "unlocked",
+    canUnlock: false,
+    writesPaused: false,
+    pauseNoticeVisible: false,
+  };
+  const accountBase: SettingsAccountProps = {
+    onOpenAccount: vi.fn(),
+    onAccountDeleted: vi.fn(),
+    onDeletionCanceled: vi.fn(),
+  };
+  const settings = (current: SettingsOverrides) => (
     <SettingsView
-      plugins={plugins}
-      mode="self-hosted"
-      configuredOrigin="https://peppy.rivera.home"
-      origin="https://peppy.rivera.home"
-      onOrigin={vi.fn()}
-      onAction={vi.fn()}
-      onOpenAccount={vi.fn()}
-      encryption="unlocked"
-      canUnlock={false}
-      theme="system"
-      onTheme={vi.fn()}
-      accentColor={null}
-      onAccentColor={vi.fn()}
-      navigationPosition="side-rail"
-      onNavigationPosition={vi.fn()}
-      popoutMode="bubble"
-      onPopoutMode={vi.fn()}
-      compactTimestamps={false}
-      onCompactTimestamps={vi.fn()}
-      attachmentLayout="tiles"
-      onAttachmentLayout={vi.fn()}
-      groupSenderAvatars={false}
-      onGroupSenderAvatars={vi.fn()}
-      showReactions={true}
-      onShowReactions={vi.fn()}
-      onStartAtLogin={vi.fn()}
-      notifications={snapshot.notifications}
-      filters={snapshot.appFilters}
-      sources={snapshot.gateways}
-      preferences={snapshot.notificationPreferences}
-      onPreferences={vi.fn()}
-      onMute={vi.fn()}
-      onPermission={vi.fn()}
-      onOpenSettings={vi.fn()}
-      headsSupported={false}
-      writesPaused={false}
-      pauseNoticeVisible={false}
-      appLock={null}
-      onAppLock={vi.fn()}
-      onTypingShare={vi.fn()}
-      onAccountDeleted={vi.fn()}
-      onDeletionCanceled={vi.fn()}
+      syncProps={{ ...syncBase, ...current.sync }}
+      accountProps={{ ...accountBase, ...current.account }}
+      deviceProps={{ onStartAtLogin: vi.fn(), appLock: null, onAppLock: vi.fn(), onTypingShare: vi.fn() }}
+      appearanceProps={{
+        theme: "system",
+        onTheme: vi.fn(),
+        accentColor: null,
+        onAccentColor: vi.fn(),
+        navigationPosition: "side-rail",
+        onNavigationPosition: vi.fn(),
+        popoutMode: "bubble",
+        onPopoutMode: vi.fn(),
+        compactTimestamps: false,
+        onCompactTimestamps: vi.fn(),
+        attachmentLayout: "tiles",
+        onAttachmentLayout: vi.fn(),
+        groupSenderAvatars: false,
+        onGroupSenderAvatars: vi.fn(),
+        showReactions: true,
+        onShowReactions: vi.fn(),
+      }}
+      notificationProps={{
+        notifications: snapshot.notifications,
+        filters: snapshot.appFilters,
+        sources: snapshot.gateways,
+        preferences: snapshot.notificationPreferences,
+        onPreferences: vi.fn(),
+        onMute: vi.fn(),
+        onPermission: vi.fn(),
+        onOpenSettings: vi.fn(),
+        headsSupported: false,
+      }}
+      pluginProps={{ plugins }}
+      mcpProps={{}}
       requestedSection={requestedSection}
       onRequestedSectionConsumed={onRequestedSectionConsumed}
-      {...overrides}
     />
   );
-  const view = render(element);
-  return { ...view, onRequestedSectionConsumed, rerenderSettings: (props: Partial<Parameters<typeof SettingsView>[0]> = {}) => view.rerender(cloneElement(element, props)) };
+  let current = overrides;
+  const view = render(settings(current));
+  return {
+    ...view,
+    onRequestedSectionConsumed,
+    rerenderSettings: (next: SettingsOverrides = {}) => {
+      current = { sync: { ...current.sync, ...next.sync }, account: { ...current.account, ...next.account } };
+      view.rerender(settings(current));
+    },
+  };
 }
 
 beforeEach(() => {
@@ -90,7 +106,7 @@ describe("SettingsView requested section: connected apps", () => {
     vi.spyOn(bridge, "list_devices").mockResolvedValue({ currentDeviceId: "owner", devices: [{ id: "owner", name: "Mac", kind: "desktop", role: "owner", revoked: false }] } as never);
     vi.spyOn(bridge, "connector_accounts").mockResolvedValue({ accounts: [] });
     vi.spyOn(bridge, "connector_disable").mockResolvedValue({ ...ready, available: false, enabled: false });
-    const { container } = await renderSettings(undefined, { mode: "hosted", sessionScopeId: "session" });
+    const { container } = await renderSettings(undefined, { sync: { mode: "hosted" }, account: { sessionScopeId: "session" } });
     await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
     let resolveOld!: (value: typeof ready) => void;
     status.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
@@ -107,18 +123,18 @@ describe("SettingsView requested section: connected apps", () => {
   it("waits through an unknown probe and retries after reconnect before consuming a deep link", async () => {
     const status = { available: true, workerReachable: true, enabled: false, networks: [], status: "ready" as const, waitingDevices: [], registered: false };
     const probe = vi.spyOn(bridge, "connectors_status").mockRejectedValue(new Error("offline"));
-    const { container, onRequestedSectionConsumed, rerenderSettings } = await renderSettings("connected-apps", { mode: "hosted", sessionScopeId: "session", serverOffline: true });
+    const { container, onRequestedSectionConsumed, rerenderSettings } = await renderSettings("connected-apps", { sync: { mode: "hosted", serverOffline: true }, account: { sessionScopeId: "session" } });
     await act(async () => { await Promise.resolve(); });
     expect(onRequestedSectionConsumed).not.toHaveBeenCalled();
     probe.mockResolvedValue(status);
-    rerenderSettings({ serverOffline: false });
+    rerenderSettings({ sync: { serverOffline: false } });
     await act(async () => { await Promise.resolve(); vi.runOnlyPendingTimers(); });
     expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeInTheDocument();
     expect(onRequestedSectionConsumed).toHaveBeenCalledTimes(1);
   });
   it("shows hosted navigation for an existing enrollment when capability is unavailable", async () => {
     vi.spyOn(bridge, "connectors_status").mockResolvedValue({ available: false, workerReachable: false, enabled: true, networks: [], status: "paused", waitingDevices: [], registered: true });
-    const { container } = await renderSettings(undefined, { mode: "hosted", sessionScopeId: "lapsed", accountReadOnly: true });
+    const { container } = await renderSettings(undefined, { sync: { mode: "hosted" }, account: { sessionScopeId: "lapsed", accountReadOnly: true } });
     await act(async () => { await Promise.resolve(); });
     expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeInTheDocument();
   });
@@ -129,8 +145,8 @@ describe("SettingsView requested section: connected apps", () => {
       .mockResolvedValueOnce({ ...status, available: false })
       .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }))
       .mockResolvedValue({ ...status, available: false });
-    const { container, rerenderSettings } = await renderSettings(undefined, { mode: "hosted", sessionScopeId: "old" });
-    rerenderSettings({ sessionScopeId: "new" });
+    const { container, rerenderSettings } = await renderSettings(undefined, { sync: { mode: "hosted" }, account: { sessionScopeId: "old" } });
+    rerenderSettings({ account: { sessionScopeId: "new" } });
     await act(async () => { resolveOld(status); });
     expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeNull();
   });
@@ -138,7 +154,7 @@ describe("SettingsView requested section: connected apps", () => {
   it("retains hosted navigation after a transient status failure", async () => {
     const status = vi.spyOn(bridge, "connectors_status")
       .mockResolvedValue({ available: true, workerReachable: true, enabled: false, networks: [], status: "ready", waitingDevices: [], registered: false });
-    const { container } = await renderSettings(undefined, { mode: "hosted", sessionScopeId: "session" });
+    const { container } = await renderSettings(undefined, { sync: { mode: "hosted" }, account: { sessionScopeId: "session" } });
     await act(async () => { await Promise.resolve(); });
     expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeInTheDocument();
     status.mockRejectedValue(new Error("offline"));

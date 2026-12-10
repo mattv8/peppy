@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ImageOff, Loader2, RotateCw, X } from "@peppy/desktop-ui";
-import { bridge } from "../bridge/bridge";
+import { bridge, type MediaCursor } from "../bridge/bridge";
 import { LAYOUT_KEY, readTheme } from "../shell/layout-persistence";
 import { useAccentColor } from "../shell/useAccentColor";
 import { MediaActionsProvider } from "./MediaActionsContext";
@@ -83,7 +83,7 @@ export function MediaViewerWindow({ conversationId, attachmentId, messageId, clo
   const [items, setItems] = useState<MediaPageItem[]>();
   const [state, setState] = useState<ViewerState>("loading");
   const [retryKey, setRetryKey] = useState(0);
-  const cache = useRef<{ items: MediaPageItem[]; newerCursor?: unknown; olderCursor?: unknown }>({ items: [] });
+  const cache = useRef<{ items: MediaPageItem[]; newerCursor?: MediaCursor; olderCursor?: MediaCursor }>({ items: [] });
   const loadVersion = useRef(0);
   useViewerTheme();
   useAccentColor();
@@ -132,8 +132,8 @@ export function MediaViewerWindow({ conversationId, attachmentId, messageId, clo
         : cache.current.olderCursor;
       if (!cursor) return undefined;
       const page = direction === "previous"
-        ? await bridge.media_page_newer(conversationId, cursor as never, PAGE_SIZE)
-        : await bridge.media_page(conversationId, cursor as never, PAGE_SIZE);
+        ? await bridge.media_page_newer(conversationId, cursor, PAGE_SIZE)
+        : await bridge.media_page(conversationId, cursor, PAGE_SIZE);
       const pageItems = unique(page.items.map(toItem)).filter(item => !cache.current.items.some(known => known.message.id === item.message.id && known.attachment.id === item.attachment.id));
       const ordered = direction === "previous" ? pageItems.reverse() : pageItems;
       cache.current.items = direction === "previous" ? [...ordered, ...cache.current.items] : [...cache.current.items, ...ordered];

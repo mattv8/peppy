@@ -3,6 +3,7 @@ import { Modal, Plus } from "@peppy/desktop-ui";
 import { bridge, type DeviceRosterView, type ManagedDeviceView } from "../bridge/bridge";
 import { CONNECTOR_MANAGED_TEXT, errorCode, errorMessage } from "../bridge/bridgeErrors";
 import { peppyCopy } from "../generated/peppyCopy";
+import { formatRelativeAge } from "../shared/relativeAge";
 import { McpDeviceSettings } from "./McpDeviceSettings";
 import { DeviceRenameDialog } from "./DeviceRenameDialog";
 import "./device-settings.css";
@@ -16,7 +17,7 @@ const presenceLabel = (device: ManagedDeviceView) => {
   if (device.presence.state === "never") return "Never connected";
   const seconds = device.presence.last_seen_age_seconds;
   if (seconds === null) return "Status unknown";
-  return `Last seen ${seconds < 60 ? "under a minute" : seconds < 3_600 ? `${Math.floor(seconds / 60)}m` : `${Math.floor(seconds / 3_600)}h`} ago`;
+  return `Last seen ${formatRelativeAge(seconds)} ago`;
 };
 /** While the account is read-only, a stale phone is expected: its writes are refused, so the age is neutral. */
 const presenceState = (device: ManagedDeviceView, accountPaused: boolean) => {
