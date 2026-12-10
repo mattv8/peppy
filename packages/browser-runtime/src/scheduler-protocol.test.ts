@@ -2,8 +2,39 @@ import { describe, expect, it } from "vitest";
 import { SchedulerProtocol } from "./scheduler-protocol.js";
 import { CheckpointError } from "./checkpoint.js";
 import { CoreRejectedError } from "./core.js";
+import snapshotFixture from "../../contracts/fixtures/server/snapshot.200.json";
+import eventsFixture from "../../contracts/fixtures/server/events.200.json";
 
 const binding = { vaultId: "vault", deviceId: "device" };
+
+it("uses the server snapshot and events fixtures to establish a photo release proof", async () => {
+  const session = {
+    query: async (command: string) => {
+      if (command === "key_status") return { activeEpoch: "1", unlockedEpochs: ["1"] };
+      if (command === "compaction_status") return { server_supported: true, server_active: false, backfill_complete: true };
+      if (command === "sync_work_status") return {};
+      if (command === "receive_cursor") return { cursor: "0" };
+      if (command === "contact_photo_transfer_state") return { uploads: [], registrations: [], reclaims: [{ attachment_id: "photo", remote_object_id: "remote", release_after_cursor: "0" }] };
+      if (command === "contact_repair_status") return { repairRequired: false };
+      throw new Error(command);
+    },
+    mutate: async () => ({}),
+  };
+  const deletes: unknown[] = [];
+  const transport = {
+    json: async (path: string) => {
+      if (path === "/v1/vault") return { vault_id: "vault", device_id: "device", key_epoch: 1, profile_fingerprint: "fingerprint" };
+      if (path.startsWith("/v1/events")) return { ...eventsFixture, high_water_cursor: "42", replay_floor_cursor: "42" };
+      return { ...snapshotFixture, compaction_generation: "7", high_water_cursor: "42", replay_floor_cursor: "42" };
+    },
+    discard: async (path: string, options: { body?: unknown }) => {
+      if (path === "/v1/attachments/remote") deletes.push(options.body);
+    },
+  };
+
+  await new SchedulerProtocol(session, transport, binding).run(new AbortController().signal);
+  expect(deletes).toEqual([{ compaction_generation: "7", release_before_cursor: "42" }]);
+});
 
 describe("SchedulerProtocol", () => {
   it("declares compaction, drains bounded backfill and seals before acknowledging photo references", async () => {

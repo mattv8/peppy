@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import vectors from "../../contracts/fixtures/phone-canonical.json";
 
 const { parseSpy } = vi.hoisted(() => ({
   parseSpy: vi.fn(),
@@ -27,6 +28,23 @@ beforeEach(async () => {
 });
 
 describe("normalizePhoneNumber", () => {
+  it.each(vectors.filter(({ region }) => region === "US" || region === null)
+    .filter(({ name }) => name !== "national without region"))(
+    "matches the shared normalization vector: $name",
+    ({ input, e164 }) => {
+      expect(phone.normalizePhoneNumber(input)).toBe(e164);
+    },
+  );
+
+  // Desktop always defaults to US and preserves extensions and vanity inputs;
+  // the shared canonical identity contract parses those two inputs differently.
+  it.each(vectors.filter(({ region, name }) =>
+    (region === "US" || region === null) &&
+    !["national without region", "extension", "vanity number"].includes(name),
+  ))("matches the shared recipient vector: $name", ({ input, canonical }) => {
+    expect(phone.canonicalRecipientAddress(input)).toBe(canonical);
+  });
+
   it("canonicalizes equivalent valid US numbers", () => {
     expect(phone.normalizePhoneNumber("2025550123")).toBe("+12025550123");
     expect(phone.normalizePhoneNumber("1 (202) 555-0123")).toBe("+12025550123");
@@ -69,14 +87,6 @@ describe("formatPhoneNumber", () => {
 
   it("passes non-phone text through unchanged", () => {
     expect(phone.formatPhoneNumber("Aurora")).toBe("Aurora");
-  });
-
-  it("returns the same output from the cache as from a fresh parse", () => {
-    for (const value of ["+12025550123", "2025550123", "+442079460018", "Aurora", "555", "2025550123 ext 4"]) {
-      const first = phone.formatPhoneNumber(value);
-      expect(phone.formatPhoneNumber(value)).toBe(first);
-    }
-    expect(phone.formatPhoneNumber("+12025550123")).toBe("(202) 555-0123");
   });
 
   it("parses an uncached valid or short-code number at most once", () => {

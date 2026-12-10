@@ -56,7 +56,9 @@ describe("BrowserCore", () => {
   it("keeps well-formed Rust rejections recoverable even when the UI does not recognize their code", async () => {
     const wasm = moduleWith(() => 100);
     wasm.UTF8ToString = () => JSON.stringify({ ok: false, error: { code: "contact-field-read-only" } });
-    await expect(new BrowserCore(async () => wasm).invoke({ command: "submit_contact_edit", args: {} })).rejects.toMatchObject({ code: "contact-field-read-only" });
+    const result = new BrowserCore(async () => wasm).invoke({ command: "submit_contact_edit", args: {} });
+    await expect(result).rejects.toBeInstanceOf(CoreRejectedError);
+    await expect(result).rejects.toMatchObject({ code: "contact-field-read-only" });
   });
   it("zeroizes and frees a request when dispatch fails", async () => {
     const wasm = moduleWith(() => { throw new Error("native failure"); });

@@ -112,6 +112,16 @@ describe("PluginTree", () => {
     expect(screen.getByRole("button", { name: /Guide/ })).toBeDisabled();
   });
 
+  it.each(["http://example.com", "javascript:alert(1)"])("rejects unsafe link %s", (url) => {
+    const openExternal = vi.fn();
+    const { container } = renderTree({ type: "link", url, label: "Unsafe" }, { openExternal });
+    expect(container.querySelector("a")).toBeNull();
+    const button = screen.getByRole("button", { name: /Unsafe/ });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(openExternal).not.toHaveBeenCalled();
+  });
+
   it("draws only data URL images", () => {
     const { container } = renderTree({ type: "stack", children: [{ type: "image", src: "data:image/png;base64,iVBORw0KGgo=", alt: "Chart" }, { type: "image", src: "https://example.com/x.png", alt: "Remote" }] });
     const images = container.querySelectorAll("img");

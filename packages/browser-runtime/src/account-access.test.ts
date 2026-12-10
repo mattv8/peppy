@@ -9,17 +9,23 @@ const request: AttachmentRetentionRequestDto = {
 
 const notice = { kind: "notice", notice: { kind: "read_only_past_due", severity: "error", deadline: null, manageUrl: null, dismissible: false, snoozeKey: "read_only_past_due:none" } };
 
-/** The core classifies status and body; this fake echoes what the Rust parse command would return for each status. */
+/** The core classifies status and body; these tests verify the inputs forwarded to it. */
 function session(parse: (input: { status: number; body: string; trustedOrigins: string[] }) => unknown) {
   const queries: string[] = [];
+  const inputs: { status: number; body: string; trustedOrigins: string[] }[] = [];
   return {
     queries,
     async query(command: string, args: Record<string, unknown>) {
       queries.push(command);
       if (command === "_worker_account_access_request") return request;
-      if (command === "_worker_account_access_parse") return parse(args as never);
+      if (command === "_worker_account_access_parse") {
+        const input = args as { status: number; body: string; trustedOrigins: string[] };
+        inputs.push(input);
+        return parse(input);
+      }
       throw new Error(command);
     },
+    inputs,
   };
 }
 
@@ -41,16 +47,21 @@ describe("AccountAccessDriver", () => {
 
   it("reports 404 and 501 from the transport as core-classified unsupported", async () => {
     for (const status of [404, 501]) {
-      const fake = session(input => ({ kind: input.status === 404 || input.status === 501 ? "unsupported" : "none" }));
+      const fake = session(() => ({ kind: "unsupported" }));
       const transport = { retention: vi.fn(async () => { throw new TransportError("status", status); }) };
       await expect(driver(transport, fake).status()).resolves.toEqual({ kind: "unsupported" });
+      expect(fake.inputs).toEqual([expect.objectContaining({ status, body: "", trustedOrigins: ["https://api.example.test", "https://peppy.pro"] })]);
     }
   });
 
   it("reports server failures and network errors as temporarily unavailable", async () => {
-    const fake = session(input => ({ kind: input.status === 503 || input.status === 0 ? "temporarily_unavailable" : "none" }));
+    const fake = session(() => ({ kind: "temporarily_unavailable" }));
     await expect(driver({ retention: async () => { throw new TransportError("status", 503); } }, fake).status()).resolves.toEqual({ kind: "temporarily_unavailable" });
     await expect(driver({ retention: async () => { throw new TransportError("offline"); } }, fake).status()).resolves.toEqual({ kind: "temporarily_unavailable" });
+    expect(fake.inputs).toEqual([
+      expect.objectContaining({ status: 503, body: "" }),
+      expect.objectContaining({ status: 0, body: "" }),
+    ]);
   });
 
   it("returns 200 with no notice as none", async () => {

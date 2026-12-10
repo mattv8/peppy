@@ -106,7 +106,8 @@ describe("peppy-plugin CLI", () => {
     const output = join(work, "out.zip");
     writeFileSync(sentinel, "unchanged");
     symlinkSync(sentinel, output);
-    runCli(["pack", exampleDir, "--out", output], capture());
+    expect(runCli(["pack", exampleDir, "--out", output], capture())).toBe(0);
+    expect(lstatSync(output).isSymbolicLink()).toBe(false);
     expect(readFileSync(sentinel, "utf8")).toBe("unchanged");
   });
 

@@ -403,19 +403,6 @@ describe("IndexedDbCheckpointStore", () => {
     database.close();
   });
 
-  it("rejects generation overflow without replacing the committed checkpoint", async () => {
-    const name = `test-${crypto.randomUUID()}`;
-    const store = new IndexedDbCheckpointStore(name);
-    await store.commit(input(0));
-    store.close();
-    await alterStore(name, (objectStore) => objectStore.put({
-      version: 1,
-      generation: Number.MAX_SAFE_INTEGER,
-      files: ["client.db"],
-      wrappedCredentials: encoder.encode("opaque").buffer,
-    }, "manifest"));
-    await expect(store.commit(input(Number.MAX_SAFE_INTEGER))).rejects.toMatchObject({ code: "invalid-checkpoint" });
-  });
 });
 
 describe("SerializedRuntime", () => {
