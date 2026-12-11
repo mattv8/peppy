@@ -14,6 +14,8 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -307,6 +309,35 @@ class SettingsScreenTest {
                 }
             }
         }
+        waitForInitialLoad(status, roster)
+    }
+
+    private fun waitForInitialLoad(status: GatewayStatus, roster: GatewayAccountState?) {
+        // Wait for initial Dispatchers.IO loads (accountLoader and RelayWakeRuntime) to recompose
+        // and settle layout before tests click rows below SyncSettingsGroup; otherwise inserting
+        // remote-messaging-notification-permission mid-click shifts rows between ACTION_DOWN and ACTION_UP.
+        compose.waitUntil(5_000) {
+            if (!status.sharedKeysReady) {
+                exists("settings-advanced-row")
+            } else {
+                val accountSettled = when {
+                    roster == null -> exists("settings-account-offline")
+                    roster.self.role == "owner" || roster.self.role == "gateway" -> {
+                        val liveReady = if (status.syncPhase == SyncPhase.RECOVERY_REQUIRED) {
+                            !textShown(context.getString(R.string.peppy_toggle_android_account_loading))
+                        } else {
+                            isRowEnabled("remote-messaging-toggle")
+                        }
+                        val ownerReady = roster.self.role != "owner" || exists("vault-delete-row")
+                        liveReady && ownerReady
+                    }
+                    else -> !exists("remote-messaging-toggle")
+                }
+                val relaySettled = status.origin != HOSTED || isRowEnabled("relay-wake-toggle")
+                accountSettled && relaySettled
+            }
+        }
+        compose.waitForIdle()
     }
 
     private fun status(origin: String, keysReady: Boolean) = GatewayStatus(
@@ -326,10 +357,16 @@ class SettingsScreenTest {
 
     private fun exists(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
 
+    private fun isRowEnabled(tag: String) =
+        compose.onAllNodes(hasTestTag(tag) and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+
     private fun absent(tag: String) = compose.onAllNodesWithTag(tag).assertCountEquals(0)
 
+    private fun textShown(text: String) =
+        compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+
     private fun assertTextShown(text: String) {
-        check(compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()) { "Text not shown: $text" }
+        check(textShown(text)) { "Text not shown: $text" }
     }
 }
 
