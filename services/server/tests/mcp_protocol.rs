@@ -1,6 +1,7 @@
 use std::{
+    io::Write,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
@@ -19,7 +20,10 @@ use peppy_server::{
     config::Config,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    Connection, PgConnection, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use tempfile::NamedTempFile;
 use tower::ServiceExt;
 use url::Url;
@@ -145,7 +149,6 @@ impl AccessPolicy for ReadLapsesAfterAuthenticationPolicy {
 struct Fixture {
     admin: PgPool,
     pool: PgPool,
-    schema: String,
     router: Router,
     worker: WorkerState,
     worker_task: tokio::task::JoinHandle<()>,
@@ -158,6 +161,7 @@ struct Fixture {
     _control_token: NamedTempFile,
     server: peppy_server::Server,
     second_server: peppy_server::Server,
+    schema_guard: SchemaGuard,
 }
 
 impl Fixture {
@@ -177,13 +181,19 @@ impl Fixture {
             .execute(&admin)
             .await
             .unwrap();
-        let mut database: Url = database_url.parse().unwrap();
-        database
-            .query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
+        let schema_guard = SchemaGuard {
+            database_url: database_url.clone(),
+            schema: schema.clone(),
+            cleaned: false,
+        };
+        let options = database_url
+            .parse::<PgConnectOptions>()
+            .unwrap()
+            .application_name(&schema)
+            .options([("search_path", schema.as_str())]);
         let pool = PgPoolOptions::new()
             .max_connections(5)
-            .connect(database.as_str())
+            .connect_with(options)
             .await
             .unwrap();
         peppy_server::MIGRATOR.run(&pool).await.unwrap();
@@ -235,7 +245,6 @@ impl Fixture {
         Self {
             admin,
             pool,
-            schema,
             router,
             worker,
             worker_task,
@@ -248,6 +257,7 @@ impl Fixture {
             _control_token: control_token,
             server,
             second_server,
+            schema_guard,
         }
     }
 
@@ -345,12 +355,133 @@ impl Fixture {
     }
 
     async fn cleanup(self) {
-        self.worker_task.abort();
-        self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
+        let Self {
+            admin,
+            pool,
+            router,
+            worker,
+            worker_task,
+            server,
+            second_server,
+            mut schema_guard,
+            ..
+        } = self;
+        worker
+            .block
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        worker
+            .fence_block
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        worker.release.notify_waiters();
+        worker.fence_release.notify_waiters();
+        worker_task.abort();
+        let _ = worker_task.await;
+        drop(router);
+        drop(server);
+        drop(second_server);
+        tokio::task::yield_now().await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), pool.close()).await;
+        schema_guard.cleanup(&admin).await;
+        admin.close().await;
+    }
+}
+
+struct SchemaGuard {
+    database_url: String,
+    schema: String,
+    cleaned: bool,
+}
+
+impl SchemaGuard {
+    async fn cleanup(&mut self, admin: &PgPool) {
+        let mut conn = admin
+            .acquire()
             .await
-            .unwrap();
+            .expect("acquire admin connection for schema cleanup");
+        sqlx::query("SET lock_timeout = '10s'")
+            .execute(&mut *conn)
+            .await
+            .expect("set lock_timeout for schema cleanup");
+        for attempt in 0..3 {
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()",
+            )
+            .bind(&self.schema)
+            .execute(&mut *conn)
+            .await
+            .expect("terminate per-test MCP schema backends");
+            match sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema))
+                .execute(&mut *conn)
+                .await
+            {
+                Ok(_) => {
+                    self.cleaned = true;
+                    return;
+                }
+                Err(sqlx::Error::Database(error))
+                    if attempt < 2
+                        && matches!(error.code().as_deref(), Some("40P01" | "55P03")) =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("drop per-test MCP schema {}: {error}", self.schema),
+            }
+        }
+    }
+}
+
+impl Drop for SchemaGuard {
+    fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        let database_url = self.database_url.clone();
+        let schema = self.schema.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| {
+                    runtime.block_on(async move {
+                        tokio::time::timeout(Duration::from_secs(15), async move {
+                            let mut conn = PgConnection::connect(&database_url).await?;
+                            sqlx::query("SET lock_timeout = '5s'")
+                                .execute(&mut conn)
+                                .await?;
+                            sqlx::query(
+                                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()",
+                            )
+                            .bind(&schema)
+                            .execute(&mut conn)
+                            .await?;
+                            sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                                .execute(&mut conn)
+                                .await?;
+                            Ok::<(), sqlx::Error>(())
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .map_err(|error| error.to_string())
+                    })
+                });
+            let _ = tx.send(result);
+        });
+        let result = match spawned {
+            Ok(_) => rx
+                .recv_timeout(Duration::from_secs(20))
+                .map_err(|error| error.to_string())
+                .and_then(|result| result),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = result {
+            let _ = writeln!(
+                std::io::stderr(),
+                "per-test MCP schema cleanup failed; drop {} manually: {error}",
+                self.schema
+            );
+        }
     }
 }
 
