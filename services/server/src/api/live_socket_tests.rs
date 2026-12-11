@@ -3519,10 +3519,13 @@ async fn ticket_live_upgrade_rejects_replay_origin_mixed_revoked_and_closed_sess
     let replay_session = URL_SAFE_NO_PAD.encode([32_u8; 16]);
     let (replay_ticket, replay_handle) =
         issue_ticket_with_handle(&server, replay_session.clone()).await;
-    let (socket, _) = server
+    let (mut socket, _) = server
         .connect_with_ticket(&replay_session, &replay_ticket)
         .await;
-    drop(socket);
+    bounded(expect_strict_hello(&mut socket)).await;
+    let _ = bounded(socket.close(None)).await;
+    while matches!(bounded(socket.next()).await, Some(Ok(_))) {}
+    bounded(server.state.live_ticket_work.wait_until_idle()).await;
     assert_eq!(
         server
             .ticket_upgrade_status(
