@@ -64,7 +64,19 @@ pub fn is_lower_hex(value: &str, len: usize) -> bool {
 }
 
 fn valid_id(id: &str) -> bool {
-    peppy_plugin_identity::valid_plugin_id(id) && !id.starts_with("pro.peppy.")
+    (3..=100).contains(&id.len())
+        && !id.starts_with("pro.peppy.")
+        && id.split('.').count() >= 2
+        && id.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+                && (bytes[bytes.len() - 1].is_ascii_lowercase()
+                    || bytes[bytes.len() - 1].is_ascii_digit())
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        })
 }
 
 fn valid_version(version: &str) -> bool {
