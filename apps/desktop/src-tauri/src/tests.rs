@@ -501,12 +501,12 @@ fn group_member_change_without_gateway_is_refused() {
     assert_eq!(result.reason.as_deref(), Some("group_unavailable"));
 }
 
-#[test]
-fn group_member_change_requires_current_gateway_for_projection_and_request() {
+/// A shared group linked to the carrier gateway through a candidate snapshot; returns its id.
+fn linked_group_conversation(
+    session: &Session,
+    fixture: &Fixture,
+) -> peppy_client_core::ConversationId {
     use serde_json::json;
-    let fixture = fixture();
-    let session = open(&fixture, &fixture.binding, &[]);
-    unlock(&session, &fixture);
     let conversation = peppy_client_core::ConversationId::new();
     session
         .client
@@ -561,6 +561,54 @@ fn group_member_change_requires_current_gateway_for_projection_and_request() {
             .linked,
         1
     );
+    conversation
+}
+
+/// Publishes the gateway roster and capabilities; `presence` marks the gateway as reporting in.
+fn refresh_carrier_gateway(session: &Session, gateway_id: &str, presence: bool) {
+    use serde_json::json;
+    let mut device = json!({"device_id": gateway_id, "role": "gateway", "revoked": false});
+    if presence {
+        device["presence"] = json!({"state": "connected", "last_seen_age_seconds": 12});
+    }
+    crate::sync::apply_gateway_refresh(
+        session,
+        &serde_json::from_value(json!({"devices": [device]})).unwrap(),
+        &serde_json::from_value(json!({"capabilities":[{"device_id":gateway_id,"simulator":false,
+            "capabilities":{"sims":[{"subscription_id":"sim-1","sms":"available","mms":"available"}]}}]}))
+        .unwrap(),
+    );
+}
+
+fn read_group(
+    session: &Session,
+    conversation: peppy_client_core::ConversationId,
+) -> peppy_desktop_api::GroupView {
+    session
+        .snapshot(
+            Some(&conversation.to_string()),
+            None,
+            crate::head(),
+            None,
+            Default::default(),
+        )
+        .unwrap()
+        .0
+        .conversations
+        .into_iter()
+        .find(|row| row.id == conversation.to_string())
+        .unwrap()
+        .group
+        .unwrap()
+}
+
+#[test]
+fn group_member_change_requires_current_gateway_for_projection_and_request() {
+    use serde_json::json;
+    let fixture = fixture();
+    let session = open(&fixture, &fixture.binding, &[]);
+    unlock(&session, &fixture);
+    let conversation = linked_group_conversation(&session, &fixture);
     session
         .client
         .publish_group_member_change_capability(true)
@@ -570,24 +618,7 @@ fn group_member_change_requires_current_gateway_for_projection_and_request() {
         action: "add".into(),
         member: "+14155552673".into(),
     };
-    let read_group = || {
-        session
-            .snapshot(
-                Some(&conversation.to_string()),
-                None,
-                crate::head(),
-                None,
-                Default::default(),
-            )
-            .unwrap()
-            .0
-            .conversations
-            .into_iter()
-            .find(|row| row.id == conversation.to_string())
-            .unwrap()
-            .group
-            .unwrap()
-    };
+    let read_group = || read_group(&session, conversation);
     assert!(!read_group().can_change_members);
     let before = session.client.pending_outbox_count().unwrap();
     assert_eq!(
@@ -622,6 +653,138 @@ fn group_member_change_requires_current_gateway_for_projection_and_request() {
         Some("group_unavailable")
     );
     assert_eq!(session.client.pending_outbox_count().unwrap(), before);
+}
+
+#[test]
+fn group_name_change_follows_the_live_owner_gateway() {
+    use peppy_desktop_api::group_name_change::GroupNameChangeInput;
+    use peppy_desktop_api::GroupNameChangeUnavailableReason as Reason;
+    let fixture = fixture();
+    let session = open(&fixture, &fixture.binding, &[]);
+    unlock(&session, &fixture);
+    let conversation = linked_group_conversation(&session, &fixture);
+    session
+        .client
+        .publish_group_name_change_capability(true)
+        .unwrap();
+    let gateway_id = fixture.binding.device_id.clone();
+    let input = GroupNameChangeInput {
+        conversation_id: conversation.to_string(),
+        name: "Family".into(),
+    };
+    let pending = || session.client.pending_outbox_count().unwrap();
+
+    // The owner is cached as reachable, but the socket is down: nothing may be requested.
+    session.set_status(|status| status.live = false);
+    refresh_carrier_gateway(&session, &gateway_id, true);
+    let group = read_group(&session, conversation);
+    assert!(!group.can_change_name);
+    assert_eq!(group.name_change_unavailable_reason, Some(Reason::Offline));
+    let before = pending();
+    let refused = session.request_group_name_change(&input).unwrap();
+    assert!(!refused.accepted);
+    assert_eq!(refused.reason.as_deref(), Some("link_unavailable"));
+    assert_eq!(pending(), before);
+
+    // Connected with the owner reporting in: the rename is accepted and shown as sending.
+    session.set_status(|status| {
+        status.live = true;
+        status.rcs_roster_validated = true;
+    });
+    let group = read_group(&session, conversation);
+    assert!(group.can_change_name);
+    assert_eq!(group.name_change_unavailable_reason, None);
+    let accepted = session.request_group_name_change(&input).unwrap();
+    assert!(accepted.accepted);
+    let group = read_group(&session, conversation);
+    assert_eq!(group.name_change.as_ref().unwrap().state, "sending");
+    assert!(!group.can_change_name);
+    assert_eq!(group.name_change_unavailable_reason, Some(Reason::Busy));
+
+    // A dropped socket outranks the in-flight request, and blocks a second one.
+    session.set_status(|status| status.live = false);
+    let group = read_group(&session, conversation);
+    assert_eq!(group.name_change_unavailable_reason, Some(Reason::Offline));
+    let refused = session.request_group_name_change(&input).unwrap();
+    assert_eq!(refused.reason.as_deref(), Some("link_unavailable"));
+
+    // A sending request cannot be dismissed locally.
+    let request_id = accepted.request_id.as_deref().unwrap();
+    assert!(session.dismiss_group_name_change(request_id).is_err());
+}
+
+#[test]
+fn personal_nickname_projects_without_renaming_the_conversation() {
+    use serde_json::json;
+    let fixture = fixture();
+    let session = open(&fixture, &fixture.binding, &[]);
+    unlock(&session, &fixture);
+    let draft = session
+        .save_draft(
+            &serde_json::from_value(json!({
+                "id": "nickname-draft", "conversationId": "", "text": "",
+                "recipientIds": ["+15555550100"], "attachmentIds": [], "expectedRevision": "0"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let conversation = draft
+        .conversation_id
+        .parse::<peppy_client_core::ConversationId>()
+        .unwrap();
+    session
+        .client
+        .capture_incoming(IncomingSms {
+            conversation_id: Some(conversation),
+            sender_address: "+15555550100".into(),
+            body: "hello".into(),
+            provider_message_id: Some("nickname-1".into()),
+            imported: false,
+        })
+        .unwrap();
+    let id = conversation.to_string();
+    let read_row = || {
+        session
+            .snapshot(Some(&id), None, crate::head(), None, Default::default())
+            .unwrap()
+            .0
+            .conversations
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap()
+    };
+    let plugin_title = || {
+        session
+            .plugin_conversation_page(0, 50)
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap()
+            .title
+    };
+    let original = read_row();
+    let original_title = plugin_title();
+    assert_eq!(original.nickname, None);
+
+    session
+        .set_conversation_nickname(&id, Some("Mom".into()))
+        .unwrap();
+    let named = read_row();
+    assert_eq!(named.nickname.as_deref(), Some("Mom"));
+    assert_eq!(named.name, original.name);
+    assert_eq!(plugin_title(), "Mom");
+
+    let refused = session
+        .set_conversation_nickname("not-a-conversation", Some("Nope".into()))
+        .unwrap_err();
+    assert_eq!(refused.code, "invalid-request");
+
+    session.set_conversation_nickname(&id, None).unwrap();
+    let cleared = read_row();
+    assert_eq!(cleared.nickname, None);
+    assert_eq!(cleared.name, original.name);
+    assert_eq!(plugin_title(), original_title);
 }
 
 pub(crate) fn gateway(id: &str, sms: bool, mms: bool) -> GatewayView {

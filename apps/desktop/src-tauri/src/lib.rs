@@ -3030,6 +3030,19 @@ async fn set_conversation_pinned(
 }
 
 #[tauri::command]
+async fn set_conversation_nickname(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    nickname: Option<String>,
+) -> BridgeResult<()> {
+    let operation = admit_update_operation(&state)?;
+    require_main(window.label())?;
+    let session = state.require_session_admitted(&operation).await?;
+    blocking(move || session.set_conversation_nickname(&conversation_id, nickname)).await
+}
+
+#[tauri::command]
 async fn request_sender_unblock(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
@@ -4346,6 +4359,8 @@ pub fn run() {
         end_compose_intent,
         request_group_member_change,
         dismiss_group_member_change,
+        request_group_name_change,
+        dismiss_group_name_change,
         resolve_draft_conflict,
         acknowledge_draft_notice,
         send_draft,
@@ -4380,6 +4395,7 @@ pub fn run() {
         dismiss_notifications,
         set_app_muted,
         set_conversation_pinned,
+        set_conversation_nickname,
         request_sender_unblock,
         set_conversation_folder,
         set_conversation_tone,
