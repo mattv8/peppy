@@ -40,7 +40,7 @@ export type { AttachmentState, AttachmentView, DraftAttachmentState, MediaMetada
 import type { DraftView } from "@peppy/generated/draft";
 export type { DraftConflictView, DraftSyncView } from "@peppy/generated/draft";
 import type { ConversationFolder, ConversationView, HistoryPage } from "@peppy/generated/conversation";
-export type { ConversationFolder, ConversationFolderReason, ConversationView, GroupNoticeKindView, GroupNoticeView, GroupState, GroupView, HistoryPage, ReactionSupport, SenderUnblockStatus } from "@peppy/generated/conversation";
+export type { ConversationFolder, ConversationFolderReason, ConversationView, GroupMemberChangeView, GroupNameChangeUnavailableReason, GroupNameChangeView, GroupNoticeKindView, GroupNoticeView, GroupState, GroupView, HistoryPage, ReactionSupport, SenderUnblockStatus } from "@peppy/generated/conversation";
 /** Message-family wire types, generated from desktop-api. `SendRecovery` is the name the UI uses for `SendRecoveryView`. */
 export type SendRecovery = SendRecoveryView;
 import type { McpAuthorizationDecision, McpAuthorizationView, McpDeviceStatus, McpGrantView, McpScope, WebhookCreated, WebhookInput, WebhookList, WebhookSecret, WebhookTestResult, WebhookView } from "@peppy/generated/mcp";
@@ -112,6 +112,7 @@ export type DesktopSnapshot = { writesPaused?: boolean; version: "1"; mode: "fix
 export type DraftInput = Pick<Draft, "id" | "conversationId" | "text" | "recipientIds" | "attachmentIds" | "groupName"> & { expectedRevision: string; gatewayId?: string; simId?: string };
 export type DiscardDraftInput = Pick<Draft, "id" | "conversationId"> & { expectedRevision: string };
 export type GroupMemberChangeReason = "expired" | "members_changed" | "already_member" | "not_member" | "group_unavailable" | "link_unavailable" | "rejected" | "busy";
+export type GroupNameChangeReason = "expired" | "group_unavailable" | "link_unavailable" | "rejected" | "busy";
 /** `expectedMemberRevision` is required for a group send; `groupCreateConfirmDuplicate` is set only by the explicit "Create it again" action. */
 export type SendDraftInput = DraftInput & { gatewayId: string; simId: string; expectedMemberRevision?: string; groupCreateConfirmDuplicate?: boolean; replyTo?: string };
 /** A separate, server-readable re-encoded copy created only after native confirmation. */
@@ -295,6 +296,8 @@ export interface DesktopBridge {
   end_compose_intent(input: { id: string; conversationId: string; expectedRevision: string; returnToConversationId?: string }): Promise<Draft>;
   request_group_member_change(input: { conversationId: string; action: "add" | "remove"; member: string }): Promise<{ accepted: true; requestId: string } | { accepted: false; reason: GroupMemberChangeReason }>;
   dismiss_group_member_change(requestId: string): Promise<void>;
+  request_group_name_change(input: { conversationId: string; name: string }): Promise<{ accepted: true; requestId: string } | { accepted: false; reason: GroupNameChangeReason }>;
+  dismiss_group_name_change(requestId: string): Promise<void>;
   /** `accepted` means durably queued in the local encrypted outbox; `revision` is the stored draft revision afterwards. */
   send_draft(input: SendDraftInput): Promise<SendResultView>;
   cancel_send?(input: { messageId: string }): Promise<SendCancellationView>;
@@ -308,6 +311,7 @@ export interface DesktopBridge {
   /** Actual number changed, encoded as a canonical unsigned decimal string. */
   mark_all_read(): Promise<string>;
   set_conversation_pinned(conversationId: string, pinned: boolean): Promise<void>;
+  set_conversation_nickname(conversationId: string, nickname: string | null): Promise<void>;
   set_conversation_folder(conversationId: string, folder: ConversationFolder): Promise<void>;
   request_sender_unblock(conversationId: string): Promise<void>;
   set_conversation_tone(seed: string, paletteIndex: number | null): Promise<void>;

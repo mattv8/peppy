@@ -21,6 +21,7 @@ pub mod compose;
 pub mod gateways;
 pub mod group;
 pub mod group_member_change;
+pub mod group_name_change;
 pub use group::*;
 pub mod images;
 pub mod mms_plan;
@@ -54,7 +55,10 @@ mod send_again_tests;
 #[cfg(test)]
 mod conversation_contract_goldens {
     use super::*;
-    use crate::group::{GroupNoticeKindView, GroupNoticeView, GroupState, GroupView};
+    use crate::group::{
+        GroupNameChangeUnavailableReason, GroupNameChangeView, GroupNoticeKindView,
+        GroupNoticeView, GroupState, GroupView,
+    };
     use crate::reactions::ReactionSupportDto;
     use serde_json::json;
 
@@ -94,6 +98,7 @@ mod conversation_contract_goldens {
             source: None,
             id: "c".into(),
             name: "Chat".into(),
+            nickname: None,
             preview: "".into(),
             unread: 0,
             messages: vec![],
@@ -123,6 +128,7 @@ mod conversation_contract_goldens {
         );
         let full = ConversationView {
             source: None,
+            nickname: Some("Mom".into()),
             preview: "hello".into(),
             unread: 2,
             messages: vec![message()],
@@ -148,6 +154,14 @@ mod conversation_contract_goldens {
                 can_change_members: false,
                 member_changes: vec![],
                 member_change_settling: false,
+                can_change_name: false,
+                name_change_unavailable_reason: Some(GroupNameChangeUnavailableReason::Busy),
+                name_change: Some(GroupNameChangeView {
+                    request_id: "r".into(),
+                    name: "Group".into(),
+                    state: "not_done".into(),
+                    reason: Some("rejected".into()),
+                }),
                 notices: vec![GroupNoticeView {
                     kind: GroupNoticeKindView::Added,
                     name: Some("Group".into()),
@@ -161,7 +175,7 @@ mod conversation_contract_goldens {
         };
         assert_eq!(
             serde_json::to_string(&full).unwrap(),
-            r#"{"id":"c","name":"Chat","preview":"hello","unread":2,"messages":[{"id":"m","revision":"1","sender":"other","body":"hello","timestamp":"2","attachments":[]}],"hasOlderMessages":true,"participants":["+1"],"recipientlessDraft":true,"draftOnly":false,"composeIntent":false,"pinned":true,"folder":"spam","folderReason":"blocked","unblock":"pending","canUnblock":true,"rcsEncryption":true,"rcsHistoryGap":true,"group":{"name":"Group","members":["+1"],"state":"live","memberRevision":"3","canCreate":true,"createNeedsConfirmation":false,"canChangeMembers":false,"memberChanges":[],"memberChangeSettling":false,"notices":[{"kind":"added","name":"Group","member":"+1","atMs":"4"}]},"reactionSupport":"native","reactionGatewayId":"g"}"#
+            r#"{"id":"c","name":"Chat","nickname":"Mom","preview":"hello","unread":2,"messages":[{"id":"m","revision":"1","sender":"other","body":"hello","timestamp":"2","attachments":[]}],"hasOlderMessages":true,"participants":["+1"],"recipientlessDraft":true,"draftOnly":false,"composeIntent":false,"pinned":true,"folder":"spam","folderReason":"blocked","unblock":"pending","canUnblock":true,"rcsEncryption":true,"rcsHistoryGap":true,"group":{"name":"Group","members":["+1"],"state":"live","memberRevision":"3","canCreate":true,"createNeedsConfirmation":false,"canChangeMembers":false,"memberChanges":[],"memberChangeSettling":false,"canChangeName":false,"nameChangeUnavailableReason":"busy","nameChange":{"requestId":"r","name":"Group","state":"not_done","reason":"rejected"},"notices":[{"kind":"added","name":"Group","member":"+1","atMs":"4"}]},"reactionSupport":"native","reactionGatewayId":"g"}"#
         );
         assert_eq!(
             serde_json::to_string(&HistoryPage {
@@ -228,12 +242,35 @@ mod conversation_contract_goldens {
                 can_change_members: false,
                 member_changes: vec![],
                 member_change_settling: false,
+                can_change_name: false,
+                name_change_unavailable_reason: None,
+                name_change: None,
                 notices: vec![],
             };
             assert_eq!(
                 serde_json::to_value(group).unwrap(),
-                json!({"members":[],"state":expected,"memberRevision":"0","canCreate":false,"createNeedsConfirmation":false,"canChangeMembers":false,"memberChanges":[],"memberChangeSettling":false,"notices":[]})
+                json!({"members":[],"state":expected,"memberRevision":"0","canCreate":false,"createNeedsConfirmation":false,"canChangeMembers":false,"memberChanges":[],"memberChangeSettling":false,"canChangeName":false,"notices":[]})
             );
+        }
+        for (reason, expected) in [
+            (GroupNameChangeUnavailableReason::Paused, "paused"),
+            (
+                GroupNameChangeUnavailableReason::NeedsPhoneUpdate,
+                "needs_phone_update",
+            ),
+            (GroupNameChangeUnavailableReason::Offline, "offline"),
+            (GroupNameChangeUnavailableReason::Busy, "busy"),
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), json!(expected));
+        }
+        for state in ["sending", "not_done", "unknown"] {
+            let change = GroupNameChangeView {
+                request_id: "r".into(),
+                name: "Group".into(),
+                state: state.into(),
+                reason: None,
+            };
+            assert_eq!(serde_json::to_value(change).unwrap()["state"], json!(state));
         }
         for (kind, expected) in [
             (GroupNoticeKindView::Renamed, "renamed"),
@@ -558,6 +595,10 @@ impl From<SenderUnblockStatus> for SenderUnblockStatusDto {
 pub struct ConversationView {
     pub id: String,
     pub name: String,
+    /// Personal nickname ("Rename for me"); omitted when unset. Never overwrites `name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub nickname: Option<String>,
     pub preview: String,
     #[ts(type = "number")]
     pub unread: u64,

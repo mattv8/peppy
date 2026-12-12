@@ -14,6 +14,8 @@ export type GroupNoticeView = { kind: GroupNoticeKindView, name?: string, member
  */
 atMs: string, };
 export type GroupMemberChangeView = { requestId: string, action: "add" | "remove", member: string, state: "sending" | "not_done" | "unknown", reason?: "expired" | "members_changed" | "already_member" | "not_member" | "group_unavailable" | "link_unavailable" | "rejected" | "busy", };
+export type GroupNameChangeUnavailableReason = "paused" | "needs_phone_update" | "offline" | "busy";
+export type GroupNameChangeView = { requestId: string, name: string, state: "sending" | "not_done" | "unknown", reason?: "expired" | "group_unavailable" | "link_unavailable" | "rejected" | "busy", };
 export type GroupView = { 
 /**
  * Omitted when the group has no name; an empty name is never sent.
@@ -26,10 +28,14 @@ members: Array<string>, state: GroupState,
 /**
  * Decimal `u64`; the composer echoes it back as `expectedMemberRevision`.
  */
-memberRevision: string, canCreate: boolean, createNeedsConfirmation: boolean, canChangeMembers: boolean, memberChanges: Array<GroupMemberChangeView>, memberChangeSettling: boolean, notices: Array<GroupNoticeView>, };
+memberRevision: string, canCreate: boolean, createNeedsConfirmation: boolean, canChangeMembers: boolean, memberChanges: Array<GroupMemberChangeView>, memberChangeSettling: boolean, canChangeName: boolean, nameChangeUnavailableReason?: GroupNameChangeUnavailableReason, nameChange?: GroupNameChangeView, notices: Array<GroupNoticeView>, };
 export type NetworkAccountStateView = "connected" | "connecting" | "logged_out" | "bad_credentials" | "paused";
 export type ConversationSource = { "kind": "network", network: string, accountId: string, label: string, accountState?: NetworkAccountStateView, accountLabel?: string, };
-export type ConversationView = { id: string, name: string, preview: string, unread: number, messages: Array<MessageView>, hasOlderMessages?: boolean, 
+export type ConversationView = { id: string, name: string, 
+/**
+ * Personal nickname ("Rename for me"); omitted when unset. Never overwrites `name`.
+ */
+nickname?: string, preview: string, unread: number, messages: Array<MessageView>, hasOlderMessages?: boolean, 
 /**
  * Native-provided reply addressees, excluding a confirmed self address.
  */
