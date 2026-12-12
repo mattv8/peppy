@@ -89,14 +89,22 @@ if [[ -n "${FAKE_APT_INSPECT_SOURCES:-}" ]]; then
 import os, stat, sys
 source_list, source_parts, snapshot = sys.argv[1:]
 with open(snapshot, "w") as out:
-    print("directory=" + os.path.dirname(source_list), file=out)
-    for path in (os.path.dirname(source_list), source_parts, source_list):
+    scoped_dir = os.path.dirname(source_list)
+    print("directory=" + scoped_dir, file=out)
+    for path in (scoped_dir, source_parts, source_list):
         print(os.path.basename(path) + " mode=" + format(stat.S_IMODE(os.stat(path).st_mode), "04o"), file=out)
     for name in sorted(os.listdir(source_parts)):
         print(name + " mode=" + format(stat.S_IMODE(os.stat(os.path.join(source_parts, name)).st_mode), "04o"), file=out)
         with open(os.path.join(source_parts, name)) as source:
             print("file-content " + name + ":", file=out)
             out.write(source.read())
+    for name in sorted(os.listdir(scoped_dir)):
+        if name.startswith("mirrors-") and name.endswith(".txt"):
+            mirror_path = os.path.join(scoped_dir, name)
+            print(name + " mode=" + format(stat.S_IMODE(os.stat(mirror_path).st_mode), "04o"), file=out)
+            with open(mirror_path) as mirror:
+                print("mirror-content " + name + ":", file=out)
+                out.write(mirror.read())
     print("contents:", file=out)
     with open(source_list) as sources:
         out.write(sources.read())
@@ -386,7 +394,7 @@ deb https://security.ubuntu.com/ubuntu noble-security main" 'only official activ
 
 case_no_official_sources() {
   local kind etc
-  for kind in empty vendor ignored; do
+  for kind in empty vendor ignored mirror_vendor mirror_missing; do
     etc="$temp_dir/no-sources-$kind"
     mkdir -p "$etc/sources.list.d"
     if [[ "$kind" == vendor ]]; then
@@ -396,6 +404,11 @@ case_no_official_sources() {
       printf 'Types: deb\nURIs: http://old-releases.ubuntu.com/ubuntu/\nSuites: noble\nComponents: main\n' > "$etc/sources.list.d/old mirror.sources"
       echo 'deb http://old-releases.ubuntu.com/ubuntu noble main' > "$etc/sources.list.d/.hidden.list"
       echo 'deb http://old-releases.ubuntu.com/ubuntu noble main' > "$etc/sources.list.d/backup+mirror.list"
+    elif [[ "$kind" == mirror_vendor ]]; then
+      printf 'https://packages.microsoft.com/ubuntu/\n' > "$etc/vendor-mirrors.txt"
+      printf 'Types: deb\nURIs: mirror+file:%s/vendor-mirrors.txt\nSuites: noble\nComponents: main\n' "$etc" > "$etc/sources.list.d/ubuntu.sources"
+    elif [[ "$kind" == mirror_missing ]]; then
+      printf 'Types: deb\nURIs: mirror+file:%s/does-not-exist.txt\nSuites: noble\nComponents: main\n' "$etc" > "$etc/sources.list.d/ubuntu.sources"
     fi
     CASE_ENV=("PEPPY_APT_ETC_DIR=$etc")
     run_installer "no-sources-$kind" "${packages[@]}"
@@ -405,6 +418,37 @@ case_no_official_sources() {
     expect_text "$(cat "$case_dir/apt.log")" '' 'no apt calls without official sources'
     [[ -s "$case_dir/scoped.log" ]] || fail 'scoped directory must have been created and cleaned'
   done
+}
+
+case_mirror_file_sources() {
+  local etc="$temp_dir/mirror-etc" snapshot="$temp_dir/mirror-snapshot" directory
+  mkdir -p "$etc/sources.list.d"
+  cat > "$etc/apt-mirrors.txt" <<'EOF'
+http://us-west-2.ec2.archive.ubuntu.com/ubuntu/	priority:1
+# ignored comment
+https://packages.microsoft.com/ubuntu/24.04/prod
+http://archive.ubuntu.com/ubuntu/
+EOF
+  printf 'https://packages.microsoft.com/ubuntu/\n' > "$etc/vendor-mirrors.txt"
+  cat > "$etc/sources.list.d/ubuntu.sources" <<EOF
+Types: deb
+URIs: mirror+file:$etc/apt-mirrors.txt mirror+file:$etc/vendor-mirrors.txt
+Suites: noble noble-updates
+Components: main
+EOF
+  printf 'deb mirror+file:%s/apt-mirrors.txt noble-backports main\n' "$etc" > "$etc/sources.list"
+  CASE_ENV=("PEPPY_APT_ETC_DIR=$etc" "FAKE_APT_INSPECT_SOURCES=$snapshot")
+  run_installer mirror "${packages[@]}"
+  expect_status 0 'mirror+file official sources must succeed'
+  assert_scoped_calls_and_cleanup "$snapshot"
+  directory=$(sed -n 's/^directory=//p' "$snapshot")
+  grep -Fxq 'mirrors-0.txt mode=0644' "$snapshot" || fail 'staged mirror file mode'
+  grep -Fxq "URIs: mirror+file:$directory/mirrors-0.txt" "$snapshot" || fail 'official.sources must point to staged mirror file'
+  grep -Fxq "deb mirror+file:$directory/mirrors-0.txt noble-backports main" "$snapshot" || fail 'legacy source must reuse staged mirror file'
+  grep -Fxq $'http://us-west-2.ec2.archive.ubuntu.com/ubuntu/\tpriority:1' "$snapshot" || fail 'ec2 official mirror line must be preserved'
+  grep -Fxq 'http://archive.ubuntu.com/ubuntu/' "$snapshot" || fail 'official ubuntu mirror line must be preserved'
+  ! grep -Eq 'microsoft|vendor-mirrors' < <(sed '1d' "$snapshot") || fail 'vendor mirrors must be excluded'
+  [[ ! -e "$directory" ]] || fail 'staged mirror directory must be cleaned up'
 }
 
 case_cleanup_on_failure() {
@@ -419,6 +463,7 @@ case_cleanup_on_failure() {
 
 run_case 'runner sources are scoped' case_runner_sources
 run_case 'legacy sources are filtered' case_legacy_sources
+run_case 'mirror+file sources are filtered and staged' case_mirror_file_sources
 run_case 'missing official sources fail closed' case_no_official_sources
 run_case 'scoped sources are cleaned up on failure' case_cleanup_on_failure
 

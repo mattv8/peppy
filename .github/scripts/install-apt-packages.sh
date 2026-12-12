@@ -122,7 +122,7 @@ source_root, destination = map(Path, sys.argv[1:])
 PART_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:list|sources)\Z")
 
 
-def official_uri(uri):
+def official_http_uri(uri):
     try:
         parsed = urlparse(uri)
         host = parsed.hostname
@@ -132,6 +132,50 @@ def official_uri(uri):
         host == domain or host.endswith("." + domain)
         for domain in ("ubuntu.com", "debian.org")
     )
+
+
+staged_mirrors = {}
+
+
+def stage_official_uri(uri):
+    if official_http_uri(uri):
+        return uri
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() != "mirror+file"
+        or parsed.netloc
+        or not parsed.path
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    mirror_path = Path(parsed.path)
+    if not mirror_path.is_absolute() or not mirror_path.is_file() or not os.access(mirror_path, os.R_OK):
+        return None
+    if mirror_path in staged_mirrors:
+        return staged_mirrors[mirror_path]
+    official_lines = []
+    for raw in mirror_path.read_text().splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if official_http_uri(parts[0]):
+            official_lines.append(stripped)
+    if not official_lines:
+        staged_mirrors[mirror_path] = None
+        return None
+    mirror_index = sum(1 for value in staged_mirrors.values() if value is not None)
+    mirror_file = destination / f"mirrors-{mirror_index}.txt"
+    mirror_file.write_text("\n".join(official_lines) + "\n")
+    os.chmod(mirror_file, 0o644)
+    staged_uri = f"mirror+file:{mirror_file}"
+    staged_mirrors[mirror_path] = staged_uri
+    return staged_uri
 
 
 def readable_files(paths):
@@ -149,8 +193,11 @@ def legacy_lines(path):
             while index < len(tokens) and not tokens[index].endswith("]"):
                 index += 1
             index += 1
-        if index < len(tokens) and official_uri(tokens[index]):
-            yield line
+        if index < len(tokens):
+            staged = stage_official_uri(tokens[index])
+            if staged is not None:
+                tokens[index] = staged
+                yield " ".join(tokens)
 
 
 def source_stanzas(path):
@@ -176,7 +223,7 @@ def filtered_stanza(fields):
     if values.get("enabled", "").lower() in ("no", "false", "0"):
         return None
     types = values.get("types", "").split()
-    uris = [uri for uri in values.get("uris", "").split() if official_uri(uri)]
+    uris = [staged for uri in values.get("uris", "").split() if (staged := stage_official_uri(uri)) is not None]
     if not any(kind in ("deb", "deb-src") for kind in types) or not uris:
         return None
     result = []
