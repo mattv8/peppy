@@ -810,6 +810,7 @@ mod tests {
             "sender_unblock_requests",
             "provider_folder_writes",
             "conversation_pins",
+            "conversation_nicknames",
             "conversation_folders",
             "drafts",
             "compose_drafts",
@@ -822,6 +823,7 @@ mod tests {
             "conversation_group_members",
             // Snapshot staging and message payload readers map IDs at projection/read time.
             "projection_conversation_pins",
+            "projection_conversation_nicknames",
             "projection_conversation_folders",
             "projection_sender_unblock_requests",
             "projection_rcs_conversation_metadata",
@@ -831,6 +833,7 @@ mod tests {
             "reaction_sets_staged",
             // RCS and group state is excluded by eligibility and is never rewritten.
             "group_member_change_requests",
+            "group_name_change_requests",
             "rcs_mapping_proofs",
             "rcs_send_ledger",
             "rcs_media_caption_ledger",

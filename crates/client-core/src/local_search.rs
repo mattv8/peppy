@@ -1,3 +1,4 @@
+use crate::conversation_nicknames::winner_sql;
 use crate::networks::payload::NetworkAccountStatus;
 use crate::networks::store::{
     NetworkMessageView, NetworkWindowAnchor, is_network_conversation, network_message_window,
@@ -655,15 +656,21 @@ fn conversation_hits(
     include_networks: bool,
 ) -> Result<Vec<(LocalSearchHit, String)>, Error> {
     let phone_digits = phone_query_digits(query);
-    let mut statement = store.conn.prepare(
-        "SELECT COALESCE(merge.target_id,a.conversation_id),a.address,COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=COALESCE(merge.target_id,a.conversation_id)),0) FROM addresses a LEFT JOIN conversation_merges merge ON merge.source_id=a.conversation_id",
-    )?;
+    let mut statement = store.conn.prepare(&format!(
+        "SELECT x.cid,x.address,{},{},COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=x.cid AND NOT EXISTS (SELECT 1 FROM send_cancellations c WHERE c.message_id=m.id AND c.state='confirmed')),0),EXISTS (SELECT 1 FROM messages m WHERE m.effective_conversation_id=x.cid AND NOT EXISTS (SELECT 1 FROM send_cancellations c WHERE c.message_id=m.id AND c.state='confirmed')),EXISTS (SELECT 1 FROM messages m WHERE m.effective_conversation_id=x.cid) FROM (SELECT a.address,COALESCE(merge.target_id,a.conversation_id) AS cid FROM addresses a LEFT JOIN conversation_merges merge ON merge.source_id=a.conversation_id) x",
+        winner_sql("x.cid"),
+        group_name_sql("x.cid"),
+    ))?;
     let rows = statement
         .query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, bool>(5)?,
+                row.get::<_, bool>(6)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -671,7 +678,16 @@ fn conversation_hits(
         .then(|| crate::contact_resolution::display_resolver(&store.conn))
         .transpose()?;
     let mut matches = std::collections::BTreeMap::<String, (usize, i64, String, String)>::new();
-    for (conversation_id, address, latest) in rows {
+    let mut addressed_cids = std::collections::HashSet::<String>::new();
+    for (conversation_id, address, nickname, group_name, latest, has_visible, has_messages) in rows
+    {
+        addressed_cids.insert(conversation_id.clone());
+        // A conversation whose messages are all cancelled must not match by its names.
+        let names = if has_visible || !has_messages {
+            ConversationNames::new(nickname, group_name)
+        } else {
+            ConversationNames::default()
+        };
         let resolution = resolver
             .as_ref()
             .map(|resolver| resolver.resolve(&address, None))
@@ -692,32 +708,95 @@ fn conversation_hits(
                     .then_some(2)
             })
         });
-        let Some(rank) = candidate_rank.into_iter().chain(address_rank).min() else {
+        let Some(rank) = candidate_rank
+            .into_iter()
+            .chain(address_rank)
+            .chain(names.best_rank(query))
+            .min()
+        else {
             continue;
         };
-        let title = resolution
+        let original_title = resolution
             .and_then(|resolution| resolution.chosen_display_name)
             .unwrap_or_else(|| address.clone());
-        let subtitle = if title == address {
+        let original_subtitle = if original_title == address {
             String::new()
         } else {
             address
         };
-        let candidate = (rank, latest, title, subtitle);
-        matches
-            .entry(conversation_id)
-            .and_modify(|current| {
-                if (candidate.0, std::cmp::Reverse(candidate.1), &candidate.2)
-                    < (current.0, std::cmp::Reverse(current.1), &current.2)
-                {
-                    *current = candidate.clone();
-                }
-            })
-            .or_insert(candidate);
+        // The original name is the shared group name when there is one, else the resolved title.
+        let original_name = names
+            .group_name
+            .clone()
+            .unwrap_or_else(|| original_title.clone());
+        let (title, subtitle) = match names.display_name() {
+            Some(name) if name != original_name.as_str() => (name.to_owned(), original_name),
+            Some(name) => (name.to_owned(), original_subtitle),
+            None => (original_title, original_subtitle),
+        };
+        keep_best_match(
+            &mut matches,
+            conversation_id,
+            (rank, latest, title, subtitle),
+        );
     }
-    let mut network = store.conn.prepare(
-        "SELECT c.conversation_id,c.title,c.network,COALESCE((SELECT MAX(m.sent_at_ms) FROM network_messages m WHERE m.conversation_id=c.conversation_id),c.updated_at_ms) FROM network_conversations c WHERE ?1",
-    )?;
+    // Carrier groups (RCS and nicknamed MMS) have no address row; they are found by their names.
+    let mut carrier_groups = store.conn.prepare(&format!(
+        "WITH group_candidates AS (
+           SELECT COALESCE(merge.target_id,g.conversation_id) AS cid FROM conversation_group_meta g LEFT JOIN conversation_merges merge ON merge.source_id=g.conversation_id
+           UNION
+           SELECT COALESCE(merge.target_id,n.conversation_id) AS cid FROM conversation_nicknames n LEFT JOIN conversation_merges merge ON merge.source_id=n.conversation_id WHERE n.nickname IS NOT NULL
+         )
+         SELECT c.cid,{},{},COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=c.cid AND NOT EXISTS (SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')),0)
+         FROM group_candidates c
+         WHERE NOT EXISTS (SELECT 1 FROM network_conversations nc WHERE nc.conversation_id=c.cid)
+            AND EXISTS (
+              SELECT 1 FROM messages m
+              WHERE m.effective_conversation_id = c.cid
+                AND NOT EXISTS (
+                  SELECT 1 FROM send_cancellations x
+                  WHERE x.message_id = m.id AND x.state = 'confirmed'
+                )
+            )",
+        winner_sql("c.cid"),
+        group_name_sql("c.cid"),
+    ))?;
+    let carrier_rows = carrier_groups
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (conversation_id, nickname, group_name, latest) in carrier_rows {
+        if addressed_cids.contains(&conversation_id) {
+            continue;
+        }
+        let names = ConversationNames::new(nickname, group_name);
+        let (Some(rank), Some(title)) = (
+            names.best_rank(query),
+            names.display_name().map(str::to_owned),
+        ) else {
+            continue;
+        };
+        let subtitle = match (names.nickname.as_deref(), names.group_name.as_deref()) {
+            (Some(nickname), Some(group)) if nickname != group => group.to_owned(),
+            _ => String::new(),
+        };
+        keep_best_match(
+            &mut matches,
+            conversation_id,
+            (rank, latest, title, subtitle),
+        );
+    }
+    let mut network = store.conn.prepare(&format!(
+        "SELECT c.conversation_id,c.title,c.network,COALESCE((SELECT MAX(m.sent_at_ms) FROM network_messages m WHERE m.conversation_id=c.conversation_id),c.updated_at_ms),{},{} FROM network_conversations c WHERE ?1",
+        winner_sql("c.conversation_id"),
+        group_name_sql("c.conversation_id"),
+    ))?;
     let network_rows = network
         .query_map([include_networks], |row| {
             Ok((
@@ -725,13 +804,21 @@ fn conversation_hits(
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (conversation_id, title, network, latest) in network_rows {
-        let Some(rank) = text_rank(&title, query) else {
+    for (conversation_id, title, network, latest, nickname, group_name) in network_rows {
+        let names = ConversationNames::new(nickname, group_name);
+        let Some(rank) = text_rank(&title, query)
+            .into_iter()
+            .chain(names.best_rank(query))
+            .min()
+        else {
             continue;
         };
+        let title = names.display_name().map(str::to_owned).unwrap_or(title);
         matches
             .entry(conversation_id)
             .or_insert((rank, latest, title, network));
@@ -766,6 +853,60 @@ fn conversation_hits(
         }
     }
     Ok(output)
+}
+
+/// A conversation's personal nickname and shared group name. Both are searched and title hits.
+#[derive(Default)]
+struct ConversationNames {
+    nickname: Option<String>,
+    group_name: Option<String>,
+}
+
+impl ConversationNames {
+    /// Blank names are absent. Callers pass the columns read by the conversation search queries.
+    fn new(nickname: Option<String>, group_name: Option<String>) -> Self {
+        let present = |name: String| (!name.trim().is_empty()).then_some(name);
+        Self {
+            nickname: nickname.and_then(present),
+            group_name: group_name.and_then(present),
+        }
+    }
+
+    /// The title precedence: personal nickname, then shared group name.
+    fn display_name(&self) -> Option<&str> {
+        self.nickname.as_deref().or(self.group_name.as_deref())
+    }
+
+    fn best_rank(&self, query: &str) -> Option<usize> {
+        [self.nickname.as_deref(), self.group_name.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|name| text_rank(name, query))
+            .min()
+    }
+}
+
+/// The shared group name of the conversation `id`, as a scalar subquery.
+fn group_name_sql(id: &str) -> String {
+    format!("(SELECT g.name FROM conversation_group_meta g WHERE g.conversation_id={id})")
+}
+
+/// Keeps the best candidate per conversation: lowest rank, then newest, then smallest title.
+fn keep_best_match(
+    matches: &mut std::collections::BTreeMap<String, (usize, i64, String, String)>,
+    conversation_id: String,
+    candidate: (usize, i64, String, String),
+) {
+    matches
+        .entry(conversation_id)
+        .and_modify(|current| {
+            if (candidate.0, std::cmp::Reverse(candidate.1), &candidate.2)
+                < (current.0, std::cmp::Reverse(current.1), &current.2)
+            {
+                *current = candidate.clone();
+            }
+        })
+        .or_insert(candidate);
 }
 
 fn display_name(contact: &Value) -> Option<String> {
@@ -1961,6 +2102,422 @@ mod tests {
                 message_id: "message".into(),
             }),
             Err(Error::KeysUnavailable)
+        ));
+    }
+
+    const NICKNAME_WRITER: &str = "00000000-0000-4000-8000-0000000000aa";
+
+    fn nickname_test_client(directory: &tempfile::TempDir) -> Client {
+        let vault_id = VaultId::new();
+        let profile = KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = derive_root_key("search-test-passphrase", &profile).unwrap();
+        let header = create_vault_check_header(&root, profile.clone()).unwrap();
+        unlocked_client(
+            directory.path().join("nicknames.db"),
+            vault_id,
+            DeviceId::new(),
+            &profile,
+            &header,
+        )
+    }
+
+    fn add_address(conn: &rusqlite::Connection, conversation_id: &str, address: &str) {
+        conn.execute(
+            "INSERT INTO addresses(address,conversation_id) VALUES(?,?)",
+            params![address, conversation_id],
+        )
+        .unwrap();
+    }
+
+    fn add_group_name(conn: &rusqlite::Connection, conversation_id: &str, name: &str) {
+        conn.execute(
+            "INSERT INTO conversation_group_meta(conversation_id,name,name_logical_revision,name_writer_device_id,members_logical_revision,members_writer_device_id,member_revision,observed_at_ms,source) VALUES(?,?,1,?,1,?,1,1000,'rcs')",
+            params![conversation_id, name, NICKNAME_WRITER, NICKNAME_WRITER],
+        )
+        .unwrap();
+    }
+
+    /// Writes a nickname event; `None` is a clear tombstone.
+    fn set_nickname_row(
+        conn: &rusqlite::Connection,
+        conversation_id: &str,
+        nickname: Option<&str>,
+        revision: i64,
+    ) {
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_nicknames(conversation_id,nickname,logical_revision,writer_device_id,producer_device_id,source_sequence) VALUES(?,?,?,?,?,1)",
+            params![conversation_id, nickname, revision, NICKNAME_WRITER, NICKNAME_WRITER],
+        )
+        .unwrap();
+    }
+
+    fn add_network_conversation(conn: &rusqlite::Connection, conversation_id: &str, title: &str) {
+        conn.execute(
+            "INSERT INTO network_conversations(conversation_id,network,account_id,producer_device_id,remote_ref,kind,title,participants_json,ephemeral_timer_s,updated_at_ms,producer_sequence,authorized_by_cursor) VALUES(?,'signal','acct',?,'remote','group',?,'[]',NULL,1,1,1)",
+            params![conversation_id, NICKNAME_WRITER, title],
+        )
+        .unwrap();
+    }
+
+    fn search_conversations(client: &Client, query: &str) -> Vec<(String, String, String)> {
+        client
+            .search_local(LocalSearchRequest {
+                query: query.into(),
+                kind: Some(SearchKind::Conversation),
+                cursor: None,
+                limit: Some(10),
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|hit| match hit {
+                LocalSearchHit::Conversation {
+                    conversation_id,
+                    title,
+                    subtitle,
+                } => (conversation_id, title, subtitle),
+                other => panic!("unexpected hit {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nicknames_title_hits_and_original_names_still_find_them() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client = nickname_test_client(&directory);
+        let direct = ConversationId::new().to_string();
+        let group = ConversationId::new().to_string();
+        let network = ConversationId::new().to_string();
+        {
+            let store = client.lock().unwrap();
+            add_address(&store.conn, &direct, "+14155550101");
+            add_address(&store.conn, &group, "+14155550201");
+            add_address(&store.conn, &group, "+14155550202");
+            add_group_name(&store.conn, &group, "Weekend Plans");
+            add_network_conversation(&store.conn, &network, "Signal Book Club");
+            set_nickname_row(&store.conn, &direct, Some("Mom Cell"), 1);
+            set_nickname_row(&store.conn, &group, Some("Beach Crew"), 1);
+            set_nickname_row(&store.conn, &network, Some("Book Friends"), 1);
+        }
+
+        assert_eq!(
+            search_conversations(&client, "Mom"),
+            vec![(direct.clone(), "Mom Cell".into(), "+14155550101".into())]
+        );
+        assert_eq!(
+            search_conversations(&client, "Beach"),
+            vec![(group.clone(), "Beach Crew".into(), "Weekend Plans".into())]
+        );
+        assert_eq!(
+            search_conversations(&client, "Book"),
+            vec![(network.clone(), "Book Friends".into(), "signal".into())]
+        );
+        // The original names still find the nicknamed conversations and title them by nickname.
+        assert_eq!(
+            search_conversations(&client, "+14155550101"),
+            vec![(direct.clone(), "Mom Cell".into(), "+14155550101".into())]
+        );
+        assert_eq!(
+            search_conversations(&client, "Weekend"),
+            vec![(group.clone(), "Beach Crew".into(), "Weekend Plans".into())]
+        );
+        assert_eq!(
+            search_conversations(&client, "Signal"),
+            vec![(network.clone(), "Book Friends".into(), "signal".into())]
+        );
+    }
+
+    #[test]
+    fn shared_group_name_finds_group_without_nickname() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client = nickname_test_client(&directory);
+        let group = ConversationId::new().to_string();
+        {
+            let store = client.lock().unwrap();
+            add_address(&store.conn, &group, "+14155550301");
+            add_address(&store.conn, &group, "+14155550302");
+            add_group_name(&store.conn, &group, "Football Club");
+        }
+
+        assert_eq!(
+            search_conversations(&client, "Football"),
+            vec![(group, "Football Club".into(), String::new())]
+        );
+    }
+
+    #[test]
+    fn clearing_a_nickname_stops_matching_it_and_restores_the_original_title() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client = nickname_test_client(&directory);
+        let direct = ConversationId::new().to_string();
+        {
+            let store = client.lock().unwrap();
+            add_address(&store.conn, &direct, "+14155550401");
+            set_nickname_row(&store.conn, &direct, Some("Old Nick"), 1);
+        }
+        assert_eq!(search_conversations(&client, "Old Nick").len(), 1);
+
+        {
+            let store = client.lock().unwrap();
+            set_nickname_row(&store.conn, &direct, None, 2);
+        }
+        assert!(search_conversations(&client, "Old Nick").is_empty());
+        assert_eq!(
+            search_conversations(&client, "+14155550401"),
+            vec![(direct, "+14155550401".into(), String::new())]
+        );
+    }
+
+    /// A message row that makes the conversation exist for nickname writes. No address row is made.
+    /// Returns the new message's id.
+    fn add_message(
+        conn: &rusqlite::Connection,
+        conversation_id: ConversationId,
+        sort_at_ms: i64,
+    ) -> String {
+        let message_id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO messages(id,conversation_id,source_device_id,source_sequence,payload,seen,sort_at_ms) VALUES(?,?,?,?,'{}',0,?)",
+            params![
+                message_id,
+                conversation_id.to_string(),
+                DeviceId::new().to_string(),
+                1,
+                sort_at_ms
+            ],
+        )
+        .unwrap();
+        message_id
+    }
+
+    /// Applies a shared group metadata event through the group metadata path, as sync does.
+    fn apply_group_metadata(
+        client: &Client,
+        conversation_id: ConversationId,
+        name: &str,
+        name_revision: u64,
+    ) {
+        let writer: DeviceId = NICKNAME_WRITER.parse().unwrap();
+        let metadata = crate::group_metadata::ConversationGroupMetadata {
+            conversation_id,
+            name: Some(name.to_owned()),
+            name_logical_revision: name_revision,
+            name_writer_device_id: NICKNAME_WRITER.into(),
+            members: vec!["+14155550301".into(), "+14155550302".into()],
+            members_logical_revision: 1,
+            members_writer_device_id: NICKNAME_WRITER.into(),
+            member_revision: 1,
+            observed_at_ms: 1_000,
+            writer_device_id: NICKNAME_WRITER.into(),
+            link: None,
+        };
+        let store = client.lock().unwrap();
+        assert!(crate::group_metadata::apply(&store.conn, &metadata, writer, 1).unwrap());
+    }
+
+    #[test]
+    fn carrier_rcs_group_is_found_by_shared_name_and_nickname_without_addresses() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client = nickname_test_client(&directory);
+        let group = ConversationId::new();
+        {
+            let store = client.lock().unwrap();
+            add_message(&store.conn, group, 1_000);
+        }
+        apply_group_metadata(&client, group, "Football Club", 1);
+        assert_eq!(
+            search_conversations(&client, "Football"),
+            vec![(group.to_string(), "Football Club".into(), String::new())]
+        );
+
+        client
+            .set_conversation_nickname(group, Some("Beach Crew".into()))
+            .unwrap();
+        assert_eq!(
+            search_conversations(&client, "Beach"),
+            vec![(
+                group.to_string(),
+                "Beach Crew".into(),
+                "Football Club".into()
+            )]
+        );
+        assert_eq!(
+            search_conversations(&client, "Football"),
+            vec![(
+                group.to_string(),
+                "Beach Crew".into(),
+                "Football Club".into()
+            )]
+        );
+
+        client.set_conversation_nickname(group, None).unwrap();
+        assert!(search_conversations(&client, "Beach").is_empty());
+        assert_eq!(
+            search_conversations(&client, "Football"),
+            vec![(group.to_string(), "Football Club".into(), String::new())]
+        );
+    }
+
+    #[test]
+    fn nicknamed_carrier_mms_group_is_found_without_addresses_or_group_metadata() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client = nickname_test_client(&directory);
+        let group = ConversationId::new();
+        {
+            let store = client.lock().unwrap();
+            add_message(&store.conn, group, 1_000);
+        }
+        client
+            .set_conversation_nickname(group, Some("Study Group".into()))
+            .unwrap();
+        assert_eq!(
+            search_conversations(&client, "Study"),
+            vec![(group.to_string(), "Study Group".into(), String::new())]
+        );
+
+        client.set_conversation_nickname(group, None).unwrap();
+        assert!(search_conversations(&client, "Study").is_empty());
+    }
+
+    #[test]
+    fn nickname_or_group_metadata_without_visible_messages_does_not_appear_in_search() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client = nickname_test_client(&directory);
+        let hidden = ConversationId::new();
+        let cancelled = ConversationId::new();
+        let cancelled_message;
+        {
+            let store = client.lock().unwrap();
+            // (a) Names alone, with no message row, are not a visible conversation.
+            set_nickname_row(&store.conn, &hidden.to_string(), Some("Hidden Crew"), 1);
+            add_group_name(&store.conn, &hidden.to_string(), "Hidden Club");
+            // (b) Its only message has been cancelled and confirmed.
+            set_nickname_row(
+                &store.conn,
+                &cancelled.to_string(),
+                Some("Cancelled Crew"),
+                1,
+            );
+            cancelled_message = add_message(&store.conn, cancelled, 1_000);
+            store.conn.execute(
+                "INSERT INTO send_cancellations(message_id,command_id,target_gateway_id,state) VALUES(?,?,?,'confirmed')",
+                params![
+                    cancelled_message,
+                    uuid::Uuid::new_v4().to_string(),
+                    DeviceId::new().to_string()
+                ],
+            )
+            .unwrap();
+        }
+        assert!(search_conversations(&client, "Hidden").is_empty());
+        assert!(search_conversations(&client, "Cancelled").is_empty());
+
+        // (c) Once a visible message arrives, the names find the conversation.
+        {
+            let store = client.lock().unwrap();
+            add_message(&store.conn, hidden, 2_000);
+        }
+        assert_eq!(
+            search_conversations(&client, "Hidden"),
+            vec![(
+                hidden.to_string(),
+                "Hidden Crew".into(),
+                "Hidden Club".into()
+            )]
+        );
+        assert_eq!(
+            search_conversations(&client, "Club"),
+            vec![(
+                hidden.to_string(),
+                "Hidden Crew".into(),
+                "Hidden Club".into()
+            )]
+        );
+        assert!(search_conversations(&client, "Cancelled").is_empty());
+    }
+
+    #[test]
+    fn addressed_nickname_without_visible_messages_does_not_appear_in_search() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client = nickname_test_client(&directory);
+        let direct = ConversationId::new();
+        let cancelled_message;
+        {
+            let store = client.lock().unwrap();
+            add_address(&store.conn, &direct.to_string(), "+15550001111");
+            set_nickname_row(&store.conn, &direct.to_string(), Some("Quiet Lane"), 1);
+            cancelled_message = add_message(&store.conn, direct, 1_000);
+            store.conn.execute(
+                "INSERT INTO send_cancellations(message_id,command_id,target_gateway_id,state) VALUES(?,?,?,'confirmed')",
+                params![
+                    cancelled_message,
+                    uuid::Uuid::new_v4().to_string(),
+                    DeviceId::new().to_string()
+                ],
+            )
+            .unwrap();
+        }
+        assert!(search_conversations(&client, "Quiet").is_empty());
+
+        {
+            let store = client.lock().unwrap();
+            add_message(&store.conn, direct, 2_000);
+        }
+        assert_eq!(
+            search_conversations(&client, "Quiet"),
+            vec![(
+                direct.to_string(),
+                "Quiet Lane".into(),
+                "+15550001111".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn renaming_conversation_between_pages_invalidates_search_cursor() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client = nickname_test_client(&directory);
+        let first = ConversationId::new();
+        let second = ConversationId::new();
+        {
+            let store = client.lock().unwrap();
+            add_message(&store.conn, first, 1_000);
+            add_message(&store.conn, second, 2_000);
+        }
+        client
+            .set_conversation_nickname(first, Some("Alpha One".into()))
+            .unwrap();
+        client
+            .set_conversation_nickname(second, Some("Alpha Two".into()))
+            .unwrap();
+        let page = |cursor: Option<String>| {
+            client.search_local(LocalSearchRequest {
+                query: "Alpha".into(),
+                kind: Some(SearchKind::Conversation),
+                cursor,
+                limit: Some(1),
+            })
+        };
+        let cursor = page(None).unwrap().next_cursor.unwrap();
+        client
+            .set_conversation_nickname(second, Some("Alpha Renamed".into()))
+            .unwrap();
+        assert!(matches!(
+            page(Some(cursor)),
+            Err(Error::InvalidRequest("search cursor"))
+        ));
+
+        let group = ConversationId::new();
+        {
+            let store = client.lock().unwrap();
+            add_message(&store.conn, group, 3_000);
+        }
+        apply_group_metadata(&client, group, "Alpha Club", 1);
+        let cursor = page(None).unwrap().next_cursor.unwrap();
+        apply_group_metadata(&client, group, "Beta Club", 2);
+        assert!(matches!(
+            page(Some(cursor)),
+            Err(Error::InvalidRequest("search cursor"))
         ));
     }
 }

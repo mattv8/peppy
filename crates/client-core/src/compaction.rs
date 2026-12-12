@@ -121,6 +121,13 @@ pub(super) fn compaction_group(
             vec![conversation_id.to_string().into_bytes()],
             false,
         ),
+        PrivatePayload::ConversationNickname {
+            conversation_id, ..
+        } => (
+            b"conversation-nickname",
+            vec![conversation_id.to_string().into_bytes()],
+            false,
+        ),
         PrivatePayload::SenderBlocklist {
             writer_device_id, ..
         } => (
@@ -155,6 +162,16 @@ pub(super) fn compaction_group(
         ),
         PrivatePayload::GroupMemberChangeResult { request_id, .. } => (
             b"group-member-change-result",
+            vec![request_id.to_string().into_bytes()],
+            true,
+        ),
+        PrivatePayload::GroupNameChangeRequest { request_id, .. } => (
+            b"group-name-change-request",
+            vec![request_id.to_string().into_bytes()],
+            true,
+        ),
+        PrivatePayload::GroupNameChangeResult { request_id, .. } => (
+            b"group-name-change-result",
             vec![request_id.to_string().into_bytes()],
             true,
         ),
@@ -368,6 +385,9 @@ pub(crate) fn compaction_identity(payload: &PrivatePayload) -> Option<String> {
         PrivatePayload::ConversationPin {
             conversation_id, ..
         } => Some(format!("conversation-pin:{conversation_id}")),
+        PrivatePayload::ConversationNickname {
+            conversation_id, ..
+        } => Some(format!("conversation-nickname:{conversation_id}")),
         PrivatePayload::SenderBlocklist {
             writer_device_id, ..
         } => Some(format!("sender-blocklist:{writer_device_id}")),

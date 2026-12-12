@@ -214,6 +214,9 @@ pub struct GroupView {
     pub can_change_members: bool,
     pub member_changes: Vec<crate::OwnGroupMemberChange>,
     pub member_change_settling: bool,
+    pub can_change_name: bool,
+    pub name_change_fenced: bool,
+    pub name_change: Option<crate::OwnGroupNameChange>,
 }
 
 /// Link state of a group conversation, as desktop shows it.
@@ -644,6 +647,9 @@ pub fn group_view(
         can_change_members: false,
         member_changes: Vec::new(),
         member_change_settling: false,
+        can_change_name: false,
+        name_change_fenced: false,
+        name_change: None,
     }))
 }
 

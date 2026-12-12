@@ -45,9 +45,9 @@
 use crate::{
     AppFilter, Client, Ctx, Cursor, EnvelopePurpose, Error, MAX_SNAPSHOT_PAGE_BYTES,
     NotificationTarget, NotificationWire, Opened, PrivatePayload, add_column_if_missing,
-    contact_book_deletion, contact_media, contacts, conversation_folders, conversation_pinning,
-    conversation_tones, notification_preferences, notifications, open_payload, parse_wire,
-    rcs_receive, take_within_budget, to_i64,
+    contact_book_deletion, contact_media, contacts, conversation_folders, conversation_nicknames,
+    conversation_pinning, conversation_tones, notification_preferences, notifications,
+    open_payload, parse_wire, rcs_receive, take_within_budget, to_i64,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -112,6 +112,9 @@ CREATE TABLE IF NOT EXISTS projection_filters(generation INTEGER NOT NULL, sourc
   PRIMARY KEY(generation,source_device_id,package_name));
 CREATE TABLE IF NOT EXISTS projection_conversation_pins(generation INTEGER NOT NULL, conversation_id TEXT NOT NULL,
    pinned INTEGER NOT NULL, source_sequence INTEGER NOT NULL, producer_device_id TEXT NOT NULL,
+   logical_revision INTEGER NOT NULL, writer_device_id TEXT NOT NULL, PRIMARY KEY(generation,conversation_id));
+CREATE TABLE IF NOT EXISTS projection_conversation_nicknames(generation INTEGER NOT NULL, conversation_id TEXT NOT NULL,
+   nickname TEXT, source_sequence INTEGER NOT NULL, producer_device_id TEXT NOT NULL,
    logical_revision INTEGER NOT NULL, writer_device_id TEXT NOT NULL, PRIMARY KEY(generation,conversation_id));
 CREATE TABLE IF NOT EXISTS projection_conversation_folders(generation INTEGER NOT NULL, conversation_id TEXT NOT NULL,
     folder TEXT NOT NULL, archived_through_ms INTEGER, source_sequence INTEGER NOT NULL, producer_device_id TEXT NOT NULL,
@@ -872,6 +875,18 @@ pub(super) fn reduce(
             logical_revision,
             writer_device_id,
         ),
+        PrivatePayload::ConversationNickname {
+            conversation_id,
+            nickname,
+            logical_revision,
+            writer_device_id,
+        } => stage_conversation_nickname(
+            &staging,
+            conversation_id,
+            nickname,
+            logical_revision,
+            writer_device_id,
+        ),
         PrivatePayload::ConversationFolder {
             conversation_id,
             folder,
@@ -1068,6 +1083,32 @@ fn stage_conversation_pin(
         return Ok(false);
     }
     conn.execute("INSERT INTO projection_conversation_pins(generation,conversation_id,pinned,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(generation,conversation_id) DO UPDATE SET pinned=excluded.pinned,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_conversation_pins.logical_revision OR (excluded.logical_revision=projection_conversation_pins.logical_revision AND (excluded.writer_device_id>projection_conversation_pins.writer_device_id OR (excluded.writer_device_id=projection_conversation_pins.writer_device_id AND excluded.source_sequence>projection_conversation_pins.source_sequence)))", params![generation, conversation_id.to_string(), pinned, sequence, producer, to_i64(logical_revision)?, writer_device_id])?;
+    Ok(true)
+}
+
+fn stage_conversation_nickname(
+    staging: &Staging<'_>,
+    conversation_id: crate::ConversationId,
+    nickname: Option<String>,
+    logical_revision: u64,
+    writer_device_id: String,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    } = *staging;
+    if !conversation_nicknames::valid_event(
+        conversation_id,
+        nickname.as_deref(),
+        logical_revision,
+        &writer_device_id,
+        producer,
+    ) {
+        return Ok(false);
+    }
+    conn.execute("INSERT INTO projection_conversation_nicknames(generation,conversation_id,nickname,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(generation,conversation_id) DO UPDATE SET nickname=excluded.nickname,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_conversation_nicknames.logical_revision OR (excluded.logical_revision=projection_conversation_nicknames.logical_revision AND (excluded.writer_device_id>projection_conversation_nicknames.writer_device_id OR (excluded.writer_device_id=projection_conversation_nicknames.writer_device_id AND excluded.source_sequence>projection_conversation_nicknames.source_sequence)))", params![generation, conversation_id.to_string(), nickname, sequence, producer, to_i64(logical_revision)?, writer_device_id])?;
     Ok(true)
 }
 
@@ -1775,6 +1816,7 @@ fn promote(
     promote_sender_lists(conn, generation, me)?;
     promote_folder_rows(conn, generation)?;
     promote_pin_rows(conn, generation)?;
+    promote_nickname_rows(conn, generation)?;
     promote_tone_rows(conn, generation, me, high_water)?;
     promote_notification_preferences(conn, generation)?;
     promote_filter_rows(conn, generation)?;
@@ -1935,6 +1977,15 @@ fn promote_stale_filters_and_pins(
                 AND NOT EXISTS(SELECT 1 FROM journal j WHERE j.envelope_id=o.envelope_id AND j.cursor<=?3)))",
         params![me, generation, high_water],
     )?;
+    conn.execute(
+        "DELETE FROM conversation_nicknames WHERE logical_revision>0
+           AND NOT EXISTS(SELECT 1 FROM projection_conversation_nicknames s WHERE s.generation=?2 AND s.conversation_id=conversation_nicknames.conversation_id)
+           AND NOT EXISTS(SELECT 1 FROM projection_legacy_retained l WHERE l.generation=?2 AND l.producer_device_id=conversation_nicknames.producer_device_id AND l.producer_sequence=conversation_nicknames.source_sequence
+                AND EXISTS(SELECT 1 FROM journal j WHERE j.cursor=l.cursor AND j.status='applied'))
+           AND NOT (conversation_nicknames.producer_device_id=?1 AND EXISTS(SELECT 1 FROM outbox o WHERE o.seq=conversation_nicknames.source_sequence
+                AND NOT EXISTS(SELECT 1 FROM journal j WHERE j.envelope_id=o.envelope_id AND j.cursor<=?3)))",
+        params![me, generation, high_water],
+    )?;
     Ok(())
 }
 
@@ -2021,6 +2072,30 @@ fn promote_pin_rows(conn: &Connection, generation: i64) -> Result<(), Error> {
                 conn,
                 crate::parse(&conversation_id)?,
                 pinned,
+                u64::try_from(revision).map_err(|_| Error::Database)?,
+                &writer,
+                &producer,
+                u64::try_from(sequence).map_err(|_| Error::Database)?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies staged conversation nicknames through the live last-writer-wins gate.
+fn promote_nickname_rows(conn: &Connection, generation: i64) -> Result<(), Error> {
+    let mut after_nickname = String::new();
+    loop {
+        let page: Vec<(String, Option<String>, i64, String, i64, String)> = conn.prepare("SELECT conversation_id,nickname,source_sequence,producer_device_id,logical_revision,writer_device_id FROM projection_conversation_nicknames WHERE generation=? AND conversation_id>? ORDER BY conversation_id LIMIT ?")?.query_map(params![generation, after_nickname, PROMOTE_PAGE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_, _>>()?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after_nickname = last.0.clone();
+        for (conversation_id, nickname, sequence, producer, revision, writer) in page {
+            conversation_nicknames::apply(
+                conn,
+                crate::parse(&conversation_id)?,
+                nickname.as_deref(),
                 u64::try_from(revision).map_err(|_| Error::Database)?,
                 &writer,
                 &producer,
@@ -2588,6 +2663,7 @@ const PROJECTION_STAGE_TABLES: &[&str] = &[
     "projection_tombstones",
     "projection_filters",
     "projection_conversation_pins",
+    "projection_conversation_nicknames",
     "projection_conversation_folders",
     "projection_sender_blocklists",
     "projection_sender_unblock_requests",
@@ -2688,6 +2764,7 @@ pub(crate) fn collect_garbage(conn: &Connection) -> Result<(), Error> {
            AND NOT EXISTS(SELECT 1 FROM projection_tombstones r WHERE r.generation=projection_generations.generation)
            AND NOT EXISTS(SELECT 1 FROM projection_filters r WHERE r.generation=projection_generations.generation)
            AND NOT EXISTS(SELECT 1 FROM projection_conversation_pins r WHERE r.generation=projection_generations.generation)
+           AND NOT EXISTS(SELECT 1 FROM projection_conversation_nicknames r WHERE r.generation=projection_generations.generation)
            AND NOT EXISTS(SELECT 1 FROM projection_conversation_folders r WHERE r.generation=projection_generations.generation)
            AND NOT EXISTS(SELECT 1 FROM projection_sender_blocklists r WHERE r.generation=projection_generations.generation)
            AND NOT EXISTS(SELECT 1 FROM projection_sender_unblock_requests r WHERE r.generation=projection_generations.generation)
@@ -3073,6 +3150,182 @@ mod tests {
                 .unwrap();
             assert_eq!(id, source.to_string());
         }
+    }
+
+    #[test]
+    fn staged_nicknames_promote_winners_tombstones_and_keep_local_outbox() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let device = crate::DeviceId::new();
+        let vault_id = crate::VaultId::new();
+        let client = Client::open(
+            crate::ClientConfig {
+                database_path: directory.path().join("stage-nicknames.db"),
+                vault_id,
+                device_id: device,
+            },
+            crate::DatabaseKey::new(&[9; 32]).unwrap(),
+        )
+        .unwrap();
+        let profile = peppy_crypto::KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = peppy_crypto::derive_root_key("correct horse battery staple", &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        client
+            .unlock(&profile, &header, "correct horse battery staple")
+            .unwrap();
+        let me = device.to_string();
+        let local = client
+            .capture_incoming(crate::IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550100".into(),
+                body: "local".into(),
+                provider_message_id: Some("nickname-local".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        client
+            .set_conversation_nickname(local, Some("Local".into()))
+            .unwrap();
+        let winner = crate::ConversationId::new();
+        let cleared = crate::ConversationId::new();
+        let stale = crate::ConversationId::new();
+        let producer = crate::DeviceId::new().to_string();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        conn.execute(
+            "INSERT INTO conversation_nicknames(conversation_id,nickname,logical_revision,writer_device_id,producer_device_id,source_sequence) VALUES(?,?,1,?,?,1)",
+            params![stale.to_string(), "Stale", producer, producer],
+        )
+        .unwrap();
+        for (sequence, payload) in [
+            (
+                1,
+                PrivatePayload::ConversationNickname {
+                    conversation_id: winner,
+                    nickname: Some("Alpha".into()),
+                    logical_revision: 2,
+                    writer_device_id: producer.clone(),
+                },
+            ),
+            (
+                2,
+                PrivatePayload::ConversationNickname {
+                    conversation_id: winner,
+                    nickname: Some("Older".into()),
+                    logical_revision: 1,
+                    writer_device_id: producer.clone(),
+                },
+            ),
+            (
+                3,
+                PrivatePayload::ConversationNickname {
+                    conversation_id: cleared,
+                    nickname: None,
+                    logical_revision: 3,
+                    writer_device_id: producer.clone(),
+                },
+            ),
+        ] {
+            assert!(reduce(conn, 1, &me, &producer, sequence, payload).unwrap());
+        }
+        promote(conn, &ctx, 1, 0, &me).unwrap();
+
+        let nickname = |id: crate::ConversationId| -> Option<(Option<String>, i64)> {
+            conn.query_row(
+                "SELECT nickname,logical_revision FROM conversation_nicknames WHERE conversation_id=?",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(nickname(winner), Some((Some("Alpha".into()), 2)));
+        assert_eq!(nickname(cleared), Some((None, 3)));
+        assert_eq!(nickname(stale), None);
+        assert_eq!(
+            nickname(local).map(|(name, _)| name),
+            Some(Some("Local".into())),
+            "an unuploaded local nickname is kept"
+        );
+    }
+
+    #[test]
+    fn promotion_keeps_unuploaded_local_clear_tombstone_over_older_staged_name() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let device = crate::DeviceId::new();
+        let vault_id = crate::VaultId::new();
+        let client = Client::open(
+            crate::ClientConfig {
+                database_path: directory.path().join("tombstone-promotion.db"),
+                vault_id,
+                device_id: device,
+            },
+            crate::DatabaseKey::new(&[10; 32]).unwrap(),
+        )
+        .unwrap();
+        let profile = peppy_crypto::KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = peppy_crypto::derive_root_key("correct horse battery staple", &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        client
+            .unlock(&profile, &header, "correct horse battery staple")
+            .unwrap();
+        let me = device.to_string();
+        let local = client
+            .capture_incoming(crate::IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550100".into(),
+                body: "local".into(),
+                provider_message_id: Some("tombstone-local".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        client
+            .set_conversation_nickname(local, Some("Local".into()))
+            .unwrap();
+        // The clear is a local write that no upload has confirmed yet.
+        client.set_conversation_nickname(local, None).unwrap();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        let tombstone: (Option<String>, i64) = conn
+            .query_row(
+                "SELECT nickname,logical_revision FROM conversation_nicknames WHERE conversation_id=?",
+                [local.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(tombstone.0, None);
+
+        let producer = crate::DeviceId::new().to_string();
+        assert!(
+            reduce(
+                conn,
+                1,
+                &me,
+                &producer,
+                1,
+                PrivatePayload::ConversationNickname {
+                    conversation_id: local,
+                    nickname: Some("Older staged".into()),
+                    logical_revision: 1,
+                    writer_device_id: producer.clone(),
+                },
+            )
+            .unwrap()
+        );
+        promote(conn, &ctx, 1, 0, &me).unwrap();
+
+        let after: (Option<String>, i64) = conn
+            .query_row(
+                "SELECT nickname,logical_revision FROM conversation_nicknames WHERE conversation_id=?",
+                [local.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            after, tombstone,
+            "an older staged name never replaces the unuploaded local clear"
+        );
     }
 
     #[test]

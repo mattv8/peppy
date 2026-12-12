@@ -49,6 +49,7 @@ opaque_id!(ConversationId);
 opaque_id!(MessageId);
 opaque_id!(ReactionRequestId);
 opaque_id!(GroupMemberChangeRequestId);
+opaque_id!(GroupNameChangeRequestId);
 opaque_id!(AttachmentId);
 opaque_id!(DraftId);
 
