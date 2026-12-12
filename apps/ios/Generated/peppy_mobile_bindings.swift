@@ -728,6 +728,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     
     func beginGroupMemberChangeRefresh() throws  -> UInt64
     
+    func beginGroupNameChangeAttempt(requestId: String) throws  -> NativeGroupNameChangeAttemptDecision
+    
     func beginMessageHistoryCapture(providerGeneration: String, transport: String) throws  -> String
     
     func beginMmsAcquisition(input: NativeMmsAcquisitionInput) throws  -> NativeMmsAcquisition
@@ -1052,6 +1054,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     
     func pendingGroupMemberChangeJobs() throws  -> [NativeGroupMemberChangeJob]
     
+    func pendingGroupNameChangeJobs() throws  -> [NativeGroupNameChangeJob]
+    
     func pendingMessageHistoryCaptureRequests(providerGeneration: String) throws  -> String
     
     func pendingNotificationDismissals(limit: UInt64) throws  -> [NativeNotificationDismissal]
@@ -1112,6 +1116,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     
     func publishGroupMemberChangeCapability(supported: Bool) throws 
     
+    func publishGroupNameChangeCapability(supported: Bool) throws 
+    
     /**
      * Android-only local admission: provider UUIDs stay local while core maps
      * them to the protocol's decimal control generation.
@@ -1159,6 +1165,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     func recordGatewayMediaFailure(attachmentId: String, reason: String) throws  -> Bool
     
     func recordGroupMemberChangeOutcome(requestId: String, outcome: NativeGroupMemberChangeOutcome, reason: NativeGroupMemberChangeRefusal?) throws 
+    
+    func recordGroupNameChangeOutcome(requestId: String, outcome: NativeGroupNameChangeOutcome, reason: NativeGroupNameChangeRefusal?) throws 
     
     func recordMmsBackfillRecheckOutcome(acquisitionId: String, nowMs: Int64, outcome: NativeMmsBackfillRecheckOutcome, conditions: NativeMmsBackfillRecheckConditions) throws 
     
@@ -1256,6 +1264,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     
     func setContactScanRequestCapability(inputJson: String) throws  -> String
     
+    func setConversationNickname(conversationId: String, nickname: String?) throws 
+    
     func setConversationPinned(conversationId: String, pinned: Bool) throws 
     
     /**
@@ -1302,6 +1312,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
      * Call this off the UI thread.
      */
     func setTypingSharing(enabled: Bool) throws 
+    
+    func settleInterruptedGroupNameChangeAttempts() throws 
     
     func smsAcquisitionsAfter(afterId: String?, limit: UInt64) throws  -> [NativeSmsAcquisition]
     
@@ -1712,6 +1724,16 @@ open func beginGroupMemberChangeRefresh()throws  -> UInt64  {
         uniffiCallStatus in
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_group_member_change_refresh(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func beginGroupNameChangeAttempt(requestId: String)throws  -> NativeGroupNameChangeAttemptDecision  {
+    return try  FfiConverterTypeNativeGroupNameChangeAttemptDecision_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_group_name_change_attempt(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(requestId),uniffiCallStatus
     )
 })
 }
@@ -2918,6 +2940,15 @@ open func pendingGroupMemberChangeJobs()throws  -> [NativeGroupMemberChangeJob] 
 })
 }
     
+open func pendingGroupNameChangeJobs()throws  -> [NativeGroupNameChangeJob]  {
+    return try  FfiConverterSequenceTypeNativeGroupNameChangeJob.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_group_name_change_jobs(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
 open func pendingMessageHistoryCaptureRequests(providerGeneration: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
@@ -3141,6 +3172,15 @@ open func publishGroupMemberChangeCapability(supported: Bool)throws   {try rustC
 }
 }
     
+open func publishGroupNameChangeCapability(supported: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_group_name_change_capability(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(supported),uniffiCallStatus
+    )
+}
+}
+    
     /**
      * Android-only local admission: provider UUIDs stay local while core maps
      * them to the protocol's decimal control generation.
@@ -3295,6 +3335,17 @@ open func recordGroupMemberChangeOutcome(requestId: String, outcome: NativeGroup
         FfiConverterString.lower(requestId),
         FfiConverterTypeNativeGroupMemberChangeOutcome_lower(outcome),
         FfiConverterOptionTypeNativeGroupMemberChangeRefusal.lower(reason),uniffiCallStatus
+    )
+}
+}
+    
+open func recordGroupNameChangeOutcome(requestId: String, outcome: NativeGroupNameChangeOutcome, reason: NativeGroupNameChangeRefusal?)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_group_name_change_outcome(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(requestId),
+        FfiConverterTypeNativeGroupNameChangeOutcome_lower(outcome),
+        FfiConverterOptionTypeNativeGroupNameChangeRefusal.lower(reason),uniffiCallStatus
     )
 }
 }
@@ -3678,6 +3729,16 @@ open func setContactScanRequestCapability(inputJson: String)throws  -> String  {
 })
 }
     
+open func setConversationNickname(conversationId: String, nickname: String?)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_conversation_nickname(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(conversationId),
+        FfiConverterOptionString.lower(nickname),uniffiCallStatus
+    )
+}
+}
+    
 open func setConversationPinned(conversationId: String, pinned: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_conversation_pinned(
@@ -3869,6 +3930,14 @@ open func setTypingSharing(enabled: Bool)throws   {try rustCallWithError(FfiConv
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_typing_sharing(
             self.uniffiCloneHandle(),
         FfiConverterBool.lower(enabled),uniffiCallStatus
+    )
+}
+}
+    
+open func settleInterruptedGroupNameChangeAttempts()throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_settle_interrupted_group_name_change_attempts(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
@@ -7946,6 +8015,68 @@ public func FfiConverterTypeNativeGroupMemberChangeJob_lift(_ buf: RustBuffer) t
 #endif
 @Sendable public func FfiConverterTypeNativeGroupMemberChangeJob_lower(_ value: NativeGroupMemberChangeJob) -> RustBuffer {
     return FfiConverterTypeNativeGroupMemberChangeJob.lower(value)
+}
+
+
+public struct NativeGroupNameChangeJob: Equatable, Hashable {
+    public var requestId: String
+    public var conversationId: String
+    public var googleConversationId: String
+    public var name: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(requestId: String, conversationId: String, googleConversationId: String, name: String) {
+        self.requestId = requestId
+        self.conversationId = conversationId
+        self.googleConversationId = googleConversationId
+        self.name = name
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeGroupNameChangeJob: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeGroupNameChangeJob: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeGroupNameChangeJob {
+        return
+            try NativeGroupNameChangeJob(
+                requestId: FfiConverterString.read(from: &buf), 
+                conversationId: FfiConverterString.read(from: &buf), 
+                googleConversationId: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeGroupNameChangeJob, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.requestId, into: &buf)
+        FfiConverterString.write(value.conversationId, into: &buf)
+        FfiConverterString.write(value.googleConversationId, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupNameChangeJob_lift(_ buf: RustBuffer) throws -> NativeGroupNameChangeJob {
+    return try FfiConverterTypeNativeGroupNameChangeJob.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeGroupNameChangeJob_lower(_ value: NativeGroupNameChangeJob) -> RustBuffer {
+    return FfiConverterTypeNativeGroupNameChangeJob.lower(value)
 }
 
 
@@ -16333,6 +16464,245 @@ public func FfiConverterTypeNativeGroupMemberChangeRefusal_lift(_ buf: RustBuffe
 
 
 
+public enum NativeGroupNameChangeAttemptDecision: Equatable, Hashable {
+    
+    case proceed(job: NativeGroupNameChangeJob
+    )
+    case refused(reason: NativeGroupNameChangeRefusal
+    )
+    case notPending
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativeGroupNameChangeAttemptDecision: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeGroupNameChangeAttemptDecision: FfiConverterRustBuffer {
+    typealias SwiftType = NativeGroupNameChangeAttemptDecision
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeGroupNameChangeAttemptDecision {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .proceed(job: try FfiConverterTypeNativeGroupNameChangeJob.read(from: &buf)
+        )
+        
+        case 2: return .refused(reason: try FfiConverterTypeNativeGroupNameChangeRefusal.read(from: &buf)
+        )
+        
+        case 3: return .notPending
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeGroupNameChangeAttemptDecision, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .proceed(job):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeNativeGroupNameChangeJob.write(job, into: &buf)
+            
+        
+        case let .refused(reason):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeNativeGroupNameChangeRefusal.write(reason, into: &buf)
+            
+        
+        case .notPending:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupNameChangeAttemptDecision_lift(_ buf: RustBuffer) throws -> NativeGroupNameChangeAttemptDecision {
+    return try FfiConverterTypeNativeGroupNameChangeAttemptDecision.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeGroupNameChangeAttemptDecision_lower(_ value: NativeGroupNameChangeAttemptDecision) -> RustBuffer {
+    return FfiConverterTypeNativeGroupNameChangeAttemptDecision.lower(value)
+}
+
+
+
+
+public enum NativeGroupNameChangeOutcome: Equatable, Hashable {
+    
+    case done
+    case notDone
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativeGroupNameChangeOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeGroupNameChangeOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = NativeGroupNameChangeOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeGroupNameChangeOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .done
+        
+        case 2: return .notDone
+        
+        case 3: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeGroupNameChangeOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .done:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .notDone:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupNameChangeOutcome_lift(_ buf: RustBuffer) throws -> NativeGroupNameChangeOutcome {
+    return try FfiConverterTypeNativeGroupNameChangeOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeGroupNameChangeOutcome_lower(_ value: NativeGroupNameChangeOutcome) -> RustBuffer {
+    return FfiConverterTypeNativeGroupNameChangeOutcome.lower(value)
+}
+
+
+
+
+public enum NativeGroupNameChangeRefusal: Equatable, Hashable {
+    
+    case expired
+    case groupUnavailable
+    case linkUnavailable
+    case rejected
+    case busy
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativeGroupNameChangeRefusal: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeGroupNameChangeRefusal: FfiConverterRustBuffer {
+    typealias SwiftType = NativeGroupNameChangeRefusal
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeGroupNameChangeRefusal {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .expired
+        
+        case 2: return .groupUnavailable
+        
+        case 3: return .linkUnavailable
+        
+        case 4: return .rejected
+        
+        case 5: return .busy
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeGroupNameChangeRefusal, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .expired:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .groupUnavailable:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .linkUnavailable:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .rejected:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .busy:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupNameChangeRefusal_lift(_ buf: RustBuffer) throws -> NativeGroupNameChangeRefusal {
+    return try FfiConverterTypeNativeGroupNameChangeRefusal.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeGroupNameChangeRefusal_lower(_ value: NativeGroupNameChangeRefusal) -> RustBuffer {
+    return FfiConverterTypeNativeGroupNameChangeRefusal.lower(value)
+}
+
+
+
+
 public enum NativeHostedClientKind: Equatable, Hashable {
     
     case browser
@@ -20966,6 +21336,30 @@ fileprivate struct FfiConverterOptionTypeNativeGroupMemberChangeRefusal: FfiConv
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeNativeGroupNameChangeRefusal: FfiConverterRustBuffer {
+    typealias SwiftType = NativeGroupNameChangeRefusal?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeNativeGroupNameChangeRefusal.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeNativeGroupNameChangeRefusal.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeNativeLiveAction: FfiConverterRustBuffer {
     typealias SwiftType = NativeLiveAction?
 
@@ -21351,6 +21745,31 @@ fileprivate struct FfiConverterSequenceTypeNativeGroupMemberChangeJob: FfiConver
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeNativeGroupMemberChangeJob.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativeGroupNameChangeJob: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeGroupNameChangeJob]
+
+    public static func write(_ value: [NativeGroupNameChangeJob], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeGroupNameChangeJob.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeGroupNameChangeJob] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeGroupNameChangeJob]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeGroupNameChangeJob.read(from: &buf))
         }
         return seq
     }
@@ -23378,6 +23797,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_group_member_change_refresh() != 26908) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_group_name_change_attempt() != 54799) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_message_history_capture() != 27347) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23702,6 +24124,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_group_member_change_jobs() != 53736) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_group_name_change_jobs() != 47212) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_message_history_capture_requests() != 59724) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23759,6 +24184,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_group_member_change_capability() != 17922) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_group_name_change_capability() != 16697) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_message_history_capture_source() != 25908) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23796,6 +24224,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_group_member_change_outcome() != 64308) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_group_name_change_outcome() != 24715) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_mms_backfill_recheck_outcome() != 35282) {
@@ -23897,6 +24328,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_contact_scan_request_capability() != 30777) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_conversation_nickname() != 24319) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_conversation_pinned() != 57488) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23946,6 +24380,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_typing_sharing() != 41908) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_settle_interrupted_group_name_change_attempts() != 51555) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_sms_acquisitions_after() != 31574) {
