@@ -34,12 +34,14 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    # /healthz confirms process liveness after the control token is ready, allowing API startup.
+    # Vault restoration continues asynchronously; /readyz gates worker readiness (503/Offline meanwhile).
     healthcheck:
       test: ["CMD-SHELL", "curl --fail --silent --show-error http://127.0.0.1:8091/healthz >/dev/null"]
       interval: 5s
       timeout: 3s
       retries: 20
-      start_period: 5s
+      start_period: 300s
     # mcp-api reaches only the API control channel (no storage or database
     # network); mcp-egress carries outbound webhook delivery. No published ports.
     networks: [mcp-api, mcp-egress]

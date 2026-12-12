@@ -153,6 +153,14 @@ pub struct RuntimeRegistry {
     shutdown: watch::Sender<bool>,
 }
 
+pub(crate) struct RegistryStartup {
+    pending: Vec<RuntimeIdentity>,
+    config: WorkerConfig,
+    registry: RuntimeRegistry,
+    #[cfg(test)]
+    pub(crate) pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+}
+
 #[derive(Clone)]
 struct RegistryContext {
     state_dir: PathBuf,
@@ -177,6 +185,25 @@ struct SyncTask {
 
 impl RuntimeRegistry {
     pub fn open(config: WorkerConfig) -> Result<Self, RuntimeError> {
+        let (registry, startup) = Self::prepare(config)?;
+        let opened = open_registered_runtimes(
+            startup.pending,
+            &startup.config,
+            registry.context.revoked_grants.clone(),
+            || false,
+        );
+        *registry
+            .context
+            .runtimes
+            .try_lock()
+            .expect("new registry is uncontended") = opened
+            .into_iter()
+            .map(|(identity, runtime)| (identity.vault_id, runtime))
+            .collect();
+        Ok(registry)
+    }
+
+    pub(crate) fn prepare(config: WorkerConfig) -> Result<(Self, RegistryStartup), RuntimeError> {
         crate::runtime::sweep_owned_scratch(&config.state_dir)
             .map_err(|_| RuntimeError::NeedsApproval)?;
         let custody_root = config.state_dir.join("registry-custody");
@@ -209,28 +236,12 @@ impl RuntimeRegistry {
         let revoked_grants = Arc::new(Mutex::new(OrderedSet::from_ordered(load_revoked_grants(
             &custody,
         )?)));
-        let mut runtimes = HashMap::new();
         let mut identity_map = HashMap::new();
+        let mut pending = Vec::new();
         for identity in record.identities {
             identity_map.insert(identity.vault_id, identity);
-            if identity.revoked {
-                continue;
-            }
-            let vault_id = VaultId(identity.vault_id);
-            let device_id = DeviceId(identity.device_id);
-            let state_dir = vault_state_dir(&config.state_dir, identity.vault_id);
-            match Runtime::open_existing(
-                state_dir,
-                config.key_file.clone(),
-                config.api_url.clone(),
-                vault_id,
-                device_id,
-            ) {
-                Ok(mut runtime) => {
-                    runtime.attach_grant_fence(revoked_grants.clone());
-                    runtimes.insert(identity.vault_id, Arc::new(runtime));
-                }
-                Err(error) => log_failure(outcome_category(&error), identity.vault_id, &error),
+            if !identity.revoked {
+                pending.push(identity);
             }
         }
         let (shutdown, _) = watch::channel(false);
@@ -239,9 +250,9 @@ impl RuntimeRegistry {
             custody.clone(),
             config.clone(),
         ));
-        Ok(Self {
+        let registry = Self {
             context: RegistryContext {
-                state_dir: config.state_dir,
+                state_dir: config.state_dir.clone(),
                 custody,
                 webhooks,
                 identities: Arc::new(Mutex::new(identity_map)),
@@ -249,14 +260,25 @@ impl RuntimeRegistry {
                     record.revoked_fences,
                 ))),
                 revoked_grants,
-                runtimes: Arc::new(Mutex::new(runtimes)),
+                runtimes: Arc::new(Mutex::new(HashMap::new())),
                 tasks: Arc::new(Mutex::new(HashMap::new())),
                 cleanup_task: Arc::new(Mutex::new(None)),
                 mutation: Arc::new(Mutex::new(())),
                 next_task_generation: Arc::new(AtomicU64::new(0)),
             },
             shutdown,
-        })
+        };
+        let startup = RegistryStartup {
+            pending,
+            config,
+            registry: Self {
+                context: registry.context.clone(),
+                shutdown: registry.shutdown.clone(),
+            },
+            #[cfg(test)]
+            pause: None,
+        };
+        Ok((registry, startup))
     }
 
     pub async fn start_sync(&self) {
@@ -461,6 +483,12 @@ impl RuntimeRegistry {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn has_running_tasks(&self) -> bool {
+        !self.context.tasks.lock().await.is_empty()
+            || self.context.cleanup_task.lock().await.is_some()
+    }
+
     async fn spawn_sync(&self, runtime: Arc<Runtime>) {
         let mut shutdown = self.shutdown.subscribe();
         let vault_id = runtime.vault_id().0;
@@ -552,6 +580,76 @@ impl RuntimeRegistry {
                 handle: task,
             },
         );
+    }
+}
+
+fn open_registered_runtimes(
+    pending: Vec<RuntimeIdentity>,
+    config: &WorkerConfig,
+    revoked_grants: Arc<Mutex<OrderedSet<RevokedGrant>>>,
+    stop: impl Fn() -> bool,
+) -> Vec<(RuntimeIdentity, Arc<Runtime>)> {
+    let mut opened = Vec::new();
+    for identity in pending {
+        if stop() {
+            break;
+        }
+        match Runtime::open_existing(
+            vault_state_dir(&config.state_dir, identity.vault_id),
+            config.key_file.clone(),
+            config.api_url.clone(),
+            VaultId(identity.vault_id),
+            DeviceId(identity.device_id),
+        ) {
+            Ok(mut runtime) => {
+                runtime.attach_grant_fence(revoked_grants.clone());
+                opened.push((identity, Arc::new(runtime)));
+            }
+            Err(error) => log_failure(outcome_category(&error), identity.vault_id, &error),
+        }
+    }
+    opened
+}
+
+impl RegistryStartup {
+    pub(crate) async fn finish_async(self) {
+        let Self {
+            pending,
+            config,
+            registry,
+            #[cfg(test)]
+            pause,
+        } = self;
+        if *registry.shutdown.borrow() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some((entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
+        }
+        let shutdown = registry.shutdown.subscribe();
+        let grants = registry.context.revoked_grants.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            open_registered_runtimes(pending, &config, grants, || *shutdown.borrow())
+        })
+        .await
+        .expect("registry startup task panicked");
+        {
+            let _mutation = registry.context.mutation.lock().await;
+            if !*registry.shutdown.borrow() {
+                let identities = registry.context.identities.lock().await;
+                let mut runtimes = registry.context.runtimes.lock().await;
+                for (identity, runtime) in opened {
+                    if identities.get(&identity.vault_id) == Some(&identity) && !identity.revoked {
+                        runtimes.insert(identity.vault_id, runtime);
+                    }
+                }
+            }
+        }
+        if !*registry.shutdown.borrow() {
+            registry.start_sync().await;
+        }
     }
 }
 

@@ -55,7 +55,12 @@ async fn start_ready(root: &Path) -> WorkerProcess {
         if let Ok(response) = client.get(format!("http://{address}/healthz")).send().await {
             assert!(response.status().is_success());
             assert_eq!(response.text().await.unwrap(), "ok");
-            return worker;
+            if let Ok(response) = client.get(format!("http://{address}/readyz")).send().await
+                && response.status().is_success()
+            {
+                assert_eq!(response.text().await.unwrap(), "ready");
+                return worker;
+            }
         }
         assert!(Instant::now() < deadline, "worker readiness timed out");
         tokio::time::sleep(Duration::from_millis(25)).await;

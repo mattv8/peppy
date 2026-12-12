@@ -61,15 +61,20 @@ docker run -d --name "$name" --network none --read-only --cap-drop ALL \
   -e PEPPY_MCP_KEY_FILE=/var/lib/peppy-mcp/storage-key \
   "$image" >/dev/null
 
-healthy=0
-for _ in {1..10}; do
-  if docker exec "$name" curl --fail --silent --show-error http://127.0.0.1:8091/healthz >/dev/null; then
-    healthy=1
-    break
-  fi
-  sleep 1
-done
-test "$healthy" = 1 || health_failure
+wait_for_worker() {
+  for endpoint in healthz readyz; do
+    healthy=0
+    for _ in {1..300}; do
+      if docker exec "$name" curl --fail --silent "http://127.0.0.1:8091/$endpoint" >/dev/null; then
+        healthy=1
+        break
+      fi
+      sleep 1
+    done
+    test "$healthy" = 1 || health_failure
+  done
+}
+wait_for_worker
 docker exec "$name" /bin/sh -ec '
   test "$(id -u)" = 10001
   test -s /run/peppy-mcp/control-token
@@ -85,8 +90,7 @@ docker exec "$name" /bin/sh -ec '
 '
 
 docker restart "$name" >/dev/null
-docker exec "$name" curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
-  http://127.0.0.1:8091/healthz >/dev/null
+wait_for_worker
 docker exec "$name" /bin/sh -ec '
   sha256sum --check --status /verification/secret-digests
   rm -f /verification/secret-digests
