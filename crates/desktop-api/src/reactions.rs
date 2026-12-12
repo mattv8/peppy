@@ -395,6 +395,7 @@ mod tests {
     ) -> Conversation {
         Conversation {
             conversation_id: ConversationId::new(),
+            nickname: None,
             unread_count: 0,
             pinned: false,
             folder,

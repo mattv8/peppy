@@ -1,7 +1,10 @@
 use peppy_desktop_api::{
     ConversationFolderDto, ConversationFolderReasonDto, ConversationSource, ConversationView,
     HistoryPage, NetworkAccountStateView, SenderUnblockStatusDto,
-    group::{GroupMemberChangeView, GroupNoticeKindView, GroupNoticeView, GroupState, GroupView},
+    group::{
+        GroupMemberChangeView, GroupNameChangeUnavailableReason, GroupNameChangeView,
+        GroupNoticeKindView, GroupNoticeView, GroupState, GroupView,
+    },
     reactions::ReactionSupportDto,
 };
 use std::{env, fs, path::Path};
@@ -20,6 +23,8 @@ fn contracts() -> String {
         GroupNoticeKindView::decl(&config),
         GroupNoticeView::decl(&config),
         GroupMemberChangeView::decl(&config),
+        GroupNameChangeUnavailableReason::decl(&config),
+        GroupNameChangeView::decl(&config),
         GroupView::decl(&config),
         NetworkAccountStateView::decl(&config),
         ConversationSource::decl(&config),

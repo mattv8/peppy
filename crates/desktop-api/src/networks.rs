@@ -214,11 +214,15 @@ pub fn network_conversation_view_with_account(
         can_change_members: false,
         member_changes: Vec::new(),
         member_change_settling: false,
+        can_change_name: false,
+        name_change_unavailable_reason: None,
+        name_change: None,
         notices: Vec::new(),
     });
     ConversationView {
         id: view.conversation_id.to_string(),
         name: view.title.clone(),
+        nickname: None,
         preview: view
             .preview
             .as_deref()

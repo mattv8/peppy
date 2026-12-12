@@ -243,6 +243,89 @@ fn group_member_change_adapter_rejects_invalid_input_and_returns_refusals() {
 }
 
 #[test]
+fn group_name_change_adapter_rejects_invalid_input_and_returns_refusals() {
+    use crate::group_name_change::{
+        GroupNameChangeInput, dismiss_group_name_change, request_group_name_change,
+    };
+    let fixture = fixture();
+    let mut input = GroupNameChangeInput {
+        conversation_id: "bad".into(),
+        name: "Weekend".into(),
+    };
+    assert!(matches!(
+        request_group_name_change(&fixture.client, &input),
+        Err(ComposeError::Ui {
+            code: "invalid-request",
+            ..
+        })
+    ));
+    input.conversation_id = ConversationId::new().to_string();
+    let refusal = request_group_name_change(&fixture.client, &input)
+        .ok()
+        .unwrap();
+    assert!(!refusal.accepted);
+    assert!(refusal.request_id.is_none());
+    assert_eq!(refusal.reason.as_deref(), Some("group_unavailable"));
+    assert_eq!(
+        serde_json::to_value(refusal).unwrap(),
+        serde_json::json!({"accepted": false, "reason": "group_unavailable"})
+    );
+    assert!(matches!(
+        dismiss_group_name_change(&fixture.client, "bad"),
+        Err(ComposeError::Ui {
+            code: "invalid-request",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn set_conversation_nickname_adapter_sets_and_clears_a_personal_nickname() {
+    use crate::group_name_change::set_conversation_nickname;
+    let fixture = fixture();
+    let captured = fixture
+        .client
+        .capture_incoming(IncomingSms {
+            conversation_id: None,
+            sender_address: "+14155552671".into(),
+            body: "hello".into(),
+            provider_message_id: Some("nickname-adapter".into()),
+            imported: false,
+        })
+        .unwrap();
+    let conversation = captured.conversation_id;
+    assert!(matches!(
+        set_conversation_nickname(&fixture.client, "bad", Some("Mom".into())),
+        Err(ComposeError::Ui {
+            code: "invalid-request",
+            ..
+        })
+    ));
+    set_conversation_nickname(
+        &fixture.client,
+        &conversation.to_string(),
+        Some("Mom".into()),
+    )
+    .ok()
+    .unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .conversation_nickname(conversation)
+            .unwrap()
+            .as_deref(),
+        Some("Mom")
+    );
+    set_conversation_nickname(&fixture.client, &conversation.to_string(), None)
+        .ok()
+        .unwrap();
+    assert_eq!(
+        fixture.client.conversation_nickname(conversation).unwrap(),
+        None
+    );
+}
+
+#[test]
 fn end_compose_intent_returns_historyless_draft_to_origin() {
     let fixture = fixture();
     let captured = fixture

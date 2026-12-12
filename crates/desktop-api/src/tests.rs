@@ -181,6 +181,7 @@ fn conversation_view_serializes_its_durable_conversation_state() {
         source: None,
         id: "conversation".into(),
         name: "Conversation".into(),
+        nickname: None,
         preview: "Preview".into(),
         unread: 0,
         messages: vec![],
