@@ -492,6 +492,7 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
     for command in [
         "mark_all_read",
         "set_conversation_pinned",
+        "set_conversation_nickname",
         "request_sender_unblock",
         "set_conversation_folder",
         "set_conversation_tone",
@@ -563,6 +564,8 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
         "end_compose_intent",
         "request_group_member_change",
         "dismiss_group_member_change",
+        "request_group_name_change",
+        "dismiss_group_name_change",
         "send_draft",
         "mark_seen",
         "pick_attachments",
@@ -586,6 +589,8 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
         "begin_compose_intent",
         "request_group_member_change",
         "dismiss_group_member_change",
+        "request_group_name_change",
+        "dismiss_group_name_change",
         "open_composer",
         "set_start_at_login",
         "startup_status",
@@ -602,6 +607,7 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
         "start_history_search",
         "cancel_history_search",
         "set_conversation_pinned",
+        "set_conversation_nickname",
         "request_sender_unblock",
         "set_conversation_folder",
         "set_conversation_tone",
@@ -804,6 +810,8 @@ fn compose_intent_and_group_member_commands_require_unlocked_admitted_session() 
         "end_compose_intent",
         "request_group_member_change",
         "dismiss_group_member_change",
+        "request_group_name_change",
+        "dismiss_group_name_change",
     ] {
         assert!(!allowlist.contains(&format!("\"{command}\"")));
         let definition = compose
@@ -813,6 +821,32 @@ fn compose_intent_and_group_member_commands_require_unlocked_admitted_session() 
             .split("\n}")
             .next()
             .unwrap();
+        assert!(definition.contains("admit_update_operation(&state)?"));
+        assert!(definition.contains("require_session_admitted(&operation)"));
+    }
+}
+
+#[test]
+fn group_name_and_nickname_commands_require_main_and_an_unlocked_admitted_session() {
+    let lib = include_str!("lib.rs");
+    let compose = include_str!("commands/compose.rs");
+    let start = lib.find("let allowed = matches!(").unwrap();
+    let end = start + lib[start..].find(");").unwrap();
+    let allowlist = &lib[start..end];
+    for (source, command) in [
+        (compose, "request_group_name_change"),
+        (compose, "dismiss_group_name_change"),
+        (lib, "set_conversation_nickname"),
+    ] {
+        assert!(!allowlist.contains(&format!("\"{command}\"")));
+        let definition = source
+            .split(&format!("async fn {command}("))
+            .nth(1)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(definition.contains("require_main(window.label())?"));
         assert!(definition.contains("admit_update_operation(&state)?"));
         assert!(definition.contains("require_session_admitted(&operation)"));
     }

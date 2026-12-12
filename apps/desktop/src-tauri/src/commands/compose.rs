@@ -303,6 +303,30 @@ pub(crate) async fn dismiss_group_member_change(
 }
 
 #[tauri::command]
+pub(crate) async fn request_group_name_change(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    input: peppy_desktop_api::group_name_change::GroupNameChangeInput,
+) -> BridgeResult<peppy_desktop_api::group_name_change::GroupNameChangeResultView> {
+    let operation = admit_update_operation(&state)?;
+    require_main(window.label())?;
+    let session = state.require_session_admitted(&operation).await?;
+    blocking(move || session.request_group_name_change(&input)).await
+}
+
+#[tauri::command]
+pub(crate) async fn dismiss_group_name_change(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> BridgeResult<()> {
+    let operation = admit_update_operation(&state)?;
+    require_main(window.label())?;
+    let session = state.require_session_admitted(&operation).await?;
+    blocking(move || session.dismiss_group_name_change(&request_id)).await
+}
+
+#[tauri::command]
 pub(crate) async fn resolve_draft_conflict(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,

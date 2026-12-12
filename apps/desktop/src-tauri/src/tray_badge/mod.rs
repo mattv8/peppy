@@ -627,6 +627,7 @@ mod tests {
             can_unblock: false,
             reaction_support: ReactionSupport::None,
             reaction_gateway_id: None,
+            nickname: None,
         }
     }
 

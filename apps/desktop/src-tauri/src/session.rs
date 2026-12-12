@@ -1993,6 +1993,92 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the group's rename owner gateway is reachable: `None` when no owner is known.
+    /// Gateway views outlive a dropped WebSocket, so a disconnected or unvalidated desktop counts
+    /// as unreachable whatever the cached `online` flags say.
+    fn group_name_owner_available(
+        &self,
+        conversation: ConversationId,
+        gateways: &[GatewayView],
+    ) -> BridgeResult<Option<bool>> {
+        let Some(owner) = self
+            .client
+            .group_name_change_owner(conversation)
+            .map_err(core_error)?
+        else {
+            return Ok(None);
+        };
+        let link_up = {
+            let status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            status.live && !status.revoked && status.rcs_roster_validated
+        };
+        if !link_up {
+            return Ok(Some(false));
+        }
+        let owner = owner.to_string();
+        Ok(Some(
+            gateways
+                .iter()
+                .any(|gateway| gateway.id == owner && gateway.online),
+        ))
+    }
+
+    pub fn set_conversation_nickname(
+        &self,
+        conversation_id: &str,
+        nickname: Option<String>,
+    ) -> BridgeResult<()> {
+        peppy_desktop_api::group_name_change::set_conversation_nickname(
+            &self.client,
+            conversation_id,
+            nickname,
+        )
+        .map_err(compose_error)?;
+        self.request_work();
+        self.notify();
+        Ok(())
+    }
+
+    pub fn request_group_name_change(
+        &self,
+        input: &peppy_desktop_api::group_name_change::GroupNameChangeInput,
+    ) -> BridgeResult<peppy_desktop_api::group_name_change::GroupNameChangeResultView> {
+        let conversation = ConversationId::from_str(&input.conversation_id).map_err(|_| {
+            BridgeError::new(
+                "invalid-request",
+                "The group name change request is invalid.",
+            )
+        })?;
+        let (gateways, _) = self.gateways();
+        if self.group_name_owner_available(conversation, &gateways)? == Some(false) {
+            return Ok(
+                peppy_desktop_api::group_name_change::GroupNameChangeResultView {
+                    accepted: false,
+                    request_id: None,
+                    reason: Some("link_unavailable".into()),
+                },
+            );
+        }
+        let result =
+            peppy_desktop_api::group_name_change::request_group_name_change(&self.client, input)
+                .map_err(compose_error)?;
+        if result.accepted {
+            self.request_work();
+        }
+        self.notify();
+        Ok(result)
+    }
+
+    pub fn dismiss_group_name_change(&self, request_id: &str) -> BridgeResult<()> {
+        peppy_desktop_api::group_name_change::dismiss_group_name_change(&self.client, request_id)
+            .map_err(compose_error)?;
+        self.notify();
+        Ok(())
+    }
+
     /// Admits a network conversation; returns false for the carrier branch.
     fn admit_network_conversation(&self, conversation: ConversationId) -> BridgeResult<bool> {
         let is_network = self
@@ -2784,14 +2870,32 @@ impl Session {
             .client
             .latest_message(item.conversation_id)
             .map_err(core_error)?;
-        let group = self
+        let group_view = self
             .client
-            .mms_reply_context(item.conversation_id)
-            .is_ok_and(|context| context.recipients.len() > 1);
-        let title = latest
-            .as_ref()
-            .map(dto::counterpart)
+            .group_view(item.conversation_id)
+            .map_err(core_error)?;
+        let group = group_view.is_some()
+            || self
+                .client
+                .mms_reply_context(item.conversation_id)
+                .is_ok_and(|context| context.recipients.len() > 1);
+        let nickname = self
+            .client
+            .conversation_nickname(item.conversation_id)
+            .map_err(core_error)?;
+        let title = nickname
             .filter(|name| !name.is_empty())
+            .or_else(|| {
+                group_view
+                    .and_then(|view| view.name)
+                    .filter(|name| !name.is_empty())
+            })
+            .or_else(|| {
+                latest
+                    .as_ref()
+                    .map(dto::counterpart)
+                    .filter(|name| !name.is_empty())
+            })
             .unwrap_or_else(|| "Conversation".into());
         Ok(PluginConversationRow {
             id: item.conversation_id.to_string(),
@@ -3838,6 +3942,13 @@ impl Session {
                     conversation.conversation_id,
                     reaction_gateways,
                 )?;
+            let name_owner_online =
+                self.group_name_owner_available(conversation.conversation_id, reaction_gateways)?;
+            peppy_desktop_api::group::apply_group_name_change_host_state(
+                group,
+                false,
+                name_owner_online,
+            );
         }
         Ok(EstablishedRow {
             pinned: conversation.pinned,
@@ -3848,6 +3959,7 @@ impl Session {
                 source: None,
                 id: conversation.conversation_id.to_string(),
                 name,
+                nickname: conversation.nickname.clone(),
                 preview,
                 unread: conversation.unread_count,
                 messages: message_views,
@@ -4045,6 +4157,9 @@ impl Session {
                         .unwrap_or((false, ConversationFolder::Inbox));
                     row.pinned = pinned;
                     row.folder = folder;
+                    row.nickname = self
+                        .conversation_nicknames(&[active_id])?
+                        .remove(&active_id);
                     if !metadata_only {
                         let (messages, has_more) = self.network_newest_history(active_id)?;
                         row.messages = messages;
@@ -4209,6 +4324,7 @@ impl Session {
                 } else {
                     self.pin_states(&network_id_list)?
                 };
+                let network_nicknames = self.conversation_nicknames(&network_id_list)?;
                 for (conv_id, mut row) in network_with_ids {
                     let (pinned, folder) = network_pins
                         .get(&conv_id)
@@ -4216,6 +4332,7 @@ impl Session {
                         .unwrap_or((false, ConversationFolder::Inbox));
                     row.pinned = pinned;
                     row.folder = folder;
+                    row.nickname = network_nicknames.get(&conv_id).cloned();
                     if !metadata_only && Some(conv_id) == active {
                         let (messages, has_more) = self.network_newest_history(conv_id)?;
                         row.messages = messages;
@@ -4376,6 +4493,15 @@ impl Session {
             .map_err(core_error)?
         };
         let sync_progress = self.sync_progress()?;
+        let writes_paused = matches!(sync_progress.phase, dto::SyncProgressPhase::Updating);
+        let mut views = views;
+        if writes_paused {
+            for view in &mut views {
+                if let Some(group) = view.group.as_mut() {
+                    peppy_desktop_api::group::apply_group_name_change_host_state(group, true, None);
+                }
+            }
+        }
         let status = self
             .status
             .lock()
@@ -4383,7 +4509,7 @@ impl Session {
         let snapshot = Snapshot {
             version: "1",
             mode: "native",
-            writes_paused: matches!(sync_progress.phase, dto::SyncProgressPhase::Updating),
+            writes_paused,
             session_scope_id: Some(self.attachment_retention_session_scope_id()),
             connection,
             encryption,
@@ -4649,6 +4775,26 @@ impl Session {
         Ok(states)
     }
 
+    /// Personal nicknames for the given conversations; conversations without one are absent.
+    fn conversation_nicknames(
+        &self,
+        ids: &[ConversationId],
+    ) -> BridgeResult<HashMap<ConversationId, String>> {
+        let mut nicknames = HashMap::new();
+        for chunk in ids.chunks(CLIENT_BATCH) {
+            for (id, nickname) in self
+                .client
+                .conversation_nicknames(chunk)
+                .map_err(core_error)?
+            {
+                if let Some(nickname) = nickname {
+                    nicknames.insert(id, nickname);
+                }
+            }
+        }
+        Ok(nicknames)
+    }
+
     fn network_newest_history(
         &self,
         conversation: ConversationId,
@@ -4837,6 +4983,7 @@ fn draft_only_conversation_view(draft: &peppy_client_core::ComposeDraft) -> Conv
         } else {
             draft.recipients.join(", ")
         },
+        nickname: None,
         preview: if draft.text.is_empty() {
             "Draft".into()
         } else {

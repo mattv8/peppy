@@ -526,6 +526,58 @@ fn banner_text(
     }
 }
 
+/// The candidate conversation's personal nickname, when it has one. Mirrored app notifications
+/// have no conversation title of their own, so they never resolve one.
+fn personal_nickname(session: &Session, candidate: &BannerCandidate) -> Option<String> {
+    if !is_message_kind(&candidate.kind) {
+        return None;
+    }
+    let conversation = candidate
+        .conversation_id
+        .as_deref()?
+        .parse::<peppy_client_core::ConversationId>()
+        .ok()?;
+    session
+        .client
+        .conversation_nickname(conversation)
+        .ok()
+        .flatten()
+        .filter(|nickname| !nickname.is_empty())
+}
+
+/// The shared name of the candidate's RCS group, shown to everyone in the group. Only message
+/// candidates carry a conversation title, so mirrored app notifications never resolve one.
+fn shared_group_name(session: &Session, candidate: &BannerCandidate) -> Option<String> {
+    if !is_message_kind(&candidate.kind) {
+        return None;
+    }
+    let conversation = candidate
+        .conversation_id
+        .as_deref()?
+        .parse::<peppy_client_core::ConversationId>()
+        .ok()?;
+    session
+        .client
+        .group_view(conversation)
+        .ok()
+        .flatten()?
+        .name
+        .map(|name| crate::tray_label::clean(&name))
+        .filter(|name| !name.is_empty())
+}
+
+/// A full-preview title for a nicknamed conversation. Network titles keep their network label.
+fn nickname_banner_title(nickname: &str, candidate: &BannerCandidate) -> String {
+    match candidate
+        .source_name
+        .as_deref()
+        .filter(|_| candidate.kind == NETWORK_MESSAGE_KIND)
+    {
+        Some(label) if !label.is_empty() => format!("{nickname} · {label}"),
+        _ => nickname.to_owned(),
+    }
+}
+
 /// The item a popup's Copy action refers to: the message itself, or the mirrored notification.
 fn copy_target(candidate: &BannerCandidate) -> Option<OneTimeCodeTarget> {
     candidate.one_time_code.as_ref()?;
@@ -803,17 +855,27 @@ fn drain_with_candidate_delivery(
                     continue;
                 }
                 let (mut title, body) = banner_text(&preferences, &candidate);
-                // Full previews only: a phone-number title may show the contact's name. Hidden
-                // previews stay generic and never resolve names. Network titles are conversation
-                // titles and are never resolved against the contact book.
-                if matches!(preferences.preview, Preview::Full)
-                    && candidate.kind != NETWORK_MESSAGE_KIND
-                {
-                    let source = candidate
-                        .notification_target
-                        .as_ref()
-                        .map(|target| target.source_device_id.as_str());
-                    title = crate::contacts::banner_title(&session.client, &title, source);
+                // Full previews only: a personal nickname or a phone-number title may show the
+                // contact's name. Hidden previews stay generic and never resolve names or
+                // nicknames. Network titles are conversation titles and are never resolved against
+                // the contact book.
+                if matches!(preferences.preview, Preview::Full) {
+                    match personal_nickname(session, &candidate) {
+                        Some(nickname) => title = nickname_banner_title(&nickname, &candidate),
+                        None if candidate.kind != NETWORK_MESSAGE_KIND => {
+                            if let Some(group_name) = shared_group_name(session, &candidate) {
+                                title = group_name;
+                            } else {
+                                let source = candidate
+                                    .notification_target
+                                    .as_ref()
+                                    .map(|target| target.source_device_id.as_str());
+                                title =
+                                    crate::contacts::banner_title(&session.client, &title, source);
+                            }
+                        }
+                        None => {}
+                    }
                 }
                 // Copy is offered only for full previews of unlocked popups; hidden previews
                 // and locked popups never carry the code.
@@ -1470,6 +1532,299 @@ mod tests {
             show_source,
             ..NotificationPreferences::default()
         }
+    }
+
+    #[test]
+    fn full_preview_nickname_titles_carrier_and_network_banners() {
+        let carrier = candidate("message", None, None);
+        assert_eq!(nickname_banner_title("Mom", &carrier), "Mom");
+        assert_eq!(
+            nickname_banner_title("Family", &network_candidate("See you at six")),
+            "Family · WhatsApp"
+        );
+    }
+
+    #[test]
+    fn hidden_banner_never_shows_a_nickname() {
+        let carrier = candidate("message", None, None);
+        assert_eq!(
+            banner_text(&preferences(Preview::Hidden, false), &carrier),
+            ("New message".into(), String::new())
+        );
+        assert_eq!(
+            banner_text(
+                &preferences(Preview::Hidden, false),
+                &network_candidate("hi")
+            ),
+            ("New message".into(), String::new())
+        );
+    }
+
+    fn drained_titles(session: &Session, settings: &NotificationSettings) -> Vec<String> {
+        let titles = RefCell::new(Vec::new());
+        drain_with_presentations(
+            session,
+            settings,
+            || false,
+            |banner| {
+                titles.borrow_mut().push(banner.title);
+                Ok(())
+            },
+        )
+        .unwrap();
+        titles.into_inner()
+    }
+
+    fn set_preview(session: &Session, preview: Preview) {
+        session
+            .client
+            .set_notification_preferences(NotificationPreferences {
+                preview,
+                ..NotificationPreferences::default()
+            })
+            .unwrap();
+    }
+
+    /// A phone that captures carrier SMS; banners are queued only when they are ingested here.
+    fn phone_for(fixture: &crate::tests::Fixture) -> peppy_client_core::Client {
+        use peppy_client_core::{Client, ClientConfig, DatabaseKey, DeviceId};
+        let phone = Client::open(
+            ClientConfig {
+                database_path: fixture.dir.path().join("phone.db"),
+                vault_id: fixture.binding.vault_id.parse().unwrap(),
+                device_id: DeviceId::new(),
+            },
+            DatabaseKey::new(&[7; 32]).unwrap(),
+        )
+        .unwrap();
+        phone
+            .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+            .unwrap();
+        phone.set_server_compaction_state(true, true).unwrap();
+        phone
+    }
+
+    /// Captures one incoming SMS on the phone and ingests it into the session, which queues its
+    /// banner. Returns the conversation the message landed in.
+    fn carrier_message(
+        session: &Session,
+        phone: &peppy_client_core::Client,
+        conversation: Option<peppy_client_core::ConversationId>,
+        provider_id: &str,
+    ) -> peppy_client_core::ConversationId {
+        use peppy_client_core::{Cursor, IncomingSms};
+        let captured = phone
+            .capture_incoming(IncomingSms {
+                conversation_id: conversation,
+                sender_address: "+15555550100".into(),
+                body: "hello there".into(),
+                provider_message_id: Some(provider_id.into()),
+                imported: false,
+            })
+            .unwrap();
+        let base = session.client.receive_cursor().unwrap().0;
+        for (index, envelope) in phone.pending_outbox().unwrap().iter().enumerate() {
+            session
+                .client
+                .ingest(envelope, Cursor(base + index as u64 + 1))
+                .unwrap();
+        }
+        for envelope in phone.pending_outbox().unwrap() {
+            phone.ack_outbox(envelope.envelope_id).unwrap();
+        }
+        session.client.apply_pending(100).unwrap();
+        captured.conversation_id
+    }
+
+    /// A linked RCS group named `name` by its candidate snapshot; returns its id.
+    fn named_group_conversation(
+        session: &Session,
+        fixture: &crate::tests::Fixture,
+        google_id: &str,
+        name: &str,
+    ) -> peppy_client_core::ConversationId {
+        use serde_json::json;
+        let conversation = peppy_client_core::ConversationId::new();
+        session
+            .client
+            .queue_mms(
+                peppy_client_core::OutgoingMms {
+                    conversation_id: conversation,
+                    recipients: vec!["+14155552671".into(), "+14155552672".into()],
+                    body: "history".into(),
+                    attachment_ids: vec![],
+                    subject: None,
+                },
+                peppy_protocol::GatewayRoute::Carrier {
+                    gateway_device_id: fixture.binding.device_id.parse().unwrap(),
+                    subscription_id: "sim".into(),
+                },
+            )
+            .unwrap();
+        let participants = [
+            ("+14155550100", true),
+            ("+14155552671", false),
+            ("+14155552672", false),
+        ]
+        .into_iter()
+        .map(|(number, own)| {
+            json!({
+                "participant_id": format!("p-{number}"), "identifier_type": 1,
+                "raw_number": number, "formatted_number": number,
+                "participant_id_present": true, "number_present": true,
+                "visible": true, "self": own, "canonical_address": number,
+                "canonical_address_present": true, "display_name": ""
+            })
+        })
+        .collect::<Vec<_>>();
+        let snapshot = json!({
+            "code": "conversation_candidate_snapshot", "snapshot_token": "1:2:1",
+            "generation": 1, "stream_epoch": 2, "revision": 1,
+            "run_incarnation": "run", "pairing_evidence_id": "pairing", "complete": true,
+            "conversations": [{
+                "google_conversation_id": google_id, "conversation_type": 2,
+                "conversation_status": 1, "classification": "eligible", "group": true,
+                "visible_non_self_count": 2, "last_message_ms": 1000,
+                "participants": participants, "name": name, "is_group_chat": true,
+                "read_only": false, "invisible_participant_count": 0, "member_digest": "digest"
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            session
+                .client
+                .ingest_group_candidates(&snapshot, 1000)
+                .unwrap()
+                .linked,
+            1
+        );
+        conversation
+    }
+
+    #[test]
+    fn carrier_banners_show_the_nickname_only_in_full_previews() {
+        let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
+        let session = crate::tests::open(&fixture, &fixture.binding, &[]);
+        crate::tests::unlock(&session, &fixture);
+        let settings = NotificationSettings::load(fixture.dir.path());
+        let phone = phone_for(&fixture);
+        let conversation = carrier_message(&session, &phone, None, "nickname-carrier-1");
+        session
+            .set_conversation_nickname(&conversation.to_string(), Some("Mom".into()))
+            .unwrap();
+        set_preview(&session, Preview::Full);
+        assert_eq!(drained_titles(&session, &settings), ["Mom"]);
+
+        carrier_message(&session, &phone, Some(conversation), "nickname-carrier-2");
+        set_preview(&session, Preview::Hidden);
+        assert_eq!(drained_titles(&session, &settings), ["New message"]);
+    }
+
+    #[test]
+    fn network_banners_show_the_nickname_with_the_network_label_only_in_full_previews() {
+        use crate::tests::network_session::{conversation, incoming, network_session};
+        use peppy_client_core::{DeviceId, NetworkSeed};
+
+        let (fixture, session) = network_session();
+        let network = conversation("nickname-network", "Private network", 1);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(network.clone()).unwrap();
+        seed.message(incoming(&network, "m1", "private body", now_ms()))
+            .unwrap();
+        let settings = NotificationSettings::load(fixture.dir.path());
+        let banner = session
+            .client
+            .pending_banner_candidates(100)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.kind == NETWORK_MESSAGE_KIND)
+            .unwrap();
+        let label = banner.source_name.clone().unwrap();
+        session
+            .set_conversation_nickname(
+                banner.conversation_id.as_deref().unwrap(),
+                Some("Family".into()),
+            )
+            .unwrap();
+        set_preview(&session, Preview::Full);
+        assert_eq!(
+            drained_titles(&session, &settings),
+            [format!("Family · {label}")]
+        );
+
+        seed.message(incoming(&network, "m2", "more private body", now_ms()))
+            .unwrap();
+        set_preview(&session, Preview::Hidden);
+        assert_eq!(drained_titles(&session, &settings), ["New message"]);
+    }
+
+    #[test]
+    fn named_group_banners_show_the_group_name_in_full_previews_only() {
+        let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
+        let session = crate::tests::open(&fixture, &fixture.binding, &[]);
+        crate::tests::unlock(&session, &fixture);
+        let settings = NotificationSettings::load(fixture.dir.path());
+        let group = named_group_conversation(&session, &fixture, "group", "Group");
+        let phone = phone_for(&fixture);
+        carrier_message(&session, &phone, Some(group), "group-banner-1");
+        set_preview(&session, Preview::Full);
+        assert_eq!(drained_titles(&session, &settings), ["Group"]);
+
+        carrier_message(&session, &phone, Some(group), "group-banner-2");
+        set_preview(&session, Preview::Hidden);
+        assert_eq!(drained_titles(&session, &settings), ["New message"]);
+    }
+
+    #[test]
+    fn group_banner_titles_strip_control_characters_and_fall_back_when_empty() {
+        let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
+        let session = crate::tests::open(&fixture, &fixture.binding, &[]);
+        crate::tests::unlock(&session, &fixture);
+        let settings = NotificationSettings::load(fixture.dir.path());
+        let phone = phone_for(&fixture);
+        set_preview(&session, Preview::Full);
+
+        let plain = carrier_message(&session, &phone, None, "control-plain");
+        let plain_title = drained_titles(&session, &settings);
+        assert_eq!(plain_title.len(), 1);
+
+        // Core ingest drops a group name carrying control characters, so these groups title
+        // their banners like unnamed conversations and never show a raw control character.
+        let named = named_group_conversation(&session, &fixture, "group-named", "Team\0\u{7}Crew");
+        carrier_message(&session, &phone, Some(named), "control-named");
+        assert_eq!(drained_titles(&session, &settings), plain_title);
+
+        let blank = named_group_conversation(&session, &fixture, "group-blank", "\0\u{7}");
+        assert_ne!(blank, plain);
+        carrier_message(&session, &phone, Some(blank), "control-blank");
+        assert_eq!(drained_titles(&session, &settings), plain_title);
+    }
+
+    #[test]
+    fn mirrored_notifications_never_resolve_a_conversation_nickname_or_group_name() {
+        let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
+        let session = crate::tests::open(&fixture, &fixture.binding, &[]);
+        crate::tests::unlock(&session, &fixture);
+        let group = named_group_conversation(&session, &fixture, "group", "Group");
+        let phone = phone_for(&fixture);
+        let conversation = carrier_message(&session, &phone, None, "mirror-nickname");
+        session
+            .set_conversation_nickname(&conversation.to_string(), Some("Mom".into()))
+            .unwrap();
+        let mut mirrored = candidate("notification", None, None);
+        mirrored.conversation_id = Some(conversation.to_string());
+        assert_eq!(personal_nickname(&session, &mirrored), None);
+        assert_eq!(shared_group_name(&session, &mirrored), None);
+        mirrored.conversation_id = Some(group.to_string());
+        assert_eq!(shared_group_name(&session, &mirrored), None);
+        mirrored.conversation_id = Some(conversation.to_string());
+        let carrier = BannerCandidate {
+            kind: "message".into(),
+            ..mirrored
+        };
+        assert_eq!(personal_nickname(&session, &carrier), Some("Mom".into()));
     }
 
     #[test]

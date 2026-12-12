@@ -232,6 +232,7 @@ fn core_group_source_overrides_unrelated_fallback_roster_and_name() {
         recipientless: false,
         unread: 0,
         failed_message: None,
+        nickname: None,
     };
     let view = peppy_client_core::GroupView {
         name: None,
@@ -243,6 +244,9 @@ fn core_group_source_overrides_unrelated_fallback_roster_and_name() {
         can_change_members: false,
         member_changes: vec![],
         member_change_settling: false,
+        can_change_name: false,
+        name_change_fenced: false,
+        name_change: None,
     };
     let group = tray_group_source(Some(view.clone()), &head).unwrap();
     assert_eq!(group.members, vec!["current"]);
@@ -270,6 +274,7 @@ fn fallback_with_one_distinct_address_keeps_direct_label() {
         recipientless: false,
         unread: 0,
         failed_message: None,
+        nickname: None,
     };
     let fixture = fixture_at("http://127.0.0.1:9");
     let session = open(&fixture, &fixture.binding, &[]);
@@ -435,6 +440,156 @@ fn stored_group_refreshes_recent_senders_without_changing_window_face() {
     assert_eq!(batch.name, single.name);
     assert_eq!(batch.label, single.label);
     assert_eq!(single.label, "+15555550102");
+}
+
+#[test]
+fn personal_nickname_titles_the_head_but_not_its_avatar() {
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    session
+        .client
+        .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+        .unwrap();
+    let draft = session
+        .save_draft(&input("nickname-head", "", "draft", &["+15555550111"], "0"))
+        .unwrap();
+    let conversation = ConversationId::from_str(&draft.conversation_id).unwrap();
+    session
+        .client
+        .capture_incoming(IncomingSms {
+            conversation_id: Some(conversation),
+            sender_address: "+15555550111".into(),
+            body: "hello".into(),
+            provider_message_id: Some("nickname-head-1".into()),
+            imported: false,
+        })
+        .unwrap();
+    let original = resolve_one(&session, conversation, &photo_cache()).unwrap();
+    session
+        .set_conversation_nickname(&conversation.to_string(), Some("Mom".into()))
+        .unwrap();
+    let named = resolve_one(&session, conversation, &photo_cache()).unwrap();
+    assert_eq!(named.name, "Mom");
+    assert_eq!(named.label, "Mom");
+    assert_eq!(named.glyph, original.glyph);
+    assert_eq!(named.color, original.color);
+    session
+        .set_conversation_nickname(&conversation.to_string(), None)
+        .unwrap();
+    let cleared = resolve_one(&session, conversation, &photo_cache()).unwrap();
+    assert_eq!(cleared.name, original.name);
+    assert_eq!(cleared.label, original.label);
+}
+
+#[test]
+fn shared_group_name_titles_named_group_heads_and_nickname_outranks_it() {
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    let mut draft_input = input(
+        "named-group-head",
+        "",
+        "draft",
+        &["+15555550121", "+15555550122"],
+        "0",
+    );
+    draft_input.group_name = Some("Family".into());
+    let draft = session.save_draft(&draft_input).unwrap();
+    let conversation = ConversationId::from_str(&draft.conversation_id).unwrap();
+    let named = resolve_one(&session, conversation, &photo_cache()).unwrap();
+    assert_eq!(named.name, "Family");
+    assert_eq!(named.label, "Family");
+    let batch = resolve_heads(
+        &session,
+        &HashSet::from([conversation.to_string()]),
+        &photo_cache(),
+    )
+    .unwrap()
+    .unwrap()
+    .pop()
+    .unwrap();
+    assert_eq!(batch.name, named.name);
+    assert_eq!(batch.label, named.label);
+
+    let unnamed = resolve_one_raw_head(
+        &session,
+        RawHead {
+            id: conversation.to_string(),
+            name: "+15555550121, +15555550122".into(),
+            participants: Some(vec!["+15555550121".into(), "+15555550122".into()]),
+            stored: false,
+            draft_recipients: None,
+            draft_name: None,
+            recipientless: false,
+            unread: 0,
+            failed_message: None,
+            nickname: None,
+        },
+        &photo_cache(),
+        &BTreeMap::new(),
+    );
+    let nicknamed = resolve_one_raw_head(
+        &session,
+        RawHead {
+            id: conversation.to_string(),
+            name: "+15555550121, +15555550122".into(),
+            participants: Some(vec!["+15555550121".into(), "+15555550122".into()]),
+            stored: false,
+            draft_recipients: None,
+            draft_name: Some("Family".into()),
+            recipientless: false,
+            unread: 0,
+            failed_message: None,
+            nickname: Some("Home".into()),
+        },
+        &photo_cache(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(nicknamed.name, "Home");
+    assert_eq!(nicknamed.label, "Home");
+    assert_eq!(nicknamed.glyph, unnamed.glyph);
+    assert_eq!(nicknamed.color, unnamed.color);
+}
+
+#[test]
+fn control_characters_are_stripped_from_shared_group_names_in_heads() {
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    let head_with_group_name = |draft_name: Option<&str>| RawHead {
+        id: "control-group-head".into(),
+        name: "+15555550121, +15555550122".into(),
+        participants: Some(vec!["+15555550121".into(), "+15555550122".into()]),
+        stored: false,
+        draft_recipients: None,
+        draft_name: draft_name.map(str::to_owned),
+        recipientless: false,
+        unread: 0,
+        failed_message: None,
+        nickname: None,
+    };
+    let unnamed = resolve_one_raw_head(
+        &session,
+        head_with_group_name(None),
+        &photo_cache(),
+        &BTreeMap::new(),
+    );
+    let named = resolve_one_raw_head(
+        &session,
+        head_with_group_name(Some("Family\0\u{7}")),
+        &photo_cache(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(named.name, "Family");
+    assert_eq!(named.label, "Family");
+    assert!(!named.label.contains('\0'));
+
+    let control_only = resolve_one_raw_head(
+        &session,
+        head_with_group_name(Some("\0\u{7}")),
+        &photo_cache(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(control_only.name, unnamed.name);
+    assert_eq!(control_only.label, unnamed.label);
 }
 
 #[test]

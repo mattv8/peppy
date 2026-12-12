@@ -104,11 +104,30 @@ fn lookup_reveal_message(
     if source != requested {
         return None;
     }
-    let title = message
-        .payload
-        .sender_address
-        .as_deref()
-        .map(|sender| crate::contacts::banner_title(&session.client, sender, None))
+    // A revealed message shows the same personal nickname a full-preview banner would.
+    let title = session
+        .client
+        .conversation_nickname(source)
+        .ok()
+        .flatten()
+        .filter(|nickname| !nickname.is_empty())
+        .or_else(|| {
+            session
+                .client
+                .group_view(source)
+                .ok()
+                .flatten()
+                .and_then(|view| view.name)
+                .map(|name| crate::tray_label::clean(&name))
+                .filter(|name| !name.is_empty())
+        })
+        .or_else(|| {
+            message
+                .payload
+                .sender_address
+                .as_deref()
+                .map(|sender| crate::contacts::banner_title(&session.client, sender, None))
+        })
         .unwrap_or_else(|| "New message".into());
     Some(RevealedMessage {
         title,
@@ -1041,6 +1060,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(revealed.body, "body-a");
+        let conversation = candidate_a.conversation_id.as_deref().unwrap();
+        session
+            .set_conversation_nickname(conversation, Some("Mom".into()))
+            .unwrap();
+        let nicknamed = lookup_reveal_message(
+            &session,
+            MessageId::from_str(&candidate_a.id).unwrap(),
+            conversation,
+        )
+        .unwrap();
+        assert_eq!(nicknamed.title, "Mom");
+        session
+            .set_conversation_nickname(conversation, None)
+            .unwrap();
+        let unnicknamed = lookup_reveal_message(
+            &session,
+            MessageId::from_str(&candidate_a.id).unwrap(),
+            conversation,
+        )
+        .unwrap();
+        assert_ne!(unnicknamed.title, "Mom");
         assert!(lookup_reveal_message(
             &session,
             MessageId::new(),

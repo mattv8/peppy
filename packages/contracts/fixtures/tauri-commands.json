@@ -144,6 +144,10 @@
     "args": ["requestId"]
   },
   {
+    "command": "dismiss_group_name_change",
+    "args": ["requestId"]
+  },
+  {
     "command": "dismiss_notifications",
     "args": ["targets"]
   },
@@ -592,6 +596,10 @@
     "args": ["input"]
   },
   {
+    "command": "request_group_name_change",
+    "args": ["input"]
+  },
+  {
     "command": "request_notification_permission",
     "args": []
   },
@@ -682,6 +690,10 @@
   {
     "command": "set_conversation_folder",
     "args": ["conversationId", "folder"]
+  },
+  {
+    "command": "set_conversation_nickname",
+    "args": ["conversationId", "nickname"]
   },
   {
     "command": "set_conversation_pinned",

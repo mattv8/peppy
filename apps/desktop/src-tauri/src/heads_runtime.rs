@@ -599,6 +599,7 @@ struct RawHead {
     recipientless: bool,
     unread: u64,
     failed_message: Option<String>,
+    nickname: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1827,6 +1828,7 @@ fn resolve_heads(
             recipientless: false,
             unread: conversation.unread_count,
             failed_message,
+            nickname: conversation.nickname,
         });
         emitted_ids.insert(id);
     }
@@ -1846,6 +1848,7 @@ fn resolve_heads(
             recipientless: draft.recipients.is_empty(),
             unread: 0,
             failed_message: None,
+            nickname: None,
         });
         emitted_ids.insert(id);
     }
@@ -1911,6 +1914,7 @@ fn resolve_one(
                 recipientless: false,
                 unread: projection.summary.unread_count,
                 failed_message,
+                nickname: projection.summary.nickname.clone(),
             },
             photos,
             &tone_overrides,
@@ -1930,6 +1934,7 @@ fn resolve_one(
                 recipientless: draft.recipients.is_empty(),
                 unread: 0,
                 failed_message: None,
+                nickname: None,
             },
             photos,
             &tone_overrides,
@@ -2145,6 +2150,12 @@ fn resolve_raw_head(
         &group_addresses,
         head.recipientless,
     );
+    // A personal nickname titles the head; the avatar above still derives from the original.
+    let nickname = head.nickname.filter(|nickname| !nickname.is_empty());
+    let shared_group_name = group
+        .and_then(|group| group.name.as_deref())
+        .map(crate::tray_label::clean)
+        .filter(|name| !name.is_empty());
     let tray_name = group
         .filter(|group| {
             crate::tray_label::has_group_name(group.name.as_deref())
@@ -2177,7 +2188,8 @@ fn resolve_raw_head(
         .unwrap_or_else(|| label.clone());
     HeadData {
         id: head.id,
-        name: tray_name,
+        name: nickname.clone().unwrap_or(tray_name),
+        label: nickname.or(shared_group_name).unwrap_or(label),
         color: crate::head_palette::head_color(
             tone_overrides
                 .get(&avatar.seed)
@@ -2186,7 +2198,6 @@ fn resolve_raw_head(
                 .unwrap_or_else(|| palette_index(&avatar.seed)),
         ),
         glyph,
-        label,
         unread: head.unread,
         failed_message: head.failed_message,
     }
