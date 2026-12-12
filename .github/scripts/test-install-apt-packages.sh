@@ -13,6 +13,22 @@ export REAL_TIMEOUT
 
 fake_bin="$temp_dir/bin"
 mkdir "$fake_bin"
+mkdir -p "$temp_dir/default-etc-apt/sources.list.d"
+cat > "$temp_dir/default-etc-apt/sources.list.d/ubuntu.sources" <<'EOF'
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu/
+Suites: noble noble-updates
+Components: main universe
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF
+cat > "$fake_bin/mktemp" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+directory=$(/usr/bin/mktemp "$@")
+printf '%s\n' "$directory" >> "$FAKE_SCOPED_LOG"
+printf '%s\n' "$directory"
+SH
+chmod +x "$fake_bin/mktemp"
 cat > "$fake_bin/timeout" <<'SH'
 #!/usr/bin/env bash
 run_with_timeout() {
@@ -59,6 +75,34 @@ cat > "$fake_bin/apt-get" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >> "$FAKE_APT_LOG"
+if [[ -n "${FAKE_APT_INSPECT_SOURCES:-}" ]]; then
+  source_list='' source_parts=''
+  args=("$@")
+  for arg in "${args[@]}"; do
+    case "$arg" in
+      Dir::Etc::sourcelist=*) source_list=${arg#*=} ;;
+      Dir::Etc::sourceparts=*) source_parts=${arg#*=} ;;
+    esac
+  done
+  if [[ -n "$source_list" && -n "$source_parts" ]]; then
+    python3 - "$source_list" "$source_parts" "$FAKE_APT_INSPECT_SOURCES" <<'PY'
+import os, stat, sys
+source_list, source_parts, snapshot = sys.argv[1:]
+with open(snapshot, "w") as out:
+    print("directory=" + os.path.dirname(source_list), file=out)
+    for path in (os.path.dirname(source_list), source_parts, source_list):
+        print(os.path.basename(path) + " mode=" + format(stat.S_IMODE(os.stat(path).st_mode), "04o"), file=out)
+    for name in sorted(os.listdir(source_parts)):
+        print(name + " mode=" + format(stat.S_IMODE(os.stat(os.path.join(source_parts, name)).st_mode), "04o"), file=out)
+        with open(os.path.join(source_parts, name)) as source:
+            print("file-content " + name + ":", file=out)
+            out.write(source.read())
+    print("contents:", file=out)
+    with open(source_list) as sources:
+        out.write(sources.read())
+PY
+  fi
+fi
 while [[ "${1:-}" == -o ]]; do shift 2; done
 bump() {
   local file="$FAKE_STATE/$1" count=0
@@ -182,21 +226,49 @@ run_installer() {
   mkdir -p "$case_dir/state"
   : > "$case_dir/sudo.log"
   : > "$case_dir/apt.log"
+  : > "$case_dir/scoped.log"
   local start=$SECONDS
   set +e
   env PATH="$fake_bin:$real_path" \
     FAKE_SUDO_LOG="$case_dir/sudo.log" \
     FAKE_APT_LOG="$case_dir/apt.log" \
     FAKE_STATE="$case_dir/state" \
+    FAKE_SCOPED_LOG="$case_dir/scoped.log" \
+    FAKE_APT_INSPECT_SOURCES="$case_dir/snapshot" \
     PEPPY_APT_RETRY_PAUSE_SECONDS=0 \
     PEPPY_APT_UPDATE_SECONDS=1 \
     PEPPY_APT_DOWNLOAD_SECONDS=2 \
+    PEPPY_APT_ETC_DIR="$temp_dir/default-etc-apt" \
     ${CASE_ENV[@]+"${CASE_ENV[@]}"} \
     bash "$installer" "$@" >"$case_dir/out" 2>"$case_dir/err"
   last_status=$?
   set -e
   elapsed=$((SECONDS - start))
   CASE_ENV=()
+  normalize_scoped_calls
+}
+
+normalize_scoped_calls() {
+  local directory scoped_options line
+  directory=$(cat "$case_dir/scoped.log")
+  if [[ -s "$case_dir/apt.log" && -z "$directory" ]]; then
+    fail 'apt must not run without a scoped source directory'
+  fi
+  if [[ -n "$directory" ]]; then
+    [[ ! -e "$directory" ]] || fail 'scoped source directory must be removed'
+    scoped_options="-o Dir::Etc::sourcelist=$directory/sources.list -o Dir::Etc::sourceparts=$directory/sources.list.d"
+    while IFS= read -r line; do
+      [[ "$line" == *"$scoped_options"* ]] || fail 'every apt invocation must use scoped sources'
+    done < "$case_dir/apt.log"
+    python3 - "$case_dir/apt.log" "$case_dir/sudo.log" "$scoped_options" <<'PY'
+import sys
+for name in sys.argv[1:3]:
+    with open(name) as file:
+        text = file.read()
+    with open(name, "w") as file:
+        file.write(text.replace(sys.argv[3] + " ", ""))
+PY
+  fi
 }
 
 # Prints one download-only call per requested attempt.
@@ -225,22 +297,130 @@ case_defaults_bound_each_phase() {
   mkdir -p "$case_dir/state"
   : > "$case_dir/sudo.log"
   : > "$case_dir/apt.log"
+  : > "$case_dir/scoped.log"
   set +e
   env -u PEPPY_APT_UPDATE_SECONDS -u PEPPY_APT_DOWNLOAD_SECONDS -u PEPPY_APT_ATTEMPTS -u PEPPY_APT_RETRY_PAUSE_SECONDS \
     PATH="$fake_bin:$real_path" \
     FAKE_SUDO_LOG="$case_dir/sudo.log" \
     FAKE_APT_LOG="$case_dir/apt.log" \
     FAKE_STATE="$case_dir/state" \
+    FAKE_SCOPED_LOG="$case_dir/scoped.log" \
+    FAKE_APT_INSPECT_SOURCES="$case_dir/snapshot" \
+    PEPPY_APT_ETC_DIR="$temp_dir/default-etc-apt" \
     bash "$installer" "${packages[@]}" >"$case_dir/out" 2>"$case_dir/err"
   local status=$?
   set -e
   if ((status != 0)); then
     fail "the default-tunable path must succeed (exit $status): $(cat "$case_dir/err")"
   fi
+  normalize_scoped_calls
   expect_text "$(cat "$case_dir/sudo.log")" "timeout --kill-after=15s 120s apt-get $update_call
 timeout --kill-after=15s 600s apt-get $download_call
 apt-get $install_call" 'the default bounds must be 120 s for the index refresh and 600 s for the download'
 }
+
+make_runner_sources() {
+  mkdir -p "$1/sources.list.d"
+  echo '# runner sources' > "$1/sources.list"
+  cat > "$1/sources.list.d/ubuntu.sources" <<'EOF'
+Types: deb
+URIs: http://azure.archive.ubuntu.com/ubuntu/
+ https://packages.microsoft.com/ubuntu/24.04/prod
+Suites: noble
+Components: main
+EOF
+  printf 'Types: deb\nURIs: https://packages.microsoft.com/ubuntu/\n' > "$1/sources.list.d/vendor.sources"
+  printf 'Types: deb\nURIs: http://old-releases.ubuntu.com/ubuntu/\nSuites: noble\nComponents: main\n' > "$1/sources.list.d/old mirror.sources"
+  echo 'deb http://old-releases.ubuntu.com/ubuntu noble main' > "$1/sources.list.d/.hidden.list"
+  echo 'deb http://old-releases.ubuntu.com/ubuntu noble main' > "$1/sources.list.d/backup+mirror.list"
+  echo vendor > "$1/sources.list.d/microsoft-prod.list"
+  echo vendor > "$1/sources.list.d/github-cli.list"
+}
+
+assert_scoped_calls_and_cleanup() {
+  local snapshot=$1 directory
+  directory=$(sed -n 's/^directory=//p' "$snapshot")
+  [[ -n "$directory" && ! -e "$directory" ]] || fail 'scoped source directory must be removed'
+  expect_text "$(cat "$case_dir/apt.log")" "$update_call
+$download_call
+$install_call" 'all phases must use the scoped sources'
+}
+
+case_runner_sources() {
+  local etc="$temp_dir/runner-etc" snapshot="$temp_dir/runner-snapshot"
+  make_runner_sources "$etc"
+  CASE_ENV=("PEPPY_APT_ETC_DIR=$etc" "FAKE_APT_INSPECT_SOURCES=$snapshot")
+  run_installer runner "${packages[@]}"
+  expect_status 0 'runner sources must succeed'
+  assert_scoped_calls_and_cleanup "$snapshot"
+  grep -Eq '^peppy-apt-sources\..* mode=0755$' "$snapshot" || fail 'scoped directory mode'
+  grep -Fxq 'sources.list.d mode=0755' "$snapshot" || fail 'sourceparts mode'
+  grep -Fxq 'sources.list mode=0644' "$snapshot" || fail 'sourcelist mode'
+  grep -Fxq 'official.sources mode=0644' "$snapshot" || fail 'official sources mode'
+  grep -Fxq 'URIs: http://azure.archive.ubuntu.com/ubuntu/' "$snapshot" || fail 'only official URI must remain'
+  ! grep -Eq 'microsoft|github|old-releases' < <(sed '1d' "$snapshot") || fail 'vendor and ignored sources must be excluded'
+  expect_text "$(sed -n '/^contents:$/,$p' "$snapshot")" 'contents:' 'legacy sources must be empty'
+}
+
+case_legacy_sources() {
+  local etc="$temp_dir/legacy-etc" snapshot="$temp_dir/legacy-snapshot"
+  mkdir -p "$etc/sources.list.d"
+  cat > "$etc/sources.list" <<'EOF'
+deb http://azure.archive.ubuntu.com/ubuntu noble main
+deb-src [arch=amd64 signed-by=/usr/share/keyrings/distro.gpg] https://deb.debian.org/debian stable main
+deb [arch=amd64] https://packages.microsoft.com/ubuntu/22.04/prod jammy main
+# deb http://archive.ubuntu.com/ubuntu noble main
+EOF
+  echo vendor > "$etc/sources.list.d/microsoft-prod.list"
+  echo 'deb https://security.ubuntu.com/ubuntu noble-security main # comment' > "$etc/sources.list.d/security.list"
+  CASE_ENV=("PEPPY_APT_ETC_DIR=$etc" "FAKE_APT_INSPECT_SOURCES=$snapshot")
+  run_installer legacy "${packages[@]}"
+  expect_status 0 'legacy sources must succeed'
+  assert_scoped_calls_and_cleanup "$snapshot"
+  expect_text "$(sed -n '/^contents:$/,$p' "$snapshot")" "contents:
+deb http://azure.archive.ubuntu.com/ubuntu noble main
+deb-src [arch=amd64 signed-by=/usr/share/keyrings/distro.gpg] https://deb.debian.org/debian stable main
+deb https://security.ubuntu.com/ubuntu noble-security main" 'only official active lines are staged'
+  ! grep -Eq 'microsoft|github' < <(sed '1d' "$snapshot") || fail 'vendor files must be excluded'
+}
+
+case_no_official_sources() {
+  local kind etc
+  for kind in empty vendor ignored; do
+    etc="$temp_dir/no-sources-$kind"
+    mkdir -p "$etc/sources.list.d"
+    if [[ "$kind" == vendor ]]; then
+      printf 'Types: deb\nURIs: https://packages.microsoft.com/ubuntu/\n' > "$etc/sources.list.d/vendor.sources"
+      echo 'deb https://packages.microsoft.com/ubuntu/ noble main' > "$etc/sources.list"
+    elif [[ "$kind" == ignored ]]; then
+      printf 'Types: deb\nURIs: http://old-releases.ubuntu.com/ubuntu/\nSuites: noble\nComponents: main\n' > "$etc/sources.list.d/old mirror.sources"
+      echo 'deb http://old-releases.ubuntu.com/ubuntu noble main' > "$etc/sources.list.d/.hidden.list"
+      echo 'deb http://old-releases.ubuntu.com/ubuntu noble main' > "$etc/sources.list.d/backup+mirror.list"
+    fi
+    CASE_ENV=("PEPPY_APT_ETC_DIR=$etc")
+    run_installer "no-sources-$kind" "${packages[@]}"
+    expect_status 2 'missing official sources must fail closed'
+    grep -Fq "::error::no official Ubuntu or Debian apt archive sources found under $etc" "$case_dir/err" || fail 'missing sources error'
+    expect_text "$(cat "$case_dir/sudo.log")" '' 'no sudo calls without official sources'
+    expect_text "$(cat "$case_dir/apt.log")" '' 'no apt calls without official sources'
+    [[ -s "$case_dir/scoped.log" ]] || fail 'scoped directory must have been created and cleaned'
+  done
+}
+
+case_cleanup_on_failure() {
+  local etc="$temp_dir/failing-etc" snapshot="$temp_dir/failing-snapshot" directory
+  make_runner_sources "$etc"
+  CASE_ENV=("PEPPY_APT_ETC_DIR=$etc" "FAKE_APT_INSPECT_SOURCES=$snapshot" FAKE_UPDATE_EXIT=100)
+  run_installer scoped-failure "${packages[@]}"
+  expect_status 100 'failed update must propagate status'
+  directory=$(sed -n 's/^directory=//p' "$snapshot")
+  [[ -n "$directory" && ! -e "$directory" ]] || fail 'scoped sources must be removed on failure'
+}
+
+run_case 'runner sources are scoped' case_runner_sources
+run_case 'legacy sources are filtered' case_legacy_sources
+run_case 'missing official sources fail closed' case_no_official_sources
+run_case 'scoped sources are cleaned up on failure' case_cleanup_on_failure
 
 case_download_progress_survives_five_timeouts() {
   CASE_ENV=(FAKE_DOWNLOAD_PLAN=PPPPP)
@@ -296,6 +476,7 @@ run_installer already-installed "${packages[@]}"
 expect_status 0 'an installed package set must succeed without apt'
 expect_text "$(cat "$case_dir/sudo.log")" '' 'an installed package set must not call sudo'
 expect_text "$(cat "$case_dir/apt.log")" '' 'an installed package set must not call apt-get'
+expect_text "$(cat "$case_dir/scoped.log")" '' 'an installed package set must not stage sources'
 
 run_installer healthy "${packages[@]}"
 expect_status 0 'the healthy path must succeed'
@@ -356,7 +537,7 @@ expect_status 2 'no packages must be a usage error'
 grep -Fq 'usage:' "$case_dir/err" || fail 'a usage error must print usage'
 expect_text "$(cat "$case_dir/apt.log")" '' 'a usage error must not call apt-get'
 
-run_installer unknown-option --bogus "${packages[@]}"
+run_installer unknown-option --include-third-party-sources "${packages[@]}"
 expect_status 2 'an unknown option must be a usage error'
 expect_text "$(cat "$case_dir/apt.log")" '' 'an unknown option must not call apt-get'
 
