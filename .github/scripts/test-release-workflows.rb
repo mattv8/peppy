@@ -95,16 +95,40 @@ Dir.mktmpdir('desktop-apt-index-refresh') do |fixture|
   # A constant size means no attempt ever makes progress, so the stagnation rule decides every failure.
   File.write(File.join(bin, 'du'), "#!/bin/bash\nprintf '0\\t%s\\n' \"${*: -1}\"\n")
   [File.join(bin, 'sudo'), File.join(bin, 'apt-get'), File.join(bin, 'dpkg-query'), File.join(bin, 'du')].each { |path| File.chmod(0o755, path) }
+  etc_apt = File.join(fixture, 'etc-apt')
+  FileUtils.mkdir_p(File.join(etc_apt, 'sources.list.d'))
+  File.write(File.join(etc_apt, 'sources.list.d', 'ubuntu.sources'), <<~'SOURCES')
+    Types: deb
+    URIs: http://archive.ubuntu.com/ubuntu/
+    Suites: noble noble-updates
+    Components: main universe
+  SOURCES
   run_linux_setup = lambda do |environment|
     sudo_log = File.join(fixture, 'sudo.log')
     apt_log = File.join(fixture, 'apt.log')
     [sudo_log, apt_log].each { |path| File.write(path, '') }
     _, stderr, status = Open3.capture3(
-      environment.merge('PATH' => "#{bin}:#{ENV.fetch('PATH')}", 'PEPPY_APT_RETRY_PAUSE_SECONDS' => '0', 'PEPPY_TEST_SUDO_LOG' => sudo_log, 'PEPPY_TEST_APT_LOG' => apt_log),
+      { 'PEPPY_APT_ETC_DIR' => etc_apt }.merge(environment).merge('PATH' => "#{bin}:#{ENV.fetch('PATH')}", 'PEPPY_APT_RETRY_PAUSE_SECONDS' => '0', 'PEPPY_TEST_SUDO_LOG' => sudo_log, 'PEPPY_TEST_APT_LOG' => apt_log),
       'bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', desktop_linux_setup,
       chdir: repository_root
     )
-    [status, stderr, File.readlines(sudo_log, chomp: true), File.readlines(apt_log, chomp: true)]
+    raw_sudo_calls = File.readlines(sudo_log, chomp: true)
+    raw_apt_calls = File.readlines(apt_log, chomp: true)
+    if raw_apt_calls.empty?
+      [status, stderr, raw_sudo_calls, raw_apt_calls]
+    else
+      match = raw_apt_calls.first.match(/\A#{Regexp.escape(apt_options)} (-o Dir::Etc::sourcelist=(\/tmp\/peppy-apt-sources\.[^\/\s]+)\/sources\.list -o Dir::Etc::sourceparts=\2\/sources\.list\.d) /)
+      assert.call(!match.nil?, "expected scoped APT source flags on apt-get call, got: #{raw_apt_calls.first}")
+      scoped_flag = match[1]
+      scoped_dir = match[2]
+      assert.call(!File.exist?(scoped_dir), "expected temporary scoped APT source directory #{scoped_dir} to be cleaned up")
+      assert.call(raw_apt_calls.all? { |call| call.start_with?("#{apt_options} #{scoped_flag} ") }, "every apt-get call must scope sources identically: #{raw_apt_calls.inspect}")
+      assert.call(raw_sudo_calls.all? { |call| call.include?("apt-get #{apt_options} #{scoped_flag} ") }, "every sudo call must forward scoped APT sources: #{raw_sudo_calls.inspect}")
+      stripped_prefix = "#{apt_options} #{scoped_flag} "
+      apt_calls = raw_apt_calls.map { |call| call.sub(stripped_prefix, "#{apt_options} ") }
+      sudo_calls = raw_sudo_calls.map { |call| call.sub("apt-get #{stripped_prefix}", "apt-get #{apt_options} ") }
+      [status, stderr, sudo_calls, apt_calls]
+    end
   end
   update_call = "#{apt_options} update --error-on=any"
   download_call = "#{apt_options} install --yes --download-only #{desktop_linux_packages.join(' ')}"
@@ -119,6 +143,11 @@ Dir.mktmpdir('desktop-apt-index-refresh') do |fixture|
 
   status, stderr, _, apt_calls = run_linux_setup.call('APT_INSTALL_FAILURE' => '1')
   assert.call(status.exitstatus == 42 && apt_calls == [update_call, download_call, install_call], "Linux desktop package installation failure must propagate: #{stderr}")
+
+  empty_etc = File.join(fixture, 'empty-etc-apt')
+  FileUtils.mkdir_p(empty_etc)
+  status, stderr, sudo_calls, apt_calls = run_linux_setup.call('PEPPY_APT_ETC_DIR' => empty_etc)
+  assert.call(status.exitstatus == 2 && sudo_calls.empty? && apt_calls.empty? && stderr.include?('no official Ubuntu or Debian apt archive sources found'), "Linux desktop setup must fail closed before invoking apt-get when no official distro archive sources exist: #{stderr}")
 end
 installer_workflows = %w[ci.yml build-artifacts.yml test-android.yml].to_h { |name| [name, load_workflow.call(name)] }
 installer_steps = installer_workflows.flat_map do |name, workflow|

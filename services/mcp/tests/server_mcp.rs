@@ -919,6 +919,8 @@ async fn start_worker(
         loop {
             if let Ok(response) = probe.get(format!("{worker_origin}/healthz")).send().await
                 && response.status().is_success()
+                && let Ok(ready) = probe.get(format!("{worker_origin}/readyz")).send().await
+                && ready.status().is_success()
             {
                 return;
             }
