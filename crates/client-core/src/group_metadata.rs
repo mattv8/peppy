@@ -337,6 +337,9 @@ pub(crate) fn apply(
     if members_wins {
         crate::group_member_change::settle_visible_roster_changes(conn, metadata.conversation_id)?;
     }
+    if name_wins {
+        crate::group_name_change::settle_visible_name_changes(conn, metadata.conversation_id)?;
+    }
     if existing {
         record_notices(conn, metadata, &stored, name_wins, members_changed)?;
     }
@@ -427,8 +430,13 @@ pub(crate) fn publish(
     let current = stored(conn, conversation_id)?;
     let existing = current.is_some();
     let current = current.unwrap_or_default();
+    // An observed name that `valid` would reject is ignored: publishing it would loop on a rejected event.
     let name = match observed_name {
-        Some(name) if !name.is_empty() => Some(name.to_owned()),
+        Some(name)
+            if !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control) =>
+        {
+            Some(name.to_owned())
+        }
         _ => current.name.clone(),
     };
     let members = members.iter().cloned().collect::<Vec<_>>();
@@ -655,6 +663,7 @@ pub(crate) fn with_synced_authority(
             && create == GroupCreateSync::None;
     }
     crate::group_member_change::project(conn, conversation_id, &mut view)?;
+    crate::group_name_change::project(conn, conversation_id, &mut view)?;
     Ok(Some(view))
 }
 
@@ -663,6 +672,13 @@ pub(crate) fn member_revision(
     conversation_id: ConversationId,
 ) -> Result<Option<u64>, Error> {
     Ok(stored_meta_row(conn, conversation_id)?.map(|metadata| metadata.member_revision))
+}
+
+pub(crate) fn name_revision(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<u64>, Error> {
+    Ok(stored_meta_row(conn, conversation_id)?.map(|metadata| metadata.name_revision))
 }
 
 /// The link authority synced for a conversation, read as stored: a local create row does not hide
@@ -1113,6 +1129,37 @@ mod validation_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn publish_ignores_oversize_or_control_char_names_and_keeps_stored_name() {
+        let (_dir, client, _device) = publication_client();
+        let conversation = ConversationId::new();
+        let members = BTreeSet::from(["+15551234567".to_owned()]);
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        super::publish(conn, &ctx, conversation, Some("Family"), &members, 1).unwrap();
+        let revision = super::name_revision(conn, conversation).unwrap();
+        assert!(revision.is_some());
+
+        let oversize = "x".repeat(257);
+        super::publish(conn, &ctx, conversation, Some(&oversize), &members, 2).unwrap();
+        super::publish(conn, &ctx, conversation, Some("Bad\u{7}name"), &members, 3).unwrap();
+
+        let stored_name = super::stored(conn, conversation).unwrap().unwrap().name;
+        assert_eq!(stored_name.as_deref(), Some("Family"));
+        assert_eq!(super::name_revision(conn, conversation).unwrap(), revision);
+    }
+
+    #[test]
+    fn name_revision_is_none_without_metadata() {
+        let (_dir, client, _device) = publication_client();
+        let mut store = client.lock().unwrap();
+        let (conn, _ctx) = store.parts();
+        assert_eq!(
+            super::name_revision(conn, ConversationId::new()).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn rejects_logical_revisions_that_sqlite_cannot_represent() {

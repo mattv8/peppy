@@ -40,6 +40,7 @@ mod contacts;
 mod conversation_folders;
 mod conversation_match;
 mod conversation_merge;
+mod conversation_nicknames;
 mod conversation_pinning;
 mod conversation_tones;
 mod database_fault;
@@ -284,8 +285,14 @@ pub use group_member_change::{
     GroupMemberChangeRefusal, GroupMemberChangeState, GroupMemberChangeSubmit,
     OwnGroupMemberChange,
 };
+mod group_name_change;
+pub use group_name_change::{
+    GROUP_NAME_CHANGE_SETTLE_MS, GROUP_NAME_CHANGE_TTL_MS, GroupNameChangeAttemptDecision,
+    GroupNameChangeJob, GroupNameChangeOutcome, GroupNameChangeRefusal, GroupNameChangeState,
+    GroupNameChangeSubmit, OwnGroupNameChange,
+};
 
-const SCHEMA_VERSION: i64 = 69;
+const SCHEMA_VERSION: i64 = 70;
 const PENDING_COMMAND_ELIGIBILITY: &str = "a.command_id IS NULL AND l.historical=0 AND l.retired=0 AND l.subscription_id<>'' AND l.key_epoch=? AND NOT EXISTS(SELECT 1 FROM rcs_media_send_ledger m WHERE m.command_id=l.command_id) AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.command_id=l.command_id AND x.target_gateway_id=? AND x.state IN ('requested','confirmed'))";
 /// Shared encrypted MMS content format understood by upgraded gateways.
 pub const MMS_CONTENT_VERSION: u32 = 4;
@@ -789,6 +796,28 @@ pub enum PrivatePayload {
     GroupMemberChangeCapability {
         supported: bool,
     },
+    GroupNameChangeRequest {
+        request_id: peppy_domain::GroupNameChangeRequestId,
+        conversation_id: ConversationId,
+        target_gateway_id: DeviceId,
+        name: String,
+        expected_name_revision: u64,
+        requested_at_ms: i64,
+        /// The key epoch the requester admitted this request under. The gateway runs it only when
+        /// the envelope it arrived in carries the same epoch; an absent epoch is never verified.
+        #[serde(default)]
+        admission_key_epoch: Option<u32>,
+    },
+    GroupNameChangeResult {
+        request_id: peppy_domain::GroupNameChangeRequestId,
+        conversation_id: ConversationId,
+        target_gateway_id: DeviceId,
+        state: String,
+        reason: Option<String>,
+    },
+    GroupNameChangeCapability {
+        supported: bool,
+    },
     MessageReactions {
         message_id: MessageId,
         conversation_id: ConversationId,
@@ -830,6 +859,13 @@ pub enum PrivatePayload {
     ConversationPin {
         conversation_id: ConversationId,
         pinned: bool,
+        logical_revision: u64,
+        writer_device_id: String,
+    },
+    ConversationNickname {
+        conversation_id: ConversationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nickname: Option<String>,
         logical_revision: u64,
         writer_device_id: String,
     },
@@ -1323,6 +1359,8 @@ pub struct Conversation {
     pub reaction_support: ReactionSupport,
     /// Gateway the native route uses; `None` for text and unsupported conversations.
     pub reaction_gateway_id: Option<DeviceId>,
+    /// This user's personal nickname (`Client::set_conversation_nickname`), if one is set.
+    pub nickname: Option<String>,
 }
 
 /// Summary fields of a conversation's newest non-cancelled message, decoded without send evidence,
@@ -4470,9 +4508,10 @@ impl Store {
 fn list_conversations_sql() -> String {
     let members = conversation_pinning::canonical_members_sql("c.conversation_id");
     format!(
-        "WITH newest AS (SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') GROUP BY effective_conversation_id) SELECT c.conversation_id,c.unread,COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),{} FROM newest c LEFT JOIN conversation_folders f ON f.conversation_id=({}) ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed')) DESC",
+        "WITH newest AS (SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') GROUP BY effective_conversation_id) SELECT c.conversation_id,c.unread,COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),{},{nickname} FROM newest c LEFT JOIN conversation_folders f ON f.conversation_id=({}) ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed')) DESC",
         conversation_folders::effective_folder_sql("c.sort_at_ms"),
-        conversation_folders::winner_sql("c.conversation_id")
+        conversation_folders::winner_sql("c.conversation_id"),
+        nickname = conversation_nicknames::winner_sql("c.conversation_id")
     )
 }
 
@@ -4485,13 +4524,14 @@ fn list_conversation_projections_sql() -> String {
          {},\
          c.sort_at_ms,\
          (SELECT n.payload FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed') ORDER BY n.local_order DESC LIMIT 1),\
-         rcs.rcs_encryption,rcs.rcs_history_gap,rcs.logical_revision,rcs.writer_device_id \
+         rcs.rcs_encryption,rcs.rcs_history_gap,rcs.logical_revision,rcs.writer_device_id,{nickname} \
          FROM newest c \
          LEFT JOIN conversation_folders f ON f.conversation_id=({}) \
          LEFT JOIN rcs_conversation_metadata rcs ON rcs.conversation_id=c.conversation_id \
          ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed')) DESC",
         conversation_folders::effective_folder_sql("c.sort_at_ms"),
-        conversation_folders::winner_sql("c.conversation_id")
+        conversation_folders::winner_sql("c.conversation_id"),
+        nickname = conversation_nicknames::winner_sql("c.conversation_id")
     )
 }
 
@@ -4504,13 +4544,14 @@ fn single_conversation_projection_sql() -> String {
          {},\
          c.sort_at_ms,\
          (SELECT n.payload FROM messages n WHERE n.effective_conversation_id=?1 AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed') ORDER BY n.local_order DESC LIMIT 1),\
-         rcs.rcs_encryption,rcs.rcs_history_gap,rcs.logical_revision,rcs.writer_device_id \
+         rcs.rcs_encryption,rcs.rcs_history_gap,rcs.logical_revision,rcs.writer_device_id,{nickname} \
          FROM newest c \
          LEFT JOIN conversation_folders f ON f.conversation_id=({}) \
          LEFT JOIN rcs_conversation_metadata rcs ON rcs.conversation_id=?1 \
          WHERE c.total>0",
         conversation_folders::effective_folder_sql("c.sort_at_ms"),
-        conversation_folders::winner_sql("?1")
+        conversation_folders::winner_sql("?1"),
+        nickname = conversation_nicknames::winner_sql("?1")
     )
 }
 
@@ -4524,6 +4565,7 @@ type RawProjectionRow = (
     Option<i64>,
     Option<bool>,
     Option<i64>,
+    Option<String>,
     Option<String>,
 );
 
@@ -4539,6 +4581,7 @@ fn raw_projection_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawProjectionRo
         r.get(7)?,
         r.get(8)?,
         r.get(9)?,
+        r.get(10)?,
     ))
 }
 
@@ -4561,6 +4604,7 @@ fn build_conversation_projection_row(
         rcs_history_gap,
         rcs_logical_revision,
         rcs_writer_device_id,
+        nickname,
     ) = row;
     let conversation_id: ConversationId = parse(&id_str)?;
     let folder = ConversationFolder::from_db(&folder_str)?;
@@ -4577,6 +4621,7 @@ fn build_conversation_projection_row(
         can_unblock,
         reaction_support: reactions.support,
         reaction_gateway_id: reactions.gateway_id,
+        nickname,
     };
     let latest = latest_payload
         .map(|json| {
@@ -8703,13 +8748,14 @@ impl Client {
                     r.get::<_, i64>(1)?,
                     r.get::<_, bool>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut folder_context = sender_blocklist::FolderContext::default();
         let mut support_context = reactions::SupportContext::default();
         rows.into_iter()
-            .map(|(id, unread, pinned, folder)| {
+            .map(|(id, unread, pinned, folder, nickname)| {
                 let conversation_id = parse(&id)?;
                 let folder = ConversationFolder::from_db(&folder)?;
                 let (folder_reason, unblock, can_unblock) =
@@ -8726,6 +8772,7 @@ impl Client {
                     can_unblock,
                     reaction_support: reactions.support,
                     reaction_gateway_id: reactions.gateway_id,
+                    nickname,
                 })
             })
             .collect()
@@ -13082,6 +13129,50 @@ CREATE TABLE IF NOT EXISTS group_member_change_attempts(
 );
 ";
 
+const CONVERSATION_NICKNAME_AND_GROUP_NAME_MIGRATION_70: &str = "
+CREATE TABLE IF NOT EXISTS conversation_nicknames(
+ conversation_id TEXT PRIMARY KEY, nickname TEXT, logical_revision INTEGER NOT NULL,
+ writer_device_id TEXT NOT NULL, producer_device_id TEXT NOT NULL, source_sequence INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_name_change_requests(
+ request_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, target_gateway_id TEXT NOT NULL,
+ name TEXT NOT NULL, expected_name_revision INTEGER NOT NULL, requested_at_ms INTEGER NOT NULL,
+ requester_device_id TEXT NOT NULL, key_epoch INTEGER NOT NULL, state TEXT NOT NULL, refusal TEXT,
+ updated_at_ms INTEGER NOT NULL,
+ from_snapshot INTEGER NOT NULL DEFAULT 0 CHECK(from_snapshot IN (0,1)),
+ result_received INTEGER NOT NULL DEFAULT 0 CHECK(result_received IN (0,1)),
+ epoch_verified INTEGER NOT NULL DEFAULT 0 CHECK(epoch_verified IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS group_name_change_requests_owner ON group_name_change_requests(conversation_id,requester_device_id,requested_at_ms);
+CREATE INDEX IF NOT EXISTS group_name_change_requests_pending ON group_name_change_requests(target_gateway_id,requested_at_ms) WHERE state='sending' AND from_snapshot=0;
+CREATE TABLE IF NOT EXISTS group_name_change_capabilities(
+ device_id TEXT PRIMARY KEY, supported INTEGER NOT NULL CHECK(supported IN (0,1)),
+ key_epoch INTEGER NOT NULL, producer_sequence INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_name_change_attempts(
+ request_id TEXT PRIMARY KEY, begun_at_ms INTEGER NOT NULL, finished_at_ms INTEGER,
+ outcome TEXT, executor_session TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS conversation_nicknames_search_insert AFTER INSERT ON conversation_nicknames BEGIN
+  UPDATE metadata SET v=CAST(v AS INTEGER)+1 WHERE k='search_generation';
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_nicknames_search_update AFTER UPDATE OF nickname ON conversation_nicknames BEGIN
+  UPDATE metadata SET v=CAST(v AS INTEGER)+1 WHERE k='search_generation';
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_nicknames_search_delete AFTER DELETE ON conversation_nicknames BEGIN
+  UPDATE metadata SET v=CAST(v AS INTEGER)+1 WHERE k='search_generation';
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_group_meta_search_insert AFTER INSERT ON conversation_group_meta BEGIN
+  UPDATE metadata SET v=CAST(v AS INTEGER)+1 WHERE k='search_generation';
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_group_meta_search_update AFTER UPDATE OF name ON conversation_group_meta BEGIN
+  UPDATE metadata SET v=CAST(v AS INTEGER)+1 WHERE k='search_generation';
+END;
+CREATE TRIGGER IF NOT EXISTS conversation_group_meta_search_delete AFTER DELETE ON conversation_group_meta BEGIN
+  UPDATE metadata SET v=CAST(v AS INTEGER)+1 WHERE k='search_generation';
+END;
+";
+
 fn apply_rcs_media_send_status_migration_60(conn: &Connection) -> Result<(), Error> {
     let mut statement = conn.prepare(
         "SELECT sql FROM sqlite_master WHERE tbl_name='rcs_media_send_status' AND type IN ('index','trigger') AND sql IS NOT NULL",
@@ -13215,7 +13306,8 @@ fn repair_notification_reply_spike(conn: &mut Connection) -> Result<(), Error> {
 }
 /// Decoder revision seven replays applied LWW events after older clients consumed them as unknown.
 // Revision 8 reprojects retained control wires that older clients consumed as unknown.
-const DECODER_REVISION: &str = "18";
+// Revision 19 validates and applies conversation nicknames an older decoder consumed as unknown.
+const DECODER_REVISION: &str = "19";
 
 // Existing markers were written after a full scan, including applied-row hygiene.
 // Thus all applied-row arms through the stored marker have already run. Revision 14
@@ -13230,6 +13322,7 @@ fn decoder_revision_needs_applied(revision: u32) -> Option<bool> {
         16 => Some(true),
         17 => Some(false),
         18 => Some(true),
+        19 => Some(true),
         _ => None,
     }
 }
@@ -13378,6 +13471,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             networks::schema::migrate_67(&tx)?;
             networks::schema::migrate_68(&tx)?;
             tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
+            tx.execute_batch(CONVERSATION_NICKNAME_AND_GROUP_NAME_MIGRATION_70)?;
             tx.execute(
                 "INSERT INTO schema_meta(version) VALUES(?)",
                 params![SCHEMA_VERSION],
@@ -13562,7 +13656,10 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             if version < 68 {
                 networks::schema::migrate_68(&tx)?;
             }
-            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
+            if version < 69 {
+                tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
+            }
+            tx.execute_batch(CONVERSATION_NICKNAME_AND_GROUP_NAME_MIGRATION_70)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -13875,6 +13972,7 @@ fn recover_epoch_page(
                             value.get("kind").and_then(|kind| kind.as_str()),
                             Some(
                                 "conversation_pin"
+                                    | "conversation_nickname"
                                     | "conversation_folder"
                                     | "sender_blocklist"
                                     | "conversation_tone"
@@ -13933,6 +14031,9 @@ fn recover_epoch_page(
                 | PrivatePayload::GroupMemberChangeRequest { .. }
                 | PrivatePayload::GroupMemberChangeResult { .. }
                 | PrivatePayload::GroupMemberChangeCapability { .. }
+                | PrivatePayload::GroupNameChangeRequest { .. }
+                | PrivatePayload::GroupNameChangeResult { .. }
+                | PrivatePayload::GroupNameChangeCapability { .. }
                 | PrivatePayload::MessageReactions { .. }
                 | PrivatePayload::NetworkRecordsCapability(_)
                 | PrivatePayload::NetworkConnectorRegistered(_)
@@ -14268,6 +14369,43 @@ fn recover_epoch_page(
             }
             (
                 "applied",
+                PrivatePayload::ConversationNickname {
+                    conversation_id,
+                    nickname,
+                    logical_revision,
+                    writer_device_id,
+                },
+            ) => {
+                let producer = envelope.producer_device_id.to_string();
+                if !conversation_nicknames::valid_event(
+                    conversation_id,
+                    nickname.as_deref(),
+                    logical_revision,
+                    &writer_device_id,
+                    &producer,
+                ) {
+                    conn.execute("UPDATE journal SET status='quarantined',reason='invalid_payload' WHERE cursor=?", params![cursor])?;
+                    continue;
+                }
+                conversation_nicknames::apply(
+                    conn,
+                    conversation_id,
+                    nickname.as_deref(),
+                    logical_revision,
+                    &writer_device_id,
+                    &producer,
+                    envelope.producer_sequence.0,
+                )?;
+                learn_compaction(
+                    conn,
+                    Some(&format!("conversation-nickname:{conversation_id}")),
+                    &producer,
+                    to_i64(envelope.producer_sequence.0)?,
+                    envelope.compaction.as_ref(),
+                )?;
+            }
+            (
+                "applied",
                 PrivatePayload::ConversationTone {
                     seed,
                     palette_index,
@@ -14458,7 +14596,10 @@ fn recover_epoch_page(
                 "applied",
                 PrivatePayload::GroupMemberChangeRequest { .. }
                 | PrivatePayload::GroupMemberChangeResult { .. }
-                | PrivatePayload::GroupMemberChangeCapability { .. },
+                | PrivatePayload::GroupMemberChangeCapability { .. }
+                | PrivatePayload::GroupNameChangeRequest { .. }
+                | PrivatePayload::GroupNameChangeResult { .. }
+                | PrivatePayload::GroupNameChangeCapability { .. },
             ) if reason.as_deref() == Some(UNKNOWN_KIND_REASON) => {
                 conn.execute(
                     "UPDATE journal SET status='pending',reason=NULL,historical=1 WHERE cursor=?",
@@ -15104,6 +15245,9 @@ fn is_known_private_payload_kind(kind: &str) -> bool {
             | "group_member_change_request"
             | "group_member_change_result"
             | "group_member_change_capability"
+            | "group_name_change_request"
+            | "group_name_change_result"
+            | "group_name_change_capability"
             | "reaction_result"
             | "reaction_capability"
             | "message_reactions"
@@ -15115,6 +15259,7 @@ fn is_known_private_payload_kind(kind: &str) -> bool {
             | "notification_dismissal_status"
             | "app_filter"
             | "conversation_pin"
+            | "conversation_nickname"
             | "conversation_folder"
             | "sender_blocklist"
             | "sender_unblock_request"
@@ -15399,6 +15544,97 @@ fn apply_record(
                  OR (excluded.key_epoch = group_member_change_capabilities.key_epoch \
                  AND excluded.producer_sequence > group_member_change_capabilities.producer_sequence)",
                 params![producer.to_string(), supported, key_epoch, producer_sequence],
+            )?;
+        }
+        (EnvelopePurpose::Event, PrivatePayload::GroupNameChangeCapability { supported }) => {
+            let key_epoch = envelope.key_epoch;
+            let producer_sequence = envelope.producer_sequence.0 as i64;
+            conn.execute(
+                "INSERT INTO group_name_change_capabilities(device_id,supported,key_epoch,producer_sequence) \
+                 VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET \
+                 supported=excluded.supported,key_epoch=excluded.key_epoch, \
+                 producer_sequence=excluded.producer_sequence \
+                 WHERE excluded.key_epoch > group_name_change_capabilities.key_epoch \
+                 OR (excluded.key_epoch = group_name_change_capabilities.key_epoch \
+                 AND excluded.producer_sequence > group_name_change_capabilities.producer_sequence)",
+                params![producer.to_string(), supported, key_epoch, producer_sequence],
+            )?;
+        }
+        (
+            EnvelopePurpose::Event,
+            PrivatePayload::GroupNameChangeRequest {
+                request_id,
+                conversation_id,
+                target_gateway_id,
+                name,
+                expected_name_revision,
+                requested_at_ms,
+                admission_key_epoch,
+            },
+        ) => {
+            if let (true, Ok(revision)) = (
+                conversation_nicknames::valid_stored_name(&name),
+                i64::try_from(expected_name_revision),
+            ) {
+                // Only a payload whose admission epoch equals this envelope's epoch is verified.
+                let epoch_verified = admission_key_epoch == Some(envelope.key_epoch);
+                conn.execute(
+                    "INSERT INTO group_name_change_requests(request_id,conversation_id,target_gateway_id,name,expected_name_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) \
+                     VALUES(?,?,?,?,?,?,?,?,'sending',?,?,?) ON CONFLICT(request_id) DO NOTHING",
+                    params![request_id.to_string(), conversation_id.to_string(), target_gateway_id.to_string(), name,
+                        revision, requested_at_ms, producer.to_string(), envelope.key_epoch, notifications::now_ms(), historical, epoch_verified],
+                )?;
+            }
+        }
+        (
+            EnvelopePurpose::Event,
+            PrivatePayload::GroupNameChangeResult {
+                request_id,
+                conversation_id,
+                target_gateway_id,
+                state,
+                reason,
+            },
+        ) => {
+            if producer != target_gateway_id {
+                return Ok(Some(Q::InvalidPayload));
+            }
+            let Some(outcome) = GroupNameChangeOutcome::from_wire(&state) else {
+                return Ok(Some(Q::InvalidPayload));
+            };
+            // Validate the reason against the outcome before the result consumes the request's slot.
+            let refusal = match (outcome, reason.as_deref()) {
+                (GroupNameChangeOutcome::NotDone, Some(raw)) => {
+                    let Some(refusal) = GroupNameChangeRefusal::from_wire(raw) else {
+                        return Ok(Some(Q::InvalidPayload));
+                    };
+                    Some(refusal)
+                }
+                (GroupNameChangeOutcome::NotDone, None) => {
+                    return Ok(Some(Q::InvalidPayload));
+                }
+                (GroupNameChangeOutcome::Done | GroupNameChangeOutcome::Unknown, None) => None,
+                (GroupNameChangeOutcome::Done | GroupNameChangeOutcome::Unknown, Some(_)) => {
+                    return Ok(Some(Q::InvalidPayload));
+                }
+            };
+            group_name_change::settle(
+                conn,
+                conversation_id,
+                ctx.device_id,
+                notifications::now_ms(),
+            )?;
+            conn.execute(
+                "UPDATE group_name_change_requests SET state=?,refusal=?,updated_at_ms=?,result_received=1 WHERE request_id=? AND conversation_id=? AND target_gateway_id=? AND requester_device_id=? AND result_received=0 AND (state='sending' OR (state='not_done' AND refusal='expired'))",
+                params![
+                    outcome.as_wire(),
+                    refusal.map(GroupNameChangeRefusal::as_wire),
+                    notifications::now_ms(),
+                    request_id.to_string(),
+                    conversation_id.to_string(),
+                    target_gateway_id.to_string(),
+                    ctx.device_id.to_string()
+                ],
             )?;
         }
         (
@@ -16063,6 +16299,35 @@ fn apply_record(
                 conn,
                 conversation_id,
                 pinned,
+                logical_revision,
+                &writer_device_id,
+                &producer,
+                envelope.producer_sequence.0,
+            )?;
+        }
+        (
+            EnvelopePurpose::Event,
+            PrivatePayload::ConversationNickname {
+                conversation_id,
+                nickname,
+                logical_revision,
+                writer_device_id,
+            },
+        ) => {
+            let producer = producer.to_string();
+            if !conversation_nicknames::valid_event(
+                conversation_id,
+                nickname.as_deref(),
+                logical_revision,
+                &writer_device_id,
+                &producer,
+            ) {
+                return Ok(Some(Q::InvalidPayload));
+            }
+            conversation_nicknames::apply(
+                conn,
+                conversation_id,
+                nickname.as_deref(),
                 logical_revision,
                 &writer_device_id,
                 &producer,
