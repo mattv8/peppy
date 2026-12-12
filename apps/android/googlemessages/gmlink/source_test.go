@@ -21,6 +21,8 @@ var allowedLibgmCalls = map[string]bool{
 	"FinishGaiaPairing":        true, "Connect": true, "Disconnect": true, "ListConversations": true, "GetConversation": true,
 	"GetOrCreateConversation": true, "SendMessage": true, "SendReaction": true, "FetchMessages": true, "SetTyping": true, "UnpairGaia": true,
 	"AddParticipantToRCSGroup": true, "RemoveParticipantFromRCSGroup": true,
+	// Owner approved 2026-12-11: the RENAME_GROUP status of UpdateConversation only. UpdateConversation stays forbidden.
+	"RenameRCSGroup": true,
 	// Pre-existing names the scan now reads as method values or field reads. None is a membership RPC.
 	"Config":           true,                        // Field read of the client config for the account email (link.go).
 	"SetActiveSession": true,                        // Sends GET_UPDATES to activate the session (link.go); a pre-existing read RPC, not a send or membership call.

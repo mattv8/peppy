@@ -24,6 +24,8 @@ private class GoLinkHandle(private val link: Link) : LinkHandle {
     override fun commitPreparedReaction(requestJson: String): String = link.commitPreparedReaction(requestJson)
     override fun prepareGroupMemberChange(requestJson: String): String = link.prepareGroupMemberChange(requestJson)
     override fun commitPreparedGroupMemberChange(requestJson: String): String = link.commitPreparedGroupMemberChange(requestJson)
+    override fun prepareGroupRename(requestJson: String): String = link.prepareGroupRename(requestJson)
+    override fun commitPreparedGroupRename(requestJson: String): String = link.commitPreparedGroupRename(requestJson)
     override fun bindNativeRcsRoute(ticketId: String, linkGeneration: Long, sessionGeneration: Long, contextRevision: Long, mappingRevision: Long, observedAtMs: Long): String =
         link.bindNativeRcsRoute(ticketId, linkGeneration, sessionGeneration, contextRevision, mappingRevision, observedAtMs)
     override fun withNativeRcsTargetClassification(ticketId: String, classifier: NativeRcsTargetClassifier): Boolean =

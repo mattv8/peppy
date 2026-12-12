@@ -40,7 +40,7 @@ grep -Eq 'commitPreparedReaction\(java\.lang\.String\)' "$signature" || {
 	printf '%s\n' 'generated Link.commitPreparedReaction is missing' >&2
 	return 1 2>/dev/null || exit 1
 }
-for method in prepareGroupMemberChange commitPreparedGroupMemberChange uploadRcsMedia downloadRcsMedia createRcsGroup; do
+for method in prepareGroupMemberChange commitPreparedGroupMemberChange prepareGroupRename commitPreparedGroupRename uploadRcsMedia downloadRcsMedia createRcsGroup; do
 	grep -Eq "${method}\\(java\\.lang\\.String\\)" "$signature" || {
 		printf '%s\n' "generated Link.$method is missing" >&2
 		return 1 2>/dev/null || exit 1

@@ -10,6 +10,7 @@ import dev.peppy.mobile.gateway.NativeGateway
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import uniffi.peppy_mobile_bindings.NativeClient
+import uniffi.peppy_mobile_bindings.NativeClientInterface
 import uniffi.peppy_mobile_bindings.NativePendingGroupCarrierRoute
 
 /** Collaborators used by the link runtime. */
@@ -54,6 +55,10 @@ internal data class LinkServiceDeps(
     val wakeGatewayForReactionCapability: (Context) -> Unit,
     val publishGroupMemberChangeCapability: (Context, Boolean) -> Boolean,
     val wakeGatewayForGroupMemberChangeCapability: (Context) -> Unit,
+    val publishGroupNameChangeCapability: (Context, Boolean) -> Boolean,
+    val wakeGatewayForGroupNameChangeCapability: (Context) -> Unit,
+    /** The group-rename core over the gateway client each pass pins; it backs discovery, startup settlement and the rename pass. A test replaces it to observe them. */
+    val groupNameChangeCore: (() -> NativeClientInterface?) -> RcsGroupNameChangeCore?,
     val groupRouteListing: (() -> NativePendingGroupCarrierRoute?) -> NativePendingGroupCarrierRoute?,
     val nativeSendExecution: (RcsNativeCommand, () -> RcsNativeSendOutcome?) -> RcsNativeSendOutcome?,
 ) {
@@ -93,6 +98,15 @@ internal data class LinkServiceDeps(
             wakeGatewayForGroupMemberChangeCapability = { context ->
                 GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_GROUP_MEMBER_CAPABILITY)
             },
+            publishGroupNameChangeCapability = { context, supported ->
+                val client = NativeGateway.open(context) ?: return@LinkServiceDeps false
+                client.publishGroupNameChangeCapability(supported)
+                true
+            },
+            wakeGatewayForGroupNameChangeCapability = { context ->
+                GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_GROUP_NAME_CAPABILITY)
+            },
+            groupNameChangeCore = { open -> pinnedGroupNameChangeCore(open) },
             groupRouteListing = { list -> list() },
             nativeSendExecution = { _, execute -> execute() },
         )
