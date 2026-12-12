@@ -214,6 +214,13 @@ class DiagnosticsLogTest {
             "commit_not_entered",
         )).joinToString(",") { (code, name) -> "$code:$name" }
         assertTrue(header.contains("group_member($memberChangeCodes)"))
+        assertTrue(header.contains("30:rcs_group_name_capability,31:rcs_group_name_result"))
+        val nameChangeCodes = (443..460).zip(listOf(
+            "pending_failed", "begin_failed", "refused", "owner_not_current", "prepare_failed", "prepare_busy",
+            "prepare_refused", "owner_changed", "commit_failed", "done", "commit_rejected", "commit_expired",
+            "outcome_unknown", "attempt_failed", "record_failed", "settle_failed", "capability_failed", "commit_not_entered",
+        )).joinToString(",") { (code, name) -> "$code:$name" }
+        assertTrue(header.contains("group_name($nameChangeCodes)"))
         assertTrue(header.contains("40:provider_reads"))
         assertTrue(header.contains("45:provider_failure_high_water_page"))
         assertTrue(header.contains("59:recheck_provider_changed"))
