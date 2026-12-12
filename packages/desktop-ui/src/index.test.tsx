@@ -1023,7 +1023,7 @@ describe("desktop UI controls", () => {
     const conversation = screen.getByRole("button", { name: `${name} Hi` });
     const title = within(conversation).getByText(name);
     expect(title).toHaveTextContent(name);
-    expect(title).toHaveAttribute("title", name);
+    expect(title.closest("b")).toHaveAttribute("title", name);
   });
 
   it("offers a cancellable inline delete confirmation only for blank draft rows", () => {

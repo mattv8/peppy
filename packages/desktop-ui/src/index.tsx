@@ -36,7 +36,7 @@ export {
 } from "./phone";
 import "./styles.css";
 import "./avatar-palette.generated.css";
-export { CircleCheck, Eye, EyeOff, Pencil, RefreshCw, Send, SmilePlus, Timer } from "lucide-react";
+export { CircleCheck, Eye, EyeOff, Pencil, RefreshCw, Send, SmilePlus, Timer, Undo2 } from "lucide-react";
 export { NetworkGlyph } from "./network-icons";
 // ux.md §0 plugin and connector icons.
 export { Database, Globe, List, MessageSquareText, Puzzle, Settings } from "lucide-react";
@@ -120,7 +120,7 @@ export {
 export { AppTitlebar, detectPlatform } from "./AppTitlebar";
 export { COMPOSER_TEXTAREA_ID, Composer, mapSelectionThroughEdit } from "./Composer";
 export { ConnectionDot } from "./ConnectionDot";
-export { ConversationList, isPopoutMode, type Conversation, type ConversationListProps, type PopoutMode } from "./ConversationList";
+export { ConversationList, isPopoutMode, type Conversation, type ConversationListProps, type ConversationRenameDraft, type ConversationRenameLabels, type ConversationRenameMode, type ConversationRenameStatus, type PopoutMode } from "./ConversationList";
 export { NavButtons, isNavigationPosition, type NavigationExtraItem, type NavigationItem, type NavigationOverflowTarget, type NavigationPosition, type NavigationTarget, type NavigationView } from "./NavButtons";
 export { Panel } from "./Panel";
 export { RecipientChipInput, type RecipientChip, type RecipientChipInputProps, type RecipientSuggestion } from "./RecipientChipInput";

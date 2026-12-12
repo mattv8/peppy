@@ -857,7 +857,7 @@ describe("reaction hints when a conversation cannot take a reply", () => {
 
   it("says react only in a conversation the user has left", async () => {
     await openConversation("conv-reaction-text", [], (conversation) => {
-      conversation.group = { name: "Old crew", members: [], canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false, notices: [], state: "withdrawn", memberRevision: "4" };
+      conversation.group = { name: "Old crew", members: [], canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false, notices: [], state: "withdrawn", memberRevision: "4" };
     });
     expect(document.querySelector("[data-reaction-reply]")).toBeNull();
     expect(document.getElementById("message-reaction-hint-react")).toHaveTextContent(/^Press Enter to react\.$/);

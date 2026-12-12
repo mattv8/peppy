@@ -40,7 +40,7 @@ function seedGroup(group: Partial<GroupView> = {}) {
     unread: 0,
     participants: [ALEX, SAM, OTHER],
     messages: [{ id: "message-group-1", revision: "1", sender: "other", senderAddress: ALEX, body: "Plans for Saturday?", timestamp: "1000", transport: "rcs", attachments: [] }],
-    group: { name: "Weekend crew", members: [ALEX, SAM, OTHER], state: "live", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, canChangeMembers: true, memberChanges: [], memberChangeSettling: false, notices: [], ...group },
+    group: { name: "Weekend crew", members: [ALEX, SAM, OTHER], state: "live", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, canChangeMembers: true, canChangeName: false, memberChanges: [], memberChangeSettling: false, notices: [], ...group },
   } as ConversationView);
   host.drafts.set(GROUP, { id: `draft-${GROUP}`, conversationId: GROUP, text: "", recipientIds: [], attachmentIds: [], gatewayId: GATEWAY, simId: "sim-2", revision: "1" } as Parameters<Host["drafts"]["set"]>[1]);
 }
@@ -589,7 +589,7 @@ function seedSecondGroup() {
     unread: 0,
     participants: [ALEX, SAM, OTHER],
     messages: [],
-    group: { name: "Second crew", members: [ALEX, SAM, OTHER], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: true, memberChanges: [], memberChangeSettling: false, notices: [] },
+    group: { name: "Second crew", members: [ALEX, SAM, OTHER], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: true, canChangeName: false, memberChanges: [], memberChangeSettling: false, notices: [] },
   } as ConversationView);
 }
 

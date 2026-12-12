@@ -341,7 +341,7 @@ describe("group sender attribution", () => {
         state: "unlinked",
         memberRevision: "3",
         canCreate: false,
-        createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false,
+        createNeedsConfirmation: false, canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false,
         notices: [{ kind: "added", member: "+18015551235", atMs: "1788434459000" }],
       },
       messages: [
@@ -365,7 +365,7 @@ describe("group sender attribution", () => {
     host.conversations[0] = {
       ...host.conversations[0],
       participants: ["+18015551234"],
-      group: { members: ["+18015551234", "+18015551235"], state: "unlinked", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false, notices: [] },
+      group: { members: ["+18015551234", "+18015551235"], state: "unlinked", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false, notices: [] },
       messages: [
         { id: "mms-solo-first", revision: "1", sender: "other", senderAddress: "+18015551234", body: "Solo first", timestamp: "1788434460000", transport: "mms", attachments: [] },
         { id: "mms-solo-last", revision: "1", sender: "other", senderAddress: "+18015551234", body: "Solo last", timestamp: "1788434461000", transport: "mms", attachments: [] },
@@ -2302,7 +2302,7 @@ describe("lazy conversation history", () => {
     host.conversations[0] = {
       ...host.conversations[0],
       participants: ["+18015551234", "+18015551235"],
-      group: { members: ["+18015551234", "+18015551235"], state: "unlinked", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false, notices: [{ kind: "added", member: "+18015551235", atMs: "1788435125000" }] },
+      group: { members: ["+18015551234", "+18015551235"], state: "unlinked", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false, notices: [{ kind: "added", member: "+18015551235", atMs: "1788435125000" }] },
       messages: [
         { ...template, id: "group-first", body: "Group first", sender: "other", senderAddress: "+18015551234", transport: "rcs", status: "sent", timestamp: "1788435100000", attachments: [] },
         { ...template, id: "group-last", body: "Group last", sender: "other", senderAddress: "+18015551234", transport: "rcs", status: "sent", timestamp: "1788435110000", attachments: [] },

@@ -3,7 +3,7 @@ import { ActionMenu, actionMenuPosition, type ActionMenuAnchor, type ActionMenuD
 
 export const CONVERSATION_ROW_MENU_ID = "conversation-row-menu";
 const CONVERSATION_ROW_MENU_NOTE_ID = "conversation-row-menu-note";
-export type ConversationRowMenuAction = "pin" | "unpin" | "archive" | "restore" | "spam" | "not-spam";
+export type ConversationRowMenuAction = "pin" | "unpin" | "rename-me" | "rename-everyone" | "clear-nickname" | "archive" | "restore" | "spam" | "not-spam";
 export type ConversationRowMenuItem = ActionMenuItem & { action: ConversationRowMenuAction; opensDialog: boolean };
 export type ConversationRowMenuEntry = ConversationRowMenuItem | "separator";
 export type ConversationRowMenuAnchor = ActionMenuAnchor;

@@ -50,6 +50,7 @@ import { canonicalRecipientAddress } from "@peppy/desktop-ui";
 import { fixtureRcsMediaMessages } from "./rcsMediaFixtures";
 import { quoteExcerpt } from "../replies/excerpt";
 import { dismissMemberChange, requestMemberChange } from "./fixtureGroupMemberChanges";
+import { dismissGroupNameChange, isWithinNameLimits, normalizeConversationName, requestGroupNameChange } from "./fixtureGroupNameChanges";
 import type { MessageReplyView } from "@peppy/generated/message";
 
 type FixtureConversationInput = Omit<ConversationView, "recipientlessDraft" | "draftOnly" | "composeIntent" | "pinned" | "folder" | "canUnblock"> & Partial<Pick<ConversationView, "recipientlessDraft" | "draftOnly" | "composeIntent" | "pinned" | "folder" | "canUnblock">>;
@@ -202,10 +203,17 @@ fixtureSnapshot.conversations.push(fixtureConversation({ id: "conv-sam", name: "
 
 // Group fixtures, one per UX state (ux-spec §2, §4, §7). Member addresses are fixture-only.
 const fixtureGroupMembers = ["+15555550142", "+15555550199"];
-const fixtureGroupDefaults = { canChangeMembers: false, memberChanges: [], memberChangeSettling: false };
+const fixtureGroupDefaults = { canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false };
 let fixtureMemberChangeCount = 0;
+let fixtureNameChangeCount = 0;
 const fixtureGroupOf = (conversationId: string) => fixtureSnapshot.conversations.find((conversation) => conversation.id === conversationId)?.group;
 const fixtureGroupWithChange = (requestId: string) => fixtureSnapshot.conversations.map((conversation) => conversation.group).find((group) => group?.memberChanges.some((change) => change.requestId === requestId));
+const fixtureGroupWithNameChange = (requestId: string) => fixtureSnapshot.conversations.map((conversation) => conversation.group).find((group) => group?.nameChange?.requestId === requestId);
+/** Test hook: sets whether a fixture group may take a shared-name change, as a roster snapshot reports it. */
+export function setFixtureGroupCanChangeNameForTests(conversationId: string, canChangeName: boolean): void {
+  const group = fixtureGroupOf(conversationId);
+  if (group) group.canChangeName = canChangeName;
+}
 const fixtureGroupNamed = (name: string, group: Pick<GroupView, "state" | "memberRevision">): GroupView => ({ ...fixtureGroupDefaults, name, members: fixtureGroupMembers, canCreate: false, createNeedsConfirmation: false, notices: [], ...group });
 fixtureSnapshot.conversations.push(...([
   { id: "conv-group-live", name: "Weekend crew", preview: "Saturday works", unread: 0, participants: fixtureGroupMembers, group: { ...fixtureGroupNamed("Weekend crew", { state: "live", memberRevision: "3" }), notices: [{ kind: "added", member: "+15555550199", atMs: "1788434100000" }, { kind: "renamed", name: "Weekend crew", atMs: "1788434150000" }] }, messages: [
@@ -1195,6 +1203,15 @@ export const fixtureBridge: DesktopBridge = {
     const group = fixtureGroupWithChange(requestId);
     if (group) dismissMemberChange(group, requestId);
   },
+  request_group_name_change: async (input) => {
+    const group = fixtureGroupOf(input.conversationId);
+    if (!group) return { accepted: false, reason: "group_unavailable" };
+    return requestGroupNameChange(group, input.name, `fixture-name-change-${++fixtureNameChangeCount}`);
+  },
+  dismiss_group_name_change: async (requestId) => {
+    const group = fixtureGroupWithNameChange(requestId);
+    if (group) dismissGroupNameChange(group, requestId);
+  },
   load_state: async (conversationId, historyFromMessageId, options) => {
     const redirectedTo = conversationId ? fixtureRedirects.get(conversationId) : undefined;
     if (options?.conversationOnly) {
@@ -1397,6 +1414,17 @@ export const fixtureBridge: DesktopBridge = {
     const conversation = fixtureSnapshot.conversations.find(item => item.id === conversationId);
     if (!conversation) throw fixtureError("not-found", "The requested stored item was not found.");
     conversation.pinned = pinned;
+  },
+  set_conversation_nickname: async (conversationId, nickname) => {
+    const conversation = fixtureSnapshot.conversations.find(item => item.id === conversationId);
+    if (!conversation) throw fixtureError("not-found", "The requested stored item was not found.");
+    const normalized = nickname === null ? "" : normalizeConversationName(nickname);
+    if (!normalized) {
+      delete conversation.nickname;
+      return;
+    }
+    if (!isWithinNameLimits(normalized)) throw fixtureError("invalid-request", "The conversation nickname is invalid.");
+    conversation.nickname = normalized;
   },
   set_conversation_folder: async (conversationId, folder) => {
     const conversation = fixtureSnapshot.conversations.find(item => item.id === conversationId);

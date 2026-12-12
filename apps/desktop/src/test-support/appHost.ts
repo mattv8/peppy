@@ -4,6 +4,7 @@ import { conversationWireDefaults } from "./conversationWireDefaults";
 import { bridge, type ContactBookView, type ConversationView, type DesktopSnapshot, type Draft, type DraftInput, type GatewayView, type SendDraftInput } from "../bridge/bridge";
 import type { GroupView } from "@peppy/desktop-ui/bridge-contracts";
 import { dismissMemberChange, type MemberChangeOutcome, requestMemberChange, settleMemberChange, setRoster } from "../bridge/fixtureGroupMemberChanges";
+import { dismissGroupNameChange, type GroupNameChangeOutcome, requestGroupNameChange, settleGroupNameChange } from "../bridge/fixtureGroupNameChanges";
 import type { MemberChangeRequest, MemberChangeResult } from "../group/memberChangeTypes";
 
 const APP_HOST_RECIPIENT_PATTERN = /^\+[1-9]\d{6,14}$/;
@@ -47,6 +48,7 @@ class IssuedDraftMap extends Map<string, Draft> {
 export function createHost() {
   let created = 0;
   let memberChangeCount = 0;
+  let nameChangeCount = 0;
   /** Every draft ID this host has issued, or seen enter its draft map: none is handed out again. */
   const issuedDraftIds = new Set<string>();
   /** The issue sequence of each minted draft, the order native `local_order` gives; a seeded draft has none. */
@@ -130,6 +132,9 @@ export function createHost() {
     sent: [] as Draft[],
     memberChangeRequests: [] as Parameters<typeof bridge.request_group_member_change>[0][],
     dismissedMemberChanges: [] as string[],
+    nameChangeRequests: [] as Parameters<typeof bridge.request_group_name_change>[0][],
+    dismissedNameChanges: [] as string[],
+    nicknameUpdates: [] as Array<{ conversationId: string; nickname: string | null }>,
     load(conversationId?: string): DesktopSnapshot {
       const known = [
         ...host.conversations.map((c) => c.id),
@@ -215,11 +220,52 @@ export function createHost() {
       const group = host.groupOf(conversationId);
       if (group) group.canChangeMembers = canChangeMembers;
     },
+    /** A group name change: refusals come back synchronously; an accepted request is a sending name (see fixtureGroupNameChanges.ts). */
+    requestGroupNameChange(input: Parameters<typeof bridge.request_group_name_change>[0]): ReturnType<typeof requestGroupNameChange> {
+      host.nameChangeRequests.push(input);
+      const group = host.groupOf(input.conversationId);
+      if (!group) return { accepted: false, reason: "group_unavailable" };
+      return requestGroupNameChange(group, input.name, `name-change-${++nameChangeCount}`);
+    },
+    /** Drives an outcome the native core would report later. `done` applies the name to the group. */
+    settleGroupNameChange(requestId: string, outcome: GroupNameChangeOutcome): void {
+      const group = host.groupWithNameChange(requestId);
+      if (group) settleGroupNameChange(group, requestId, outcome);
+    },
+    dismissGroupNameChange(requestId: string): void {
+      host.dismissedNameChanges.push(requestId);
+      const group = host.groupWithNameChange(requestId);
+      if (group) dismissGroupNameChange(group, requestId);
+    },
+    /** Sets the shared group name, as a roster or rename snapshot would. */
+    setGroupName(conversationId: string, name: string): void {
+      const group = host.groupOf(conversationId);
+      if (group) group.name = name;
+    },
+    /** Sets the group's name permission; a reason explains why it is unavailable. */
+    setGroupCanChangeName(conversationId: string, canChangeName: boolean, reason?: GroupView["nameChangeUnavailableReason"]): void {
+      const group = host.groupOf(conversationId);
+      if (!group) return;
+      group.canChangeName = canChangeName;
+      if (reason === undefined) delete group.nameChangeUnavailableReason;
+      else group.nameChangeUnavailableReason = reason;
+    },
+    /** Records and applies a personal nickname; `null` clears it, as `set_conversation_nickname` does. */
+    setConversationNickname(conversationId: string, nickname: string | null): void {
+      host.nicknameUpdates.push({ conversationId, nickname });
+      const conversation = host.conversations.find((item) => item.id === conversationId);
+      if (!conversation) return;
+      if (nickname === null) delete conversation.nickname;
+      else conversation.nickname = nickname;
+    },
     groupOf(conversationId: string): GroupView | undefined {
       return host.conversations.find((conversation) => conversation.id === conversationId)?.group;
     },
     groupWithChange(requestId: string): GroupView | undefined {
       return host.conversations.map((conversation) => conversation.group).find((group) => group?.memberChanges.some((change) => change.requestId === requestId));
+    },
+    groupWithNameChange(requestId: string): GroupView | undefined {
+      return host.conversations.map((conversation) => conversation.group).find((group) => group?.nameChange?.requestId === requestId);
     },
     save(input: DraftInput): Draft {
       if (host.failSaves) throw host.failSaves;
@@ -564,6 +610,9 @@ export function installAppHost(
   vi.spyOn(bridge, "end_compose_intent").mockImplementation(async input => host.endComposeIntent(input));
   vi.spyOn(bridge, "request_group_member_change").mockImplementation(async input => host.requestGroupMemberChange(input));
   vi.spyOn(bridge, "dismiss_group_member_change").mockImplementation(async requestId => host.dismissGroupMemberChange(requestId));
+  vi.spyOn(bridge, "request_group_name_change").mockImplementation(async input => host.requestGroupNameChange(input));
+  vi.spyOn(bridge, "dismiss_group_name_change").mockImplementation(async requestId => host.dismissGroupNameChange(requestId));
+  vi.spyOn(bridge, "set_conversation_nickname").mockImplementation(async (conversationId, nickname) => host.setConversationNickname(conversationId, nickname));
   vi.spyOn(bridge, "pick_attachments").mockResolvedValue([
     {
       id: "file-1",
