@@ -124,6 +124,43 @@ pub(super) fn native_group_member_change_job(
     }
 }
 
+pub(super) fn group_name_change_refusal(
+    reason: NativeGroupNameChangeRefusal,
+) -> peppy_client_core::GroupNameChangeRefusal {
+    use peppy_client_core::GroupNameChangeRefusal as Core;
+    match reason {
+        NativeGroupNameChangeRefusal::Expired => Core::Expired,
+        NativeGroupNameChangeRefusal::GroupUnavailable => Core::GroupUnavailable,
+        NativeGroupNameChangeRefusal::LinkUnavailable => Core::LinkUnavailable,
+        NativeGroupNameChangeRefusal::Rejected => Core::Rejected,
+        NativeGroupNameChangeRefusal::Busy => Core::Busy,
+    }
+}
+
+pub(super) fn native_group_name_change_refusal(
+    reason: peppy_client_core::GroupNameChangeRefusal,
+) -> NativeGroupNameChangeRefusal {
+    use peppy_client_core::GroupNameChangeRefusal as Core;
+    match reason {
+        Core::Expired => NativeGroupNameChangeRefusal::Expired,
+        Core::GroupUnavailable => NativeGroupNameChangeRefusal::GroupUnavailable,
+        Core::LinkUnavailable => NativeGroupNameChangeRefusal::LinkUnavailable,
+        Core::Rejected => NativeGroupNameChangeRefusal::Rejected,
+        Core::Busy => NativeGroupNameChangeRefusal::Busy,
+    }
+}
+
+pub(super) fn native_group_name_change_job(
+    job: peppy_client_core::GroupNameChangeJob,
+) -> NativeGroupNameChangeJob {
+    NativeGroupNameChangeJob {
+        request_id: job.request_id.to_string(),
+        conversation_id: job.conversation_id.to_string(),
+        google_conversation_id: job.google_conversation_id,
+        name: job.name,
+    }
+}
+
 pub(super) fn native_reaction_refusal(reason: ReactionRefusal) -> NativeReactionRefusal {
     match reason {
         ReactionRefusal::Expired => NativeReactionRefusal::Expired,

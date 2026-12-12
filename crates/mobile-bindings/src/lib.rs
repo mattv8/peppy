@@ -753,6 +753,41 @@ pub enum NativeGroupMemberChangeAttemptDecision {
     NotPending,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NativeGroupNameChangeRefusal {
+    Expired,
+    GroupUnavailable,
+    LinkUnavailable,
+    Rejected,
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NativeGroupNameChangeOutcome {
+    Done,
+    NotDone,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeGroupNameChangeJob {
+    pub request_id: String,
+    pub conversation_id: String,
+    pub google_conversation_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum NativeGroupNameChangeAttemptDecision {
+    Proceed {
+        job: NativeGroupNameChangeJob,
+    },
+    Refused {
+        reason: NativeGroupNameChangeRefusal,
+    },
+    NotPending,
+}
+
 /// One reaction entry as the RCS link reported it, before core canonicalises the addresses.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NativeRcsReactionEntry {
@@ -1106,6 +1141,8 @@ pub struct NativePlaintextHandle {
 
 #[cfg(test)]
 mod group_member_change_binding_tests;
+#[cfg(test)]
+mod group_name_change_binding_tests;
 
 /// Admits one operation against the native handle. The lifetime mutex is held
 /// only long enough to clone the shared core `Client` handle; `operation` then
@@ -3480,6 +3517,90 @@ impl NativeClient {
         with_client(&self.client, |client| {
             client.release_group_member_change_fences(refresh_marker, &snapshot_token)
         })
+    }
+
+    pub fn set_conversation_nickname(
+        &self,
+        conversation_id: String,
+        nickname: Option<String>,
+    ) -> Result<(), MobileBindingsError> {
+        let conversation_id = parse_id(&conversation_id)?;
+        with_client(&self.client, |client| {
+            client.set_conversation_nickname(conversation_id, nickname)
+        })
+    }
+
+    pub fn publish_group_name_change_capability(
+        &self,
+        supported: bool,
+    ) -> Result<(), MobileBindingsError> {
+        with_client(&self.client, |client| {
+            client.publish_group_name_change_capability(supported)
+        })
+    }
+
+    pub fn pending_group_name_change_jobs(
+        &self,
+    ) -> Result<Vec<NativeGroupNameChangeJob>, MobileBindingsError> {
+        with_client(&self.client, Client::pending_group_name_change_jobs)
+            .map(|jobs| jobs.into_iter().map(native_group_name_change_job).collect())
+    }
+
+    pub fn begin_group_name_change_attempt(
+        &self,
+        request_id: String,
+    ) -> Result<NativeGroupNameChangeAttemptDecision, MobileBindingsError> {
+        let request_id = parse_id(&request_id)?;
+        with_client(&self.client, |client| {
+            client.begin_group_name_change_attempt(request_id)
+        })
+        .map(|decision| match decision {
+            peppy_client_core::GroupNameChangeAttemptDecision::Proceed(job) => {
+                NativeGroupNameChangeAttemptDecision::Proceed {
+                    job: native_group_name_change_job(job),
+                }
+            }
+            peppy_client_core::GroupNameChangeAttemptDecision::Refused(reason) => {
+                NativeGroupNameChangeAttemptDecision::Refused {
+                    reason: native_group_name_change_refusal(reason),
+                }
+            }
+            peppy_client_core::GroupNameChangeAttemptDecision::NotPending => {
+                NativeGroupNameChangeAttemptDecision::NotPending
+            }
+        })
+    }
+
+    pub fn record_group_name_change_outcome(
+        &self,
+        request_id: String,
+        outcome: NativeGroupNameChangeOutcome,
+        reason: Option<NativeGroupNameChangeRefusal>,
+    ) -> Result<(), MobileBindingsError> {
+        let request_id = parse_id(&request_id)?;
+        let outcome = match outcome {
+            NativeGroupNameChangeOutcome::Done => peppy_client_core::GroupNameChangeOutcome::Done,
+            NativeGroupNameChangeOutcome::NotDone => {
+                peppy_client_core::GroupNameChangeOutcome::NotDone
+            }
+            NativeGroupNameChangeOutcome::Unknown => {
+                peppy_client_core::GroupNameChangeOutcome::Unknown
+            }
+        };
+        with_client(&self.client, |client| {
+            client.record_group_name_change_outcome(
+                request_id,
+                outcome,
+                reason.map(group_name_change_refusal),
+            )
+        })
+    }
+
+    pub fn settle_interrupted_group_name_change_attempts(&self) -> Result<(), MobileBindingsError> {
+        with_client(
+            &self.client,
+            Client::settle_interrupted_group_name_change_attempts,
+        )
     }
 
     pub fn pending_reaction_jobs(&self) -> Result<Vec<NativeReactionJob>, MobileBindingsError> {
