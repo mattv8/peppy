@@ -7,7 +7,7 @@ import type {
   ContactNameCandidates, RecipientSuggestion, RestorableContact, SearchIndexProgress, SendDraftInput, SendResultView, StartHistorySearchInput,
   BillingSummaryView, HostedSignInProvider, PurchaseOptions, StartupStatus, StoreProduct,
   AccountAccessResult, AttachmentRetentionStateDto, AttachmentRetentionStatusResult, ConversationFolder, NotificationPersistence, NotificationPersistenceSettings, PastedImage, ReactionSubmitView,
-  TypingSignal, BrowserUnlockResult, GroupMemberChangeReason,
+  TypingSignal, BrowserUnlockResult, GroupMemberChangeReason, GroupNameChangeReason,
 } from "@peppy/desktop-ui/bridge-contracts";
 import { DEFAULT_NOTIFICATION_PERSISTENCE, notificationPersistence } from "@peppy/desktop-ui/bridge-contracts";
 import { MCP_ENABLE_TIMEOUT_MS } from "@peppy/browser-runtime/enrollment-deadlines";
@@ -545,6 +545,10 @@ export class BrowserBridge implements DesktopBridge {
   }
   /** The core answers with an empty object; the renderer contract is void, so the value is discarded here. */
   public async dismiss_group_member_change(requestId: string): Promise<void> { await this.call("dismiss_group_member_change", { requestId }); }
+  public request_group_name_change(input: { conversationId: string; name: string }): Promise<{ accepted: true; requestId: string } | { accepted: false; reason: GroupNameChangeReason }> {
+    return this.call("request_group_name_change", { input });
+  }
+  public async dismiss_group_name_change(requestId: string): Promise<void> { await this.call("dismiss_group_name_change", { requestId }); }
   public send_again(input: { messageId: string; gatewayId: string; simId: string }): Promise<{ messageId: string }> { return this.call("send_again", input); }
   public mark_seen(visibleMessageIds: string[]): Promise<void> { return this.call("mark_seen", { visibleMessageIds }); }
   /** Copies first; the read mark runs only after the clipboard accepts the code. */
@@ -566,6 +570,7 @@ export class BrowserBridge implements DesktopBridge {
     return changed.toString();
   }
   public set_conversation_pinned(conversationId: string, pinned: boolean): Promise<void> { return this.call("set_conversation_pinned", { conversationId, pinned }); }
+  public set_conversation_nickname(conversationId: string, nickname: string | null): Promise<void> { return this.call("set_conversation_nickname", { conversationId, nickname }); }
   public set_conversation_folder(conversationId: string, folder: ConversationFolder): Promise<void> {
     if (!CONVERSATION_FOLDERS.includes(folder)) return Promise.reject(new BrowserBridgeError("invalid-request", "Invalid conversation folder."));
     return this.call("set_conversation_folder", { conversationId, folder });

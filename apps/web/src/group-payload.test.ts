@@ -3,19 +3,19 @@ import type { ConversationView, DesktopSnapshot, LocalSearchPage, MessageView, M
 import { groupDraftFields, normalizeGroupSnapshot, normalizeLocalSearchPage, normalizeMessageWindow, parseConversationSource, parseGroupView, parseSendResult, parseTypingSignal } from "./group-payload";
 import { conversationWireDefaults } from "../../desktop/src/test-support/conversationWireDefaults";
 
-/** Member-change fields every group view carries; no request is in flight in these fixtures. */
-const memberChangeFields = { canChangeMembers: false, memberChanges: [], memberChangeSettling: false };
+/** Change-permission and request fields every group view carries; no request is in flight in these fixtures. */
+const changeFields = { canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false };
 
 /** Wire fixtures, one per UX state in ux-spec §12 and contracts §6. */
 const fixtures = {
-  liveNamed: { name: "Weekend crew", members: ["+15551230001", "+15551230002"], state: "live", memberRevision: "4", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
-  liveUnnamed: { members: ["+15551230001", "+15551230002", "+15551230003"], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
-  paused: { name: "Weekend crew", members: ["+15551230001", "+15551230002"], state: "paused", memberRevision: "5", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
-  mms: { members: ["+18015551234", "+15555550199"], state: "unlinked", memberRevision: "2", canCreate: true, createNeedsConfirmation: false, ...memberChangeFields },
-  proving: { members: ["+18015551234", "+15555550199"], state: "proving", memberRevision: "2", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
-  withdrawn: { members: ["+15551230001"], state: "withdrawn", memberRevision: "9", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
-  createUnconfirmed: { members: ["+15551230001", "+15551230002"], state: "unlinked", memberRevision: "1", canCreate: false, createNeedsConfirmation: true, ...memberChangeFields },
-  longName: { name: "Ünïcode 🌊 ".repeat(9), members: ["+15551230001"], state: "live", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
+  liveNamed: { name: "Weekend crew", members: ["+15551230001", "+15551230002"], state: "live", memberRevision: "4", canCreate: false, createNeedsConfirmation: false, ...changeFields },
+  liveUnnamed: { members: ["+15551230001", "+15551230002", "+15551230003"], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, ...changeFields },
+  paused: { name: "Weekend crew", members: ["+15551230001", "+15551230002"], state: "paused", memberRevision: "5", canCreate: false, createNeedsConfirmation: false, ...changeFields },
+  mms: { members: ["+18015551234", "+15555550199"], state: "unlinked", memberRevision: "2", canCreate: true, createNeedsConfirmation: false, ...changeFields },
+  proving: { members: ["+18015551234", "+15555550199"], state: "proving", memberRevision: "2", canCreate: false, createNeedsConfirmation: false, ...changeFields },
+  withdrawn: { members: ["+15551230001"], state: "withdrawn", memberRevision: "9", canCreate: false, createNeedsConfirmation: false, ...changeFields },
+  createUnconfirmed: { members: ["+15551230001", "+15551230002"], state: "unlinked", memberRevision: "1", canCreate: false, createNeedsConfirmation: true, ...changeFields },
+  longName: { name: "Ünïcode 🌊 ".repeat(9), members: ["+15551230001"], state: "live", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, ...changeFields },
 };
 
 const conversation = (group?: unknown): ConversationView => ({ ...conversationWireDefaults, composeIntent: false, id: "conv-group", name: "Weekend crew", preview: "", unread: 0, messages: [], participants: ["+15551230001", "+15551230002"], ...(group === undefined ? {} : { group }) }) as ConversationView;
@@ -95,6 +95,36 @@ describe("parseGroupView", () => {
     expect(parseGroupView({ ...fixtures.liveNamed, memberChanges: null })).toBeUndefined();
   });
 
+  it("defaults an omitted name permission to false and passes a present one through", () => {
+    const { canChangeName: _permission, ...withoutPermission } = fixtures.liveNamed;
+    expect(parseGroupView(withoutPermission)).toMatchObject({ canChangeName: false });
+    expect(parseGroupView({ ...fixtures.liveNamed, canChangeName: true })).toMatchObject({ canChangeName: true });
+  });
+
+  it("keeps a known name-change unavailable reason and drops an unknown one alone", () => {
+    expect(parseGroupView({ ...fixtures.liveNamed, nameChangeUnavailableReason: "offline" })).toMatchObject({ nameChangeUnavailableReason: "offline" });
+    const parsed = parseGroupView({ ...fixtures.liveNamed, nameChangeUnavailableReason: "later" });
+    expect(parsed).toBeDefined();
+    expect(parsed).not.toHaveProperty("nameChangeUnavailableReason");
+  });
+
+  it("keeps a sending, unknown, or refused shared-name change with its reason", () => {
+    expect(parseGroupView({ ...fixtures.liveNamed, nameChange: { requestId: "r-1", name: "Sunday crew", state: "sending" } }))
+      .toMatchObject({ nameChange: { requestId: "r-1", name: "Sunday crew", state: "sending" } });
+    expect(parseGroupView({ ...fixtures.liveNamed, nameChange: { requestId: "r-2", name: "Sunday crew", state: "not_done", reason: "rejected" } }))
+      .toMatchObject({ nameChange: { state: "not_done", reason: "rejected" } });
+    expect(parseGroupView({ ...fixtures.liveNamed, nameChange: { requestId: "r-3", name: "Sunday crew", state: "unknown" } }))
+      .toMatchObject({ nameChange: { state: "unknown" } });
+  });
+
+  it("drops a malformed name change or reason alone and keeps the group", () => {
+    const malformed = parseGroupView({ ...fixtures.liveNamed, nameChange: { requestId: "", name: "Sunday crew", state: "sending" } });
+    expect(malformed).toBeDefined();
+    expect(malformed).not.toHaveProperty("nameChange");
+    const badReason = parseGroupView({ ...fixtures.liveNamed, nameChange: { requestId: "r-4", name: "Sunday crew", state: "not_done", reason: "moved" } });
+    expect(badReason?.nameChange).toEqual({ requestId: "r-4", name: "Sunday crew", state: "not_done" });
+  });
+
   it.each([
     ["an unknown state", { ...fixtures.liveNamed, state: "left" }],
     ["a non-canonical member", { ...fixtures.liveNamed, members: ["(801) 555-0100"] }],
@@ -104,6 +134,7 @@ describe("parseGroupView", () => {
     ["a missing canCreate", { ...fixtures.mms, canCreate: undefined }],
     ["a non-string name", { ...fixtures.liveNamed, name: 7 }],
     ["a non-boolean canChangeMembers", { ...fixtures.liveNamed, canChangeMembers: "yes" }],
+    ["a non-boolean canChangeName", { ...fixtures.liveNamed, canChangeName: "yes" }],
     ["a null memberChangeSettling", { ...fixtures.liveNamed, memberChangeSettling: null }],
     ["null", null],
   ])("rejects %s", (_, value) => {
@@ -127,6 +158,16 @@ describe("normalizeGroupSnapshot", () => {
     expect(result.conversations[0].group).toEqual({ ...fixtures.liveNamed, notices: [] });
     expect(result.conversations[1]).not.toHaveProperty("group");
     expect(result.conversations[2]).not.toHaveProperty("group");
+  });
+
+  it("keeps a string nickname and drops a malformed one alone, never touching the name", () => {
+    const result = normalizeGroupSnapshot(snapshot([
+      { ...conversation(), nickname: "Mom" } as ConversationView,
+      { ...conversation(), id: "conv-bad-nickname", nickname: 7 } as unknown as ConversationView,
+    ]));
+    expect(result.conversations[0]).toMatchObject({ name: "Weekend crew", nickname: "Mom" });
+    expect(result.conversations[1]).not.toHaveProperty("nickname");
+    expect(result.conversations[1].name).toBe("Weekend crew");
   });
 });
 
