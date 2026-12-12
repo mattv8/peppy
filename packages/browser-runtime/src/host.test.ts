@@ -1485,6 +1485,25 @@ describe("browser host RPC", () => {
     expect(session.calls).toEqual([{ command: "set_conversation_pinned", args, mutation: true }]);
   });
 
+  it("routes conversation nickname changes through the checkpointed mutation allowlist", async () => {
+    const session = new FakeSession();
+    const setArgs = { conversationId: "conversation", nickname: "Mom" };
+    const clearArgs = { conversationId: "conversation", nickname: null };
+
+    await expect(dispatchBrowserRpc(session, { id: 1, command: "set_conversation_nickname", args: setArgs }))
+      .resolves.toMatchObject({ ok: true });
+    await expect(dispatchBrowserRpc(session, { id: 2, command: "set_conversation_nickname", args: clearArgs }))
+      .resolves.toMatchObject({ ok: true });
+    await expect(dispatchBrowserRpc(session, { id: 3, command: "set_conversation_nickname", args: { conversationId: "conversation", nickname: "" } }))
+      .resolves.toMatchObject({ ok: true });
+
+    expect(session.calls).toEqual([
+      { command: "set_conversation_nickname", args: setArgs, mutation: true },
+      { command: "set_conversation_nickname", args: clearArgs, mutation: true },
+      { command: "set_conversation_nickname", args: { conversationId: "conversation", nickname: "" }, mutation: true },
+    ]);
+  });
+
   it("routes conversation folder changes through the checkpointed mutation allowlist", async () => {
     const session = new FakeSession();
     const args = { conversationId: "conversation", folder: "archived" };
@@ -1915,12 +1934,17 @@ describe("browser host RPC", () => {
     await expect(dispatchBrowserRpc(session, { id: 2, command: "end_compose_intent", args: { input: endInput } })).resolves.toMatchObject({ ok: true });
     await expect(dispatchBrowserRpc(session, { id: 3, command: "request_group_member_change", args: { input: requestInput } })).resolves.toMatchObject({ ok: true });
     await expect(dispatchBrowserRpc(session, { id: 4, command: "dismiss_group_member_change", args: { requestId: "request-1" } })).resolves.toMatchObject({ ok: true });
+    const nameInput = { conversationId: "conversation", name: "Team" };
+    await expect(dispatchBrowserRpc(session, { id: 5, command: "request_group_name_change", args: { input: nameInput } })).resolves.toMatchObject({ ok: true });
+    await expect(dispatchBrowserRpc(session, { id: 6, command: "dismiss_group_name_change", args: { requestId: "request-2" } })).resolves.toMatchObject({ ok: true });
 
     expect(session.calls).toEqual([
       { command: "begin_compose_intent", args: beginInput, mutation: true },
       { command: "end_compose_intent", args: endInput, mutation: true },
       { command: "request_group_member_change", args: requestInput, mutation: true },
       { command: "dismiss_group_member_change", args: { requestId: "request-1" }, mutation: true },
+      { command: "request_group_name_change", args: nameInput, mutation: true },
+      { command: "dismiss_group_name_change", args: { requestId: "request-2" }, mutation: true },
     ]);
   });
 
@@ -1984,6 +2008,16 @@ describe("browser host RPC", () => {
       { command: "dismiss_group_member_change", args: {} },
       { command: "dismiss_group_member_change", args: { requestId: 3 } },
       { command: "dismiss_group_member_change", args: { requestId: "" } },
+      { command: "request_group_name_change", args: { input: [] } },
+      { command: "request_group_name_change", args: {} },
+      { command: "dismiss_group_name_change", args: {} },
+      { command: "dismiss_group_name_change", args: { requestId: 3 } },
+      { command: "dismiss_group_name_change", args: { requestId: "" } },
+      { command: "set_conversation_nickname", args: { conversationId: 1, nickname: "Mom" } },
+      { command: "set_conversation_nickname", args: { conversationId: "", nickname: "Mom" } },
+      { command: "set_conversation_nickname", args: { conversationId: "conversation" } },
+      { command: "set_conversation_nickname", args: { conversationId: "conversation", nickname: 3 } },
+      { command: "set_conversation_nickname", args: { conversationId: "conversation", nickname: "x".repeat(1025) } },
     ];
 
     for (const [index, request] of requests.entries()) {

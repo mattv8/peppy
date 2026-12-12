@@ -252,6 +252,9 @@ struct HostContext {
     /// Gateway ids derived only from the verified server context.
     #[serde(skip)]
     verified_gateways: Vec<DeviceId>,
+    /// Verified gateways whose presence is online; set only by the worker context path.
+    #[serde(skip)]
+    verified_online_gateways: Vec<DeviceId>,
     /// Set only by the worker context path; never deserialized from renderer host context.
     #[serde(skip)]
     outbox_rejected: bool,
@@ -433,6 +436,29 @@ impl BrowserCore {
                     .and_then(Value::as_str)
                     .ok_or_else(invalid)?;
                 dto::group_member_change::dismiss_group_member_change(self.client()?, request_id)
+                    .map_err(compose_failure)?;
+                Ok(json!({}))
+            }
+            "request_group_name_change" => {
+                let input: dto::group_name_change::GroupNameChangeInput =
+                    serde_json::from_value(args_value(raw_args)?).map_err(|_| invalid())?;
+                let conversation =
+                    ConversationId::from_str(&input.conversation_id).map_err(|_| invalid())?;
+                if self.name_change_gateway_available(conversation)? == Some(false) {
+                    return Ok(json!({"accepted": false, "reason": "link_unavailable"}));
+                }
+                let view =
+                    dto::group_name_change::request_group_name_change(self.client()?, &input)
+                        .map_err(compose_failure)?;
+                serde_json::to_value(view).map_err(|_| core(CoreError::Database))
+            }
+            "dismiss_group_name_change" => {
+                let args = args_value(raw_args)?;
+                let request_id = args
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid)?;
+                dto::group_name_change::dismiss_group_name_change(self.client()?, request_id)
                     .map_err(compose_failure)?;
                 Ok(json!({}))
             }

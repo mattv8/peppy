@@ -97,6 +97,11 @@ impl BrowserCore {
             .iter()
             .filter_map(|gateway| gateway.id.parse().ok())
             .collect();
+        self.context.verified_online_gateways = views
+            .iter()
+            .filter(|gateway| gateway.online)
+            .filter_map(|gateway| gateway.id.parse().ok())
+            .collect();
         self.context.connection = Some(input.connection);
         self.context.outbox_rejected = input.outbox_rejected;
         self.context.snapshot_too_large = input.snapshot_too_large;
@@ -128,6 +133,7 @@ impl BrowserCore {
         self.context.rcs_roster_validated = false;
         self.context.rcs_live_roster.clear();
         self.context.verified_gateways.clear();
+        self.context.verified_online_gateways.clear();
     }
 
     fn own_context_device_id(&self) -> Result<String, Failure> {

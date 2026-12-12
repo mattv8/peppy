@@ -119,6 +119,8 @@ export const INVOCATIONS: Readonly<Record<string, Invocation>> = {
   end_compose_intent: { coreCommand: "end_compose_intent", mutation: true },
   request_group_member_change: { coreCommand: "request_group_member_change", mutation: true },
   dismiss_group_member_change: { coreCommand: "dismiss_group_member_change", mutation: true },
+  request_group_name_change: { coreCommand: "request_group_name_change", mutation: true },
+  dismiss_group_name_change: { coreCommand: "dismiss_group_name_change", mutation: true },
   resolve_draft_conflict: { coreCommand: "resolve_draft_conflict", mutation: true },
   acknowledge_draft_notice: { coreCommand: "acknowledge_draft_notice", mutation: true },
   mark_seen: { coreCommand: "mark_seen", mutation: true },
@@ -128,6 +130,7 @@ export const INVOCATIONS: Readonly<Record<string, Invocation>> = {
   dismiss_notifications: { coreCommand: "dismiss_notifications", mutation: true },
   set_app_muted: { coreCommand: "set_app_muted", mutation: true },
   set_conversation_pinned: { coreCommand: "set_conversation_pinned", mutation: true },
+  set_conversation_nickname: { coreCommand: "set_conversation_nickname", mutation: true },
   request_sender_unblock: { coreCommand: "request_sender_unblock", mutation: true },
   set_conversation_folder: { coreCommand: "set_conversation_folder", mutation: true },
   set_conversation_tone: { coreCommand: "set_conversation_tone", mutation: true },
@@ -384,7 +387,7 @@ export function secretString(args: Record<string, unknown>, key: string): string
 
 /** Commands whose renderer arguments are one `input` object that the core receives unwrapped. */
 const INPUT_WRAPPED_COMMANDS: ReadonlySet<string> = new Set([
-  "save_draft", "send_draft", "discard_draft", "begin_compose_intent", "end_compose_intent", "request_group_member_change", "submit_contact_edit",
+  "save_draft", "send_draft", "discard_draft", "begin_compose_intent", "end_compose_intent", "request_group_member_change", "request_group_name_change", "submit_contact_edit",
 ]);
 
 /** Commands whose successful result is a draft view that is previewed and records a draft-sync save. */
@@ -395,7 +398,8 @@ function coreArgs(command: string, args: Record<string, unknown>): Record<string
     : command === "set_notification_preferences" ? "preferences" : undefined;
   if (command === "media_sync_request") return { attachmentIds: mediaSyncAttachmentIds(args) };
   if (command === "react_to_message") return reactionArgs(args);
-  if (command === "dismiss_reaction_request" || command === "dismiss_group_member_change") return { requestId: boundedString(args.requestId, 128) };
+  if (command === "dismiss_reaction_request" || command === "dismiss_group_member_change" || command === "dismiss_group_name_change") return { requestId: boundedString(args.requestId, 128) };
+  if (command === "set_conversation_nickname") return { conversationId: boundedString(args.conversationId, 128), nickname: nullableBoundedString(args.nickname, 1024) };
   if (!wrapper) return args;
   const value = args[wrapper];
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw { code: "invalid-request" };

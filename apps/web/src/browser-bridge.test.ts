@@ -472,6 +472,22 @@ describe("BrowserBridge", () => {
     bridge.dispose();
   });
 
+  it("forwards personal nickname sets and clears with the canonical arguments", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const set = bridge.set_conversation_nickname("conversation-1", "Mom");
+
+    expect(port.sent).toEqual([{ id: 1, command: "set_conversation_nickname", args: { conversationId: "conversation-1", nickname: "Mom" } }]);
+    port.reply({ id: 1, ok: true, value: {} });
+    await expect(set).resolves.toEqual({});
+
+    const cleared = bridge.set_conversation_nickname("conversation-1", null);
+    expect(port.sent.at(-1)).toEqual({ id: 2, command: "set_conversation_nickname", args: { conversationId: "conversation-1", nickname: null } });
+    port.reply({ id: 2, ok: true, value: {} });
+    await expect(cleared).resolves.toEqual({});
+    bridge.dispose();
+  });
+
   it("prepares pasted images through the attachment worker command", async () => {
     const port = new TestPort();
     const bridge = new BrowserBridge(port as unknown as MessagePort);
@@ -1355,6 +1371,26 @@ describe("BrowserBridge", () => {
     const dismissed = bridge.dismiss_group_member_change("request-1");
     expect(port.sent.at(-1)).toEqual({ id: 4, command: "dismiss_group_member_change", args: { requestId: "request-1" } });
     port.reply({ id: 4, ok: true, value: {} });
+    await expect(dismissed).resolves.toBeUndefined();
+    bridge.dispose();
+  });
+
+  it("forwards group name change requests and dismissals with the canonical payloads", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+
+    const requested = bridge.request_group_name_change({ conversationId: "conversation", name: "Team" });
+    expect(port.sent.at(-1)).toEqual({ id: 1, command: "request_group_name_change", args: { input: { conversationId: "conversation", name: "Team" } } });
+    port.reply({ id: 1, ok: true, value: { accepted: true, requestId: "request-1" } });
+    await expect(requested).resolves.toEqual({ accepted: true, requestId: "request-1" });
+
+    const refused = bridge.request_group_name_change({ conversationId: "conversation", name: "Team" });
+    port.reply({ id: 2, ok: true, value: { accepted: false, reason: "link_unavailable" } });
+    await expect(refused).resolves.toEqual({ accepted: false, reason: "link_unavailable" });
+
+    const dismissed = bridge.dismiss_group_name_change("request-1");
+    expect(port.sent.at(-1)).toEqual({ id: 3, command: "dismiss_group_name_change", args: { requestId: "request-1" } });
+    port.reply({ id: 3, ok: true, value: {} });
     await expect(dismissed).resolves.toBeUndefined();
     bridge.dispose();
   });

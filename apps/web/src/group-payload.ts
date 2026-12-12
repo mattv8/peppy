@@ -1,4 +1,4 @@
-import type { AttachmentView, ConversationView, DesktopSnapshot, GroupNoticeView, GroupView, LocalSearchPage, MessageStatus, MessageView, MessageWindow, SendDraftInput, SendResultView, TypingSignal } from "@peppy/desktop-ui/bridge-contracts";
+import type { AttachmentView, ConversationView, DesktopSnapshot, GroupNameChangeUnavailableReason, GroupNameChangeView, GroupNoticeView, GroupView, LocalSearchPage, MessageStatus, MessageView, MessageWindow, SendDraftInput, SendResultView, TypingSignal } from "@peppy/desktop-ui/bridge-contracts";
 type ConversationSource = NonNullable<ConversationView["source"]>;
 type NetworkAccountState = NonNullable<ConversationSource["accountState"]>;
 const NETWORK_ACCOUNT_STATES: readonly NetworkAccountState[] = ["connected", "connecting", "logged_out", "bad_credentials", "paused"];
@@ -39,7 +39,7 @@ function isSendStatus(value: unknown): value is MessageStatus {
 /** Parses a conversation's group projection. Returns undefined when any required field is malformed. */
 export function parseGroupView(value: unknown): GroupView | undefined {
   if (!isRecord(value)) return undefined;
-  const { name, members, state, memberRevision, canCreate, createNeedsConfirmation, canChangeMembers, memberChanges, memberChangeSettling, notices } = value;
+  const { name, members, state, memberRevision, canCreate, createNeedsConfirmation, canChangeMembers, memberChanges, memberChangeSettling, canChangeName, nameChangeUnavailableReason, nameChange, notices } = value;
   if (name !== undefined && typeof name !== "string") return undefined;
   if (!Array.isArray(members) || !members.every(isAddress)) return undefined;
   if (!isGroupState(state) || !isDecimal(memberRevision)) return undefined;
@@ -49,6 +49,11 @@ export function parseGroupView(value: unknown): GroupView | undefined {
   const settling = memberChangeSettling === undefined ? false : memberChangeSettling;
   const changes = memberChanges === undefined ? [] : memberChanges;
   if (typeof permission !== "boolean" || typeof settling !== "boolean" || !Array.isArray(changes)) return undefined;
+  // The same default rule applies to the name permission; a malformed name permission rejects the group.
+  const namePermission = canChangeName === undefined ? false : canChangeName;
+  if (typeof namePermission !== "boolean") return undefined;
+  const unavailableReason = parseNameChangeUnavailableReason(nameChangeUnavailableReason);
+  const parsedNameChange = parseGroupNameChange(nameChange);
   return {
     ...(name === undefined ? {} : { name }),
     members: [...members],
@@ -59,7 +64,36 @@ export function parseGroupView(value: unknown): GroupView | undefined {
     canChangeMembers: permission,
     memberChanges: changes.flatMap(parseGroupMemberChange),
     memberChangeSettling: settling,
+    canChangeName: namePermission,
+    ...(unavailableReason === undefined ? {} : { nameChangeUnavailableReason: unavailableReason }),
+    ...(parsedNameChange === undefined ? {} : { nameChange: parsedNameChange }),
     notices: Array.isArray(notices) ? notices.flatMap(parseGroupNotice) : [],
+  };
+}
+
+const NAME_CHANGE_UNAVAILABLE_REASONS: readonly GroupNameChangeUnavailableReason[] = ["paused", "needs_phone_update", "offline", "busy"];
+const NAME_CHANGE_STATES: readonly GroupNameChangeView["state"][] = ["sending", "not_done", "unknown"];
+const NAME_CHANGE_REASONS: readonly NonNullable<GroupNameChangeView["reason"]>[] = ["expired", "group_unavailable", "link_unavailable", "rejected", "busy"];
+
+/** An unknown unavailable reason is dropped; the permission it explains is still reported. */
+function parseNameChangeUnavailableReason(value: unknown): GroupNameChangeUnavailableReason | undefined {
+  return NAME_CHANGE_UNAVAILABLE_REASONS.find((reason) => reason === value);
+}
+
+/** A shared-name change this device still shows. A malformed change is dropped alone; a malformed reason is dropped with only that field. */
+function parseGroupNameChange(value: unknown): GroupNameChangeView | undefined {
+  if (!isRecord(value)) return undefined;
+  const { requestId, name, state, reason } = value;
+  if (typeof requestId !== "string" || requestId.length === 0) return undefined;
+  if (typeof name !== "string" || name.length === 0) return undefined;
+  const parsedState = NAME_CHANGE_STATES.find((item) => item === state);
+  if (parsedState === undefined) return undefined;
+  const parsedReason = NAME_CHANGE_REASONS.find((item) => item === reason);
+  return {
+    requestId,
+    name,
+    state: parsedState,
+    ...(parsedReason === undefined ? {} : { reason: parsedReason }),
   };
 }
 
@@ -165,11 +199,18 @@ function normalizeSource<T extends object>(item: T): T {
   return (parsed ? { ...rest, source: parsed } : rest) as T;
 }
 
-/** Keeps every conversation; drops only a malformed `group` or `source` so one bad projection cannot blank the list. Also checks RCS attachment fields. */
+/** Keeps a string nickname and drops any other value alone; the conversation name is never changed. */
+function normalizeNickname<T extends object>(item: T): T {
+  if (!("nickname" in item) || typeof (item as { nickname: unknown }).nickname === "string") return item;
+  const { nickname: _dropped, ...rest } = item as T & { nickname: unknown };
+  return rest as T;
+}
+
+/** Keeps every conversation; drops only a malformed `group`, `source`, or `nickname` so one bad projection cannot blank the list. Also checks RCS attachment fields. */
 export function normalizeGroupSnapshot(snapshot: DesktopSnapshot): DesktopSnapshot {
   const checked = normalizeRcsMessages(snapshot);
-  if (!Array.isArray(checked.conversations) || !checked.conversations.some((conversation) => "group" in conversation || "source" in conversation)) return checked;
-  return { ...checked, conversations: checked.conversations.map((conversation) => normalizeSource(normalizeConversationGroup(conversation))) };
+  if (!Array.isArray(checked.conversations) || !checked.conversations.some((conversation) => "group" in conversation || "source" in conversation || "nickname" in conversation)) return checked;
+  return { ...checked, conversations: checked.conversations.map((conversation) => normalizeNickname(normalizeSource(normalizeConversationGroup(conversation)))) };
 }
 
 /** Checks each search hit's network source; a malformed source is dropped and the hit stays. */

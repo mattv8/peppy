@@ -1114,6 +1114,190 @@ fn dismiss_member_change_dispatch_validates_request_id() {
 }
 
 #[test]
+fn name_change_dispatch_validates_input() {
+    let root = tempfile::tempdir().unwrap();
+    let mut core = BrowserCore::new(root.path().to_owned());
+    open(&mut core, VaultId::new(), DeviceId::new(), [7; 32]);
+    let invalid_conversation = json!({"command":"request_group_name_change","args":{"conversationId":"invalid","name":"Team"}});
+    let response: Value =
+        serde_json::from_str(&core.dispatch(&invalid_conversation.to_string())).unwrap();
+    assert_eq!(response["error"]["code"], "invalid-request");
+    let invalid_request =
+        json!({"command":"dismiss_group_name_change","args":{"requestId":"invalid"}});
+    let response: Value =
+        serde_json::from_str(&core.dispatch(&invalid_request.to_string())).unwrap();
+    assert_eq!(response["error"]["code"], "invalid-request");
+}
+
+#[test]
+fn set_conversation_nickname_dispatch_validates_conversation_id() {
+    let root = tempfile::tempdir().unwrap();
+    let mut core = BrowserCore::new(root.path().to_owned());
+    open(&mut core, VaultId::new(), DeviceId::new(), [7; 32]);
+    let response: Value = serde_json::from_str(&core.dispatch(
+        r#"{"command":"set_conversation_nickname","args":{"conversationId":"invalid","nickname":"Mom"}}"#,
+    ))
+    .unwrap();
+    assert_eq!(response["error"]["code"], "invalid-request");
+}
+
+#[test]
+fn name_change_requires_gateway_and_dispatches_request_and_dismissal() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = VaultId::new();
+    let gateway = DeviceId::new();
+    let mut core = BrowserCore::new(root.path().to_owned());
+    open(&mut core, vault, gateway, [7; 32]);
+    let profile = KeyProfile::new(vault.0, 1).unwrap();
+    let header = create_vault_check_header(
+        &derive_root_key("passphrase", &profile).unwrap(),
+        profile.clone(),
+    )
+    .unwrap();
+    value(&core.dispatch(&json!({"command":"unlock","args":{"profile":profile,"header":header,"passphrase":"passphrase"}}).to_string()));
+    let conversation = ConversationId::new();
+    let client = core.client().unwrap();
+    client
+        .queue_mms(
+            peppy_client_core::OutgoingMms {
+                conversation_id: conversation,
+                recipients: vec!["+14155552671".into(), "+14155552672".into()],
+                body: "history".into(),
+                attachment_ids: vec![],
+                subject: None,
+            },
+            peppy_client_core::GatewayRoute::Carrier {
+                gateway_device_id: gateway,
+                subscription_id: "sim".into(),
+            },
+        )
+        .unwrap();
+    let participants = [
+        ("+14155550100", true),
+        ("+14155552671", false),
+        ("+14155552672", false),
+    ]
+    .into_iter()
+    .map(|(number, own)| {
+        json!({
+            "participant_id": format!("p-{number}"), "identifier_type": 1,
+            "raw_number": number, "formatted_number": number,
+            "participant_id_present": true, "number_present": true,
+            "visible": true, "self": own, "canonical_address": number,
+            "canonical_address_present": true, "display_name": ""
+        })
+    })
+    .collect::<Vec<_>>();
+    let snapshot = json!({
+        "code":"conversation_candidate_snapshot", "snapshot_token":"1:2:1",
+        "generation":1, "stream_epoch":2, "revision":1, "run_incarnation":"run",
+        "pairing_evidence_id":"pairing", "complete":true,
+        "conversations":[{"google_conversation_id":"group", "conversation_type":2,
+            "conversation_status":1, "classification":"eligible", "group":true,
+            "visible_non_self_count":2, "last_message_ms":1000, "participants":participants,
+            "name":"Group", "is_group_chat":true, "read_only":false,
+            "invisible_participant_count":0, "member_digest":"digest"}]
+    })
+    .to_string();
+    assert_eq!(
+        client
+            .ingest_group_candidates(&snapshot, 1000)
+            .unwrap()
+            .linked,
+        1
+    );
+    client.publish_group_name_change_capability(true).unwrap();
+    let browser_device = DeviceId::new();
+    core.device_id = Some(browser_device);
+    let request = json!({"command":"request_group_name_change","args":{"conversationId":conversation,"name":"Team"}}).to_string();
+
+    let projected = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+    assert_eq!(
+        projected["conversations"][0]["group"]["canChangeName"],
+        false
+    );
+    assert_eq!(
+        value(&core.dispatch(&request))["reason"],
+        "link_unavailable"
+    );
+
+    value(&core.dispatch(&json!({"command":"_worker_apply_server_context","args":{
+            "connection":"connected","devices":{"devices":[{"device_id":browser_device,"role":"device","revoked":false},{"device_id":gateway,"role":"gateway","revoked":false,"presence":{"state":"offline"}}]},
+            "capabilities":{"capabilities":[{"device_id":gateway,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim","sms":"available","mms":"available"}]}}]}
+        }}).to_string()));
+    let projected = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+    assert_eq!(
+        projected["conversations"][0]["group"]["canChangeName"],
+        false
+    );
+    assert_eq!(
+        projected["conversations"][0]["group"]["nameChangeUnavailableReason"],
+        "offline"
+    );
+    assert_eq!(
+        value(&core.dispatch(&request))["reason"],
+        "link_unavailable"
+    );
+
+    value(&core.dispatch(&json!({"command":"_worker_apply_server_context","args":{
+            "connection":"connected","devices":{"devices":[{"device_id":browser_device,"role":"device","revoked":false},{"device_id":gateway,"role":"gateway","revoked":false,"presence":{"state":"connected","last_seen_age_seconds":12}}]},
+            "capabilities":{"capabilities":[{"device_id":gateway,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim","sms":"available","mms":"available"}]}}]}
+        }}).to_string()));
+    let projected = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+    assert_eq!(
+        projected["conversations"][0]["group"]["canChangeName"],
+        true
+    );
+    assert!(projected["conversations"][0]["group"]["nameChangeUnavailableReason"].is_null());
+
+    let accepted = value(&core.dispatch(&request));
+    assert_eq!(accepted["accepted"], true);
+    let request_id = accepted["requestId"].as_str().unwrap();
+    let projected = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+    assert_eq!(
+        projected["conversations"][0]["group"]["nameChange"]["requestId"],
+        request_id
+    );
+    assert_eq!(
+        projected["conversations"][0]["group"]["nameChange"]["name"],
+        "Team"
+    );
+
+    value(
+        &core.dispatch(
+            r#"{"command":"_worker_apply_server_context","args":{"connection":"offline"}}"#,
+        ),
+    );
+    let offline = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+    assert_eq!(offline["conversations"][0]["group"]["canChangeName"], false);
+    assert_eq!(
+        offline["conversations"][0]["group"]["nameChangeUnavailableReason"],
+        "offline"
+    );
+    assert_eq!(
+        value(&core.dispatch(&request))["reason"],
+        "link_unavailable"
+    );
+    value(
+        &core.dispatch(
+            r#"{"command":"_worker_apply_server_context","args":{"connection":"error"}}"#,
+        ),
+    );
+    let errored = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+    assert_eq!(errored["conversations"][0]["group"]["canChangeName"], false);
+    assert_eq!(
+        errored["conversations"][0]["group"]["nameChangeUnavailableReason"],
+        "offline"
+    );
+
+    let sending: Value = serde_json::from_str(&core.dispatch(
+        &json!({"command":"dismiss_group_name_change","args":{"requestId":request_id}}).to_string(),
+    ))
+    .unwrap();
+    assert_eq!(sending["error"]["code"], "invalid-request");
+}
+
+#[test]
 fn end_compose_intent_dispatch_returns_historyless_draft_to_origin() {
     let root = tempfile::tempdir().unwrap();
     let mut core = BrowserCore::new(root.path().to_owned());

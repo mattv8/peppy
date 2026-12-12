@@ -4,6 +4,7 @@ pub(super) fn handles(command: &str) -> bool {
     matches!(
         command,
         "set_conversation_pinned"
+            | "set_conversation_nickname"
             | "request_sender_unblock"
             | "set_conversation_folder"
             | "set_conversation_tone"
@@ -30,6 +31,22 @@ impl BrowserCore {
                 self.client()?
                     .set_conversation_pinned(conversation_id, input.pinned)
                     .map_err(core)?;
+            }
+            "set_conversation_nickname" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct SetNicknameInput {
+                    conversation_id: String,
+                    nickname: Option<String>,
+                }
+                let input: SetNicknameInput =
+                    serde_json::from_value(args).map_err(|_| invalid())?;
+                dto::group_name_change::set_conversation_nickname(
+                    self.client()?,
+                    &input.conversation_id,
+                    input.nickname,
+                )
+                .map_err(compose_failure)?;
             }
             "request_sender_unblock" => {
                 #[derive(Deserialize)]
@@ -90,6 +107,7 @@ mod tests {
     #[test]
     fn exposes_only_the_conversation_commands() {
         assert!(handles("set_conversation_pinned"));
+        assert!(handles("set_conversation_nickname"));
         assert!(handles("request_sender_unblock"));
         assert!(handles("set_conversation_folder"));
         assert!(handles("set_conversation_tone"));
@@ -183,6 +201,104 @@ mod tests {
             response(&mut core, "snapshot", json!({}))["value"]["toneOverrides"],
             json!({"contact:+15555550100": 60})
         );
+    }
+
+    #[test]
+    fn nickname_mutation_sets_and_clears_without_touching_the_original_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = VaultId::new();
+        let mut core = BrowserCore::new(directory.path().to_owned());
+        response(
+            &mut core,
+            "open",
+            json!({"vaultId": vault, "deviceId": DeviceId::new(), "databaseKey": vec![1; 32], "origin": "https://peppy.test", "deviceRole": "device"}),
+        );
+        let profile = KeyProfile::new(vault.0, 1).unwrap();
+        let header = create_vault_check_header(
+            &derive_root_key("browser fixture", &profile).unwrap(),
+            profile.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            response(
+                &mut core,
+                "unlock",
+                json!({"profile": profile, "header": header, "passphrase": "browser fixture"}),
+            )["ok"],
+            true
+        );
+        let conversation = ConversationId::new();
+        core.client()
+            .unwrap()
+            .capture_incoming(IncomingSms {
+                conversation_id: Some(conversation),
+                sender_address: "+15555550100".into(),
+                body: "hello".into(),
+                provider_message_id: Some("conversation-nickname".into()),
+                imported: false,
+            })
+            .unwrap();
+
+        assert_eq!(
+            response(
+                &mut core,
+                "set_conversation_nickname",
+                json!({"conversationId": conversation, "nickname": "Mom"}),
+            )["ok"],
+            true
+        );
+        let snapshot = response(&mut core, "snapshot", json!({}))["value"].clone();
+        assert_eq!(snapshot["conversations"][0]["nickname"], "Mom");
+        assert_eq!(
+            snapshot["conversations"][0]["name"],
+            "+15555550100".to_string()
+        );
+
+        assert_eq!(
+            response(
+                &mut core,
+                "set_conversation_nickname",
+                json!({"conversationId": conversation, "nickname": null}),
+            )["ok"],
+            true
+        );
+        let snapshot = response(&mut core, "snapshot", json!({}))["value"].clone();
+        assert!(snapshot["conversations"][0].get("nickname").is_none());
+        assert_eq!(
+            snapshot["conversations"][0]["name"],
+            "+15555550100".to_string()
+        );
+    }
+
+    #[test]
+    fn nickname_mutation_rejects_invalid_conversation_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = VaultId::new();
+        let mut core = BrowserCore::new(directory.path().to_owned());
+        response(
+            &mut core,
+            "open",
+            json!({"vaultId": vault, "deviceId": DeviceId::new(), "databaseKey": vec![1; 32], "origin": "https://peppy.test", "deviceRole": "device"}),
+        );
+        let profile = KeyProfile::new(vault.0, 1).unwrap();
+        let header = create_vault_check_header(
+            &derive_root_key("browser fixture", &profile).unwrap(),
+            profile.clone(),
+        )
+        .unwrap();
+        response(
+            &mut core,
+            "unlock",
+            json!({"profile": profile, "header": header, "passphrase": "browser fixture"}),
+        );
+
+        let response = response(
+            &mut core,
+            "set_conversation_nickname",
+            json!({"conversationId": "not-a-conversation", "nickname": "Mom"}),
+        );
+
+        assert_eq!(response["error"]["code"], "invalid-request");
     }
 
     #[test]

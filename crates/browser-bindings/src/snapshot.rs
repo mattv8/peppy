@@ -22,6 +22,23 @@ impl BrowserCore {
             && owner.is_some_and(|owner| self.context.verified_gateways.contains(&owner)))
     }
 
+    /// Whether the live RCS group's name-change gateway is online: `None` when no gateway owns
+    /// the group, otherwise the same presence rule as `member_change_gateway_available`.
+    pub(super) fn name_change_gateway_available(
+        &self,
+        conversation: ConversationId,
+    ) -> Result<Option<bool>, Failure> {
+        let owner = self
+            .client()?
+            .group_name_change_owner(conversation)
+            .map_err(core)?;
+        Ok(owner.map(|owner| {
+            self.server_connected()
+                && self.context.rcs_roster_validated
+                && self.context.verified_online_gateways.contains(&owner)
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn project_carrier_conversation_view(
         &self,
@@ -78,11 +95,14 @@ impl BrowserCore {
         if let Some(group) = &mut group {
             group.can_change_members = group.can_change_members
                 && self.member_change_gateway_available(conversation.conversation_id)?;
+            let owner_online = self.name_change_gateway_available(conversation.conversation_id)?;
+            dto::group::apply_group_name_change_host_state(group, false, owner_online);
         }
         Ok(dto::ConversationView {
             source: None,
             id: conversation.conversation_id.to_string(),
             name,
+            nickname: conversation.nickname.clone(),
             preview,
             unread: conversation.unread_count,
             messages,
@@ -145,6 +165,7 @@ impl BrowserCore {
         if let Some(mut view) =
             dto::networks::network_conversation(client, requested_id).map_err(core)?
         {
+            apply_network_nicknames(client, std::slice::from_mut(&mut view))?;
             if !metadata_only {
                 populate_active_network_messages(client, requested_id, &mut view)?;
             }
@@ -194,6 +215,7 @@ impl BrowserCore {
             if let Some(mut view) =
                 dto::networks::network_conversation(client, target_id).map_err(core)?
             {
+                apply_network_nicknames(client, std::slice::from_mut(&mut view))?;
                 if !metadata_only {
                     populate_active_network_messages(client, target_id, &mut view)?;
                 }
@@ -303,7 +325,9 @@ impl BrowserCore {
                     .iter()
                     .map(|row| row.summary.conversation_id)
                     .collect();
-                let network_views = dto::networks::network_conversations(client).map_err(core)?;
+                let mut network_views =
+                    dto::networks::network_conversations(client).map_err(core)?;
+                apply_network_nicknames(client, &mut network_views)?;
                 let network_ids: HashSet<_> = network_views
                     .iter()
                     .filter_map(|view| ConversationId::from_str(&view.id).ok())
@@ -637,6 +661,7 @@ fn draft_only_conversation_view(draft: &peppy_client_core::ComposeDraft) -> dto:
         } else {
             draft.recipients.join(", ")
         },
+        nickname: None,
         preview: if draft.text.is_empty() {
             "Draft".into()
         } else {
@@ -662,6 +687,39 @@ fn draft_only_conversation_view(draft: &peppy_client_core::ComposeDraft) -> dto:
         reaction_support: None,
         reaction_gateway_id: None,
     }
+}
+
+/// Fills each network view's personal nickname from one batched lookup.
+fn apply_network_nicknames(
+    client: &Client,
+    views: &mut [dto::ConversationView],
+) -> Result<(), Failure> {
+    let ids: Vec<(usize, ConversationId)> = views
+        .iter()
+        .enumerate()
+        .filter_map(|(index, view)| {
+            ConversationId::from_str(&view.id)
+                .ok()
+                .map(|id| (index, id))
+        })
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    // Client batches are capped at 500 ids; chunk so a long network list never fails whole.
+    const NICKNAME_BATCH: usize = 500;
+    for batch in ids.chunks(NICKNAME_BATCH) {
+        let conversation_ids: Vec<ConversationId> = batch.iter().map(|(_, id)| *id).collect();
+        let nicknames: HashMap<ConversationId, Option<String>> = client
+            .conversation_nicknames(&conversation_ids)
+            .map_err(core)?
+            .into_iter()
+            .collect();
+        for (index, id) in batch {
+            views[*index].nickname = nicknames.get(id).cloned().flatten();
+        }
+    }
+    Ok(())
 }
 
 fn populate_active_network_messages(
