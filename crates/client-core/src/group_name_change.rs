@@ -729,7 +729,7 @@ fn newest_projection(rows: Vec<(StoredRow, Settled)>) -> Option<OwnGroupNameChan
                 refusal: settled.shown_refusal,
             })
         })
-        .last()
+        .next_back()
 }
 
 /// Writes the stored transitions that settling implies, for requests of this requester.
