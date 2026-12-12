@@ -18,7 +18,7 @@ peppy-domain.workspace = true
 hex.workspace = true
 quick-xml = "=0.42.0"
 http-body-util.workspace = true
-hyper = { version = "=1.13.0", features = ["server", "http1"] }
+hyper = { version = "=1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["server", "tokio", "service"] }
 ipnet.workspace = true
 libc.workspace = true
