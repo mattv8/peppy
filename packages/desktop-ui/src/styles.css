@@ -564,13 +564,13 @@ select:focus-visible {
 /* Hover reveals the actions only when the row has a control that shows on hover, so a row whose only control is the ⋯ gets no fade over its unread badge. */
 .conversation-row:hover [data-conversation-actions]:has(> .conversation-popout, > .conversation-delete), .conversation-row:has(:focus-visible) [data-conversation-actions], .conversation-row[data-row-menu] [data-conversation-actions], .conversation-row:has([data-conversation-pending="folder"]) [data-conversation-actions], .conversation-row:has(.conversation-delete.confirming) [data-conversation-actions], .conversation-row:has(.conversation-delete:disabled) [data-conversation-actions] { opacity: 1; }
 .conversation-row:hover [data-conversation-actions] > button, .conversation-row:has(:focus-visible) [data-conversation-actions] > button, .conversation-row[data-row-menu] [data-conversation-actions] > button, .conversation-row:has([data-conversation-pending="folder"]) [data-conversation-actions] > button, .conversation-row:has(.conversation-delete.confirming) [data-conversation-actions] > button, .conversation-row:has(.conversation-delete:disabled) [data-conversation-actions] > button { pointer-events: auto; }
-.conversation-row:hover [data-conversation-actions]:has(> .conversation-popout, > .conversation-delete)::before, .conversation-row:has(:focus-visible) [data-conversation-actions]::before, .conversation-row[data-row-menu] [data-conversation-actions]::before, .conversation-row:has([data-conversation-pending="folder"]) [data-conversation-actions]::before, .conversation-row:has(.conversation-delete.confirming) [data-conversation-actions]::before { opacity: 1; }
+.conversation-row:hover [data-conversation-actions]:has(> .conversation-popout, > .conversation-delete)::before, .conversation-row:has(:focus-visible) [data-conversation-actions]::before, .conversation-row[data-row-menu] [data-conversation-actions]::before, .conversation-row:has([data-conversation-pending="folder"]) [data-conversation-actions]::before, .conversation-row:has([data-conversation-pending="rename"]) [data-conversation-actions]::before, .conversation-row:has(.conversation-delete.confirming) [data-conversation-actions]::before { opacity: 1; }
 .conversation-select:focus-visible, .conversation-more:focus-visible, .conversation-popout:focus-visible, .conversation-delete:focus-visible { outline-offset: -2px; }
 .conversation-more:hover, .conversation-more[aria-expanded="true"], .conversation-row[data-row-menu="confirming"] .conversation-more, .conversation-popout:hover { background: var(--peppy-surface-hover); color: var(--peppy-text-primary); }
 @media (hover: hover) and (pointer: fine) {
   /* With a mouse, hover shows only pop-out and a draft's delete. The ⋯ appears for keyboard focus, an open menu or confirmation, or a pending change. */
   .conversation-more { width: 0; flex-basis: 0; overflow: hidden; opacity: 0; }
-  .conversation-row:has(:focus-visible) .conversation-more, .conversation-row[data-row-menu] .conversation-more, .conversation-row:has([data-conversation-pending="folder"]) .conversation-more { width: 28px; flex-basis: 28px; opacity: 1; }
+  .conversation-row:has(:focus-visible) .conversation-more, .conversation-row[data-row-menu] .conversation-more, .conversation-row:has([data-conversation-pending="folder"]) .conversation-more, .conversation-row:has([data-conversation-pending="rename"]) .conversation-more { width: 28px; flex-basis: 28px; opacity: 1; }
 }
 .conversation-delete { color: var(--peppy-text-secondary); }
 .conversation-delete.confirming { background: var(--peppy-danger-hover); color: var(--peppy-danger-text); }
@@ -596,6 +596,7 @@ select:focus-visible {
 .conversation-row:has(:focus-visible),
 .conversation-row[data-row-menu],
 .conversation-row:has([data-conversation-pending="folder"]),
+.conversation-row:has([data-conversation-pending="rename"]),
 .conversation-row:has(.conversation-delete.confirming),
 .conversation-row:has(.conversation-delete:disabled) {
   --conversation-row-surface: var(--peppy-surface-active);
@@ -633,6 +634,64 @@ select:focus-visible {
 }
 .conversation-pin-marker { display: inline-grid; width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; place-items: center; color: var(--peppy-accent); }
 .conversation-pin-marker[data-conversation-pending] { color: var(--peppy-text-secondary); }
+/* Inline rename (bottom underline): the input sits exactly over the resting title box, so the row never changes height or shifts. */
+.conversation-row[data-row-rename] { content-visibility: visible; --conversation-row-surface: var(--peppy-surface-active); background: var(--conversation-row-surface); }
+.conversation-row[data-row-rename] [data-conversation-name] { visibility: hidden; }
+.conversation-row[data-row-rename] [data-conversation-actions] { display: none; }
+.conversation-row[data-row-rename] .unread { opacity: 0; pointer-events: none; }
+.conversation-row[data-row-rename="everyone"] { box-shadow: inset 2px 0 0 var(--peppy-accent); }
+.conversation-row:has([data-conversation-pending="rename"]) [data-conversation-actions] { display: flex; opacity: 1; }
+.conversation-row:has([data-conversation-pending="rename"]) [data-conversation-actions] > button { pointer-events: auto; }
+.conversation-rename-input {
+  position: absolute;
+  left: var(--rename-inline-start, 52px);
+  right: 8px;
+  top: var(--rename-block-start, 10px);
+  height: var(--rename-block-size, 18px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: var(--rename-block-size, 18px);
+  letter-spacing: inherit;
+  text-indent: 0;
+  appearance: none;
+  color: inherit;
+  outline: 0;
+  --rename-underline-color: var(--peppy-focus);
+  box-shadow: 0 2px 0 0 var(--rename-underline-color);
+  transition: none;
+}
+.conversation-rename-input::placeholder { color: var(--peppy-text-secondary); opacity: 1; font-weight: 600; }
+/* The global input:focus-visible ring would paint four sides over the bottom underline. */
+.conversation-rename-input:focus-visible { outline: 0; }
+.conversation-rename-input[data-rename-mode="everyone"] { --rename-underline-color: var(--peppy-accent); }
+.conversation-rename-input[aria-invalid="true"] { --rename-underline-color: var(--peppy-warning-text); }
+@media (hover: none), (pointer: coarse) {
+  /* The tap area grows 10px above and below; the underline stays directly under the text, not at the padded bottom. */
+  .conversation-rename-input { padding-block: 10px; top: calc(var(--rename-block-start, 10px) - 10px); height: calc(var(--rename-block-size, 18px) + 20px); box-shadow: none; background: linear-gradient(var(--rename-underline-color), var(--rename-underline-color)) left calc(100% - 8px) / 100% 2px no-repeat; }
+}
+#conversation-rename-hint { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--peppy-text-secondary); }
+#conversation-rename-hint > svg { flex: none; }
+#conversation-rename-hint > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#conversation-rename-hint > span:first-of-type { flex: 1 1 auto; }
+#conversation-rename-hint > [data-rename-count] { flex: none; margin-inline-start: auto; }
+#conversation-rename-hint[data-rename-hint-mode="everyone"] > svg { color: var(--peppy-accent); }
+#conversation-rename-hint[data-rename-error="true"] { color: var(--peppy-warning-text); }
+[data-conversation-rename-status]:not([data-conversation-rename-status="sending"]) { color: var(--peppy-warning-text); }
+@media (forced-colors: active) {
+  .conversation-rename-input, .conversation-rename-input[data-rename-mode="everyone"], .conversation-rename-input[aria-invalid="true"] { box-shadow: none; outline: 2px solid Highlight; outline-offset: 2px; forced-color-adjust: auto; color: CanvasText; }
+  .conversation-rename-input:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  .conversation-row[data-row-rename="everyone"] { box-shadow: none; }
+  #conversation-rename-hint, #conversation-rename-hint[data-rename-hint-mode="everyone"] > svg, #conversation-rename-hint[data-rename-error="true"] { color: CanvasText; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .conversation-rename-input { transition: none; }
+}
 .unread {
   min-width: 18px;
   padding: 2px 5px;

@@ -163,6 +163,9 @@ import { useTypingDisplay } from "./typing/useTypingDisplay";
 import { useTypingSender } from "./typing/useTypingSender";
 import { peppyCopy } from "./generated/peppyCopy";
 import { GroupDetailsDialog } from "./group/GroupDetailsDialog";
+import { LiveRegion } from "./group/GroupMemberRows";
+import { CONVERSATION_RENAME_LABELS, conversationDisplayName, conversationOriginalName, renameUnavailableReasonFor, useConversationRename } from "./group/useConversationRename";
+import { groupNameChangeStatus } from "./group/groupNameChangeCopy";
 import type { SettlingMember } from "./group/memberChangeRows";
 import type { MemberChangeRequest, MemberChangeResult } from "./group/memberChangeTypes";
 import { GroupNameField } from "./group/GroupNameField";
@@ -5052,9 +5055,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   };
   const conversationFolderName = (conversationId: string) => {
     const conversation = snapshotRef.current?.conversations.find((item) => item.id === conversationId);
-    return conversation
-      ? displayConversation(conversation.name, conversation.participants, resolution, conversation.id, conversation.recipientlessDraft).name
-      : "conversation";
+    return conversation ? conversationDisplayNameOf(conversation) : "conversation";
   };
   const focusAfterFolderChange = (conversationId: string, fallbackConversationId?: string, trigger?: HTMLButtonElement) => {
     const activeElement = document.activeElement;
@@ -5257,8 +5258,30 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   }, []);
 
   const resolution = useMemo<ContactResolutionMap>(() => ({ ...chosenContacts, ...(snapshot?.contactResolution ?? {}) }), [snapshot?.contactResolution, chosenContacts]);
+  /* Avatars keep the original identity; a nickname only changes the displayed name. */
+  const conversationFallbackDisplay = useCallback((conversation: ConversationView) => displayConversation(conversation.name, conversation.participants, resolution, conversation.id, conversation.recipientlessDraft), [resolution]);
+  const conversationOriginalNameOf = useCallback((conversation: ConversationView) => conversationOriginalName(conversation, resolution, conversationFallbackDisplay), [conversationFallbackDisplay, resolution]);
+  const conversationDisplayNameOf = useCallback((conversation: ConversationView) => conversationDisplayName(conversation, resolution, conversationFallbackDisplay), [conversationFallbackDisplay, resolution]);
+  const groupDetailsConversationId = groupDetailsOpen ? active?.id : undefined;
+  const rename = useConversationRename({
+    bridge,
+    snapshotRef,
+    snapshot,
+    unlocked: snapshot?.encryption.state === "unlocked",
+    appLocked: Boolean(appLock?.locked),
+    sessionScopeId: snapshot?.sessionScopeId,
+    writesPaused: isWritesPaused(snapshot),
+    groupLinkUnhealthy,
+    groupDetailsConversationId,
+    mountedRef,
+    refresh,
+    reportRefresh,
+    setNotice,
+    originalNameOf: conversationOriginalNameOf,
+  });
+  const renameActionsAvailable = snapshot?.encryption.state === "unlocked" && !appLock?.locked;
   /* The add-people copy names the group the way the header does, so these read after `resolution`. */
-  const addPeopleOriginName = groupTitle({ name: addPeopleOrigin?.group?.name, memberNames: addPeopleOrigin ? groupMembers(addPeopleOrigin).map((part) => displayAddressName(part, resolution)) : [] });
+  const addPeopleOriginName = addPeopleOrigin ? conversationDisplayNameOf(addPeopleOrigin) : groupTitle({ memberNames: [] });
   const addPeopleHintText = addPeopleHint && fillCopy(addPeopleHint, { name: addPeopleOriginName });
   const railCloseLabel = addPeopleActive && active?.draftOnly && !addPeopleChipsMatchOrigin
     ? fillCopy(peppyCopy.group_add_people_close_label, { name: addPeopleOriginName })
@@ -5316,23 +5339,34 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         folder: "inbox" as const,
         recipientlessDraft: recipientIds.length === 0,
       })),
-    ...(snapshot?.conversations ?? []).map(({ id, name, preview, unread, participants, recipientlessDraft, draftOnly, pinned, folder, folderReason, unblock, canUnblock, source }) => ({
-      id,
-      ...displayConversation(name, participants, resolution, id, recipientlessDraft),
-      source,
-      preview,
-      unread,
-      recipientlessDraft,
-      draftOnly,
-      pinned,
-      folder: folder ?? "inbox",
-      folderReason,
-      unblock,
-      canUnblock,
-    })),
+    ...(snapshot?.conversations ?? []).map((conversation) => {
+      const { id, preview, unread, recipientlessDraft, draftOnly, pinned, folder, folderReason, unblock, canUnblock, source } = conversation;
+      const renameUnavailableReason = renameUnavailableReasonFor(conversation, isWritesPaused(snapshot), groupLinkUnhealthy);
+      return {
+        id,
+        name: conversationDisplayNameOf(conversation),
+        avatar: displayConversation(conversation.name, conversation.participants, resolution, id, recipientlessDraft).avatar,
+        originalName: conversationOriginalNameOf(conversation),
+        hasNickname: Boolean(conversation.nickname),
+        isLiveRcsGroup: conversation.group?.state === "live",
+        canRenameForEveryone: conversation.group?.state === "live" && !renameUnavailableReason,
+        renameEveryoneUnavailableReason: renameUnavailableReason,
+        renameStatus: groupNameChangeStatus(conversation.group?.nameChange),
+        source,
+        preview,
+        unread,
+        recipientlessDraft,
+        draftOnly,
+        pinned,
+        folder: folder ?? "inbox",
+        folderReason,
+        unblock,
+        canUnblock,
+      };
+    }),
     ];
     return [...combined.filter((conversation) => conversation.pinned && !conversation.draftOnly), ...combined.filter((conversation) => !conversation.pinned || conversation.draftOnly)];
-  }, [composerConversation, localDraftRows, resolution, snapshot?.conversations]);
+  }, [composerConversation, conversationDisplayNameOf, conversationOriginalNameOf, groupLinkUnhealthy, localDraftRows, resolution, snapshot]);
   const conversations = useMemo(
     () => composerConversation !== null ? EMPTY_CONVERSATION_ROWS : conversationRows.filter((conversation) => (conversation.folder ?? "inbox") === folderView),
     [composerConversation, conversationRows, folderView],
@@ -5363,19 +5397,14 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         if (hit.kind !== "message") return hit;
         const conversation = snapshotRef.current?.conversations.find(({ id }) => id === hit.conversationId);
         if (!conversation) return hit;
-        const context = displayConversation(
-          conversation.name,
-          conversation.participants,
-          resolution,
-          conversation.id,
-          conversation.recipientlessDraft,
-        ).name;
+        const context = conversationDisplayNameOf(conversation);
         if (hit.title === "Message") return { ...hit, title: context };
-        if (hit.title === context || hit.title === conversation.name) return hit;
+        if (hit.title === context) return hit;
+        if (hit.title === conversation.name) return { ...hit, title: context };
         return { ...hit, title: `${context} · ${hit.title}` };
       }),
     };
-  }, [resolution]);
+  }, [conversationDisplayNameOf]);
   const notificationDisplayTitle = useCallback((title: string) => resolution[title]?.displayName ?? title, [resolution]);
   const openNotificationSearch = async (target: NotificationActivationTarget | undefined, query = "") => {
     const navigation = await flushBeforeNavigation("Search result not opened");
@@ -5820,12 +5849,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   };
   const title = recipientHistoryHidden
     ? content.recipientIds.map((id) => displayAddressName(id, resolution)).join(", ") || "New message"
-    : active?.group
-    ? groupTitle({ name: active.group.name, memberNames: groupMembers(active).map((part) => displayAddressName(part, resolution)) })
-    : activeDisplay?.name ??
-      (isLocalDraftKey(slotKey)
-        ? content.recipientIds.map((id) => displayAddressName(id, resolution)).join(", ") || "New message"
-        : undefined);
+    : active
+    ? conversationDisplayNameOf(active)
+    : isLocalDraftKey(slotKey)
+      ? content.recipientIds.map((id) => displayAddressName(id, resolution)).join(", ") || "New message"
+      : undefined;
   const participantsLine = active?.participants?.map((part) => displayAddressName(part, resolution)).join(", ");
   const groupBarState = groupNoticeState(active?.group);
   const groupRcsLinked = Boolean(content.gatewayId && snapshot?.rcsStatus?.gateways.some((gateway) => gateway.gatewayId === content.gatewayId && gateway.state === "linked" && gateway.current && gateway.healthy));
@@ -6691,6 +6719,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       {systemRibbon && <SystemRibbon model={systemRibbon} openFailed={ribbonOpenFailed} onAction={openRibbonAction} onDismiss={accountNotice.dismiss} />}
       <SystemRibbonAnnouncement model={systemRibbon} />
       {appNoticeBanner}
+      <LiveRegion id="conversation-rename-announcer" role="status" announcement={rename.statusAnnouncement} />
+      <div id="conversation-rename-alert" className="sr-only" aria-live="assertive" aria-atomic="true">
+        {rename.alertAnnouncement.text && <span key={rename.alertAnnouncement.sequence}>{rename.alertAnnouncement.text}</span>}
+      </div>
       {syncProgressBanner}
       {browserLocked && !unlockDeferred && <BrowserUnlockModal variant="locked" bridge={bridge} mcpPending={Boolean(mcpAuthorizationId)} focusFallback={mainRef} onNotNow={() => setUnlockDeferred(true)} onResult={result => { if (result.remember === "failed") setRememberFailure(true); }} />}
       {unlockVariant === "key-changed" && keyChangedOpen && <BrowserUnlockModal variant="key-changed" bridge={bridge} mcpPending={Boolean(mcpAuthorizationId)} focusFallback={mainRef} opener={keyChangedOpener} onCancel={() => setKeyChangedOpen(false)} />}
@@ -6770,6 +6802,14 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               confirmingFolderId={rowConfirmationId}
               onDismissConfirmation={dismissRowConfirmation}
               emptyLabel={folderView === "archived" ? "No archived conversations" : folderView === "spam" ? "No spam conversations" : undefined}
+              editingRename={rename.editingRename}
+              pendingRenameId={rename.pendingRenameId ?? undefined}
+              renameLabels={CONVERSATION_RENAME_LABELS}
+              onStartRename={renameActionsAvailable ? rename.startRename : undefined}
+              onClearNickname={renameActionsAvailable ? (id) => { void rename.clearConversationNickname(id); } : undefined}
+              onRenameDraftChange={renameActionsAvailable ? rename.onRenameDraftChange : undefined}
+              onCommitRename={renameActionsAvailable ? () => { void rename.commitRename(); } : undefined}
+              onCancelRename={renameActionsAvailable ? rename.cancelRename : undefined}
           />
               {folderConfirmation && <ConversationFolderConfirmation
               kind={folderConfirmation.to}
@@ -6839,8 +6879,15 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               <div className="header-copy-details">
                 <div data-header-title-row><b data-header-title title={title}>{revoked ? "Set up Peppy" : title ?? (showSetup ? "Set up Peppy" : "Peppy")}</b>{!recipientHistoryHidden && !revoked && !headPanel && rcsRoute.current && <RcsBadge encryptionReported={active?.rcsEncryption === true} paused={active?.group?.state === "paused"} />}{!recipientHistoryHidden && !revoked && !headPanel && active?.group && !rcsRoute.current && active.group.state !== "withdrawn" && <MmsGroupBadge />}{active?.source && <NetworkBadge source={active.source} />}</div>
                 {!recipientHistoryHidden && (active?.group
-                  ? <small data-conversation-participants>{groupSubtitle({ name: active.group.name, memberNames: groupMembers(active).map((part) => displayAddressName(part, resolution)) })}</small>
-                  : participantsLine && participantsLine !== title && <small data-conversation-participants>{participantsLine}</small>)}
+                  ? active.nickname
+                    ? <small data-conversation-participants data-has-original-name="true">
+                      <span data-conversation-original-name title={conversationOriginalNameOf(active)}>{conversationOriginalNameOf(active)}</span>{" "}
+                      <span data-conversation-member-count>{fillCopy(peppyCopy.group_header_count, { count: active.group.state === "withdrawn" ? groupMembers(active).length : groupMembers(active).length + 1 })}</span>
+                    </small>
+                    : <small data-conversation-participants>{groupSubtitle({ name: active.group.name, memberNames: groupMembers(active).map((part) => displayAddressName(part, resolution)) })}</small>
+                  : active?.nickname && activeDisplay
+                    ? <small data-conversation-participants data-has-original-name="true"><span data-conversation-original-name title={activeDisplay.name}>{activeDisplay.name}</span></small>
+                    : participantsLine && participantsLine !== title && <small data-conversation-participants>{participantsLine}</small>)}
               </div>
             </div>
             <div id="conversation-header-actions" className="header-actions" hidden={revoked}>
@@ -6978,6 +7025,18 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               searchContacts: searchRecipientSuggestions,
               onRequest: (request) => requestGroupMemberChange(active.id, request),
               onDismiss: (requestId) => dismissGroupMemberChange(requestId),
+            } : undefined}
+            nickname={active.nickname}
+            onClearNickname={!addPeopleLocked ? () => rename.clearConversationNickname(active.id, { silent: true }) : undefined}
+            clearNicknameUnavailableReason={isWritesPaused(snapshot) ? UPDATE_PAUSED_DESCRIPTION : undefined}
+            nameChange={!addPeopleLocked && (active.group.state === "live" || Boolean(active.group.nameChange)) ? {
+              canChange: active.group.canChangeName && !groupLinkUnhealthy && !isWritesPaused(snapshot),
+              unavailableReason: isWritesPaused(snapshot) ? "paused" : active.group.nameChangeUnavailableReason ?? (groupLinkUnhealthy && active.group.state === "live" ? "offline" : undefined),
+              activeChange: active.group.nameChange,
+              pendingRequest: rename.pendingGroupNameRequestFor(active.id),
+              writesPaused: isWritesPaused(snapshot),
+              onRequest: (name) => rename.requestGroupNameChange(active.id, name),
+              onDismiss: (requestId) => rename.dismissGroupNameChange(requestId),
             } : undefined}
           />}
           {senderUnblockConfirmation && <SenderUnblockConfirmation

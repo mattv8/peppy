@@ -22,6 +22,32 @@ it("keeps a disabled action focusable and prevents selection", () => {
   expect(onDismiss).toHaveBeenCalledWith("escape");
 });
 
+it("shows one note for the first disabled reason and lets a global pause win", () => {
+  const trigger = document.body.appendChild(document.createElement("button"));
+  const { rerender } = render(<ActionMenu id="people-menu" label="People" noteId="people-note" trigger={trigger} anchor={{ kind: "button", element: trigger }} entries={[{ action: "everyone", label: "Everyone", Icon: UserPlus, disabledReason: "Offline" }, { action: "me", label: "Me", Icon: UserPlus }, { action: "other", label: "Other", Icon: UserPlus, disabledReason: "Busy" }]} onSelect={() => {}} onDismiss={() => {}} />);
+  const note = document.querySelector("[data-action-menu-note]")!;
+  expect(note).toHaveTextContent("Offline");
+  expect(note).toHaveAttribute("id", "people-note");
+  expect(screen.getByRole("menuitem", { name: "Everyone" })).toHaveAttribute("aria-describedby", "people-note");
+  expect(screen.getByRole("menuitem", { name: /Other/ })).toHaveAttribute("aria-describedby", "people-note-other");
+  expect(screen.getByRole("menuitem", { name: "Me" })).not.toHaveAttribute("aria-disabled");
+  rerender(<ActionMenu id="people-menu" label="People" noteId="people-note" trigger={trigger} unavailableReason="Paused" anchor={{ kind: "button", element: trigger }} entries={[{ action: "everyone", label: "Everyone", Icon: UserPlus, disabledReason: "Offline" }]} onSelect={() => {}} onDismiss={() => {}} />);
+  expect(document.querySelectorAll("[data-action-menu-note]")).toHaveLength(1);
+  expect(document.querySelector("[data-action-menu-note]")).toHaveTextContent("Paused");
+});
+
+it("treats an empty global unavailableReason as no pause", () => {
+  const trigger = document.body.appendChild(document.createElement("button"));
+  const entries = [{ action: "first", label: "First", Icon: UserPlus }];
+  const { rerender } = render(<ActionMenu id="people-menu" label="People" noteId="people-note" trigger={trigger} unavailableReason="" anchor={{ kind: "button", element: trigger }} entries={entries} onSelect={() => {}} onDismiss={() => {}} />);
+  expect(document.querySelector("[data-action-menu-note]")).toBeNull();
+  expect(screen.getByRole("menuitem", { name: "First" })).not.toHaveAttribute("aria-disabled");
+  expect(screen.getByRole("menuitem", { name: "First" })).not.toHaveAttribute("aria-describedby");
+  rerender(<ActionMenu id="people-menu" label="People" noteId="people-note" trigger={trigger} unavailableReason="Paused" anchor={{ kind: "button", element: trigger }} entries={entries} onSelect={() => {}} onDismiss={() => {}} />);
+  expect(screen.getByRole("menuitem", { name: "First" })).toHaveAttribute("aria-describedby", "people-note");
+  expect(screen.getByRole("menuitem", { name: "First" })).toHaveAttribute("aria-disabled", "true");
+});
+
 it("wraps keyboard navigation and returns focus on Escape", () => {
   const trigger = document.body.appendChild(document.createElement("button"));
   const onDismiss = vi.fn();

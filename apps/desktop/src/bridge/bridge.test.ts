@@ -25,6 +25,9 @@ vi.mock("@tauri-apps/api/webviewWindow", () => ({
 
 import { DIAGNOSTICS_METHOD_NAMES, MISSING_HOST_METHOD_NAMES, fixtureBridge, missingHostBridge, normalizeComputerClaimant, resetFixtureDiagnosticsForTests, tauriBridge } from "./bridge";
 import { hasDiagnosticsBridge } from "../settings/useDiagnostics";
+import { setFixtureGroupCanChangeNameForTests } from "./fixtureBridge";
+import { dismissGroupNameChange, requestGroupNameChange, settleGroupNameChange } from "./fixtureGroupNameChanges";
+import type { GroupView } from "@peppy/desktop-ui/bridge-contracts";
 import type { PluginActionRequest, PluginSurfaceRequest } from "@peppy/generated/plugins";
 
 describe("missing native host bridge", () => {
@@ -66,6 +69,110 @@ describe("compose intent and group member native commands", () => {
       ["dismiss_group_member_change", { requestId: "request" }],
     ]);
     invokeMock.mockReset();
+  });
+});
+
+describe("group name and nickname native commands", () => {
+  it("wraps group name and nickname commands using the native argument contract", async () => {
+    invokeMock.mockReset().mockResolvedValue({});
+    const change = { conversationId: "conversation", name: "Sunday crew" };
+    await tauriBridge.request_group_name_change(change);
+    await tauriBridge.dismiss_group_name_change("request");
+    await tauriBridge.set_conversation_nickname("conversation", "Mom");
+    await tauriBridge.set_conversation_nickname("conversation", null);
+    expect(invokeMock.mock.calls).toEqual([
+      ["request_group_name_change", { input: change }],
+      ["dismiss_group_name_change", { requestId: "request" }],
+      ["set_conversation_nickname", { conversationId: "conversation", nickname: "Mom" }],
+      ["set_conversation_nickname", { conversationId: "conversation", nickname: null }],
+    ]);
+    invokeMock.mockReset();
+  });
+});
+
+describe("fixture conversation nicknames", () => {
+  const conversationId = "conv-group-live";
+  const storedConversation = async (id: string) => (await fixtureBridge.load_state()).conversations.find(conversation => conversation.id === id);
+
+  it("normalizes a nickname and never overwrites the conversation name", async () => {
+    const { name } = (await storedConversation(conversationId))!;
+    await fixtureBridge.set_conversation_nickname(conversationId, "  Mom \u200b  Crew ");
+    expect(await storedConversation(conversationId)).toMatchObject({ name, nickname: "Mom Crew" });
+    await fixtureBridge.set_conversation_nickname(conversationId, null);
+    expect(await storedConversation(conversationId)).not.toHaveProperty("nickname");
+    expect((await storedConversation(conversationId))?.name).toBe(name);
+  });
+
+  it("clears the nickname when the input is blank", async () => {
+    await fixtureBridge.set_conversation_nickname(conversationId, "Mom");
+    await fixtureBridge.set_conversation_nickname(conversationId, " \u200b\t ");
+    expect(await storedConversation(conversationId)).not.toHaveProperty("nickname");
+  });
+
+  it("refuses a nickname over 100 characters and a missing conversation", async () => {
+    await expect(fixtureBridge.set_conversation_nickname(conversationId, "x".repeat(101))).rejects.toMatchObject({ code: "invalid-request" });
+    await expect(fixtureBridge.set_conversation_nickname("conv-missing", "Mom")).rejects.toMatchObject({ code: "not-found" });
+  });
+});
+
+describe("fixture group name changes", () => {
+  it("refuses a request while the group is not live", async () => {
+    await expect(fixtureBridge.request_group_name_change({ conversationId: "conv-group-paused", name: "Sunday crew" })).resolves.toEqual({ accepted: false, reason: "group_unavailable" });
+  });
+
+  it("refuses a request when the group may not take a name", async () => {
+    setFixtureGroupCanChangeNameForTests("conv-group-unnamed", false);
+    await expect(fixtureBridge.request_group_name_change({ conversationId: "conv-group-unnamed", name: "Sunday crew" })).resolves.toEqual({ accepted: false, reason: "group_unavailable" });
+  });
+
+  it("refuses an empty or oversized name", async () => {
+    setFixtureGroupCanChangeNameForTests("conv-group-unnamed", true);
+    await expect(fixtureBridge.request_group_name_change({ conversationId: "conv-group-unnamed", name: " \u200b " })).resolves.toEqual({ accepted: false, reason: "rejected" });
+    await expect(fixtureBridge.request_group_name_change({ conversationId: "conv-group-unnamed", name: "x".repeat(101) })).resolves.toEqual({ accepted: false, reason: "rejected" });
+  });
+
+  it("accepts a name, then refuses a second request while it is sending and refuses to dismiss it", async () => {
+    setFixtureGroupCanChangeNameForTests("conv-group-long-name", true);
+    const accepted = await fixtureBridge.request_group_name_change({ conversationId: "conv-group-long-name", name: "Sunday crew" });
+    expect(accepted).toMatchObject({ accepted: true });
+    if (!accepted.accepted) throw new Error("expected the name change to be accepted");
+    await expect(fixtureBridge.request_group_name_change({ conversationId: "conv-group-long-name", name: "Monday crew" })).resolves.toEqual({ accepted: false, reason: "busy" });
+    await expect(fixtureBridge.dismiss_group_name_change(accepted.requestId)).rejects.toThrow("request is sending");
+  });
+});
+
+describe("group name change settlement", () => {
+  const liveGroup = (): GroupView => ({
+    name: "Weekend crew", members: [], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false,
+    canChangeMembers: false, canChangeName: true, memberChanges: [], memberChangeSettling: false, notices: [],
+  });
+
+  it("applies the name on done and clears the request and its unavailable reason", () => {
+    const group = liveGroup();
+    requestGroupNameChange(group, "  Sunday   crew ", "r-done");
+    settleGroupNameChange(group, "r-done", "done");
+    expect(group).toMatchObject({ name: "Sunday crew", canChangeName: true });
+    expect(group).not.toHaveProperty("nameChange");
+    expect(group).not.toHaveProperty("nameChangeUnavailableReason");
+  });
+
+  it("keeps a refused request with its reason and restores the permission until dismissed", () => {
+    const group = liveGroup();
+    requestGroupNameChange(group, "Sunday crew", "r-refused");
+    settleGroupNameChange(group, "r-refused", { state: "not_done", reason: "rejected" });
+    expect(group).toMatchObject({ canChangeName: true, nameChange: { requestId: "r-refused", state: "not_done", reason: "rejected" } });
+    dismissGroupNameChange(group, "r-refused");
+    expect(group).not.toHaveProperty("nameChange");
+  });
+
+  it("keeps an unknown outcome until dismissed and refuses to dismiss a sending request", () => {
+    const group = liveGroup();
+    requestGroupNameChange(group, "Sunday crew", "r-unknown");
+    expect(() => dismissGroupNameChange(group, "r-unknown")).toThrow("request is sending");
+    settleGroupNameChange(group, "r-unknown", "unknown");
+    expect(group.nameChange).toMatchObject({ requestId: "r-unknown", state: "unknown" });
+    dismissGroupNameChange(group, "r-unknown");
+    expect(group).not.toHaveProperty("nameChange");
   });
 });
 

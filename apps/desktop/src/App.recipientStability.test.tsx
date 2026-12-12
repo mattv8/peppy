@@ -191,7 +191,7 @@ describe("recipient stage stability across a draft move", () => {
 
   it("hides the previous conversation subtitle while recipients are being committed", async () => {
     host.drafts.set("aurora", draftFor("aurora", ["+12025550100"]));
-    host.conversations[0] = { ...host.conversations[0], participants: ["+12025550100", "+12025550109"], group: { name: "Old Group", members: ["+12025550100", "+12025550109"], notices: [], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false } };
+    host.conversations[0] = { ...host.conversations[0], participants: ["+12025550100", "+12025550109"], group: { name: "Old Group", members: ["+12025550100", "+12025550109"], notices: [], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false } };
     host.composeIntentDraftIds.add("draft-aurora");
     host.contactResolution = { "+12025550100": { displayName: "Former Participant" } };
     render(<App />);
@@ -298,7 +298,7 @@ describe("recipient stage stability across a draft move", () => {
     host.conversations[1] = {
       ...host.conversations[1],
       participants: ["+12025550100", "+12025550101"],
-      group: { name: "Group", members: ["+12025550100", "+12025550101"], notices: [], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false },
+      group: { name: "Group", members: ["+12025550100", "+12025550101"], notices: [], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false },
     };
     openComposerWindow("aurora");
     render(<App />);
@@ -566,7 +566,7 @@ const addGroupConversation = (overrides: { groupState?: "live" | "paused" | "wit
     preview: "Hello group",
     unread: 0,
     participants,
-    ...(withoutGroup ? {} : { group: { name, members, notices: [], state: groupState, memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false } }),
+    ...(withoutGroup ? {} : { group: { name, members, notices: [], state: groupState, memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false } }),
     ...(source ? { source } : {}),
     messages: [{ id: "m-group", revision: "1", sender: "other", senderAddress: GROUP_MEMBERS[0], body: "Hello group", timestamp: "now", transport: "rcs", attachments: [] }],
   } as ConversationView);

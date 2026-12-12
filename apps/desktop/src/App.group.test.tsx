@@ -54,7 +54,7 @@ const group = (overrides: Partial<GroupView> = {}): GroupView => ({
   state: "live",
   memberRevision: "3",
   canCreate: false,
-  createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false,
+  createNeedsConfirmation: false, canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false,
   ...overrides,
 });
 
@@ -249,7 +249,7 @@ describe("group name and send", () => {
     await waitFor(() => expect(bridge.save_draft).toHaveBeenCalled());
     snapshot = { ...snapshot, conversations: [groupConversation({ group: group({ memberRevision: "4", name: "Updated crew" }) })] };
     await act(async () => { notify(); });
-    await screen.findByText("Updated crew");
+    await waitFor(() => expect(document.querySelector("[data-header-title]")).toHaveTextContent("Updated crew"));
     await act(async () => { release(); });
     await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(1));
     expect(sentAt(sendDraft, 0)).toMatchObject({ expectedMemberRevision: "3" });

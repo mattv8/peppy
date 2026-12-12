@@ -63,8 +63,12 @@ export function ActionMenu<T extends ActionMenuItem>({ id, label, entries, ancho
   const latest = useRef({ onSelect, onDismiss });
   useLayoutEffect(() => { latest.current = { onSelect, onDismiss }; });
   const itemButtons = () => Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
+  // Global pause wins. Otherwise the first disabled item's reason is shown once at the top, and items sharing it describe it there.
+  const firstDisabledReason = entries.find((entry): entry is T => entry !== "separator" && Boolean(entry.disabledReason))?.disabledReason;
+  const globalNote = unavailableReason || undefined;
+  const noteReason = globalNote ?? firstDisabledReason;
   // Re-measure when the note or the items change the menu's size; focus stays where it is.
-  const contentKey = [unavailableReason ?? "", ...entries.map((entry) => entry === "separator" ? "-" : `${entry.label}:${entry.disabledReason ?? ""}`)].join("\n");
+  const contentKey = [noteReason ?? "", ...entries.map((entry) => entry === "separator" ? "-" : `${entry.label}:${entry.disabledReason ?? ""}`)].join("\n");
   useLayoutEffect(() => {
     const menu = menuRef.current;
     if (!menu) return;
@@ -118,15 +122,20 @@ export function ActionMenu<T extends ActionMenuItem>({ id, label, entries, ancho
     buttons[next]?.focus();
   };
   return createPortal(<div {...rootAttributes} ref={menuRef} id={id} data-action-menu role="menu" aria-label={label} onKeyDown={onKeyDown} onContextMenu={(event) => event.preventDefault()}>
-    {unavailableReason && <><div id={noteId} data-action-menu-note role="none">{unavailableReason}</div><div role="separator" /></>}
-    {entries.map((entry, index) => entry === "separator" ? <div key={`separator-${index}`} role="separator" /> : <button
-      key={entry.slot ?? entry.action} type="button" role="menuitem" tabIndex={-1}
-      {...{ [itemAttribute]: entry.action }}
-      aria-haspopup={entry.opensDialog ? "dialog" : undefined}
-      aria-disabled={unavailableReason || entry.disabledReason ? true : undefined}
-      aria-describedby={unavailableReason ? noteId : entry.disabledReason ? `${noteId}-${entry.action}` : undefined}
-      onPointerMove={(event) => { if (document.activeElement !== event.currentTarget) event.currentTarget.focus({ preventScroll: true }); }}
-      onClick={() => { if (!unavailableReason && !entry.disabledReason) latest.current.onSelect(entry); }}
-    ><entry.Icon size={14} aria-hidden /><span>{entry.label}</span>{entry.disabledReason && !unavailableReason && <span id={`${noteId}-${entry.action}`} className="sr-only">{entry.disabledReason}</span>}</button>)}
+    {noteReason && <><div id={noteId} data-action-menu-note role="none">{noteReason}</div><div role="separator" /></>}
+    {entries.map((entry, index) => {
+      if (entry === "separator") return <div key={`separator-${index}`} role="separator" />;
+      // A distinct reason from the note gets its own hidden description; the note's own reason points at the note.
+      const ownNote = Boolean(globalNote) || entry.disabledReason === noteReason;
+      return <button
+        key={entry.slot ?? entry.action} type="button" role="menuitem" tabIndex={-1}
+        {...{ [itemAttribute]: entry.action }}
+        aria-haspopup={entry.opensDialog ? "dialog" : undefined}
+        aria-disabled={globalNote || entry.disabledReason ? true : undefined}
+        aria-describedby={globalNote || (entry.disabledReason && ownNote) ? noteId : entry.disabledReason ? `${noteId}-${entry.action}` : undefined}
+        onPointerMove={(event) => { if (document.activeElement !== event.currentTarget) event.currentTarget.focus({ preventScroll: true }); }}
+        onClick={() => { if (!globalNote && !entry.disabledReason) latest.current.onSelect(entry); }}
+      ><entry.Icon size={14} aria-hidden /><span>{entry.label}</span>{entry.disabledReason && !globalNote && !ownNote && <span id={`${noteId}-${entry.action}`} className="sr-only">{entry.disabledReason}</span>}</button>;
+    })}
   </div>, trigger.closest<HTMLElement>(THEME_SHELL) ?? document.body);
 }
