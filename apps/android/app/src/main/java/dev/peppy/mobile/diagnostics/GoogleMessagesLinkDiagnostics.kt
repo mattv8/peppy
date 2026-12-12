@@ -458,6 +458,25 @@ internal object GoogleMessagesLinkDiagnosticReason {
         ("group_member" to "fences_released") to 440L,
         ("group_member" to "capability_failed") to 441L,
         ("group_member" to "commit_not_entered") to 442L,
+        // Group renames (RcsGroupNameChangeCoordinator), appended in attempt order after the group-member codes.
+        ("group_name" to "pending_failed") to 443L,
+        ("group_name" to "begin_failed") to 444L,
+        ("group_name" to "refused") to 445L,
+        ("group_name" to "owner_not_current") to 446L,
+        ("group_name" to "prepare_failed") to 447L,
+        ("group_name" to "prepare_busy") to 448L,
+        ("group_name" to "prepare_refused") to 449L,
+        ("group_name" to "owner_changed") to 450L,
+        ("group_name" to "commit_failed") to 451L,
+        ("group_name" to "done") to 452L,
+        ("group_name" to "commit_rejected") to 453L,
+        ("group_name" to "commit_expired") to 454L,
+        ("group_name" to "outcome_unknown") to 455L,
+        ("group_name" to "attempt_failed") to 456L,
+        ("group_name" to "record_failed") to 457L,
+        ("group_name" to "settle_failed") to 458L,
+        ("group_name" to "capability_failed") to 459L,
+        ("group_name" to "commit_not_entered") to 460L,
     )
 }
 

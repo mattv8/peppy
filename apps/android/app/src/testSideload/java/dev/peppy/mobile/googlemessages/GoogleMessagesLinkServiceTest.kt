@@ -63,6 +63,10 @@ import uniffi.peppy_mobile_bindings.NativeRcsReceiveOwner
 import uniffi.peppy_mobile_bindings.NativeRcsLinkState
 import uniffi.peppy_mobile_bindings.NativeRcsLinkStatus
 import uniffi.peppy_mobile_bindings.NativeGroupCarrierRouteProbe
+import uniffi.peppy_mobile_bindings.NativeGroupNameChangeAttemptDecision
+import uniffi.peppy_mobile_bindings.NativeGroupNameChangeJob
+import uniffi.peppy_mobile_bindings.NativeGroupNameChangeOutcome
+import uniffi.peppy_mobile_bindings.NativeGroupNameChangeRefusal
 import uniffi.peppy_mobile_bindings.NativePendingGroupCarrierRoute
 
 @Target(AnnotationTarget.FUNCTION)
@@ -836,6 +840,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         GoogleMessagesLinkService.resetReactionSupportForTest()
         // The last-published cache is process-wide; without this reset a earlier test's false hides a later teardown.
         GoogleMessagesLinkService.resetGroupMemberSupportForTest()
+        GoogleMessagesLinkService.resetGroupNameChangeSupportForTest()
     }
 
     /**
@@ -910,6 +915,156 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
 
         GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = false
         assertFalse(GoogleMessagesLinkService.reactionsSupported(linked))
+    }
+
+    @Test fun `service startup settles interrupted group rename attempts even while the link is offline`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        val settled = CountDownLatch(1)
+        val settlements = AtomicInteger()
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            groupNameChangeCore = { _ ->
+                object : RcsGroupNameChangeCore {
+                    override fun settleInterrupted() {
+                        settlements.incrementAndGet()
+                        settled.countDown()
+                    }
+                    override fun pendingJobs(): List<NativeGroupNameChangeJob> = emptyList()
+                    override fun begin(requestId: String): NativeGroupNameChangeAttemptDecision = NativeGroupNameChangeAttemptDecision.NotPending
+                    override fun recordOutcome(requestId: String, outcome: NativeGroupNameChangeOutcome, reason: NativeGroupNameChangeRefusal?) = Unit
+                }
+            },
+        )
+        val controller = startService()
+        try {
+            assertTrue("startup settlement ran without a link lease", settled.await(5, TimeUnit.SECONDS))
+            assertTrue(settlements.get() >= 1)
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test fun `startup settlement is not cancelled when the service is destroyed before the send executor reaches it`() {
+        val blockerStarted = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        privateExecutor(GoogleMessagesLinkService::class.java, null, "NATIVE_RCS_SEND_EXECUTOR").execute {
+            blockerStarted.countDown()
+            releaseBlocker.await(5, TimeUnit.SECONDS)
+        }
+        assertTrue(blockerStarted.await(5, TimeUnit.SECONDS))
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        val core = FakeGroupNameCore()
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(groupNameChangeCore = { _ -> core })
+        val controller = startService()
+        controller.destroy()
+        releaseBlocker.countDown()
+        assertTrue("startup settlement still runs after teardown", core.settled.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test fun `a rename listed after readiness runs on the native-progress wake without any later link callback`() {
+        val prepared = AtomicInteger()
+        val committed = AtomicInteger()
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+            override fun ownerGeneration(): Long = 1L
+            override fun prepareGroupRename(requestJson: String): String {
+                prepared.incrementAndGet()
+                return "{\"code\":\"prepared\"}"
+            }
+            override fun commitPreparedGroupRename(requestJson: String): String {
+                committed.incrementAndGet()
+                return "{\"code\":\"done\"}"
+            }
+        }
+        val notifications = QueueExecutor()
+        val bootstrap = QueueExecutor()
+        val core = FakeGroupNameCore()
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run),
+            receiveSweep = { _, _ -> },
+            groupNameChangeCore = { _ -> core },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.runAll()
+            notifications.runAll()
+            // The rename is listed only now; no link callback follows, so only the progress wake can start it.
+            core.pending = listOf(NativeGroupNameChangeJob("request-1", "conversation-1", "g-1", "New name"))
+            GoogleMessagesLinkService.registerSendWake()
+            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
+
+            assertTrue("rename outcome recorded", core.recorded.await(5, TimeUnit.SECONDS))
+            assertEquals(1, prepared.get())
+            assertEquals(1, committed.get())
+            assertEquals(listOf("request-1" to NativeGroupNameChangeOutcome.DONE), core.outcomes)
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test fun `group rename capability is published true after this run's index read and withdrawn on terminal teardown`() {
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+        }
+        val notifications = QueueExecutor()
+        val bootstrap = QueueExecutor()
+        val published = mutableListOf<Boolean>()
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run),
+            receiveSweep = { _, _ -> },
+            publishGroupNameChangeCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForGroupNameChangeCapability = {},
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            notifications.runAll()
+            assertFalse("no true before this run's index read", published.contains(true))
+
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.runAll()
+            notifications.runAll()
+            assertEquals(true, published.last())
+
+            handle.status = NEEDS_RELINK_STATUS
+            handle.allowRunReturn.countDown()
+            awaitWorkerExit(controller.get())
+            controller.destroy()
+            notifications.runAll()
+            assertEquals("terminal teardown withdraws the capability", false, published.last())
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test fun `group rename shares the member-change gate and needs the real engine, this run's proof, and a linked running link`() {
+        val linked = LinkStatus(1, "linked", true, true, true, 0, "")
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = null
+        assertTrue(GoogleMessagesLinkService.groupNameChangesSupported(linked, realEngine = true, ready = true))
+        assertFalse(GoogleMessagesLinkService.groupNameChangesSupported(linked, realEngine = true, ready = false))
+        assertFalse(GoogleMessagesLinkService.groupNameChangesSupported(linked, realEngine = false, ready = true))
+        assertFalse(GoogleMessagesLinkService.groupNameChangesSupported(linked.copy(running = false), realEngine = true, ready = true))
+        assertFalse(GoogleMessagesLinkService.groupNameChangesSupported(linked.copy(state = "needs_relink"), realEngine = true, ready = true))
+
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = false
+        assertFalse(GoogleMessagesLinkService.groupNameChangesSupported(linked, realEngine = true, ready = true))
     }
 
     @Test fun `group member changes are advertised only on the real engine, after an index read on this run, while linked and running`() {
@@ -2748,6 +2903,26 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             }
             secondRunEntered.countDown()
             allowRunReturn.await()
+        }
+    }
+
+    /** Group-rename core fake: [pending] is what discovery lists, [settled] trips on the first settlement. */
+    private class FakeGroupNameCore : RcsGroupNameChangeCore {
+        @Volatile var pending: List<NativeGroupNameChangeJob> = emptyList()
+        val settled = CountDownLatch(1)
+        val recorded = CountDownLatch(1)
+        val outcomes = mutableListOf<Pair<String, NativeGroupNameChangeOutcome>>()
+
+        override fun settleInterrupted() = settled.countDown()
+        override fun pendingJobs(): List<NativeGroupNameChangeJob> = pending
+        override fun begin(requestId: String): NativeGroupNameChangeAttemptDecision {
+            val job = pending.firstOrNull { it.requestId == requestId } ?: return NativeGroupNameChangeAttemptDecision.NotPending
+            pending = pending.filterNot { it.requestId == requestId }
+            return NativeGroupNameChangeAttemptDecision.Proceed(job)
+        }
+        override fun recordOutcome(requestId: String, outcome: NativeGroupNameChangeOutcome, reason: NativeGroupNameChangeRefusal?) {
+            outcomes += requestId to outcome
+            recorded.countDown()
         }
     }
 

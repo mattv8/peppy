@@ -4225,17 +4225,19 @@ diff -ruN a/pkg/libgm/gmproto/rcsgroup.pb.go b/pkg/libgm/gmproto/rcsgroup.pb.go
 diff -ruN a/pkg/libgm/rcsgroup.go b/pkg/libgm/rcsgroup.go
 --- /dev/null	2026-12-08 09:33:25
 +++ pkg/libgm/rcsgroup.go	2026-12-08 09:33:05
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,42 @@
 +package libgm
 +
 +import (
 +	"context"
++	"errors"
 +
 +	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 +)
 +
 +// Backported from upstream mautrix-gmessages commit fd59202d5b5c (pkg/libgm/methods.go and
-+// event_handler.go). Only the add and remove participant RPCs are taken; LeaveRCSGroup is not.
++// event_handler.go). The add and remove participant RPCs are taken, and only the RENAME_GROUP status of
++// UpdateConversation is wrapped; LeaveRCSGroup and every other UpdateConversation action are not.
 +
 +func (c *Client) AddParticipantToRCSGroup(ctx context.Context, payload *gmproto.AddParticipantToRCSGroupRequest) (*gmproto.AddParticipantToRCSGroupResponse, error) {
 +	actionType := gmproto.ActionType_ADD_PARTICIPANT_TO_RCS_GROUP
@@ -4247,6 +4249,21 @@ diff -ruN a/pkg/libgm/rcsgroup.go b/pkg/libgm/rcsgroup.go
 +	return typedResponse[*gmproto.RemoveParticipantFromRCSGroupResponse](c.getSessionHandler().sendUserMessage(ctx, actionType, payload))
 +}
 +
++// RenameRCSGroup renames an RCS group for every member. It sends only the RENAME_GROUP action of UpdateConversation.
++func (c *Client) RenameRCSGroup(ctx context.Context, conversationID, name string) (*gmproto.UpdateConversationResponse, error) {
++	if conversationID == "" || name == "" {
++		return nil, errors.New("conversation ID and group name are required")
++	}
++	payload := &gmproto.UpdateConversationRequest{
++		Action:         gmproto.ConversationActionStatus_RENAME_GROUP,
++		ConversationID: conversationID,
++		Data: &gmproto.UpdateConversationRequest_RenameData{
++			RenameData: &gmproto.RenameGroupData{Name: name},
++		},
++	}
++	return typedResponse[*gmproto.UpdateConversationResponse](c.getSessionHandler().sendUserMessage(ctx, gmproto.ActionType_UPDATE_CONVERSATION, payload))
++}
++
 +func init() {
 +	responseType[gmproto.ActionType_ADD_PARTICIPANT_TO_RCS_GROUP] = &gmproto.AddParticipantToRCSGroupResponse{}
 +	responseType[gmproto.ActionType_REMOVE_PARTICIPANT_FROM_RCS_GROUP] = &gmproto.RemoveParticipantFromRCSGroupResponse{}
@@ -4254,10 +4271,11 @@ diff -ruN a/pkg/libgm/rcsgroup.go b/pkg/libgm/rcsgroup.go
 diff -ruN a/pkg/libgm/rcsgroup_test.go b/pkg/libgm/rcsgroup_test.go
 --- /dev/null	2026-12-08 09:33:25
 +++ pkg/libgm/rcsgroup_test.go	2026-12-08 09:32:56
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,99 @@
 +package libgm
 +
 +import (
++	"context"
 +	"testing"
 +
 +	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -4319,5 +4337,37 @@ diff -ruN a/pkg/libgm/rcsgroup_test.go b/pkg/libgm/rcsgroup_test.go
 +	}
 +	if _, ok := responseType[gmproto.ActionType_REMOVE_PARTICIPANT_FROM_RCS_GROUP].(*gmproto.RemoveParticipantFromRCSGroupResponse); !ok {
 +		t.Fatalf("remove response type = %T", responseType[gmproto.ActionType_REMOVE_PARTICIPANT_FROM_RCS_GROUP])
++	}
++}
++
++func TestRCSGroupRenameFieldNumbersMatchUpstream(t *testing.T) {
++	got := fieldNumbers(t, &gmproto.UpdateConversationRequest{})
++	for name, number := range map[string]protoreflect.FieldNumber{"action": 2, "conversationID": 3, "renameData": 7} {
++		if got[name] != number {
++			t.Fatalf("update conversation %s = %d, want %d", name, got[name], number)
++		}
++	}
++	if renamed := fieldNumbers(t, &gmproto.RenameGroupData{}); len(renamed) != 1 || renamed["name"] != 1 {
++		t.Fatalf("rename data fields = %v, want only name = 1", renamed)
++	}
++}
++
++func TestRCSGroupRenameEnumAndResponseMatchUpstream(t *testing.T) {
++	if gmproto.ConversationActionStatus_RENAME_GROUP != 17 {
++		t.Fatalf("RENAME_GROUP = %d, want 17", gmproto.ConversationActionStatus_RENAME_GROUP)
++	}
++	if _, ok := responseType[gmproto.ActionType_UPDATE_CONVERSATION].(*gmproto.UpdateConversationResponse); !ok {
++		t.Fatalf("update conversation response type = %T", responseType[gmproto.ActionType_UPDATE_CONVERSATION])
++	}
++}
++
++func TestRenameRCSGroupRequiresConversationAndName(t *testing.T) {
++	// A zero client has no session handler, so a call that reached the transport would panic here.
++	client := &Client{}
++	for _, test := range []struct{ conversationID, name string }{{"", "Weekend"}, {"synthetic-group", ""}} {
++		response, err := client.RenameRCSGroup(context.Background(), test.conversationID, test.name)
++		if err == nil || response != nil {
++			t.Fatalf("RenameRCSGroup(%q, %q) = %v, %v; want an error and no response", test.conversationID, test.name, response, err)
++		}
 +	}
 +}

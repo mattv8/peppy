@@ -241,12 +241,18 @@ func (link *Link) groupMemberAdmissionCurrent(ticket *preparedGroupMemberTicket)
 	return link.indexRevision == ticket.revision && code == "" && sameSendAuthority(current, ticket.conversation) && rpc.matches(ticket.rpc)
 }
 
+// isLiveEditableRCSGroup reports whether conversation is the active, writable, auto-send RCS group with the given
+// Google ID. Membership changes and group renames both require it.
+func isLiveEditableRCSGroup(conversation *gmproto.Conversation, googleConversationID string) bool {
+	return conversation != nil && conversation.GetConversationID() == googleConversationID && conversation.GetIsGroupChat() &&
+		conversation.GetType() == gmproto.ConversationType_RCS && conversation.GetStatus() == gmproto.ConversationStatus_ACTIVE &&
+		!conversation.GetReadOnly() && conversation.GetSendMode() == gmproto.ConversationSendMode_SEND_MODE_AUTO
+}
+
 // groupMemberRPCFor builds the membership request for a change, or returns the refusal code that admission gives.
 // The member must be canonical; participants are compared by canonical visible number, never by Google ID.
 func groupMemberRPCFor(conversation *gmproto.Conversation, settings *gmproto.Settings, request groupMemberChangeRequest) (groupMemberRPC, string) {
-	if conversation == nil || conversation.GetConversationID() != request.GoogleConversationID || !conversation.GetIsGroupChat() ||
-		conversation.GetType() != gmproto.ConversationType_RCS || conversation.GetStatus() != gmproto.ConversationStatus_ACTIVE ||
-		conversation.GetReadOnly() || conversation.GetSendMode() != gmproto.ConversationSendMode_SEND_MODE_AUTO {
+	if !isLiveEditableRCSGroup(conversation, request.GoogleConversationID) {
 		return groupMemberRPC{}, "rejected"
 	}
 	if groupMemberMatches(conversation.GetParticipants(), request.Member, true) > 0 {

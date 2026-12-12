@@ -104,6 +104,7 @@ class GoogleMessagesLinkService : Service() {
     private lateinit var mediaRcsReceiveWork: RcsNativeSendWork
     private lateinit var reactionWork: RcsNativeSendWork
     private lateinit var groupMemberChangeWork: RcsNativeSendWork
+    private lateinit var groupNameChangeWork: RcsNativeSendWork
     private lateinit var mediaFiles: RcsMediaPrivateFiles
     private lateinit var mediaQueue: RcsMediaTransferQueue
     private lateinit var typingBridge: TypingBridge
@@ -282,6 +283,13 @@ class GoogleMessagesLinkService : Service() {
             current = { isCurrent(lifecycleGeneration) },
             executor = NATIVE_RCS_SEND_EXECUTOR,
         )
+        groupNameChangeWork = RcsNativeSendWork(
+            enabled = ::nativeRcsEnabled,
+            candidates = { if (pinnedGroupNameCore()?.pendingJobs().isNullOrEmpty()) emptyList() else listOf(GROUP_NAME_PASS) },
+            execute = { runGroupNameChangePass() },
+            current = { isCurrent(lifecycleGeneration) },
+            executor = NATIVE_RCS_SEND_EXECUTOR,
+        )
         typingBridge = deps.typingBridgeFactory(applicationContext)
         TypingReceiveSinkRegistry.sink = typingBridge
         lifecycleGeneration = replaceActive(this)
@@ -305,6 +313,16 @@ class GoogleMessagesLinkService : Service() {
         nativeRcsSendWork.start()
         reactionWork.start()
         groupMemberChangeWork.start()
+        groupNameChangeWork.start()
+        // Lease-free and independent of the cancellable rename worker: an interrupted rename settles even if teardown races.
+        if (nativeRcsEnabled()) {
+            NATIVE_RCS_SEND_EXECUTOR.execute {
+                runCatching {
+                    val core = pinnedGroupNameCore() ?: return@execute
+                    settleInterruptedGroupNameChangesOnStartup(core, groupNameUploadLatch, ::requestGroupNameResultUpload)
+                }
+            }
+        }
         mediaRcsSendWork.start()
         mediaRcsReceiveWork.start()
         return START_NOT_STICKY
@@ -322,6 +340,7 @@ class GoogleMessagesLinkService : Service() {
         nativeRcsSendWork.stop()
         reactionWork.stop()
         groupMemberChangeWork.stop()
+        groupNameChangeWork.stop()
         mediaRcsSendWork.stop()
         mediaRcsReceiveWork.stop()
         mediaQueue.stop()
@@ -335,6 +354,7 @@ class GoogleMessagesLinkService : Service() {
         clearActive(this)
         publishTerminalReactionUnsupported(lifecycleGeneration)
         publishTerminalGroupMemberChangeUnsupported(lifecycleGeneration)
+        publishTerminalGroupNameChangeUnsupported(lifecycleGeneration)
         super.onDestroy()
     }
 
@@ -605,6 +625,7 @@ class GoogleMessagesLinkService : Service() {
             nativeRcsSendWork.start()
             reactionWork.start()
             groupMemberChangeWork.start()
+            groupNameChangeWork.start()
             mediaRcsSendWork.start()
             mediaRcsReceiveWork.start()
             val now = deps.currentTimeMillis()
@@ -900,6 +921,7 @@ class GoogleMessagesLinkService : Service() {
                 // Reactions run after receive so facts from this sweep are ingested before requests act on them.
                 reactionWork.start()
                 groupMemberChangeWork.start()
+                groupNameChangeWork.start()
             }
             synchronized(receiveSweepLock) {
                 if (runningReceiveSweep === request) runningReceiveSweep = null
@@ -1041,7 +1063,10 @@ class GoogleMessagesLinkService : Service() {
         publishStatusNow(status, generation)
         publishReactionCapability(status, generation)
         // A null sample drops only the group-member contribution; the other consumers of this status ran above.
-        member?.let { publishGroupMemberChangeCapability(status, generation, it.token) }
+        member?.let {
+            publishGroupMemberChangeCapability(status, generation, it.token)
+            publishGroupNameChangeCapability(status, generation, it.token)
+        }
     }
 
     /** The receive run in progress as a token, or null when none is: the run's lease is present exactly while the run is live. */
@@ -1078,8 +1103,10 @@ class GoogleMessagesLinkService : Service() {
     private fun publishReadyCapability(token: ReceiveRunToken, status: LinkStatus, generation: Long) {
         if (!isCurrent(generation)) return
         val ready = synchronized(receiveSweepLock) { readyLocked(token) }
-        if (!ready || !groupMemberChangesSupported(status, realEngineAvailable(), ready = true)) return
-        deliverGroupMemberCapability(true)
+        if (!ready) return
+        val realEngine = realEngineAvailable()
+        if (groupMemberChangesSupported(status, realEngine, ready = true)) deliverGroupMemberCapability(true)
+        if (groupNameChangesSupported(status, realEngine, ready = true)) deliverGroupNameChangeCapability(true)
     }
 
     /**
@@ -1122,6 +1149,70 @@ class GoogleMessagesLinkService : Service() {
             }
             if (shouldPublish) deliverGroupMemberCapability(false)
         }
+    }
+
+    /** Advertises group renames from a status sample of the run in [token]; the same run rules as member changes. */
+    private fun publishGroupNameChangeCapability(status: LinkStatus, generation: Long, token: ReceiveRunToken?) {
+        if (!isCurrent(generation)) return
+        val decision = synchronized(receiveSweepLock) {
+            when {
+                token == null -> false
+                !isActiveRunLocked(token) -> null
+                else -> groupNameChangesSupported(status, realEngineAvailable(), readyLocked(token))
+            }
+        }
+        decision?.let(::deliverGroupNameChangeCapability)
+    }
+
+    private fun deliverGroupNameChangeCapability(supported: Boolean) {
+        runCatching { deps.publishGroupNameChangeCapability(applicationContext, supported) }
+            .onSuccess { published ->
+                if (!published) return@onSuccess
+                val changed = synchronized(activeLock) {
+                    (lastPublishedGroupNameChangeSupport != supported).also { lastPublishedGroupNameChangeSupport = supported }
+                }
+                if (changed) runCatching { deps.wakeGatewayForGroupNameChangeCapability(applicationContext) }
+            }
+            .onFailure { recordGoogleMessagesLinkEvent("group_name", "capability_failed", 0) }
+    }
+
+    private fun publishTerminalGroupNameChangeUnsupported(generation: Long) {
+        deps.notificationExecutor.execute {
+            // An unknown value is a fresh process: core may still hold true from the previous one, so it counts as possibly true.
+            val shouldPublish = synchronized(activeLock) {
+                serviceGeneration == generation && lastPublishedGroupNameChangeSupport != false
+            }
+            if (shouldPublish) deliverGroupNameChangeCapability(false)
+        }
+    }
+
+    /** The rename core over the gateway client a pass pins; discovery, startup settlement and the rename pass all use it. */
+    private fun pinnedGroupNameCore(): RcsGroupNameChangeCore? = deps.groupNameChangeCore { NativeGateway.open(applicationContext) }
+
+    /**
+     * One serialized pass over pending renames, off the main thread. The drain settles interrupted attempts first and
+     * then runs under a captured lease. Startup settlement runs separately, without a lease, in onStartCommand.
+     */
+    private fun runGroupNameChangePass() {
+        val generation = lifecycleGeneration
+        // Pinned for the whole pass: settlement, discovery and records all use the gateway client that issued the permit.
+        val core = pinnedGroupNameCore() ?: return
+        val lease = LinkRuntime.handleLease(this) ?: return
+        RcsGroupNameChangeCoordinator(
+            go = RcsGroupNameChangeGoAdapter(lease),
+            core = core,
+            // The cached candidate snapshot only: a rename fences no send, so no full index scan runs here.
+            reconcileSnapshot = { reconcileRcsGroups(lease) },
+            requestUpload = ::requestGroupNameResultUpload,
+            uploadLatch = groupNameUploadLatch,
+            // A stopped service (or a replaced lifecycle) begins no further rename; a running attempt still records.
+            shouldContinue = { isCurrent(generation) },
+        ).drain()
+    }
+
+    /** Results and refusals wait for the gateway upload; this only asks for one, under its own cause. */
+    private fun requestGroupNameResultUpload() {
+        runCatching { GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.RCS_GROUP_NAME_RESULT) }
     }
 
     /** One serialized pass over pending member changes, off the main thread. */
@@ -1294,12 +1385,16 @@ class GoogleMessagesLinkService : Service() {
         private val activeLock = Any()
         private var lastPublishedReactionSupport: Boolean? = null
         private var lastPublishedGroupMemberChangeSupport: Boolean? = null
+        private var lastPublishedGroupNameChangeSupport: Boolean? = null
         private val groupMemberUploadLatch = GroupMemberUploadLatch()
         private val groupMemberReadinessPolicy = FenceReadinessPolicy()
         @Volatile private var groupMemberFirstDrainRan = false
+        private val groupNameUploadLatch = GroupNameUploadLatch()
         internal fun resetReactionSupportForTest() = synchronized(activeLock) { lastPublishedReactionSupport = null }
         /** Test seam: a fresh process has published nothing, so the group-member cache is unknown. */
         internal fun resetGroupMemberSupportForTest() = synchronized(activeLock) { lastPublishedGroupMemberChangeSupport = null }
+        /** Test seam: a fresh process has published nothing, so the group-rename cache is unknown. */
+        internal fun resetGroupNameChangeSupportForTest() = synchronized(activeLock) { lastPublishedGroupNameChangeSupport = null }
         @Volatile internal var nativeRcsSendExecutorEnabledForTest: Boolean? = null
         internal fun nativeRcsEnabled(): Boolean = nativeRcsSendExecutorEnabledForTest ?: NATIVE_RCS_ENABLED
         /** The phone can execute reaction jobs only while native RCS is on and the link is running. */
@@ -1312,6 +1407,10 @@ class GoogleMessagesLinkService : Service() {
          */
         internal fun groupMemberChangesSupported(status: LinkStatus, realEngine: Boolean, ready: Boolean): Boolean =
             realEngine && ready && nativeRcsEnabled() && status.state == "linked" && status.running
+
+        /** Group renames share the member-change gate: the real engine, this run's index proof, and a linked, running link. */
+        internal fun groupNameChangesSupported(status: LinkStatus, realEngine: Boolean, ready: Boolean): Boolean =
+            groupMemberChangesSupported(status, realEngine, ready)
 
         fun createNotificationChannel(context: Context) {
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL_ID, context.getString(R.string.peppy_google_messages_link_notif_channel_name), NotificationManager.IMPORTANCE_LOW).apply {
@@ -1364,6 +1463,7 @@ class GoogleMessagesLinkService : Service() {
                     if (commandsProgressed) {
                         active?.mediaRcsReceiveWork?.start()
                         active?.groupMemberChangeWork?.start()
+                        active?.groupNameChangeWork?.start()
                     }
                 }
                     .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
@@ -1397,6 +1497,7 @@ class GoogleMessagesLinkService : Service() {
         private const val INDEX_OUTCOME_FAILED = 4L
         private val REACTION_PASS = RcsNativeCommand("reactions", "", "")
         private val GROUP_MEMBER_PASS = RcsNativeCommand("group_members", "", "")
+        private val GROUP_NAME_PASS = RcsNativeCommand("group_names", "", "")
         private val NATIVE_RCS_SEND_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-rcs-send")
         private val BLOCKED_SEND_RETRY_SCHEDULER = idleTimeoutScheduledExecutor("peppy-rcs-retry")
         /** Never run Go media I/O on a gmlink callback thread. Shared with future receive transfers. */

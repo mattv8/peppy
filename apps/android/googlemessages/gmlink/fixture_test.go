@@ -112,17 +112,18 @@ type phoneFixture struct {
 	streamReady     chan struct{}
 	actionReached   chan gmproto.ActionType
 
-	mu            sync.Mutex
-	knobs         fixtureKnobs
-	actions       []string
-	signIns       int
-	configs       int
-	polls         int
-	refreshes     int
-	listCalls     []*gmproto.ListConversationsRequest
-	conversations []*gmproto.Conversation
-	sendRequests  []*gmproto.SendMessageRequest
-	unexpected    []string
+	mu             sync.Mutex
+	knobs          fixtureKnobs
+	actions        []string
+	signIns        int
+	configs        int
+	polls          int
+	refreshes      int
+	listCalls      []*gmproto.ListConversationsRequest
+	conversations  []*gmproto.Conversation
+	sendRequests   []*gmproto.SendMessageRequest
+	updateRequests []*gmproto.UpdateConversationRequest
+	unexpected     []string
 }
 
 // newPhoneFixture serves on localhost and routes the production dialer to it.
@@ -364,6 +365,8 @@ func (fixture *phoneFixture) handleSend(writer http.ResponseWriter, request *htt
 		fixture.answerGetConversation(&data)
 	case gmproto.ActionType_SEND_MESSAGE:
 		fixture.answerSendMessage(&data)
+	case gmproto.ActionType_UPDATE_CONVERSATION:
+		fixture.answerUpdateConversation(&data)
 	case gmproto.ActionType_CREATE_GAIA_PAIRING_CLIENT_INIT:
 		if knobs.gaiaInit {
 			fixture.deliverGaiaInit(data.GetRequestID())
@@ -459,6 +462,33 @@ func (fixture *phoneFixture) answerSendMessage(data *gmproto.OutgoingRPCData) {
 		panic(err)
 	}
 	fixture.queue(&gmproto.RPCMessageData{Action: gmproto.ActionType_SEND_MESSAGE, SessionID: data.GetRequestID(), EncryptedData: encrypted})
+}
+
+// answerUpdateConversation records one UpdateConversation request and replies Success: true.
+func (fixture *phoneFixture) answerUpdateConversation(data *gmproto.OutgoingRPCData) {
+	plain, err := fixture.auth.RequestCrypto.Decrypt(data.GetEncryptedProtoData())
+	if err != nil {
+		panic(err)
+	}
+	var request gmproto.UpdateConversationRequest
+	if err := proto.Unmarshal(plain, &request); err != nil {
+		panic(err)
+	}
+	fixture.mu.Lock()
+	fixture.updateRequests = append(fixture.updateRequests, &request)
+	fixture.mu.Unlock()
+	encrypted, err := fixture.auth.RequestCrypto.Encrypt(mustMarshal(&gmproto.UpdateConversationResponse{Success: true}))
+	if err != nil {
+		panic(err)
+	}
+	fixture.queue(&gmproto.RPCMessageData{Action: gmproto.ActionType_UPDATE_CONVERSATION, SessionID: data.GetRequestID(), EncryptedData: encrypted})
+}
+
+// updateConversationRequests returns the decoded UpdateConversation requests the phone received, in order.
+func (fixture *phoneFixture) updateConversationRequests() []*gmproto.UpdateConversationRequest {
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	return append([]*gmproto.UpdateConversationRequest(nil), fixture.updateRequests...)
 }
 
 // deliverGaiaInit answers CREATE_GAIA_PAIRING_CLIENT_INIT with a valid P-256

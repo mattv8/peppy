@@ -38,6 +38,9 @@ interface LinkHandle {
     /** Same fail-closed defaults as reactions: a prepare that cannot be read is rejected, a commit that cannot be read is unknown. */
     fun prepareGroupMemberChange(requestJson: String): String = "{\"code\":\"rejected\"}"
     fun commitPreparedGroupMemberChange(requestJson: String): String = "{\"code\":\"outcome_unknown\"}"
+    /** Group rename uses the same fail-closed defaults: an unreadable prepare is rejected, an unreadable commit is unknown. */
+    fun prepareGroupRename(requestJson: String): String = "{\"code\":\"rejected\"}"
+    fun commitPreparedGroupRename(requestJson: String): String = "{\"code\":\"outcome_unknown\"}"
     fun bindNativeRcsRoute(ticketId: String, linkGeneration: Long, sessionGeneration: Long, contextRevision: Long, mappingRevision: Long, observedAtMs: Long): String = "{\"code\":\"rejected\"}"
     /** Holds Go's current frozen ticket while [classifier] performs captured-core classification. */
     fun withNativeRcsTargetClassification(ticketId: String, classifier: NativeRcsTargetClassifier): Boolean = false
