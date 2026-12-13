@@ -178,8 +178,8 @@ pub(crate) fn verify_and_store_for_send(
     observation: &RcsMappingObservation,
     command: &crate::MessagePayload,
     now_ms: i64,
-) -> Result<RcsMappingOutcome, Error> {
-    verify_and_store_at(conn, observation, Some(command), now_ms)
+) -> Result<(RcsMappingOutcome, bool), Error> {
+    verify_and_store_at_with_kind(conn, observation, Some(command), now_ms)
 }
 
 fn verify_and_store_at(
@@ -188,20 +188,30 @@ fn verify_and_store_at(
     command: Option<&crate::MessagePayload>,
     now_ms: i64,
 ) -> Result<RcsMappingOutcome, Error> {
+    verify_and_store_at_with_kind(conn, observation, command, now_ms).map(|(outcome, _)| outcome)
+}
+
+fn verify_and_store_at_with_kind(
+    conn: &Connection,
+    observation: &RcsMappingObservation,
+    command: Option<&crate::MessagePayload>,
+    now_ms: i64,
+) -> Result<(RcsMappingOutcome, bool), Error> {
     if let Some(refusal) = advance_context(conn, observation, now_ms)? {
-        return Ok(RcsMappingOutcome::Refused(refusal));
+        return Ok((RcsMappingOutcome::Refused(refusal), false));
     }
     let outcome = verify(conn, observation, command, now_ms)?;
     let RcsMappingOutcome::Mapped(mapping) = &outcome else {
         if refusal_withdraws_mappings(&outcome, command.is_some()) {
             invalidate_for_refusal(conn, observation, refusal_code(&outcome))?;
         }
-        return Ok(outcome);
+        return Ok((outcome, false));
     };
     // A conversation is either a 1:1 or a group mapping, never both (B2).
     if crate::rcs_group::has_group_mapping(conn, mapping.conversation_id)? {
-        return Ok(RcsMappingOutcome::Refused(
-            RcsMappingRefusal::MappingConflict,
+        return Ok((
+            RcsMappingOutcome::Refused(RcsMappingRefusal::MappingConflict),
+            true,
         ));
     }
     put(conn, mapping)?;
@@ -219,7 +229,7 @@ fn verify_and_store_at(
     if thread_guarded {
         record_receive_guard(conn, mapping)?;
     }
-    Ok(outcome)
+    Ok((outcome, false))
 }
 
 /// Metadata key holding the mapping revision whose thread passed the one-to-one guard. The link

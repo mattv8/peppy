@@ -2417,7 +2417,13 @@ fn matching_conversation(
         return Ok(None);
     }
     let region = conversation_match::identity_region(conn)?;
-    crate::conversation_for_compose_recipients(conn, recipients, ConversationId::new(), &region)
+    crate::conversation_for_compose_recipients(
+        conn,
+        recipients,
+        ConversationId::new(),
+        &region,
+        None,
+    )
 }
 
 fn is_blank(conn: &Connection, draft: &ComposeDraft) -> Result<bool, Error> {

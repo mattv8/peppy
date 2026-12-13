@@ -167,7 +167,7 @@ fn publish(
 
 /// Retires a refused command as never sent. A command with unattempted RCS media rows goes through
 /// the media retirement that epoch activation uses; the others get one `FailedBeforeSubmission`.
-fn retire_never_attempted(
+pub(crate) fn retire_never_attempted(
     conn: &Connection,
     ctx: &Ctx,
     command_id: CommandId,

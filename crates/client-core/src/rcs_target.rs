@@ -671,7 +671,7 @@ fn address_belongs_to_conversation(
     region: Option<&str>,
 ) -> bool {
     let canonical = canonical_address(address, region);
-    [address.trim(), canonical.as_str()]
+    if [address.trim(), canonical.as_str()]
         .into_iter()
         .any(|candidate| {
             conn.query_row(
@@ -684,6 +684,86 @@ fn address_belongs_to_conversation(
             .flatten()
             .is_some_and(|stored| stored == conversation_id.to_string())
         })
+    {
+        return true;
+    }
+    if crate::rcs_group::is_group_conversation(conn, conversation_id).unwrap_or(true)
+        || conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversation_counterpart_messages WHERE conversation_id=? AND unresolved=1)",
+                [conversation_id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(true)
+        || !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_message_counts WHERE conversation_id=? AND total>0 AND total=processed)",
+            [conversation_id.to_string()],
+            |row| row.get::<_, bool>(0),
+        ).unwrap_or(false)
+    {
+        return false;
+    }
+    let stored = conn.query_row(
+        "SELECT canonical_address FROM conversation_counterparts WHERE conversation_id=? AND counterparts=1 AND has_group=0 AND message_count>0",
+        [conversation_id.to_string()],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+    ;
+    let Some(stored) = stored else { return false };
+    if canonical_address(&stored, region) != canonical {
+        return false;
+    }
+    let provenance = conn
+        .query_row(
+            "SELECT v FROM metadata WHERE k=?",
+            [format!("conversation_counterpart_region:{conversation_id}")],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if provenance.as_deref() == Some("*") || (region.is_some() && provenance.as_deref() == region) {
+        return true;
+    }
+    let verify = || -> Result<bool, crate::Error> {
+        let mut statement = conn.prepare("SELECT payload FROM messages WHERE conversation_id=?")?;
+        let rows =
+            statement.query_map([conversation_id.to_string()], |row| row.get::<_, String>(0))?;
+        let expected = std::collections::BTreeSet::from([canonical]);
+        let mut own_addresses = crate::conversation_match::OwnAddressCache::new();
+        let mut found = false;
+        for row in rows {
+            let payload: crate::MessagePayload = crate::decode(row?.as_bytes())?;
+            let participants = if payload.transport == crate::Transport::Mms {
+                crate::conversation_match::message_recipient_set(
+                    conn,
+                    &payload,
+                    region,
+                    &mut own_addresses,
+                )?
+            } else if payload.direction == crate::Direction::Incoming {
+                Some(crate::conversation_match::recipient_set(
+                    &payload.sender_address.into_iter().collect::<Vec<_>>(),
+                    region,
+                ))
+            } else {
+                Some(crate::conversation_match::recipient_set(
+                    &payload.recipients,
+                    region,
+                ))
+            };
+            if participants.as_ref() != Some(&expected) {
+                return Ok(false);
+            }
+            found = true;
+        }
+        Ok(found)
+    };
+    verify().unwrap_or(false)
 }
 
 fn classify_record(
@@ -1039,6 +1119,160 @@ fn unknown(snapshot_token: String) -> RcsTargetClassification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchored_sibling_accepts_national_number_and_rejects_unresolved_or_group() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE metadata(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE addresses(address TEXT, conversation_id TEXT);
+             CREATE TABLE rcs_group_mapping(conversation_id TEXT, google_conversation_id TEXT, gateway_device_id TEXT, state TEXT, proved_member_revision INTEGER, member_set_digest TEXT, proof_observed_at_ms INTEGER, snapshot_token TEXT);
+             CREATE TABLE conversation_group_members(conversation_id TEXT, canonical_address TEXT);
+             CREATE TABLE conversation_counterpart_messages(conversation_id TEXT, unresolved INTEGER);
+             CREATE TABLE conversation_message_counts(conversation_id TEXT, total INTEGER, processed INTEGER);
+             CREATE TABLE messages(conversation_id TEXT, payload TEXT);
+             CREATE TABLE conversation_counterparts(conversation_id TEXT, canonical_address TEXT, counterparts INTEGER, has_group INTEGER, message_count INTEGER);",
+        ).unwrap();
+        let sibling = ConversationId::new();
+        let owner = ConversationId::new();
+        conn.execute(
+            "INSERT INTO addresses VALUES (?, ?)",
+            rusqlite::params![TARGET, owner.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_message_counts VALUES (?, 1, 1)",
+            [sibling.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_counterparts VALUES (?, ?, 1, 0, 1)",
+            rusqlite::params![sibling.to_string(), TARGET],
+        )
+        .unwrap();
+        let prov_key = format!("conversation_counterpart_region:{sibling}");
+        conn.execute("INSERT INTO metadata VALUES (?, 'US')", [&prov_key])
+            .unwrap();
+        assert!(address_belongs_to_conversation(
+            &conn,
+            "(202) 555-0123",
+            sibling,
+            Some("US")
+        ));
+        conn.execute("UPDATE conversation_message_counts SET total=2", [])
+            .unwrap();
+        assert!(!address_belongs_to_conversation(
+            &conn,
+            TARGET,
+            sibling,
+            Some("US")
+        ));
+        conn.execute("UPDATE conversation_message_counts SET total=1", [])
+            .unwrap();
+        conn.execute("UPDATE metadata SET v='*' WHERE k=?", [&prov_key])
+            .unwrap();
+        assert!(address_belongs_to_conversation(
+            &conn, TARGET, sibling, None
+        ));
+        conn.execute("UPDATE metadata SET v='US' WHERE k=?", [&prov_key])
+            .unwrap();
+        let mut payload = crate::MessagePayload {
+            record: crate::MessageRecord {
+                message_id: crate::MessageId::new(),
+                conversation_id: sibling,
+                source_sequence: crate::SourceSequence(1),
+                attachments: Vec::new(),
+            },
+            source_device_id: crate::DeviceId::new(),
+            provider_message_id: None,
+            sender_address: None,
+            recipients: vec!["2025550123".into()],
+            subject: None,
+            body: String::new(),
+            reply_to: None,
+            transport: crate::Transport::Sms,
+            direction: crate::Direction::Outgoing,
+            rcs_capture: false,
+            imported: false,
+            sent_at_ms: None,
+            ordered_at_ms: None,
+            mms_context: None,
+        };
+        conn.execute(
+            "INSERT INTO messages VALUES (?, ?)",
+            rusqlite::params![
+                sibling.to_string(),
+                serde_json::to_string(&payload).unwrap()
+            ],
+        )
+        .unwrap();
+        assert!(!address_belongs_to_conversation(
+            &conn, TARGET, sibling, None
+        ));
+        payload.recipients = vec![TARGET.into()];
+        conn.execute(
+            "UPDATE messages SET payload=?",
+            [serde_json::to_string(&payload).unwrap()],
+        )
+        .unwrap();
+        assert!(address_belongs_to_conversation(
+            &conn, TARGET, sibling, None
+        ));
+        payload.recipients = vec!["00 1 202 555 0123".into()];
+        conn.execute(
+            "UPDATE messages SET payload=?",
+            [serde_json::to_string(&payload).unwrap()],
+        )
+        .unwrap();
+        conn.execute("UPDATE metadata SET v='GB' WHERE k=?", [&prov_key])
+            .unwrap();
+        assert!(address_belongs_to_conversation(
+            &conn,
+            TARGET,
+            sibling,
+            Some("GB")
+        ));
+        assert!(!address_belongs_to_conversation(
+            &conn,
+            TARGET,
+            sibling,
+            Some("US")
+        ));
+        conn.execute(
+            "INSERT INTO conversation_counterpart_messages VALUES (?, 1)",
+            [sibling.to_string()],
+        )
+        .unwrap();
+        assert!(!address_belongs_to_conversation(
+            &conn,
+            TARGET,
+            sibling,
+            Some("US")
+        ));
+        conn.execute("DELETE FROM conversation_counterpart_messages", [])
+            .unwrap();
+        conn.execute("UPDATE conversation_counterparts SET counterparts=2", [])
+            .unwrap();
+        assert!(!address_belongs_to_conversation(
+            &conn,
+            TARGET,
+            sibling,
+            Some("US")
+        ));
+        conn.execute("UPDATE conversation_counterparts SET counterparts=1", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_group_members VALUES (?, 'a'), (?, 'b')",
+            rusqlite::params![sibling.to_string(), sibling.to_string()],
+        )
+        .unwrap();
+        assert!(!address_belongs_to_conversation(
+            &conn,
+            TARGET,
+            sibling,
+            Some("US")
+        ));
+    }
 
     const TARGET: &str = "+12025550123";
 
@@ -2291,6 +2525,150 @@ mod tests {
             1_000,
         );
         assert!(found.reasons.is_empty());
+        conn.execute_batch(
+            "CREATE TABLE metadata(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE rcs_group_mapping(conversation_id TEXT, google_conversation_id TEXT, gateway_device_id TEXT, state TEXT, proved_member_revision INTEGER, member_set_digest TEXT, proof_observed_at_ms INTEGER, snapshot_token TEXT);
+             CREATE TABLE conversation_group_members(conversation_id TEXT, canonical_address TEXT);
+             CREATE TABLE conversation_counterpart_messages(message_id TEXT PRIMARY KEY, conversation_id TEXT, unresolved INTEGER, generation INTEGER);
+             CREATE TABLE conversation_message_counts(conversation_id TEXT, total INTEGER, processed INTEGER);
+             CREATE TABLE messages(conversation_id TEXT, payload TEXT);
+             CREATE TABLE conversation_counterparts(conversation_id TEXT PRIMARY KEY, canonical_address TEXT, counterparts INTEGER, carrier_only INTEGER, has_group INTEGER, message_count INTEGER);",
+        ).unwrap();
+        let sibling = ConversationId::new();
+        conn.execute(
+            "INSERT INTO conversation_counterparts VALUES (?, ?, 1, 1, 0, 1)",
+            rusqlite::params![sibling.to_string(), TARGET],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_message_counts VALUES (?, 1, 1)",
+            [sibling.to_string()],
+        )
+        .unwrap();
+        let mut payload = crate::MessagePayload {
+            record: crate::MessageRecord {
+                message_id: crate::MessageId::new(),
+                conversation_id: sibling,
+                source_sequence: crate::SourceSequence(1),
+                attachments: Vec::new(),
+            },
+            source_device_id: crate::DeviceId::new(),
+            provider_message_id: None,
+            sender_address: None,
+            recipients: vec![TARGET.into()],
+            subject: None,
+            body: String::new(),
+            reply_to: None,
+            transport: crate::Transport::Sms,
+            direction: crate::Direction::Outgoing,
+            rcs_capture: false,
+            imported: false,
+            sent_at_ms: None,
+            ordered_at_ms: None,
+            mms_context: None,
+        };
+        conn.execute(
+            "INSERT INTO messages VALUES (?, ?)",
+            rusqlite::params![
+                sibling.to_string(),
+                serde_json::to_string(&payload).unwrap()
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            classify_rcs_target(&conn, sibling, TARGET, route.clone(), snapshot, 1_000),
+            RcsTargetClassification::Found { .. }
+        ));
+        conn.execute(
+            "INSERT INTO contact_books VALUES ('{\"region\":\"US\"}', 0)",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            classify_rcs_target(
+                &conn,
+                sibling,
+                "(202) 555-0123",
+                route.clone(),
+                snapshot,
+                1_000
+            ),
+            RcsTargetClassification::Found { .. }
+        ));
+        let gb_sibling = ConversationId::new();
+        payload.record.conversation_id = gb_sibling;
+        payload.recipients = vec!["00 1 202 555 0123".into()];
+        conn.execute("UPDATE contact_books SET body='{\"region\":\"GB\"}'", [])
+            .unwrap();
+        crate::conversation_merge::summarize(&conn, &payload).unwrap();
+        assert_eq!(
+            crate::get_meta(
+                &conn,
+                &format!("conversation_counterpart_region:{gb_sibling}")
+            )
+            .unwrap()
+            .as_deref(),
+            Some("GB")
+        );
+        conn.execute(
+            "INSERT INTO conversation_message_counts VALUES (?, 1, 1)",
+            [gb_sibling.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES (?, ?)",
+            rusqlite::params![
+                gb_sibling.to_string(),
+                serde_json::to_string(&payload).unwrap()
+            ],
+        )
+        .unwrap();
+        let mut gb_snapshot: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+        gb_snapshot["conversations"][0]["participants"][0]["formatted_number"] =
+            serde_json::json!(TARGET);
+        assert!(matches!(
+            classify_rcs_target(
+                &conn,
+                gb_sibling,
+                TARGET,
+                route.clone(),
+                &gb_snapshot.to_string(),
+                1_000
+            ),
+            RcsTargetClassification::Found { .. }
+        ));
+        conn.execute("UPDATE contact_books SET body='{\"region\":\"US\"}'", [])
+            .unwrap();
+        assert!(!address_belongs_to_conversation(
+            &conn,
+            TARGET,
+            gb_sibling,
+            Some("US")
+        ));
+        let mut empty_snapshot: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+        empty_snapshot["conversations"] = serde_json::json!([]);
+        assert!(matches!(
+            classify_rcs_target(
+                &conn,
+                sibling,
+                TARGET,
+                route.clone(),
+                &empty_snapshot.to_string(),
+                1_000
+            ),
+            RcsTargetClassification::NotFoundComplete { .. }
+        ));
+        conn.execute(
+            "INSERT INTO conversation_counterpart_messages(conversation_id, unresolved) VALUES (?, 1)",
+            [sibling.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            classify_rcs_target_verdict(&conn, sibling, TARGET, route.clone(), snapshot, 1_000)
+                .reasons[0]
+                .code,
+            "recipient_not_indexed"
+        );
         let mut value: serde_json::Value = serde_json::from_str(snapshot).unwrap();
         value["conversations"][0]["classification"] = serde_json::json!("unsupported");
         let unsupported = classify_rcs_target_verdict(
