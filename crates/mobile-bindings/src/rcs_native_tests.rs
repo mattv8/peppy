@@ -1330,6 +1330,7 @@ fn mapping_verdict_names_the_core_refusal_for_diagnostics() {
         NativeRcsMappingVerdict {
             verification: NativeRcsMappingVerification::GoogleConversationAmbiguous,
             refusal_code: Some("google_conversation_ambiguous".into()),
+            command_retired: false,
         }
     );
 }
@@ -1367,6 +1368,7 @@ fn mapping_verdict_carries_no_refusal_for_a_mapped_conversation() {
         NativeRcsMappingVerdict {
             verification: NativeRcsMappingVerification::Mapped,
             refusal_code: None,
+            command_retired: false,
         }
     );
 }
@@ -1397,6 +1399,7 @@ fn send_mapping_verdict_maps_the_commands_own_conversation() {
         NativeRcsMappingVerdict {
             verification: NativeRcsMappingVerification::Mapped,
             refusal_code: None,
+            command_retired: false,
         }
     );
     let mapped = with_client(&fixture.gateway.client, |core| {
@@ -1404,6 +1407,52 @@ fn send_mapping_verdict_maps_the_commands_own_conversation() {
     })
     .unwrap();
     assert!(mapped.is_some());
+}
+
+#[test]
+fn send_mapping_verdict_reports_retirement_for_nonconverging_duplicate() {
+    let peer = "+12025550123";
+    let fixture = fixture_with_google_conversation_id_and_peer("conversation-mapped", peer);
+    let duplicate = "ffffffff-ffff-4fff-8fff-ffffffffffff".parse().unwrap();
+    with_client(&fixture.gateway.client, |core| {
+        core.capture_incoming(IncomingSms {
+            conversation_id: Some(duplicate),
+            sender_address: peer.into(),
+            body: String::new(),
+            provider_message_id: Some("duplicate-provider".into()),
+            imported: true,
+        })?;
+        Ok(())
+    })
+    .unwrap();
+    let command = with_client(&fixture.sender.client, |core| {
+        Ok(core
+            .queue_send(
+                OutgoingSms {
+                    conversation_id: duplicate,
+                    recipients: vec![peer.into()],
+                    body: "hello".into(),
+                },
+                GatewayRoute::RcsLink {
+                    gateway_device_id: fixture.gateway_device_id.parse().unwrap(),
+                },
+            )?
+            .command_id)
+    })
+    .unwrap();
+    deliver_from(&fixture.sender, &fixture.gateway, fixture.next_cursor);
+    let verdict = gateway_verify_rcs_send_mapping_verdict(
+        fixture.gateway.clone(),
+        send_observation_json(&fixture),
+        command.to_string(),
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(
+        verdict.refusal_code.as_deref(),
+        Some("peppy_conversation_ambiguous")
+    );
+    assert!(verdict.command_retired);
 }
 
 #[test]
@@ -1419,6 +1468,27 @@ fn send_mapping_verdict_rejects_a_malformed_command_id() {
     );
 
     assert!(matches!(result, Err(MobileBindingsError::InvalidRequest)));
+}
+
+#[test]
+fn send_mapping_verdict_does_not_retire_google_ambiguity() {
+    let fixture =
+        fixture_with_google_conversation_id_and_peer("conversation-mapped", "+12025550123");
+    let mut observation = fixture.observation.clone();
+    observation.google_candidate_count = 0;
+    observation.native_evidence.google_candidate_count = 0;
+    let verdict = gateway_verify_rcs_send_mapping_verdict(
+        fixture.gateway.clone(),
+        serde_json::to_string(&observation).unwrap(),
+        fixture.command_id.clone(),
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(
+        verdict.verification,
+        NativeRcsMappingVerification::GoogleConversationAmbiguous
+    );
+    assert!(!verdict.command_retired);
 }
 
 #[test]

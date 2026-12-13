@@ -12355,17 +12355,19 @@ public func FfiConverterTypeNativeRcsLinkStatus_lift(_ buf: RustBuffer) throws -
 
 /**
  * A mapping verification with the core's fixed refusal code. The code is a closed, content-free
- * name for diagnostics only; hosts decide on `verification` alone.
+ * name for diagnostics only; `command_retired` reports whether the send was settled.
  */
 public struct NativeRcsMappingVerdict: Equatable, Hashable {
     public var verification: NativeRcsMappingVerification
     public var refusalCode: String?
+    public var commandRetired: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(verification: NativeRcsMappingVerification, refusalCode: String?) {
+    public init(verification: NativeRcsMappingVerification, refusalCode: String?, commandRetired: Bool = false) {
         self.verification = verification
         self.refusalCode = refusalCode
+        self.commandRetired = commandRetired
     }
 
     
@@ -12385,13 +12387,15 @@ public struct FfiConverterTypeNativeRcsMappingVerdict: FfiConverterRustBuffer {
         return
             try NativeRcsMappingVerdict(
                 verification: FfiConverterTypeNativeRcsMappingVerification.read(from: &buf), 
-                refusalCode: FfiConverterOptionString.read(from: &buf)
+                refusalCode: FfiConverterOptionString.read(from: &buf), 
+                commandRetired: FfiConverterBool.read(from: &buf)
         )
     }
 
     public static func write(_ value: NativeRcsMappingVerdict, into buf: inout [UInt8]) {
         FfiConverterTypeNativeRcsMappingVerification.write(value.verification, into: &buf)
         FfiConverterOptionString.write(value.refusalCode, into: &buf)
+        FfiConverterBool.write(value.commandRetired, into: &buf)
     }
 }
 
