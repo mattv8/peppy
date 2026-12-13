@@ -151,6 +151,11 @@ CREATE TABLE IF NOT EXISTS projection_covered_contacts(generation INTEGER NOT NU
     add_column_if_missing(conn, "projection_generations", "remaining INTEGER")?;
     add_column_if_missing(
         conn,
+        "projection_rcs_conversation_metadata",
+        "exact_conversation_id INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column_if_missing(
+        conn,
         "projection_contacts",
         "publication_generation INTEGER",
     )?;
@@ -299,6 +304,10 @@ pub(crate) fn on_publish(
     authoritative: bool,
     records: i64,
 ) -> Result<(), Error> {
+    conn.execute(
+        "DELETE FROM metadata WHERE k IN (SELECT 'projection_rcs_metadata_restage:' || generation FROM projection_generations WHERE state IN ('draining','staging','failed'))",
+        [],
+    )?;
     conn.execute(
         "UPDATE projection_generations SET state='superseded' WHERE state IN ('draining','staging','failed')",
         [],
@@ -586,7 +595,12 @@ pub(crate) fn drained(conn: &Connection, generation: i64) -> Result<(), Error> {
     Ok(())
 }
 
+fn restage_key(generation: i64) -> String {
+    format!("projection_rcs_metadata_restage:{generation}")
+}
+
 fn fail(conn: &Connection, generation: i64, reason: &str) -> Result<(), Error> {
+    conn.execute("DELETE FROM metadata WHERE k=?", [restage_key(generation)])?;
     conn.execute(
         "UPDATE projection_generations SET state='failed',reason=? WHERE generation=?",
         params![reason, generation],
@@ -676,7 +690,7 @@ pub(crate) fn advance(
             }
         };
         if let Some(payload) = payload {
-            learn_staged_contact(conn, &envelope, &payload)?;
+            learn_staged_compaction(conn, &envelope, &payload)?;
             let staged_ok = stage(
                 conn,
                 generation,
@@ -708,6 +722,116 @@ pub(crate) fn advance(
         }
         return Ok(Some(high_water));
     }
+    let key = restage_key(generation);
+    let mut restage_state = crate::get_meta(conn, &key)?
+        .map(|v| {
+            let (cursor, rem) = v.split_once(':').ok_or(Error::Database)?;
+            Ok::<_, Error>((
+                cursor.parse::<i64>().map_err(|_| Error::Database)?,
+                rem.parse::<i64>().map_err(|_| Error::Database)?,
+            ))
+        })
+        .transpose()?;
+    if restage_state.is_none()
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projection_rcs_conversation_metadata WHERE generation=? AND exact_conversation_id=0)",
+            [generation],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        if ctx.keys.is_empty() {
+            return Ok(Some(high_water));
+        }
+        conn.execute("DELETE FROM projection_rcs_conversation_metadata WHERE generation=?", [generation])?;
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM projection_retained WHERE generation=?",
+            [generation],
+            |r| r.get(0),
+        )?;
+        crate::set_meta(conn, &key, &format!("0:{total}"))?;
+        if staged > 0 {
+            report.snapshot_remaining += u64::try_from(total).map_err(|_| Error::Database)?;
+            return Ok(Some(high_water));
+        }
+        restage_state = Some((0, total));
+    }
+    if let Some((after, rem)) = restage_state {
+        if ctx.keys.is_empty() {
+            return Ok(Some(high_water));
+        }
+        if limit == 0 && rem > 0 {
+            report.snapshot_remaining += u64::try_from(rem).map_err(|_| Error::Database)?;
+            return Ok(Some(high_water));
+        }
+        let rows: Vec<(i64, Option<Vec<u8>>)> = {
+            let mut query = conn.prepare(
+                "SELECT COALESCE(LENGTH(j.wire),0),r.cursor,j.wire FROM projection_retained r LEFT JOIN journal j ON j.cursor=r.cursor WHERE r.generation=? AND r.cursor>? ORDER BY r.cursor LIMIT ?",
+            )?;
+            take_within_budget(
+                query.query(params![generation, after, to_i64(limit as u64)?])?,
+                MAX_SNAPSHOT_PAGE_BYTES,
+                |r| Ok((r.get(1)?, r.get(2)?)),
+            )?
+        };
+        if rows.is_empty() && rem > 0 {
+            return Err(Error::Database);
+        }
+        let mut last_cursor = after;
+        let mut restaged = 0;
+        for (cursor, wire) in rows {
+            let Some(envelope) = wire.as_deref().and_then(parse_wire) else {
+                fail(conn, generation, "missing_record")?;
+                return Ok(None);
+            };
+            if envelope.validate().is_err() || envelope.vault_id != ctx.vault_id {
+                fail(conn, generation, "malformed_envelope")?;
+                return Ok(None);
+            }
+            if !ctx.keys.contains_key(&envelope.key_epoch) {
+                fail(conn, generation, "keys_unavailable")?;
+                return Ok(None);
+            }
+            let opened = match open_payload(ctx, &envelope) {
+                Ok(opened) => opened,
+                Err(reason) => {
+                    fail(conn, generation, reason.code())?;
+                    return Ok(None);
+                }
+            };
+            if let Opened::Payload(payload @ PrivatePayload::RcsConversationMetadata(_)) = opened {
+                learn_staged_compaction(conn, &envelope, &payload)?;
+                let PrivatePayload::RcsConversationMetadata(metadata) = payload else {
+                    unreachable!()
+                };
+                let producer = envelope.producer_device_id.to_string();
+                if !stage_rcs_conversation_metadata(
+                    &Staging {
+                        conn,
+                        generation,
+                        producer: &producer,
+                        sequence: to_i64(envelope.producer_sequence.0)?,
+                    },
+                    metadata,
+                )? {
+                    fail(conn, generation, "invalid_payload")?;
+                    return Ok(None);
+                }
+            }
+            last_cursor = cursor;
+            restaged += 1;
+        }
+        report.drained += restaged;
+        let more = rem
+            .checked_sub(to_i64(restaged as u64)?)
+            .filter(|n| *n >= 0)
+            .ok_or(Error::Database)?;
+        if more > 0 {
+            crate::set_meta(conn, &key, &format!("{last_cursor}:{more}"))?;
+            report.snapshot_remaining += u64::try_from(more).map_err(|_| Error::Database)?;
+            return Ok(Some(high_water));
+        }
+        conn.execute("DELETE FROM metadata WHERE k=?", [&key])?;
+    }
     promote(
         conn,
         ctx,
@@ -718,10 +842,10 @@ pub(crate) fn advance(
     Ok(None)
 }
 
-/// Learns a staged contact record into the compaction frontier, as live apply does. Promotion
+/// Learns staged contact and RCS metadata records into the compaction frontier, as live apply does. Promotion
 /// decides owed members from the frontier, and a staged publication or member is otherwise not
 /// known there. Learning is idempotent, and it keeps no effect of the record itself.
-fn learn_staged_contact(
+fn learn_staged_compaction(
     conn: &Connection,
     envelope: &crate::Envelope,
     payload: &PrivatePayload,
@@ -731,6 +855,7 @@ fn learn_staged_contact(
         PrivatePayload::ContactUpserted { .. }
             | PrivatePayload::ContactRemoved { .. }
             | PrivatePayload::ContactBookDeletedMember { .. }
+            | PrivatePayload::RcsConversationMetadata(_)
     ) {
         return Ok(());
     }
@@ -986,9 +1111,9 @@ fn stage_rcs_conversation_metadata(
     if !crate::rcs_receive::valid_metadata(&metadata, producer_id) {
         return Ok(false);
     }
-    let conversation_id = crate::conversation_merge::survivor(conn, metadata.conversation_id)?;
+    let conversation_id = metadata.conversation_id;
     conn.execute(
-        "INSERT INTO projection_rcs_conversation_metadata(generation,conversation_id,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(generation,conversation_id) DO UPDATE SET rcs_encryption=excluded.rcs_encryption,rcs_history_gap=excluded.rcs_history_gap,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id,producer_device_id=excluded.producer_device_id,source_sequence=excluded.source_sequence WHERE excluded.logical_revision>projection_rcs_conversation_metadata.logical_revision OR (excluded.logical_revision=projection_rcs_conversation_metadata.logical_revision AND excluded.writer_device_id>projection_rcs_conversation_metadata.writer_device_id)",
+        "INSERT INTO projection_rcs_conversation_metadata(generation,conversation_id,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence,exact_conversation_id) VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(generation,conversation_id) DO UPDATE SET rcs_encryption=excluded.rcs_encryption,rcs_history_gap=excluded.rcs_history_gap,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id,producer_device_id=excluded.producer_device_id,source_sequence=excluded.source_sequence WHERE excluded.logical_revision>projection_rcs_conversation_metadata.logical_revision OR (excluded.logical_revision=projection_rcs_conversation_metadata.logical_revision AND excluded.writer_device_id>projection_rcs_conversation_metadata.writer_device_id)",
         params![generation, conversation_id.to_string(), metadata.rcs_encryption.map(i64::from), metadata.rcs_history_gap, to_i64(metadata.logical_revision)?, metadata.writer_device_id, producer, sequence],
     )?;
     Ok(true)
@@ -1940,10 +2065,31 @@ fn promote_rcs_state(
         "INSERT INTO rcs_message_status(message_id,status_rank,rcs_reported) SELECT message_id,status_rank,rcs_reported FROM projection_rcs_message_status WHERE generation=? ON CONFLICT(message_id) DO UPDATE SET status_rank=MAX(rcs_message_status.status_rank,excluded.status_rank),rcs_reported=MAX(rcs_message_status.rcs_reported,excluded.rcs_reported) WHERE excluded.status_rank>rcs_message_status.status_rank OR excluded.rcs_reported>rcs_message_status.rcs_reported",
         [generation],
     )?;
+    let reported: Vec<String> = conn.prepare(
+        "SELECT DISTINCT m.conversation_id FROM projection_rcs_message_status p JOIN messages m ON m.id=p.message_id WHERE p.generation=? AND p.rcs_reported<>0",
+    )?.query_map([generation], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    for id in reported {
+        crate::conversation_merge::mark_rcs_reported(conn, crate::parse(&id)?)?;
+    }
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projection_rcs_conversation_metadata WHERE generation=? AND exact_conversation_id=0)",
+        [generation],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(Error::Database);
+    }
     conn.execute(
-        "INSERT INTO rcs_conversation_metadata(conversation_id,transport,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence) SELECT COALESCE(m.target_id,s.conversation_id),'rcs',s.rcs_encryption,s.rcs_history_gap,s.logical_revision,s.writer_device_id,s.producer_device_id,s.source_sequence FROM projection_rcs_conversation_metadata s LEFT JOIN conversation_merges m ON m.source_id=s.conversation_id WHERE s.generation=? ON CONFLICT(conversation_id) DO UPDATE SET rcs_encryption=excluded.rcs_encryption,rcs_history_gap=excluded.rcs_history_gap,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id,producer_device_id=excluded.producer_device_id,source_sequence=excluded.source_sequence WHERE excluded.logical_revision>rcs_conversation_metadata.logical_revision OR (excluded.logical_revision=rcs_conversation_metadata.logical_revision AND excluded.writer_device_id>rcs_conversation_metadata.writer_device_id)",
+        "INSERT INTO rcs_conversation_metadata(conversation_id,transport,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence) SELECT s.conversation_id,'rcs',s.rcs_encryption,s.rcs_history_gap,s.logical_revision,s.writer_device_id,s.producer_device_id,s.source_sequence FROM projection_rcs_conversation_metadata s WHERE s.generation=? ON CONFLICT(conversation_id) DO UPDATE SET rcs_encryption=excluded.rcs_encryption,rcs_history_gap=excluded.rcs_history_gap,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id,producer_device_id=excluded.producer_device_id,source_sequence=excluded.source_sequence WHERE excluded.logical_revision>rcs_conversation_metadata.logical_revision OR (excluded.logical_revision=rcs_conversation_metadata.logical_revision AND excluded.writer_device_id>rcs_conversation_metadata.writer_device_id)",
         [generation],
     )?;
+    let has_metadata: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projection_rcs_conversation_metadata WHERE generation=?)",
+        [generation],
+        |row| row.get(0),
+    )?;
+    if has_metadata {
+        crate::set_meta(conn, "conversation_merge_dirty", "1")?;
+    }
     release_promoted_snapshot_origins(conn, ctx, generation, high_water)?;
     Ok(())
 }
@@ -2400,7 +2546,7 @@ pub(crate) fn supersede_omitted_rcs_metadata(
                 continue;
             };
             let live: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM rcs_conversation_metadata WHERE conversation_id=COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=?1),?1))",
+                "SELECT EXISTS(SELECT 1 FROM rcs_conversation_metadata WHERE conversation_id=?1)",
                 [metadata.conversation_id.to_string()],
                 |row| row.get(0),
             )?;
@@ -3017,7 +3163,8 @@ mod tests {
             crate::contacts::initialize(&conn).unwrap();
             initialize(&conn).unwrap();
             conn.execute_batch(
-                "INSERT INTO deleted_contact_books VALUES('b1','owner',1,0);
+                "CREATE TABLE metadata(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+                 INSERT INTO deleted_contact_books VALUES('b1','owner',1,0);
                  INSERT INTO device_successions VALUES('owner','successor','android','hint',1);
                  INSERT INTO projection_generations(generation,high_water,state) VALUES(1,0,'staging');",
             )
@@ -3415,6 +3562,14 @@ mod tests {
         initialize(&conn).unwrap();
         conn.execute_batch("CREATE TABLE conversation_merges(source_id TEXT PRIMARY KEY, target_id TEXT NOT NULL);").unwrap();
         let conversation_id = crate::ConversationId::new();
+        conn.execute(
+            "INSERT INTO conversation_merges(source_id,target_id) VALUES(?,?)",
+            params![
+                conversation_id.to_string(),
+                crate::ConversationId::new().to_string()
+            ],
+        )
+        .unwrap();
         let producer = crate::DeviceId::new();
         for (revision, encrypted) in [(2, true), (1, false)] {
             assert!(
@@ -3736,6 +3891,305 @@ mod tests {
     }
 
     #[test]
+    fn legacy_staged_metadata_is_recovered_before_promotion() {
+        use peppy_crypto::{
+            KeyPurpose, create_vault_check_header, derive_purpose_key, derive_root_key, encrypt,
+        };
+        let directory = tempfile::TempDir::new().unwrap();
+        let vault_id = crate::VaultId::new();
+        let producer = crate::DeviceId::new();
+        let source = crate::ConversationId::new();
+        let second_source = crate::ConversationId::new();
+        let survivor = crate::ConversationId::new();
+        let profile = peppy_crypto::KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = derive_root_key("correct horse battery staple", &profile).unwrap();
+        let header = create_vault_check_header(&root, profile.clone()).unwrap();
+        let client = Client::open(
+            crate::ClientConfig {
+                database_path: directory.path().join("legacy.db"),
+                vault_id,
+                device_id: producer,
+            },
+            crate::DatabaseKey::new(&[8; 32]).unwrap(),
+        )
+        .unwrap();
+        client
+            .unlock(&profile, &header, "correct horse battery staple")
+            .unwrap();
+        let compaction = crate::CompactionMetadata {
+            key: vec![1; 32],
+            terminal: false,
+            supersedes: vec![],
+            checkpoint: false,
+        };
+        let payload = PrivatePayload::RcsConversationMetadata(crate::RcsConversationMetadata {
+            conversation_id: source,
+            transport: crate::RcsConversationTransport::Rcs,
+            rcs_encryption: Some(true),
+            rcs_history_gap: false,
+            logical_revision: 1,
+            writer_device_id: producer.to_string(),
+        });
+        let mut envelope = crate::Envelope {
+            owner_only: false,
+            protocol_version: 1,
+            envelope_id: crate::EnvelopeId::new(),
+            command_id: None,
+            vault_id,
+            producer_device_id: producer,
+            producer_sequence: crate::SourceSequence(1),
+            key_epoch: 1,
+            crypto_suite: profile.crypto_suite,
+            profile_fingerprint: profile.fingerprint().unwrap(),
+            purpose: EnvelopePurpose::Event,
+            route: None,
+            compaction: Some(compaction.clone()),
+            origin_tag: None,
+            ciphertext: Vec::new(),
+        };
+        let plain = crate::serialize_authenticated_payload(&payload, Some(&compaction)).unwrap();
+        let key = derive_purpose_key(&root, &profile, KeyPurpose::Event).unwrap();
+        let encrypted = encrypt(&key, &envelope.aad_bytes().unwrap(), &plain).unwrap();
+        envelope.ciphertext = [encrypted.nonce.as_slice(), &encrypted.ciphertext].concat();
+        let first_wire = serde_json::to_vec(&envelope).unwrap();
+        envelope.envelope_id = crate::EnvelopeId::new();
+        envelope.producer_sequence = crate::SourceSequence(2);
+        let second_payload =
+            PrivatePayload::RcsConversationMetadata(crate::RcsConversationMetadata {
+                conversation_id: second_source,
+                transport: crate::RcsConversationTransport::Rcs,
+                rcs_encryption: Some(false),
+                rcs_history_gap: true,
+                logical_revision: 1,
+                writer_device_id: producer.to_string(),
+            });
+        let plain =
+            crate::serialize_authenticated_payload(&second_payload, Some(&compaction)).unwrap();
+        let encrypted = encrypt(&key, &envelope.aad_bytes().unwrap(), &plain).unwrap();
+        envelope.ciphertext = [encrypted.nonce.as_slice(), &encrypted.ciphertext].concat();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        crate::set_meta(conn, "conversation_merge_rcs_repair_v1", "1").unwrap();
+        conn.execute(
+            "INSERT INTO conversation_merges(source_id,target_id) VALUES(?,?)",
+            params![source.to_string(), survivor.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO journal(cursor,wire,status) VALUES(1,?,'pending')",
+            [first_wire],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO journal(cursor,wire,status) VALUES(2,?,'pending')",
+            [serde_json::to_vec(&envelope).unwrap()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO projection_generations(generation,high_water,state,progress,remaining) VALUES(1,2,'staging',2,0)", []).unwrap();
+        conn.execute(
+            "INSERT INTO projection_retained(generation,cursor) VALUES(1,1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_retained(generation,cursor) VALUES(1,2)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO projection_rcs_conversation_metadata(generation,conversation_id,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence) VALUES(1,?,1,0,1,?,?,1)", params![survivor.to_string(), producer.to_string(), producer.to_string()]).unwrap();
+        let empty_keys = std::collections::BTreeMap::new();
+        let locked = Ctx {
+            vault_id,
+            device_id: producer,
+            keys: &empty_keys,
+            active_epoch: None,
+        };
+        assert_eq!(
+            advance(conn, &locked, 10, &mut crate::ApplyReport::default()).unwrap(),
+            Some(2)
+        );
+        assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM projection_rcs_conversation_metadata WHERE generation=1 AND exact_conversation_id=0)", [], |r| r.get::<_, bool>(0)).unwrap());
+        let mut report = crate::ApplyReport::default();
+        assert_eq!(advance(conn, &ctx, 1, &mut report).unwrap(), Some(2));
+        assert_eq!(report.drained, 1);
+        assert_eq!(report.snapshot_remaining, 1);
+        assert_eq!(
+            crate::get_meta(conn, &restage_key(1)).unwrap().as_deref(),
+            Some("1:1")
+        );
+        let mut zero_report = crate::ApplyReport::default();
+        assert_eq!(advance(conn, &ctx, 0, &mut zero_report).unwrap(), Some(2));
+        assert_eq!(zero_report.drained, 0);
+        assert_eq!(zero_report.snapshot_remaining, 1);
+        assert_eq!(
+            crate::get_meta(conn, &restage_key(1)).unwrap().as_deref(),
+            Some("1:1")
+        );
+        assert_eq!(
+            advance(conn, &ctx, 1, &mut crate::ApplyReport::default()).unwrap(),
+            None
+        );
+        assert_eq!(crate::get_meta(conn, &restage_key(1)).unwrap(), None);
+        let promoted: std::collections::BTreeSet<String> = conn
+            .prepare("SELECT conversation_id FROM rcs_conversation_metadata")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            promoted,
+            [source.to_string(), second_source.to_string()]
+                .into_iter()
+                .collect()
+        );
+        let identity = format!("rcs-conversation-metadata:{source}");
+        assert!(
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM compaction_frontier WHERE identity=?)",
+                [identity],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            crate::get_meta(conn, "conversation_merge_dirty")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        crate::conversation_merge::converge(conn, 100).unwrap();
+        assert!(
+            !conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=?)",
+                    [source.to_string()],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_restage_missing_epoch_fails_without_blocking_live_apply() {
+        use peppy_crypto::{
+            KeyPurpose, create_vault_check_header, derive_purpose_key, derive_root_key, encrypt,
+        };
+        let directory = tempfile::TempDir::new().unwrap();
+        let vault_id = crate::VaultId::new();
+        let producer = crate::DeviceId::new();
+        let source = crate::ConversationId::new();
+        let live = crate::ConversationId::new();
+        let client = Client::open(
+            crate::ClientConfig {
+                database_path: directory.path().join("partial-unlock.db"),
+                vault_id,
+                device_id: crate::DeviceId::new(),
+            },
+            crate::DatabaseKey::new(&[8; 32]).unwrap(),
+        )
+        .unwrap();
+        let profile1 = peppy_crypto::KeyProfile::new(vault_id.0, 1).unwrap();
+        let profile2 = peppy_crypto::KeyProfile::new(vault_id.0, 2).unwrap();
+        let root1 = derive_root_key("correct horse battery staple", &profile1).unwrap();
+        let root2 = derive_root_key("correct horse battery staple", &profile2).unwrap();
+        let header2 = create_vault_check_header(&root2, profile2.clone()).unwrap();
+        client
+            .unlock(&profile2, &header2, "correct horse battery staple")
+            .unwrap();
+        let make_envelope = |profile: &peppy_crypto::KeyProfile, root: &_, sequence, payload| {
+            let mut envelope = crate::Envelope {
+                owner_only: false,
+                protocol_version: 1,
+                envelope_id: crate::EnvelopeId::new(),
+                command_id: None,
+                vault_id,
+                producer_device_id: producer,
+                producer_sequence: crate::SourceSequence(sequence),
+                key_epoch: profile.key_epoch,
+                crypto_suite: profile.crypto_suite,
+                profile_fingerprint: profile.fingerprint().unwrap(),
+                purpose: EnvelopePurpose::Event,
+                route: None,
+                compaction: None,
+                origin_tag: None,
+                ciphertext: Vec::new(),
+            };
+            let plain = crate::serialize_authenticated_payload(&payload, None).unwrap();
+            let key = derive_purpose_key(root, profile, KeyPurpose::Event).unwrap();
+            let encrypted = encrypt(&key, &envelope.aad_bytes().unwrap(), &plain).unwrap();
+            envelope.ciphertext = [encrypted.nonce.as_slice(), &encrypted.ciphertext].concat();
+            envelope
+        };
+        let retained = make_envelope(
+            &profile1,
+            &root1,
+            1,
+            PrivatePayload::RcsConversationMetadata(crate::RcsConversationMetadata {
+                conversation_id: source,
+                transport: crate::RcsConversationTransport::Rcs,
+                rcs_encryption: Some(true),
+                rcs_history_gap: false,
+                logical_revision: 1,
+                writer_device_id: producer.to_string(),
+            }),
+        );
+        let live_record = make_envelope(
+            &profile2,
+            &root2,
+            2,
+            PrivatePayload::ConversationNickname {
+                conversation_id: live,
+                nickname: Some("live".into()),
+                logical_revision: 1,
+                writer_device_id: producer.to_string(),
+            },
+        );
+        client.ingest(&retained, crate::Cursor(1)).unwrap();
+        client.ingest(&live_record, crate::Cursor(2)).unwrap();
+        {
+            let store = client.lock().unwrap();
+            assert!(!store.keys.contains_key(&1));
+            assert!(store.keys.contains_key(&2));
+            let conn = &store.conn;
+            conn.execute("INSERT INTO projection_generations(generation,high_water,state,progress,remaining) VALUES(1,1,'staging',1,0)", []).unwrap();
+            conn.execute(
+                "INSERT INTO projection_retained(generation,cursor) VALUES(1,1)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO projection_rcs_conversation_metadata(generation,conversation_id,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence) VALUES(1,?,1,0,1,?,?,1)", params![source.to_string(), producer.to_string(), producer.to_string()]).unwrap();
+        }
+        let report = client.apply_pending(10).unwrap();
+        assert_eq!(report.applied, 1);
+        let store = client.lock().unwrap();
+        let conn = &store.conn;
+        let state: (String, Option<String>) = conn
+            .query_row(
+                "SELECT state,reason FROM projection_generations WHERE generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, ("failed".into(), Some("keys_unavailable".into())));
+        assert_eq!(crate::get_meta(conn, &restage_key(1)).unwrap(), None);
+        let status: String = conn
+            .query_row("SELECT status FROM journal WHERE cursor=2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "applied");
+        let nickname: String = conn
+            .query_row(
+                "SELECT nickname FROM conversation_nicknames WHERE conversation_id=?",
+                [live.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nickname, "live");
+    }
+
+    #[test]
     fn omitted_metadata_is_superseded_and_advances_processed_frontier() {
         use peppy_crypto::{
             KeyPurpose, create_vault_check_header, derive_purpose_key, derive_root_key, encrypt,
@@ -4043,7 +4497,7 @@ mod tests {
         for _ in 0..7 {
             assert_eq!(supersede_omitted_rcs_metadata(conn, &ctx, 1).unwrap(), 0);
         }
-        assert_eq!(supersede_omitted_rcs_metadata(conn, &ctx, 1).unwrap(), 1);
+        assert_eq!(supersede_omitted_rcs_metadata(conn, &ctx, 1).unwrap(), 0);
         assert_eq!(supersede_omitted_rcs_metadata(conn, &ctx, 1).unwrap(), 1);
         assert_eq!(supersede_omitted_rcs_metadata(conn, &ctx, 1).unwrap(), 0);
         assert_eq!(
@@ -4052,7 +4506,7 @@ mod tests {
                 .as_deref(),
             Some("done")
         );
-        for cursor in 2..=9 {
+        for cursor in 2..=10 {
             assert_eq!(
                 conn.query_row("SELECT status FROM journal WHERE cursor=?", [cursor], |r| r
                     .get::<_, String>(0))
@@ -4070,15 +4524,30 @@ mod tests {
             "pending"
         );
         assert!(has_snapshot_import_origin(conn, 31).unwrap());
-        for cursor in [10, 11] {
-            assert_eq!(
-                conn.query_row("SELECT status FROM journal WHERE cursor=?", [cursor], |r| r
-                    .get::<_, String>(0))
-                    .unwrap(),
-                "duplicate"
-            );
-            assert!(!has_snapshot_import_origin(conn, cursor).unwrap());
-        }
+        assert_eq!(
+            conn.query_row("SELECT status FROM journal WHERE cursor=?", [11_i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "duplicate"
+        );
+        assert!(!has_snapshot_import_origin(conn, 11).unwrap());
+        conn.execute(
+            "INSERT INTO rcs_conversation_metadata(conversation_id,transport,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence) SELECT ?1,transport,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence FROM rcs_conversation_metadata WHERE conversation_id=?2",
+            params![source.to_string(), conversation_id.to_string()],
+        ).unwrap();
+        reset_rcs_metadata_supersede_scan(conn).unwrap();
+        assert_eq!(supersede_omitted_rcs_metadata(conn, &ctx, 20).unwrap(), 1);
+        assert_eq!(
+            conn.query_row("SELECT status FROM journal WHERE cursor=10", [], |r| r
+                .get::<_, String>(
+                0
+            ))
+            .unwrap(),
+            "duplicate"
+        );
+        assert!(!has_snapshot_import_origin(conn, 10).unwrap());
+        assert_eq!(supersede_omitted_rcs_metadata(conn, &ctx, 20).unwrap(), 0);
         // Done is a latch; a new generation, or explicit reset, starts scanning from the start.
         conn.execute(
             "UPDATE journal SET status='pending',reason='snapshot_rcs_isolated' WHERE cursor=11",

@@ -192,6 +192,7 @@ fn save_addressed_draft(
         &update.recipients,
         ConversationId::new(),
         &region,
+        update.route.as_ref().map(crate::route_gateway_device_id),
     )?;
     let Some(conversation_id) = target else {
         let draft = insert_initial_draft(conn, ConversationId::new(), update)?;

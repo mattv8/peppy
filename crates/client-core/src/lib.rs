@@ -2054,16 +2054,53 @@ impl Client {
         command_id: CommandId,
         now_ms: i64,
     ) -> Result<RcsMappingOutcome, Error> {
+        self.verify_rcs_send_mapping_with_retirement(observation, command_id, now_ms)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Verifies the mapping and retires a provably terminal, never-attempted command.
+    pub fn verify_rcs_send_mapping_with_retirement(
+        &self,
+        observation: &RcsMappingObservation,
+        command_id: CommandId,
+        now_ms: i64,
+    ) -> Result<(RcsMappingOutcome, bool), Error> {
         let mut store = self.lock()?;
         let active_epoch = store.active_epoch;
-        let transaction = store
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (conn, ctx) = store.parts();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let command = pending_command_message(&transaction, active_epoch, command_id)?;
-        let outcome =
+        let (outcome, non_withdrawing_conflict) =
             rcs_mapping::verify_and_store_for_send(&transaction, observation, &command, now_ms)?;
+        let terminal = match &outcome {
+            RcsMappingOutcome::Refused(RcsMappingRefusal::MappingConflict) => {
+                non_withdrawing_conflict
+            }
+            RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationAmbiguous) => {
+                let indexed = match command.recipients.as_slice() {
+                    [recipient] => rcs_mapping::canonical_recipient(recipient)
+                        .map(|p| rcs_mapping::indexed_conversation(&transaction, &p))
+                        .transpose()?
+                        .flatten(),
+                    _ => None,
+                };
+                match indexed {
+                    Some(indexed) => conversation_merge::threads_cannot_converge_to_command(
+                        &transaction,
+                        command.record.conversation_id,
+                        indexed,
+                    )?,
+                    None => false,
+                }
+            }
+            _ => false,
+        };
+        let retired = terminal && command_is_strictly_unattempted(&transaction, command_id)?;
+        if retired {
+            phone_rules::settle::retire_never_attempted(&transaction, &ctx, command_id)?;
+        }
         transaction.commit()?;
-        Ok(outcome)
+        Ok((outcome, retired))
     }
 
     /// Resolves a bootstrap participant using the exact identity lookup used by mapping verification.
@@ -4975,6 +5012,11 @@ impl Client {
                 &update.recipients,
                 current.conversation_id,
                 &region,
+                update
+                    .route
+                    .as_ref()
+                    .or(current.route.as_ref())
+                    .map(route_gateway_device_id),
             )?;
             if let Some(conversation_id) = target.or(source_has_messages.then(ConversationId::new))
             {
@@ -6475,7 +6517,8 @@ impl Client {
                 waiting_for_keys: usize::try_from(waiting).map_err(|_| Error::Database)?,
                 ..ApplyReport::default()
             };
-            if get_meta(conn, "conversation_merge_dirty")?.as_deref() != Some("0")
+            if get_meta(conn, "conversation_merge_rcs_repair_v1")?.as_deref() != Some("1")
+                || get_meta(conn, "conversation_merge_dirty")?.as_deref() != Some("0")
                 || conversation_merge::has_work(conn)?
             {
                 conversation_merge::converge(conn, 8)?;
@@ -6483,6 +6526,7 @@ impl Client {
             return Ok(report);
         }
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        conversation_merge::repair_rcs_merges(&tx)?;
         let mut report = ApplyReport::default();
         collect_snapshot_garbage(&tx)?;
         let ceiling = match drain_snapshot(&tx, &ctx, limit, &mut report)? {
@@ -15368,6 +15412,7 @@ fn apply_record(
             if !group_metadata::apply(conn, &metadata, producer, envelope.producer_sequence.0)? {
                 return Ok(Some(Q::InvalidPayload));
             }
+            set_meta(conn, "conversation_merge_dirty", "1")?;
         }
         (
             EnvelopePurpose::Event,
@@ -15378,9 +15423,7 @@ fn apply_record(
         ) => {
             rcs_receive::apply_replicated_reported(conn, message_id, rcs_reported)?;
         }
-        (EnvelopePurpose::Event, PrivatePayload::RcsConversationMetadata(mut metadata)) => {
-            metadata.conversation_id =
-                conversation_merge::survivor(conn, metadata.conversation_id)?;
+        (EnvelopePurpose::Event, PrivatePayload::RcsConversationMetadata(metadata)) => {
             if !rcs_receive::apply_replicated_metadata(
                 conn,
                 &metadata,
@@ -15410,9 +15453,7 @@ fn apply_record(
                 return Ok(Some(Q::InvalidPayload));
             }
         }
-        (EnvelopePurpose::Event, PrivatePayload::RcsLinkEligibility(mut eligibility)) => {
-            eligibility.eligibility.conversation_id =
-                conversation_merge::survivor(conn, eligibility.eligibility.conversation_id)?;
+        (EnvelopePurpose::Event, PrivatePayload::RcsLinkEligibility(eligibility)) => {
             if !rcs_capability::apply_eligibility(
                 conn,
                 &eligibility.eligibility,
@@ -15420,6 +15461,12 @@ fn apply_record(
                 envelope.producer_sequence.0,
             )? {
                 return Ok(Some(Q::InvalidPayload));
+            }
+            if eligibility.eligibility.eligibility == RcsEligibility::Eligible {
+                conversation_merge::mark_rcs_reported(
+                    conn,
+                    eligibility.eligibility.conversation_id,
+                )?;
             }
             reactions::settle_staged_message_reactions(
                 conn,
@@ -16620,6 +16667,13 @@ fn insert_message(conn: &Connection, message: &MessagePayload) -> Result<Inserte
     }
     message_origin::index_message(conn, message)?;
     conversation_merge::summarize(conn, message)?;
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rcs_message_status WHERE message_id=? AND rcs_reported<>0)",
+        [message.record.message_id.to_string()],
+        |row| row.get::<_, bool>(0),
+    )? {
+        conversation_merge::mark_rcs_reported(conn, message.record.conversation_id)?;
+    }
     if !message.record.attachments.is_empty() {
         let mut insert_attachment = conn.prepare(
             "INSERT INTO message_attachments(message_id,position,attachment_id) VALUES(?,?,?)",
@@ -17050,6 +17104,12 @@ fn publish_rcs_capability_payload(
                 ctx.device_id,
                 sequence,
             )?;
+            if eligibility.eligibility.eligibility == RcsEligibility::Eligible {
+                conversation_merge::mark_rcs_reported(
+                    conn,
+                    eligibility.eligibility.conversation_id,
+                )?;
+            }
             reactions::settle_staged_message_reactions(
                 conn,
                 eligibility.eligibility.conversation_id,
@@ -18230,6 +18290,22 @@ fn attempt_state(conn: &Connection, command_id: CommandId) -> Result<Option<Send
     .optional()?
     .map(|state| decode_state(&state))
     .transpose()
+}
+
+fn command_is_strictly_unattempted(
+    conn: &Connection,
+    command_id: CommandId,
+) -> Result<bool, Error> {
+    Ok(!ledger_command_retired(conn, command_id)?
+        && attempt_state(conn, command_id)?.is_none()
+        && !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rcs_media_send_ledger WHERE command_id=? AND state NOT IN ('pending','uploading','reference_ready'))",
+            [command_id.to_string()],
+            |row| row.get::<_, bool>(0),
+        )?
+        && !rcs_media::has_accepted_attachment(conn, command_id)?
+        && rcs_media::caption_row(conn, command_id)?
+            .is_none_or(|caption| caption.state == rcs_media::CaptionState::Pending))
 }
 
 fn unattempted_rcs_message(
@@ -20017,16 +20093,30 @@ fn redirect_target(
     Err(Error::Database)
 }
 
+fn route_gateway_device_id(route: &GatewayRoute) -> DeviceId {
+    match route {
+        GatewayRoute::Carrier {
+            gateway_device_id, ..
+        }
+        | GatewayRoute::RcsLink { gateway_device_id } => *gateway_device_id,
+    }
+}
+
 fn conversation_for_compose_recipients(
     conn: &Connection,
     recipients: &[String],
     source_conversation: ConversationId,
     region: &str,
+    preferred_gateway: Option<DeviceId>,
 ) -> Result<Option<ConversationId>, Error> {
     let rostered = conversation_match::RosteredConversations::load(conn, region)?;
-    if let Some(conversation) =
-        conversation_match::conversation_for_recipients_among(conn, recipients, region, &rostered)?
-        && conversation != source_conversation
+    if let Some(conversation) = conversation_match::conversation_for_recipients_with_gateway(
+        conn,
+        recipients,
+        region,
+        &rostered,
+        preferred_gateway,
+    )? && conversation != source_conversation
     {
         return Ok(Some(conversation));
     }

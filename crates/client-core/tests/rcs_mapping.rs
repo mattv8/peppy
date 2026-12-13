@@ -548,6 +548,421 @@ fn a_send_from_a_thread_that_is_not_the_numbers_indexed_thread_is_refused() {
 }
 
 #[test]
+fn unattempted_send_on_nonconverging_duplicate_is_retired() {
+    let indexed = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let duplicate = "ffffffff-ffff-4fff-8fff-ffffffffffff".parse().unwrap();
+    let gateway = send_gateway("rcs-mapping-retire-duplicate");
+    capture_in_conversation_with_id(&gateway.client, THREAD_PEER, "row-a", indexed);
+    assert!(matches!(
+        gateway
+            .client
+            .verify_rcs_mapping(&observation(THREAD_PEER, 1), 1_000)
+            .unwrap(),
+        RcsMappingOutcome::Mapped(_)
+    ));
+    capture_in_conversation_with_id(&gateway.client, THREAD_PEER, "row-b", duplicate);
+    let command = gateway.queue_text(duplicate, THREAD_PEER);
+
+    assert_eq!(
+        gateway
+            .client
+            .verify_rcs_send_mapping_with_retirement(&observation(THREAD_PEER, 2), command, 1_000)
+            .unwrap(),
+        (
+            RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationAmbiguous),
+            true
+        )
+    );
+    assert!(
+        gateway
+            .client
+            .pending_native_rcs_commands()
+            .unwrap()
+            .iter()
+            .all(|item| item.command_id != command)
+    );
+}
+
+#[test]
+fn pending_merge_and_progressed_media_do_not_retire_while_group_conflict_retires() {
+    let indexed = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let duplicate = "ffffffff-ffff-4fff-8fff-ffffffffffff".parse().unwrap();
+    let gateway = send_gateway("rcs-mapping-retire-guards");
+    capture_in_conversation_with_id(&gateway.client, THREAD_PEER, "row-a", indexed);
+    assert!(matches!(
+        gateway
+            .client
+            .verify_rcs_mapping(&observation(THREAD_PEER, 1), 1_000)
+            .unwrap(),
+        RcsMappingOutcome::Mapped(_)
+    ));
+    capture_in_conversation_with_id(&gateway.client, THREAD_PEER, "row-b", duplicate);
+    let command = gateway.queue_text(duplicate, THREAD_PEER);
+    let conn = encrypted_mapping_connection(&gateway.config);
+    conn.execute(
+        "INSERT INTO conversation_merge_jobs(source_id,target_id) VALUES(?,?)",
+        [duplicate.to_string(), indexed.to_string()],
+    )
+    .unwrap();
+    let expected = (
+        RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationAmbiguous),
+        false,
+    );
+    assert_eq!(
+        gateway
+            .client
+            .verify_rcs_send_mapping_with_retirement(&observation(THREAD_PEER, 2), command, 1_000)
+            .unwrap(),
+        expected
+    );
+    let retired = || {
+        conn.query_row(
+            "SELECT retired FROM command_ledger WHERE command_id=?",
+            [command.to_string()],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(!retired());
+    conn.execute(
+        "DELETE FROM conversation_merge_jobs WHERE source_id=?",
+        [duplicate.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO rcs_media_send_ledger(command_id,attachment_index,attachment_id,state) VALUES(?,0,'attachment','permit_issued')",
+        [command.to_string()],
+    ).unwrap();
+    assert_eq!(
+        gateway
+            .client
+            .verify_rcs_send_mapping_with_retirement(&observation(THREAD_PEER, 2), command, 1_000)
+            .unwrap(),
+        expected
+    );
+    assert!(!retired());
+
+    let group_gateway = send_gateway("rcs-mapping-retire-group");
+    let group = capture_in_conversation(&group_gateway.client, THREAD_PEER, "group-row");
+    let group_command = group_gateway.queue_text(group, THREAD_PEER);
+    let group_conn = encrypted_mapping_connection(&group_gateway.config);
+    group_conn.execute(
+        "INSERT INTO rcs_group_mapping VALUES(?, 'group-google', ?, 'live', 1, 'digest', 1000, 'token', 1000, 1000)",
+        [group.to_string(), group_gateway.config.device_id.to_string()],
+    ).unwrap();
+    assert_eq!(
+        group_gateway
+            .client
+            .verify_rcs_send_mapping_with_retirement(
+                &observation(THREAD_PEER, 1),
+                group_command,
+                1_000
+            )
+            .unwrap(),
+        (
+            RcsMappingOutcome::Refused(RcsMappingRefusal::MappingConflict),
+            true
+        )
+    );
+    assert!(
+        group_conn
+            .query_row(
+                "SELECT retired FROM command_ledger WHERE command_id=?",
+                [group_command.to_string()],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        group_conn
+            .query_row(
+                "SELECT state FROM send_status WHERE command_id=? AND producer_device_id=?",
+                [
+                    group_command.to_string(),
+                    group_gateway.config.device_id.to_string()
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        "failed_before_submission"
+    );
+}
+
+#[test]
+fn one_to_one_mapping_conflict_withdraws_mappings_without_retirement() {
+    let gateway = send_gateway("rcs-mapping-send-conflict");
+    let a = capture_in_conversation(&gateway.client, "peer-a", "conflict-a");
+    let b = capture_in_conversation(&gateway.client, "peer-b", "conflict-b");
+    let mut mapping_a = observation("peer-a", 1);
+    mapping_a.google_conversation_id = "google-a".into();
+    let mut mapping_b = observation("peer-b", 1);
+    mapping_b.google_conversation_id = "google-b".into();
+    assert!(matches!(
+        gateway
+            .client
+            .verify_rcs_mapping(&mapping_a, 1_000)
+            .unwrap(),
+        RcsMappingOutcome::Mapped(_)
+    ));
+    assert!(matches!(
+        gateway
+            .client
+            .verify_rcs_mapping(&mapping_b, 1_000)
+            .unwrap(),
+        RcsMappingOutcome::Mapped(_)
+    ));
+    let command = gateway.queue_text(a, "peer-a");
+    let mut conflict = observation("peer-a", 2);
+    conflict.google_conversation_id = "google-b".into();
+    let conn = encrypted_mapping_connection(&gateway.config);
+    conn.execute(
+        "INSERT INTO rcs_group_mapping VALUES(?, 'group-google', ?, 'live', 1, 'digest', 1000, 'token', 1000, 1000)",
+        [a.to_string(), gateway.config.device_id.to_string()],
+    ).unwrap();
+
+    assert_eq!(
+        gateway
+            .client
+            .verify_rcs_send_mapping_with_retirement(&conflict, command, 1_000)
+            .unwrap(),
+        (
+            RcsMappingOutcome::Refused(RcsMappingRefusal::MappingConflict),
+            false
+        )
+    );
+    assert!(gateway.client.rcs_mapping(a).unwrap().is_none());
+    assert!(gateway.client.rcs_mapping(b).unwrap().is_none());
+    let retired: bool = conn
+        .query_row(
+            "SELECT retired FROM command_ledger WHERE command_id=?",
+            [command.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!retired);
+    assert_eq!(
+        gateway
+            .client
+            .verify_rcs_send_mapping_with_retirement(&conflict, command, 1_000)
+            .unwrap(),
+        (
+            RcsMappingOutcome::Refused(RcsMappingRefusal::MappingConflict),
+            true
+        )
+    );
+    assert!(
+        conn.query_row(
+            "SELECT retired FROM command_ledger WHERE command_id=?",
+            [command.to_string()],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn pre_merged_desktop_self_heals_and_sibling_carrier_proof_permits_sms() {
+    let low = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let high = "ffffffff-ffff-4fff-8fff-ffffffffffff".parse().unwrap();
+    let gateway = send_gateway("rcs-eligible-duplicate-gateway");
+    let desktop_config = config(
+        &gateway.directory,
+        "rcs-eligible-duplicate-desktop",
+        &gateway.vault,
+    );
+    let desktop = unlocked(&desktop_config, &gateway.vault);
+    capture_in_conversation_with_id(&gateway.client, THREAD_PEER, "eligible-high", high);
+    assert!(matches!(
+        gateway.client.verify_rcs_mapping(&observation(THREAD_PEER, 1), 1_000).unwrap(),
+        RcsMappingOutcome::Mapped(ref mapping) if mapping.conversation_id == high
+    ));
+    capture_in_conversation_with_id(&gateway.client, THREAD_PEER, "eligible-low", low);
+    let device = gateway.config.device_id;
+    gateway
+        .client
+        .publish_rcs_capability(
+            &RcsLinkStatusEvent {
+                gateway_device_id: device,
+                state: RcsCapabilityState::Linked,
+                availability: true,
+                health: true,
+                phone_responsive: true,
+                observed_at_ms: 1_000,
+                capability_revision: 1,
+                feature_bits: 0,
+                linked_since_ms: Some(1_000),
+            },
+            &[RcsEligibilityProjection {
+                conversation_id: high,
+                eligibility: RcsEligibility::Eligible,
+                feature_bits: 0,
+                mapping_revision: 1,
+                observed_at_ms: 1_000,
+                gateway_device_id: device,
+            }],
+            1_000,
+        )
+        .unwrap();
+    let mut server = Server::default();
+    server.upload(&gateway.client);
+    server.sync(&desktop);
+    assert_eq!(desktop.conversation_redirect(high).unwrap(), None);
+    assert_eq!(desktop.conversation_redirect(low).unwrap(), None);
+    let conn = encrypted_mapping_connection(&desktop_config);
+    conn.execute(
+        "INSERT INTO conversation_merges(source_id,target_id) VALUES(?,?)",
+        [high.to_string(), low.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE rcs_link_eligibility_projection SET conversation_id=? WHERE gateway_device_id=? AND conversation_id=?",
+        [low.to_string(), device.to_string(), high.to_string()],
+    ).unwrap();
+    let sequence: i64 = conn.query_row(
+        "SELECT producer_sequence FROM rcs_link_eligibility_projection WHERE gateway_device_id=? AND conversation_id=?",
+        [device.to_string(), low.to_string()], |row| row.get(0)
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO compaction_frontier(producer_device_id,source_sequence,identity) VALUES(?,?,?) ON CONFLICT(producer_device_id,source_sequence) DO UPDATE SET identity=excluded.identity",
+        rusqlite::params![device.to_string(), sequence, format!("rcs-link-eligibility:{device}:{high}")],
+    ).unwrap();
+    conn.execute(
+        "DELETE FROM metadata WHERE k IN (?, 'conversation_merge_rcs_repair_v1')",
+        [format!("conversation_rcs_reported:{high}")],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO metadata(k,v) VALUES('compaction_backfill_complete','1') ON CONFLICT(k) DO UPDATE SET v='1'", []).unwrap();
+    conn.execute("DELETE FROM compaction_backfill_skipped", [])
+        .unwrap();
+    while desktop.converge_conversations(16).unwrap() {}
+    assert!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection WHERE gateway_device_id=? AND conversation_id=? AND eligibility='eligible')",
+        [device.to_string(), high.to_string()], |row| row.get::<_, bool>(0)
+    ).unwrap());
+    assert_eq!(desktop.conversation_redirect(high).unwrap(), None);
+    assert_eq!(desktop.conversation_redirect(low).unwrap(), None);
+    conn.execute(
+        "UPDATE messages SET sort_at_ms=9000000000000 WHERE effective_conversation_id=?",
+        [low.to_string()],
+    )
+    .unwrap();
+    let low_newer: bool = conn.query_row(
+        "SELECT (SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?) > (SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?)",
+        [low.to_string(), high.to_string()],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(low_newer);
+    let draft = desktop
+        .save_new_compose_draft(ComposeDraftUpdate {
+            recipients: vec![THREAD_PEER.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(draft.conversation_id, high);
+    let command = desktop
+        .queue_send(
+            OutgoingSms {
+                conversation_id: high,
+                recipients: vec![THREAD_PEER.into()],
+                body: "hello".into(),
+            },
+            GatewayRoute::RcsLink {
+                gateway_device_id: device,
+            },
+        )
+        .unwrap()
+        .command_id;
+    server.upload(&desktop);
+    server.sync(&gateway.client);
+    assert!(matches!(
+        gateway.client.verify_rcs_send_mapping(&observation(THREAD_PEER, 2), command, 1_000).unwrap(),
+        RcsMappingOutcome::Mapped(ref mapping) if mapping.conversation_id == high
+    ));
+
+    let sms_gateway = send_gateway("rcs-carrier-sibling-gateway");
+    let sender = unlocked(
+        &config(
+            &sms_gateway.directory,
+            "rcs-carrier-sibling-sender",
+            &sms_gateway.vault,
+        ),
+        &sms_gateway.vault,
+    );
+    capture_in_conversation_with_id(&sms_gateway.client, THREAD_PEER, "sms-indexed", high);
+    let mut route_observation = observation(THREAD_PEER, 1);
+    route_observation.google_candidate_count = 0;
+    route_observation.native_evidence.google_candidate_count = 0;
+    route_observation.identity_region = "US".into();
+    assert_eq!(
+        sms_gateway
+            .client
+            .verify_rcs_mapping(&route_observation, 1_000)
+            .unwrap(),
+        RcsMappingOutcome::Refused(RcsMappingRefusal::GoogleConversationAmbiguous)
+    );
+    let queued = sender
+        .queue_send(
+            OutgoingSms {
+                conversation_id: high,
+                recipients: vec![THREAD_PEER.into()],
+                body: "sms".into(),
+            },
+            GatewayRoute::Carrier {
+                gateway_device_id: sms_gateway.config.device_id,
+                subscription_id: "android-subscription-7".into(),
+            },
+        )
+        .unwrap();
+    let mut sms_server = Server::default();
+    sms_server.upload(&sender);
+    sms_server.sync(&sms_gateway.client);
+    capture_in_conversation_with_id(&sms_gateway.client, THREAD_PEER, "sms-sibling", low);
+    let sms_conn = encrypted_mapping_connection(&sms_gateway.config);
+    sms_conn
+        .execute(
+            "UPDATE addresses SET conversation_id=? WHERE address=?",
+            [low.to_string(), THREAD_PEER.to_string()],
+        )
+        .unwrap();
+    let indexed: String = sms_conn
+        .query_row(
+            "SELECT conversation_id FROM addresses WHERE address=?",
+            [THREAD_PEER],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, low.to_string());
+    assert!(sms_conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_message_counts WHERE conversation_id=? AND total>0 AND total=processed)",
+        [high.to_string()],
+        |row| row.get::<_, bool>(0),
+    ).unwrap());
+    let snapshot = serde_json::json!({
+        "code": "conversation_candidate_snapshot",
+        "snapshot_token": "1:1:1",
+        "generation": 1, "stream_epoch": 1, "revision": 1,
+        "run_incarnation": "runtime",
+        "pairing_evidence_id": "verified-handset",
+        "complete": true, "conversations": []
+    })
+    .to_string();
+    assert!(matches!(
+        sms_gateway
+            .client
+            .classify_and_commit_rcs_target(high, THREAD_PEER, &snapshot, 1_000)
+            .unwrap(),
+        RcsTargetDecision::NotFoundComplete { .. }
+    ));
+    assert!(matches!(
+        sms_gateway
+            .client
+            .begin_send_attempt_at(queued.command_id, 1_000)
+            .unwrap(),
+        PermitDecision::Permit(_)
+    ));
+}
+
+#[test]
 fn sends_from_converged_carrier_threads_map_only_from_the_survivor() {
     let survivor = "00000000-0000-4000-8000-000000000001".parse().unwrap();
     let source = "ffffffff-ffff-4fff-8fff-ffffffffffff".parse().unwrap();

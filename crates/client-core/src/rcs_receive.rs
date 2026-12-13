@@ -3418,6 +3418,9 @@ fn apply_status(
     status: RcsMessageStatus,
     rcs_reported: bool,
 ) -> Result<bool, Error> {
+    if rcs_reported {
+        crate::conversation_merge::mark_rcs_reported_for_message(conn, message_id)?;
+    }
     let rank = status_rank(status);
     Ok(conn.execute(
         "INSERT INTO rcs_message_status(message_id,status_rank,rcs_reported) VALUES(?,?,?) ON CONFLICT(message_id) DO UPDATE SET status_rank=MAX(rcs_message_status.status_rank,excluded.status_rank),rcs_reported=MAX(rcs_message_status.rcs_reported,excluded.rcs_reported) WHERE excluded.status_rank>rcs_message_status.status_rank OR excluded.rcs_reported>rcs_message_status.rcs_reported",
@@ -3495,6 +3498,9 @@ pub(crate) fn apply_replicated_reported(
     message_id: MessageId,
     rcs_reported: bool,
 ) -> Result<bool, Error> {
+    if rcs_reported {
+        crate::conversation_merge::mark_rcs_reported_for_message(conn, message_id)?;
+    }
     Ok(conn.execute(
         "INSERT INTO rcs_message_status(message_id,status_rank,rcs_reported) VALUES(?,?,?) ON CONFLICT(message_id) DO UPDATE SET rcs_reported=MAX(rcs_reported,excluded.rcs_reported) WHERE excluded.rcs_reported>rcs_message_status.rcs_reported",
         params![message_id.to_string(), 0, rcs_reported],
@@ -3534,6 +3540,7 @@ fn apply_metadata(
     if !valid_metadata(metadata, producer) {
         return Ok(false);
     }
+    crate::set_meta(conn, "conversation_merge_dirty", "1")?;
     let revision = i64::try_from(metadata.logical_revision).map_err(|_| Error::Database)?;
     let sequence = i64::try_from(sequence).map_err(|_| Error::Database)?;
     conn.execute(

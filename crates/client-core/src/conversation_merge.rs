@@ -9,9 +9,54 @@ const BACKFILL_ROWS: i64 = 64;
 const UNRESOLVED_RESUMMARIZE_ROWS: i64 = 64;
 const MERGE_MEMBER_PAGE_SQL: &str = "SELECT local_order FROM messages INDEXED BY messages_conversation WHERE conversation_id=?1 AND local_order>?2 ORDER BY local_order LIMIT ?3";
 
+pub(crate) fn excluded_rcs_or_group_sql(id_expr: &str) -> String {
+    format!("(
+        EXISTS(SELECT 1 FROM rcs_mirror_ids r WHERE r.conversation_id={id_expr})
+        OR EXISTS(SELECT 1 FROM rcs_conversation_mappings r WHERE r.peppy_conversation_id={id_expr} AND r.invalidated_at_ms IS NULL)
+        OR EXISTS(SELECT 1 FROM rcs_group_mapping g WHERE g.conversation_id={id_expr})
+        OR (SELECT COUNT(*) FROM conversation_group_members g WHERE g.conversation_id={id_expr})>=2
+        OR EXISTS(SELECT 1 FROM conversation_group_meta g WHERE g.conversation_id={id_expr})
+        OR EXISTS(SELECT 1 FROM rcs_link_eligibility_projection e WHERE e.conversation_id={id_expr} AND e.eligibility='eligible')
+        OR EXISTS(SELECT 1 FROM rcs_conversation_metadata m WHERE m.conversation_id={id_expr})
+        OR EXISTS(SELECT 1 FROM metadata k WHERE k.k=('conversation_rcs_reported:'||{id_expr}))
+    )")
+}
+
+pub(crate) fn mark_rcs_reported(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<(), Error> {
+    conn.execute(
+        "INSERT OR IGNORE INTO metadata(k,v) VALUES(?,'1')",
+        [format!("conversation_rcs_reported:{conversation_id}")],
+    )?;
+    crate::set_meta(conn, "conversation_merge_dirty", "1")
+}
+
+pub(crate) fn mark_rcs_reported_for_message(
+    conn: &Connection,
+    message_id: crate::MessageId,
+) -> Result<(), Error> {
+    let id: Option<String> = conn
+        .query_row(
+            "SELECT conversation_id FROM messages WHERE id=?",
+            [message_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = id {
+        mark_rcs_reported(conn, parse(&id)?)?;
+    }
+    Ok(())
+}
+
 /// Records each message once, whether reached by insertion or the historical scan.
 pub(crate) fn summarize(conn: &Connection, message: &MessagePayload) -> Result<(), Error> {
     let region = conversation_match::identity_region(conn)?;
+    let addresses = match message.direction {
+        Direction::Incoming => message.sender_address.iter().cloned().collect(),
+        Direction::Outgoing => message.recipients.clone(),
+    };
     let participants = if message.transport == Transport::Mms {
         conversation_match::message_recipient_set(
             conn,
@@ -20,10 +65,6 @@ pub(crate) fn summarize(conn: &Connection, message: &MessagePayload) -> Result<(
             &mut conversation_match::OwnAddressCache::new(),
         )?
     } else {
-        let addresses = match message.direction {
-            Direction::Incoming => message.sender_address.iter().cloned().collect(),
-            Direction::Outgoing => message.recipients.clone(),
-        };
         Some(conversation_match::recipient_set(&addresses, Some(&region)))
     };
     let generation = crate::get_meta(conn, "conversation_mms_generation")?
@@ -39,6 +80,49 @@ pub(crate) fn summarize(conn: &Connection, message: &MessagePayload) -> Result<(
         crate::set_meta(conn, "conversation_merge_dirty", "1")?;
         return Ok(());
     };
+    let participants_none = if message.transport == Transport::Mms {
+        conversation_match::message_recipient_set(
+            conn,
+            message,
+            None,
+            &mut conversation_match::OwnAddressCache::new(),
+        )?
+    } else {
+        Some(conversation_match::recipient_set(&addresses, None))
+    };
+    let msg_provenance = if participants_none.as_ref() == Some(&participants)
+        && participants.iter().all(|addr| {
+            addr.starts_with('+') && phonenumber::parse(None, addr).is_ok_and(|n| n.is_valid())
+        }) {
+        "*"
+    } else {
+        region.as_str()
+    };
+    let pre_existing: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_counterparts WHERE conversation_id=?)",
+        [message.record.conversation_id.to_string()],
+        |r| r.get(0),
+    )?;
+    let prov_key = format!(
+        "conversation_counterpart_region:{}",
+        message.record.conversation_id
+    );
+    let current_prov = crate::get_meta(conn, &prov_key)?;
+    let next_prov = if !pre_existing {
+        msg_provenance
+    } else {
+        match current_prov.as_deref() {
+            Some("*") => msg_provenance,
+            Some(existing)
+                if !existing.is_empty()
+                    && (msg_provenance == "*" || existing == msg_provenance) =>
+            {
+                existing
+            }
+            _ => "",
+        }
+    };
+    crate::set_meta(conn, &prov_key, next_prov)?;
     let count = participants.len();
     let address = participants.first();
     conn.execute(
@@ -70,14 +154,11 @@ fn eligible(conn: &Connection, id: ConversationId) -> Result<bool, Error> {
     if count == 0
         || !address.starts_with('+')
         || !phonenumber::parse(None, &address).is_ok_and(|number| number.is_valid())
-        || crate::rcs_mapping::has_live_mapping(conn, id)?
-        || crate::rcs_group::group_mapping(conn, id)?.is_some()
-        || crate::rcs_group::is_group_conversation(conn, id)?
     {
         return Ok(false);
     }
     let excluded: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM rcs_mirror_ids WHERE conversation_id=?1)
+        &format!("SELECT {}
           OR EXISTS(SELECT 1 FROM conversation_counterpart_messages WHERE conversation_id=?1 AND unresolved=1)
           OR EXISTS(
             SELECT 1 FROM conversation_merges m JOIN conversation_counterparts child ON child.conversation_id=m.source_id
@@ -85,8 +166,8 @@ fn eligible(conn: &Connection, id: ConversationId) -> Result<bool, Error> {
             WHERE m.target_id=?1 AND (child.counterparts<>1 OR child.carrier_only<>1 OR child.has_group<>0
               OR child.canonical_address IS NOT parent.canonical_address
               OR EXISTS(SELECT 1 FROM conversation_counterpart_messages u WHERE u.conversation_id=child.conversation_id AND u.unresolved=1)
-              OR EXISTS(SELECT 1 FROM rcs_mirror_ids r WHERE r.conversation_id=child.conversation_id))
-          )",
+              OR {})
+          )", excluded_rcs_or_group_sql("?1"), excluded_rcs_or_group_sql("child.conversation_id")),
         [id.to_string()],
         |row| row.get(0),
     )?;
@@ -219,17 +300,15 @@ fn merge_step(conn: &mut Connection) -> Result<bool, Error> {
     }
     let lower: Option<String> = if state == "moving" {
         tx.query_row(
-            "SELECT c.conversation_id FROM conversation_counterparts c
+            &format!("SELECT c.conversation_id FROM conversation_counterparts c
              WHERE c.canonical_address=(SELECT canonical_address FROM conversation_counterparts WHERE conversation_id=?1)
                AND c.conversation_id<?1 AND c.counterparts=1 AND c.carrier_only=1 AND c.has_group=0 AND c.message_count>0
                AND NOT EXISTS(SELECT 1 FROM conversation_merges m WHERE m.source_id=c.conversation_id)
                AND NOT EXISTS(SELECT 1 FROM conversation_merge_jobs j WHERE j.source_id=c.conversation_id)
-               AND NOT EXISTS(SELECT 1 FROM rcs_mirror_ids r WHERE r.conversation_id=c.conversation_id)
-               AND NOT EXISTS(SELECT 1 FROM rcs_conversation_mappings r WHERE r.peppy_conversation_id=c.conversation_id AND r.invalidated_at_ms IS NULL)
-               AND NOT EXISTS(SELECT 1 FROM rcs_group_mapping g WHERE g.conversation_id=c.conversation_id)
-               AND (SELECT COUNT(*) FROM conversation_group_members g WHERE g.conversation_id=c.conversation_id)<2
+               AND NOT {}
+               AND NOT EXISTS(SELECT 1 FROM conversation_counterpart_messages u WHERE u.conversation_id=c.conversation_id AND u.unresolved=1)
                AND EXISTS(SELECT 1 FROM conversation_message_counts n WHERE n.conversation_id=c.conversation_id AND n.total=n.processed)
-             ORDER BY c.conversation_id LIMIT 1",
+             ORDER BY c.conversation_id LIMIT 1", excluded_rcs_or_group_sql("c.conversation_id")),
             [&target], |row| row.get(0),
         ).optional()?
     } else {
@@ -309,19 +388,21 @@ fn merge_step(conn: &mut Connection) -> Result<bool, Error> {
                 "UPDATE conversation_merge_jobs SET member_id=?,cursor=0 WHERE source_id=?",
                 params![next, source],
             )?;
-        } else if state == "moving" {
-            // New source rows may have arrived in an earlier member while this pass advanced.
-            tx.execute(
-                "UPDATE conversation_merge_jobs SET member_id='',cursor=0 WHERE source_id=?",
+        } else if state == "moving"
+            || (state == "reverting"
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id=?1 AND effective_conversation_id<>?1)",
                 [&source],
-            )?;
-        } else if state == "sweeping"
+                |row| row.get::<_, bool>(0),
+            )?)
+            || (state == "sweeping"
             && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?)",
                 [&source],
                 |row| row.get::<_, bool>(0),
-            )?
+            )?)
         {
+            // New source rows may have arrived in an earlier member while this pass advanced.
             tx.execute(
                 "UPDATE conversation_merge_jobs SET member_id='',cursor=0 WHERE source_id=?",
                 [&source],
@@ -342,8 +423,7 @@ fn merge_step(conn: &mut Connection) -> Result<bool, Error> {
 }
 
 fn candidate_pair(conn: &Connection) -> Result<Option<(ConversationId, ConversationId)>, Error> {
-    let pair: Option<(String, String)> = conn.query_row(
-        "WITH eligible AS NOT MATERIALIZED (
+    let sql = format!("WITH eligible AS NOT MATERIALIZED (
            SELECT c.conversation_id, c.canonical_address
            FROM conversation_counterparts c
            WHERE c.counterparts=1 AND c.carrier_only=1 AND c.has_group=0 AND c.message_count>0
@@ -351,10 +431,8 @@ fn candidate_pair(conn: &Connection) -> Result<Option<(ConversationId, Conversat
              AND NOT EXISTS (SELECT 1 FROM conversation_merges m WHERE m.source_id=c.conversation_id)
              AND NOT EXISTS (SELECT 1 FROM conversation_merge_jobs j WHERE j.source_id=c.conversation_id)
              AND EXISTS (SELECT 1 FROM conversation_message_counts n WHERE n.conversation_id=c.conversation_id AND n.total=n.processed)
-             AND NOT EXISTS (SELECT 1 FROM rcs_mirror_ids r WHERE r.conversation_id=c.conversation_id)
-             AND NOT EXISTS (SELECT 1 FROM rcs_conversation_mappings r WHERE r.peppy_conversation_id=c.conversation_id AND r.invalidated_at_ms IS NULL)
-             AND NOT EXISTS (SELECT 1 FROM rcs_group_mapping g WHERE g.conversation_id=c.conversation_id)
-             AND (SELECT COUNT(*) FROM conversation_group_members g WHERE g.conversation_id=c.conversation_id)<2
+             AND NOT {}
+             AND NOT EXISTS(SELECT 1 FROM conversation_counterpart_messages u WHERE u.conversation_id=c.conversation_id AND u.unresolved=1)
              AND NOT EXISTS (
                SELECT 1 FROM conversation_merges m
                JOIN conversation_counterparts s ON s.conversation_id=m.source_id
@@ -362,15 +440,38 @@ fn candidate_pair(conn: &Connection) -> Result<Option<(ConversationId, Conversat
                  AND (s.counterparts<>1 OR s.carrier_only<>1 OR s.has_group<>0
                       OR s.canonical_address IS NOT c.canonical_address
                       OR EXISTS(SELECT 1 FROM conversation_counterpart_messages u WHERE u.conversation_id=s.conversation_id AND u.unresolved=1)
-                      OR EXISTS(SELECT 1 FROM rcs_mirror_ids r WHERE r.conversation_id=s.conversation_id))
+                      OR {})
              )
          )
-         SELECT a.conversation_id,b.conversation_id FROM eligible a JOIN eligible b
-           ON a.canonical_address=b.canonical_address AND a.conversation_id<b.conversation_id
-         ORDER BY a.canonical_address,a.conversation_id,b.conversation_id LIMIT 1",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
-    pair.map(|(a, b)| Ok((parse(&a)?, parse(&b)?))).transpose()
+         SELECT canonical_address,conversation_id FROM eligible
+         WHERE canonical_address IN (SELECT canonical_address FROM eligible GROUP BY canonical_address HAVING COUNT(*)>=2)
+         ORDER BY canonical_address,conversation_id",
+         excluded_rcs_or_group_sql("c.conversation_id"), excluded_rcs_or_group_sql("m.source_id"));
+    let mut query = conn.prepare(&sql)?;
+    let mut rows = query.query([])?;
+    let mut address = String::new();
+    let mut valid_bucket = false;
+    let mut first = None;
+    while let Some(row) = rows.next()? {
+        let current: String = row.get(0)?;
+        if current != address {
+            valid_bucket = current.starts_with('+')
+                && phonenumber::parse(None, &current).is_ok_and(|number| number.is_valid());
+            address = current;
+            first = None;
+        }
+        if !valid_bucket {
+            continue;
+        }
+        let id = parse(&row.get::<_, String>(1)?)?;
+        if eligible(conn, id)? {
+            if let Some(first) = first {
+                return Ok(Some((first, id)));
+            }
+            first = Some(id);
+        }
+    }
+    Ok(None)
 }
 
 fn resummarize_unresolved(conn: &mut Connection) -> Result<bool, Error> {
@@ -447,24 +548,297 @@ fn backfill_step(conn: &mut Connection) -> Result<bool, Error> {
     Ok(true)
 }
 
+fn backfill_ready(conn: &Connection) -> Result<bool, Error> {
+    Ok(
+        crate::get_meta(conn, "compaction_backfill_complete")?.as_deref() == Some("1")
+            && !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM compaction_backfill_skipped)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?,
+    )
+}
+
+pub(crate) fn repair_rcs_merges(conn: &Connection) -> Result<(), Error> {
+    if crate::get_meta(conn, "conversation_merge_rcs_repair_v1")?.as_deref() == Some("1") {
+        return Ok(());
+    }
+    conn.execute_batch("SAVEPOINT repair_rcs_merges")?;
+    let result = (|| -> Result<(), Error> {
+        let before = conn.total_changes();
+        type LinkRepairRow = (String, String, String, i64, i64, i64, i64, String);
+        type MetadataRepairRow = (
+            String,
+            String,
+            Option<i64>,
+            i64,
+            i64,
+            String,
+            String,
+            i64,
+            String,
+        );
+        let links: Vec<LinkRepairRow> = conn.prepare(
+            "SELECT e.gateway_device_id,e.conversation_id,e.eligibility,e.feature_bits,e.mapping_revision,e.observed_at_ms,e.producer_sequence,f.identity
+             FROM rcs_link_eligibility_projection e JOIN compaction_frontier f ON f.producer_device_id=e.gateway_device_id AND f.source_sequence=e.producer_sequence
+             WHERE f.identity LIKE 'rcs-link-eligibility:%'
+             AND EXISTS(SELECT 1 FROM conversation_merges m WHERE m.source_id=e.conversation_id OR m.target_id=e.conversation_id)"
+        )?.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))?.collect::<Result<_, _>>()?;
+        let links: Vec<_> = links
+            .into_iter()
+            .filter_map(
+                |(gateway, old, eligibility, bits, revision, observed, sequence, identity)| {
+                    let original = identity
+                        .strip_prefix(&format!("rcs-link-eligibility:{gateway}:"))
+                        .and_then(|id| id.parse::<ConversationId>().ok())?;
+                    (original.to_string() != old).then_some((
+                        gateway,
+                        old,
+                        eligibility,
+                        bits,
+                        revision,
+                        observed,
+                        sequence,
+                        original,
+                    ))
+                },
+            )
+            .collect();
+        let mut affected = Vec::new();
+        for (gateway, old, _, _, _, _, sequence, _) in &links {
+            conn.execute("DELETE FROM rcs_link_eligibility_projection WHERE gateway_device_id=?1 AND conversation_id=?2 AND producer_sequence=?3", params![gateway, old, sequence])?;
+            affected.push(old.clone());
+        }
+        for (gateway, _, eligibility, bits, revision, observed, sequence, original) in links {
+            conn.execute(
+                "INSERT INTO rcs_link_eligibility_projection(gateway_device_id,conversation_id,eligibility,feature_bits,mapping_revision,observed_at_ms,producer_sequence)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(gateway_device_id,conversation_id) DO UPDATE SET eligibility=excluded.eligibility,feature_bits=excluded.feature_bits,mapping_revision=excluded.mapping_revision,observed_at_ms=excluded.observed_at_ms,producer_sequence=excluded.producer_sequence
+                 WHERE excluded.mapping_revision>rcs_link_eligibility_projection.mapping_revision OR (excluded.mapping_revision=rcs_link_eligibility_projection.mapping_revision AND excluded.producer_sequence>rcs_link_eligibility_projection.producer_sequence)",
+                params![gateway, original.to_string(), eligibility, bits, revision, observed, sequence])?;
+            if eligibility == "eligible" {
+                mark_rcs_reported(conn, original)?;
+            }
+            crate::reactions::settle_staged_message_reactions(conn, original, parse(&gateway)?)?;
+        }
+        let metadata: Vec<MetadataRepairRow> = conn.prepare(
+            "SELECT r.conversation_id,r.transport,r.rcs_encryption,r.rcs_history_gap,r.logical_revision,r.writer_device_id,r.producer_device_id,r.source_sequence,f.identity FROM rcs_conversation_metadata r JOIN compaction_frontier f ON f.producer_device_id=r.producer_device_id AND f.source_sequence=r.source_sequence
+             WHERE f.identity LIKE 'rcs-conversation-metadata:%'
+             AND EXISTS(SELECT 1 FROM conversation_merges m WHERE m.source_id=r.conversation_id OR m.target_id=r.conversation_id)"
+        )?.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))?.collect::<Result<_, _>>()?;
+        let metadata: Vec<_> = metadata
+            .into_iter()
+            .filter_map(
+                |(
+                    old,
+                    transport,
+                    encryption,
+                    gap,
+                    revision,
+                    writer,
+                    producer,
+                    sequence,
+                    identity,
+                )| {
+                    let original = identity
+                        .strip_prefix("rcs-conversation-metadata:")
+                        .and_then(|id| id.parse::<ConversationId>().ok())?;
+                    (original.to_string() != old).then_some((
+                        old, transport, encryption, gap, revision, writer, producer, sequence,
+                        original,
+                    ))
+                },
+            )
+            .collect();
+        for (old, _, _, _, _, _, producer, sequence, _) in &metadata {
+            conn.execute("DELETE FROM rcs_conversation_metadata WHERE conversation_id=?1 AND producer_device_id=?2 AND source_sequence=?3", params![old, producer, sequence])?;
+            affected.push(old.clone());
+        }
+        for (_, transport, encryption, gap, revision, writer, producer, sequence, original) in
+            metadata
+        {
+            conn.execute(
+                "INSERT INTO rcs_conversation_metadata(conversation_id,transport,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(conversation_id) DO UPDATE SET transport=excluded.transport,rcs_encryption=excluded.rcs_encryption,rcs_history_gap=excluded.rcs_history_gap,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id,producer_device_id=excluded.producer_device_id,source_sequence=excluded.source_sequence
+                 WHERE excluded.logical_revision>rcs_conversation_metadata.logical_revision OR (excluded.logical_revision=rcs_conversation_metadata.logical_revision AND excluded.writer_device_id>rcs_conversation_metadata.writer_device_id)",
+                params![original.to_string(), transport, encryption, gap, revision, writer, producer, sequence])?;
+        }
+        let ready = backfill_ready(conn)?;
+        if ready {
+            let purged: Vec<String> = conn.prepare(
+            "SELECT e.conversation_id FROM rcs_link_eligibility_projection e WHERE EXISTS(SELECT 1 FROM conversation_merges m WHERE m.source_id=e.conversation_id OR m.target_id=e.conversation_id)
+             AND NOT EXISTS(SELECT 1 FROM compaction_frontier f WHERE f.producer_device_id=e.gateway_device_id AND f.source_sequence=e.producer_sequence AND f.identity=('rcs-link-eligibility:'||e.gateway_device_id||':'||e.conversation_id))"
+        )?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            conn.execute("DELETE FROM rcs_link_eligibility_projection AS e WHERE EXISTS(SELECT 1 FROM conversation_merges m WHERE m.source_id=e.conversation_id OR m.target_id=e.conversation_id)
+             AND NOT EXISTS(SELECT 1 FROM compaction_frontier f WHERE f.producer_device_id=e.gateway_device_id AND f.source_sequence=e.producer_sequence AND f.identity=('rcs-link-eligibility:'||e.gateway_device_id||':'||e.conversation_id))", [])?;
+            affected.extend(purged);
+            conn.execute("DELETE FROM rcs_conversation_metadata AS r WHERE EXISTS(SELECT 1 FROM conversation_merges m WHERE m.source_id=r.conversation_id OR m.target_id=r.conversation_id)
+             AND NOT EXISTS(SELECT 1 FROM compaction_frontier f WHERE f.producer_device_id=r.producer_device_id AND f.source_sequence=r.source_sequence AND f.identity=('rcs-conversation-metadata:'||r.conversation_id))", [])?;
+            conn.execute(
+                "DELETE FROM metadata WHERE k LIKE 'conversation_rcs_reported:%'
+                 AND substr(k, 27) IN (SELECT source_id FROM conversation_merges UNION SELECT target_id FROM conversation_merges)
+                 AND NOT EXISTS(SELECT 1 FROM messages m JOIN rcs_message_status s ON s.message_id=m.id WHERE m.conversation_id=substr(metadata.k, 27) AND s.rcs_reported<>0)
+                 AND NOT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection e WHERE e.conversation_id=substr(metadata.k, 27) AND e.eligibility='eligible')",
+                [],
+            )?;
+            conn.execute("INSERT OR IGNORE INTO metadata(k,v) SELECT 'conversation_rcs_reported:'||conversation_id,'1' FROM rcs_link_eligibility_projection WHERE eligibility='eligible'", [])?;
+        } else {
+            conn.execute("INSERT OR IGNORE INTO metadata(k,v) SELECT 'conversation_rcs_reported:'||e.conversation_id,'1' FROM rcs_link_eligibility_projection e WHERE e.eligibility='eligible' AND (NOT EXISTS(SELECT 1 FROM conversation_merges m WHERE m.source_id=e.conversation_id OR m.target_id=e.conversation_id) OR EXISTS(SELECT 1 FROM compaction_frontier f WHERE f.producer_device_id=e.gateway_device_id AND f.source_sequence=e.producer_sequence AND f.identity=('rcs-link-eligibility:'||e.gateway_device_id||':'||e.conversation_id)))", [])?;
+        }
+        for id in affected {
+            conn.execute("DELETE FROM metadata WHERE k=('conversation_rcs_reported:'||?1) AND NOT EXISTS(SELECT 1 FROM messages m JOIN rcs_message_status s ON s.message_id=m.id WHERE m.conversation_id=?1 AND s.rcs_reported<>0) AND NOT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection e WHERE e.conversation_id=?1 AND e.eligibility='eligible')", [&id])?;
+        }
+        conn.execute("INSERT OR IGNORE INTO metadata(k,v) SELECT 'conversation_rcs_reported:'||m.conversation_id,'1' FROM messages m JOIN rcs_message_status s ON s.message_id=m.id WHERE s.rcs_reported<>0", [])?;
+        if ready {
+            crate::set_meta(conn, "conversation_merge_rcs_repair_v1", "1")?;
+        }
+        if conn.total_changes() != before || pending_unmerge(conn)?.is_some() {
+            crate::set_meta(conn, "conversation_merge_dirty", "1")?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("RELEASE repair_rcs_merges")?;
+            Ok(())
+        }
+        Err(error) => {
+            conn.execute_batch("ROLLBACK TO repair_rcs_merges; RELEASE repair_rcs_merges")?;
+            Err(error)
+        }
+    }
+}
+
+fn unmerge_excluded_sql(id_expr: &str, repair_complete: bool) -> String {
+    if repair_complete {
+        return excluded_rcs_or_group_sql(id_expr);
+    }
+    format!("(
+        EXISTS(SELECT 1 FROM rcs_mirror_ids r WHERE r.conversation_id={id_expr})
+        OR EXISTS(SELECT 1 FROM rcs_conversation_mappings r WHERE r.peppy_conversation_id={id_expr} AND r.invalidated_at_ms IS NULL)
+        OR EXISTS(SELECT 1 FROM rcs_group_mapping g WHERE g.conversation_id={id_expr})
+        OR (SELECT COUNT(*) FROM conversation_group_members g WHERE g.conversation_id={id_expr})>=2
+        OR EXISTS(SELECT 1 FROM conversation_group_meta g WHERE g.conversation_id={id_expr})
+        OR EXISTS(SELECT 1 FROM rcs_link_eligibility_projection e JOIN compaction_frontier f ON f.producer_device_id=e.gateway_device_id AND f.source_sequence=e.producer_sequence AND f.identity=('rcs-link-eligibility:'||e.gateway_device_id||':'||e.conversation_id) WHERE e.conversation_id={id_expr} AND e.eligibility='eligible')
+        OR EXISTS(SELECT 1 FROM rcs_conversation_metadata m JOIN compaction_frontier f ON f.producer_device_id=m.producer_device_id AND f.source_sequence=m.source_sequence AND f.identity=('rcs-conversation-metadata:'||m.conversation_id) WHERE m.conversation_id={id_expr})
+        OR EXISTS(SELECT 1 FROM metadata k WHERE k.k=('conversation_rcs_reported:'||{id_expr}))
+    )")
+}
+
+fn pending_unmerge(conn: &Connection) -> Result<Option<(String, String)>, Error> {
+    let repair_complete =
+        crate::get_meta(conn, "conversation_merge_rcs_repair_v1")?.as_deref() == Some("1");
+    let deferral = if repair_complete {
+        String::new()
+    } else {
+        " AND NOT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection e WHERE e.conversation_id IN (conversation_merges.source_id, conversation_merges.target_id) AND NOT EXISTS(SELECT 1 FROM compaction_frontier f WHERE f.producer_device_id=e.gateway_device_id AND f.source_sequence=e.producer_sequence AND f.identity=('rcs-link-eligibility:'||e.gateway_device_id||':'||e.conversation_id)))
+          AND NOT EXISTS(SELECT 1 FROM rcs_conversation_metadata r WHERE r.conversation_id IN (conversation_merges.source_id, conversation_merges.target_id) AND NOT EXISTS(SELECT 1 FROM compaction_frontier f WHERE f.producer_device_id=r.producer_device_id AND f.source_sequence=r.source_sequence AND f.identity=('rcs-conversation-metadata:'||r.conversation_id)))".to_owned()
+    };
+    Ok(conn.query_row(
+        &format!("SELECT source_id,target_id FROM conversation_merges WHERE ({} OR {}){deferral} ORDER BY source_id LIMIT 1",
+            unmerge_excluded_sql("source_id", repair_complete), unmerge_excluded_sql("target_id", repair_complete)),
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?)
+}
+
+fn begin_unmerge(conn: &mut Connection, source: &str, target: &str) -> Result<(), Error> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let source_id = parse(source)?;
+    tx.execute(
+        "DELETE FROM conversation_merges WHERE source_id=?1",
+        [source],
+    )?;
+    tx.execute(
+        "DELETE FROM conversation_merge_job_members WHERE source_id=?1",
+        [source],
+    )?;
+    tx.execute("INSERT INTO conversation_merge_jobs(source_id,target_id,cursor,state,member_id) VALUES(?1,?2,0,'reverting','') ON CONFLICT(source_id) DO UPDATE SET target_id=excluded.target_id,cursor=0,state='reverting',member_id=''", params![source, target])?;
+    let excluded: bool = tx.query_row(
+        &format!("SELECT {}", excluded_rcs_or_group_sql("?1")),
+        [source],
+        |r| r.get(0),
+    )?;
+    if excluded && !crate::rcs_group::is_group_conversation(&tx, source_id)? {
+        let canonical: Option<String> = tx
+            .query_row(
+                "SELECT canonical_address FROM conversation_counterparts WHERE conversation_id=?1",
+                [source],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(canonical) = canonical {
+            let region = conversation_match::identity_region(&tx)?;
+            let addresses: Vec<String> = tx
+                .prepare("SELECT address FROM addresses WHERE conversation_id=?1")?
+                .query_map([target], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for address in addresses {
+                if address == canonical
+                    || conversation_match::canonical_address(&address, Some(&region)) == canonical
+                {
+                    tx.execute("UPDATE addresses SET conversation_id=?1 WHERE address=?2 AND conversation_id=?3", params![source, address, target])?;
+                }
+            }
+        }
+    }
+    tx.execute("UPDATE banner_candidates SET conversation_id=?1 WHERE kind='message' AND conversation_id=?2 AND EXISTS(SELECT 1 FROM messages m WHERE m.id=banner_candidates.id AND m.conversation_id=?1)", params![source, target])?;
+    let gateways: Vec<String> = tx.prepare("SELECT gateway_device_id FROM rcs_link_eligibility_projection WHERE conversation_id=?1 AND eligibility='eligible'")?
+        .query_map([source], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    for gateway in gateways {
+        crate::reactions::settle_staged_message_reactions(&tx, source_id, parse(&gateway)?)?;
+    }
+    crate::set_meta(&tx, "conversation_merge_dirty", "1")?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn threads_cannot_converge_to_command(
+    conn: &Connection,
+    command_conversation: ConversationId,
+    indexed_conversation: ConversationId,
+) -> Result<bool, Error> {
+    if command_conversation == indexed_conversation {
+        return Ok(false);
+    }
+    let command = command_conversation.to_string();
+    let indexed = indexed_conversation.to_string();
+    let pending: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_merge_jobs WHERE source_id IN (?1,?2) OR target_id IN (?1,?2))
+        OR EXISTS(SELECT 1 FROM messages WHERE conversation_id IN (?1,?2) AND local_order>COALESCE((SELECT CAST(v AS INTEGER) FROM metadata WHERE k='conversation_counterpart_cursor'),0))
+        OR EXISTS(SELECT 1 FROM conversation_counterpart_messages WHERE conversation_id IN (?1,?2) AND unresolved=1 AND generation<COALESCE((SELECT CAST(v AS INTEGER) FROM metadata WHERE k='conversation_mms_generation'),0))",
+        params![command, indexed], |r| r.get(0))?;
+    if pending {
+        return Ok(false);
+    }
+    let merged: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=?1) OR EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=?2 AND target_id<>?1)",
+        params![command, indexed],
+        |r| r.get(0),
+    )?;
+    Ok(merged
+        || command > indexed
+        || !eligible(conn, command_conversation)?
+        || !eligible(conn, indexed_conversation)?)
+}
+
 pub(crate) fn converge(conn: &mut Connection, budget: usize) -> Result<bool, Error> {
+    repair_rcs_merges(conn)?;
     for _ in 0..budget {
+        if let Some((source, target)) = pending_unmerge(conn)? {
+            begin_unmerge(conn, &source, &target)?;
+            continue;
+        }
         if merge_step(conn)? {
             continue;
         }
         if crate::get_meta(conn, "conversation_merge_dirty")?.as_deref() != Some("0") {
             if let Some((target, source)) = candidate_pair(conn)? {
-                if eligible(conn, target)? && eligible(conn, source)? {
-                    conn.execute(
-                        "INSERT OR IGNORE INTO conversation_merge_jobs(source_id,target_id,cursor) VALUES(?,?,0)",
-                        params![source.to_string(), target.to_string()],
-                    )?;
-                } else {
-                    conn.execute(
-                        "UPDATE conversation_counterparts SET carrier_only=0 WHERE canonical_address=(SELECT canonical_address FROM conversation_counterparts WHERE conversation_id=?)",
-                        [target.to_string()],
-                    )?;
-                }
+                conn.execute(
+                    "INSERT OR IGNORE INTO conversation_merge_jobs(source_id,target_id,cursor) VALUES(?,?,0)",
+                    params![source.to_string(), target.to_string()],
+                )?;
                 continue;
             }
             crate::set_meta(conn, "conversation_merge_dirty", "0")?;
@@ -497,7 +871,11 @@ pub(crate) fn has_work(conn: &Connection) -> Result<bool, Error> {
         "SELECT EXISTS(SELECT 1 FROM conversation_counterpart_messages WHERE unresolved=1 AND generation<COALESCE((SELECT CAST(v AS INTEGER) FROM metadata WHERE k='conversation_mms_generation'),0))",
         [], |row| row.get(0),
     )?;
-    Ok(pending || jobs || unresolved || candidate_pair(conn)?.is_some())
+    Ok(pending
+        || jobs
+        || unresolved
+        || pending_unmerge(conn)?.is_some()
+        || candidate_pair(conn)?.is_some())
 }
 
 pub(crate) fn survivor(conn: &Connection, id: ConversationId) -> Result<ConversationId, Error> {
@@ -628,6 +1006,638 @@ mod tests {
         }
         assert!(!eligible(&store.conn, id).unwrap());
         assert!(!eligible(&store.conn, ConversationId::new()).unwrap());
+    }
+
+    #[test]
+    fn candidate_pair_agrees_with_eligibility_and_ignores_invalid_numbers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = crate::Client::open(
+            crate::ClientConfig {
+                database_path: dir.path().join("pairs.db"),
+                vault_id: crate::VaultId::new(),
+                device_id: crate::DeviceId::new(),
+            },
+            crate::DatabaseKey::new(&[3; 32]).unwrap(),
+        )
+        .unwrap();
+        let store = client.lock().unwrap();
+        let mut ids = [ConversationId::new(), ConversationId::new()];
+        ids.sort_by_key(ToString::to_string);
+        for id in ids {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO conversation_counterparts VALUES(?,?,1,1,0,1)",
+                    params![id.to_string(), "+14155552671"],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO conversation_message_counts VALUES(?,0,0)",
+                    [id.to_string()],
+                )
+                .unwrap();
+        }
+        let (a, b) = candidate_pair(&store.conn).unwrap().unwrap();
+        assert!(eligible(&store.conn, a).unwrap() && eligible(&store.conn, b).unwrap());
+        assert!(!threads_cannot_converge_to_command(&store.conn, ids[0], ids[1]).unwrap());
+        assert!(threads_cannot_converge_to_command(&store.conn, ids[1], ids[0]).unwrap());
+        store
+            .conn
+            .execute(
+                "INSERT INTO conversation_merge_jobs(source_id,target_id,cursor) VALUES(?,?,0)",
+                params![ids[1].to_string(), ids[0].to_string()],
+            )
+            .unwrap();
+        assert!(!threads_cannot_converge_to_command(&store.conn, ids[1], ids[0]).unwrap());
+        store
+            .conn
+            .execute("DELETE FROM conversation_merge_jobs", [])
+            .unwrap();
+        store.conn.execute("INSERT INTO conversation_counterpart_messages(message_id,conversation_id,unresolved) VALUES('unresolved',?,1)", [ids[1].to_string()]).unwrap();
+        assert_eq!(candidate_pair(&store.conn).unwrap(), None);
+        store
+            .conn
+            .execute(
+                "DELETE FROM conversation_counterpart_messages WHERE message_id='unresolved'",
+                [],
+            )
+            .unwrap();
+        store.conn.execute("INSERT INTO messages(id,conversation_id,source_device_id,source_sequence,payload,seen) VALUES('failed',?,'device',1,'{}',0)", [ids[1].to_string()]).unwrap();
+        store
+            .conn
+            .execute("INSERT INTO rcs_message_status VALUES('failed',3,0)", [])
+            .unwrap();
+        assert!(eligible(&store.conn, ids[1]).unwrap());
+        mark_rcs_reported(&store.conn, ids[1]).unwrap();
+        assert!(!eligible(&store.conn, ids[1]).unwrap());
+        store
+            .conn
+            .execute(
+                "DELETE FROM metadata WHERE k=?",
+                [format!("conversation_rcs_reported:{}", ids[1])],
+            )
+            .unwrap();
+        crate::set_meta(&store.conn, "conversation_counterpart_cursor", "999").unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE conversation_counterparts SET canonical_address='+123'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(candidate_pair(&store.conn).unwrap(), None);
+        assert!(!threads_cannot_converge_to_command(&store.conn, ids[0], ids[0]).unwrap());
+        assert!(threads_cannot_converge_to_command(&store.conn, ids[0], ids[1]).unwrap());
+    }
+
+    #[test]
+    fn reported_child_unmerges_without_disturbing_carrier_sibling() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = crate::Client::open(
+            crate::ClientConfig {
+                database_path: dir.path().join("unmerge.db"),
+                vault_id: crate::VaultId::new(),
+                device_id: crate::DeviceId::new(),
+            },
+            crate::DatabaseKey::new(&[3; 32]).unwrap(),
+        )
+        .unwrap();
+        let mut store = client.lock().unwrap();
+        let mut ids = [
+            ConversationId::new(),
+            ConversationId::new(),
+            ConversationId::new(),
+        ];
+        ids.sort_by_key(ToString::to_string);
+        for (i, id) in ids.iter().enumerate() {
+            store.conn.execute("INSERT INTO messages(id,conversation_id,source_device_id,source_sequence,payload,seen) VALUES(?,?,?,?,?,0)", params![format!("message-{i}"),id.to_string(),"device",i as i64,"{}"]).unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO conversation_counterparts VALUES(?,?,1,1,0,1)",
+                    params![id.to_string(), "+14155552671"],
+                )
+                .unwrap();
+        }
+        store
+            .conn
+            .execute(
+                "INSERT INTO addresses(address,conversation_id) VALUES('+14155552671',?)",
+                [ids[2].to_string()],
+            )
+            .unwrap();
+        store.conn.execute("INSERT INTO banner_candidates(id,kind,conversation_id,title,body,created_at) VALUES('message-2','message',?,'title','body',1)", [ids[2].to_string()]).unwrap();
+        for source in [ids[1], ids[2]] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO conversation_merge_jobs(source_id,target_id,cursor) VALUES(?,?,0)",
+                    params![source.to_string(), ids[0].to_string()],
+                )
+                .unwrap();
+            while merge_step(&mut store.conn).unwrap() {}
+        }
+        mark_rcs_reported(&store.conn, ids[2]).unwrap();
+        let (source, target) = pending_unmerge(&store.conn).unwrap().unwrap();
+        assert_eq!(
+            (source.as_str(), target.as_str()),
+            (ids[2].to_string().as_str(), ids[0].to_string().as_str())
+        );
+        begin_unmerge(&mut store.conn, &source, &target).unwrap();
+        while merge_step(&mut store.conn).unwrap() {}
+        assert_eq!(survivor(&store.conn, ids[1]).unwrap(), ids[0]);
+        assert_eq!(survivor(&store.conn, ids[2]).unwrap(), ids[2]);
+        for (sql, key) in [
+            (
+                "SELECT conversation_id FROM addresses WHERE address='+14155552671'",
+                "address",
+            ),
+            (
+                "SELECT conversation_id FROM banner_candidates WHERE id='message-2'",
+                "banner",
+            ),
+            (
+                "SELECT effective_conversation_id FROM messages WHERE id='message-2'",
+                "message",
+            ),
+        ] {
+            let actual: String = store.conn.query_row(sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(actual, ids[2].to_string(), "{key}");
+        }
+    }
+
+    #[test]
+    fn quiescent_repair_preserves_clean_dirty_flag_before_backfill() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = crate::Client::open(
+            crate::ClientConfig {
+                database_path: dir.path().join("quiet.db"),
+                vault_id: crate::VaultId::new(),
+                device_id: crate::DeviceId::new(),
+            },
+            crate::DatabaseKey::new(&[3; 32]).unwrap(),
+        )
+        .unwrap();
+        let store = client.lock().unwrap();
+        let conn = &store.conn;
+        crate::set_meta(conn, "compaction_backfill_complete", "0").unwrap();
+        crate::set_meta(conn, "conversation_merge_dirty", "0").unwrap();
+        repair_rcs_merges(conn).unwrap();
+        assert_eq!(
+            crate::get_meta(conn, "conversation_merge_dirty")
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn repair_preserves_chained_projection_rows_in_both_revision_orders() {
+        for (low_rev, mid_rev) in [(1, 2), (2, 1)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let client = crate::Client::open(
+                crate::ClientConfig {
+                    database_path: dir.path().join("chain.db"),
+                    vault_id: crate::VaultId::new(),
+                    device_id: crate::DeviceId::new(),
+                },
+                crate::DatabaseKey::new(&[3; 32]).unwrap(),
+            )
+            .unwrap();
+            let store = client.lock().unwrap();
+            let conn = &store.conn;
+            let mut ids = [
+                ConversationId::new(),
+                ConversationId::new(),
+                ConversationId::new(),
+            ];
+            ids.sort_by_key(|id| id.to_string());
+            let [low, mid, high] = ids;
+            let gateway = crate::DeviceId::new();
+            for (source, target) in [(high, mid), (mid, low)] {
+                conn.execute(
+                    "INSERT INTO conversation_merges VALUES(?,?)",
+                    params![source.to_string(), target.to_string()],
+                )
+                .unwrap();
+            }
+            for (old, original, revision, link_seq, metadata_seq) in
+                [(low, mid, low_rev, 1, 3), (mid, high, mid_rev, 2, 4)]
+            {
+                conn.execute(
+                    "INSERT INTO rcs_link_eligibility_projection VALUES(?,?,'eligible',1,?,3,?)",
+                    params![gateway.to_string(), old.to_string(), revision, link_seq],
+                )
+                .unwrap();
+                let encryption: Option<i64> = (old != low).then_some(1);
+                conn.execute(
+                    "INSERT INTO rcs_conversation_metadata VALUES(?,'rcs',?,0,?,?,?,?)",
+                    params![
+                        old.to_string(),
+                        encryption,
+                        revision,
+                        gateway.to_string(),
+                        gateway.to_string(),
+                        metadata_seq
+                    ],
+                )
+                .unwrap();
+                for (sequence, identity) in [
+                    (
+                        link_seq,
+                        format!("rcs-link-eligibility:{gateway}:{original}"),
+                    ),
+                    (
+                        metadata_seq,
+                        format!("rcs-conversation-metadata:{original}"),
+                    ),
+                ] {
+                    conn.execute("INSERT INTO compaction_frontier(producer_device_id,source_sequence,identity) VALUES(?,?,?)", params![gateway.to_string(), sequence, identity]).unwrap();
+                }
+            }
+            let unmerged = ConversationId::new();
+            conn.execute(
+                "INSERT INTO rcs_link_eligibility_projection VALUES(?,?,'eligible',1,9,3,1)",
+                params![gateway.to_string(), unmerged.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rcs_conversation_metadata VALUES(?,'rcs',1,0,9,?,?,3)",
+                params![
+                    unmerged.to_string(),
+                    gateway.to_string(),
+                    gateway.to_string()
+                ],
+            )
+            .unwrap();
+            crate::set_meta(conn, "compaction_backfill_complete", "0").unwrap();
+            repair_rcs_merges(conn).unwrap();
+            for (id, revision, encryption) in [
+                (mid, low_rev, None),
+                (high, mid_rev, Some(1)),
+                (unmerged, 9, Some(1)),
+            ] {
+                let link: i64 = conn.query_row("SELECT mapping_revision FROM rcs_link_eligibility_projection WHERE gateway_device_id=? AND conversation_id=?", params![gateway.to_string(), id.to_string()], |r| r.get(0)).unwrap();
+                let (metadata, recovered_encryption): (i64, Option<i64>) = conn.query_row("SELECT logical_revision,rcs_encryption FROM rcs_conversation_metadata WHERE conversation_id=?", [id.to_string()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                assert_eq!((link, metadata), (revision, revision));
+                assert_eq!(recovered_encryption, encryption);
+            }
+        }
+    }
+
+    #[test]
+    fn repair_restores_frontier_provenance_and_waits_for_backfill() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = crate::Client::open(
+            crate::ClientConfig {
+                database_path: dir.path().join("repair.db"),
+                vault_id: crate::VaultId::new(),
+                device_id: crate::DeviceId::new(),
+            },
+            crate::DatabaseKey::new(&[3; 32]).unwrap(),
+        )
+        .unwrap();
+        let store = client.lock().unwrap();
+        let conn = &store.conn;
+        let source = ConversationId::new();
+        let target = ConversationId::new();
+        let gateway = crate::DeviceId::new();
+        conn.execute(
+            "INSERT INTO conversation_merges VALUES(?,?)",
+            params![source.to_string(), target.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rcs_link_eligibility_projection VALUES(?,?,'eligible',1,2,3,4)",
+            params![gateway.to_string(), target.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rcs_conversation_metadata VALUES(?,'rcs',1,0,2,?,?,5)",
+            params![target.to_string(), gateway.to_string(), gateway.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO compaction_frontier(producer_device_id,source_sequence,identity) VALUES(?,?,?)",
+            params![
+                gateway.to_string(),
+                4,
+                format!("rcs-link-eligibility:{gateway}:{source}")
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO compaction_frontier(producer_device_id,source_sequence,identity) VALUES(?,?,?)",
+            params![
+                gateway.to_string(),
+                5,
+                format!("rcs-conversation-metadata:{source}")
+            ],
+        )
+        .unwrap();
+        crate::set_meta(conn, "compaction_backfill_complete", "0").unwrap();
+        repair_rcs_merges(conn).unwrap();
+        assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection WHERE conversation_id=? AND eligibility='eligible')", [source.to_string()], |r| r.get::<_, bool>(0)).unwrap());
+        assert!(
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rcs_conversation_metadata WHERE conversation_id=?)",
+                [source.to_string()],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM rcs_conversation_metadata WHERE conversation_id=?)", [target.to_string()], |r| r.get::<_, bool>(0)).unwrap());
+        assert_eq!(
+            crate::get_meta(conn, &format!("conversation_rcs_reported:{source}"))
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert_ne!(
+            crate::get_meta(conn, "conversation_merge_rcs_repair_v1")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        let other_gateway = crate::DeviceId::new();
+        conn.execute(
+            "INSERT INTO rcs_link_eligibility_projection VALUES(?,?,'eligible',1,1,1,22)",
+            params![other_gateway.to_string(), target.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO compaction_frontier(producer_device_id,source_sequence,identity) VALUES(?,?,?)",
+            params![
+                other_gateway.to_string(),
+                23,
+                format!("rcs-link-eligibility:{other_gateway}:{source}")
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rcs_conversation_metadata VALUES(?,'rcs',1,0,1,?,?,24)",
+            params![
+                target.to_string(),
+                other_gateway.to_string(),
+                other_gateway.to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO compaction_frontier(producer_device_id,source_sequence,identity) VALUES(?,?,?)",
+            params![
+                other_gateway.to_string(),
+                25,
+                format!("rcs-conversation-metadata:{source}")
+            ],
+        )
+        .unwrap();
+        mark_rcs_reported(conn, target).unwrap();
+        repair_rcs_merges(conn).unwrap();
+        assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection WHERE conversation_id=?)", [target.to_string()], |r| r.get::<_, bool>(0)).unwrap());
+        assert!(
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rcs_conversation_metadata WHERE conversation_id=?)",
+                [target.to_string()],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        crate::set_meta(conn, "compaction_backfill_complete", "1").unwrap();
+        conn.execute(
+            "INSERT INTO compaction_backfill_skipped VALUES('journal',1,1)",
+            [],
+        )
+        .unwrap();
+        repair_rcs_merges(conn).unwrap();
+        assert_ne!(
+            crate::get_meta(conn, "conversation_merge_rcs_repair_v1")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        conn.execute("DELETE FROM compaction_backfill_skipped", [])
+            .unwrap();
+        repair_rcs_merges(conn).unwrap();
+        assert!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection WHERE conversation_id=?)", [target.to_string()], |r| r.get::<_, bool>(0)).unwrap());
+        assert!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM rcs_conversation_metadata WHERE conversation_id=?)", [target.to_string()], |r| r.get::<_, bool>(0)).unwrap());
+        assert_eq!(
+            crate::get_meta(conn, &format!("conversation_rcs_reported:{target}")).unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::get_meta(conn, "conversation_merge_rcs_repair_v1")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn confirmed_rcs_unmerge_waits_for_unproven_participant_projection() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = crate::Client::open(
+            crate::ClientConfig {
+                database_path: dir.path().join("deferred-unmerge.db"),
+                vault_id: crate::VaultId::new(),
+                device_id: crate::DeviceId::new(),
+            },
+            crate::DatabaseKey::new(&[3; 32]).unwrap(),
+        )
+        .unwrap();
+        let mut store = client.lock().unwrap();
+        let source = ConversationId::new();
+        let target = ConversationId::new();
+        let gateway = crate::DeviceId::new();
+        for id in [source, target] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO conversation_counterparts VALUES(?,?,1,1,0,1)",
+                    params![id.to_string(), "+14155552671"],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO conversation_message_counts VALUES(?,0,0)",
+                    [id.to_string()],
+                )
+                .unwrap();
+        }
+        store
+            .conn
+            .execute(
+                "INSERT INTO conversation_merges VALUES(?,?)",
+                params![source.to_string(), target.to_string()],
+            )
+            .unwrap();
+        crate::set_meta(&store.conn, "compaction_backfill_complete", "0").unwrap();
+        mark_rcs_reported(&store.conn, source).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO rcs_link_eligibility_projection VALUES(?,?,'eligible',1,1,1,4)",
+                params![gateway.to_string(), target.to_string()],
+            )
+            .unwrap();
+        converge(&mut store.conn, 8).unwrap();
+        let merged: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=? AND target_id=?)",
+                params![source.to_string(), target.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            merged,
+            "unmerge must wait for the unproven target projection"
+        );
+        store
+            .conn
+            .execute(
+                "INSERT INTO compaction_frontier(producer_device_id,source_sequence,identity) VALUES(?,?,?)",
+                params![
+                    gateway.to_string(),
+                    4,
+                    format!("rcs-link-eligibility:{gateway}:{source}")
+                ],
+            )
+            .unwrap();
+        converge(&mut store.conn, 8).unwrap();
+        let merged: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=? AND target_id=?)",
+                params![source.to_string(), target.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!merged);
+        let on_source: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection WHERE conversation_id=? AND eligibility='eligible')",
+                [source.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let on_target: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection WHERE conversation_id=?)",
+                [target.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(on_source);
+        assert!(!on_target);
+    }
+
+    #[test]
+    fn delayed_eligibility_provenance_preserves_merge_until_proven_or_backfilled() {
+        for (unrelated, finish_backfill) in [(true, false), (false, false), (false, true)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let client = crate::Client::open(
+                crate::ClientConfig {
+                    database_path: dir.path().join("delayed.db"),
+                    vault_id: crate::VaultId::new(),
+                    device_id: crate::DeviceId::new(),
+                },
+                crate::DatabaseKey::new(&[3; 32]).unwrap(),
+            )
+            .unwrap();
+            let mut store = client.lock().unwrap();
+            let source = ConversationId::new();
+            let target = ConversationId::new();
+            let gateway = crate::DeviceId::new();
+            let conn = &store.conn;
+            crate::set_meta(conn, "compaction_backfill_complete", "0").unwrap();
+            conn.execute(
+                "INSERT INTO conversation_merges VALUES(?,?)",
+                params![source.to_string(), target.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rcs_link_eligibility_projection VALUES(?,?,'eligible',1,2,3,4)",
+                params![gateway.to_string(), target.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rcs_conversation_metadata VALUES(?,'rcs',1,0,1,?,?,6)",
+                params![target.to_string(), gateway.to_string(), gateway.to_string()],
+            )
+            .unwrap();
+            if unrelated {
+                conn.execute("INSERT INTO compaction_frontier(producer_device_id,source_sequence,identity) VALUES(?,?,?)", params![gateway.to_string(), 5, format!("rcs-link-eligibility:{gateway}:{}", ConversationId::new())]).unwrap();
+            }
+            converge(&mut store.conn, 1).unwrap();
+            let conn = &store.conn;
+            assert!(
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=?)",
+                    [source.to_string()],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap()
+            );
+            assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection WHERE conversation_id=?)", [target.to_string()], |r| r.get::<_, bool>(0)).unwrap());
+            assert_eq!(
+                crate::get_meta(conn, &format!("conversation_rcs_reported:{target}")).unwrap(),
+                None
+            );
+            crate::set_meta(conn, &format!("conversation_rcs_reported:{target}"), "1").unwrap();
+            crate::set_meta(conn, &format!("conversation_rcs_reported:{source}"), "1").unwrap();
+            if finish_backfill {
+                crate::set_meta(conn, "compaction_backfill_complete", "1").unwrap();
+            } else {
+                conn.execute("INSERT INTO compaction_frontier(producer_device_id,source_sequence,identity) VALUES(?,?,?)", params![gateway.to_string(), 4, format!("rcs-link-eligibility:{gateway}:{source}")]).unwrap();
+            }
+            converge(&mut store.conn, 1).unwrap();
+            let conn = &store.conn;
+            assert!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection WHERE conversation_id=?)", [target.to_string()], |r| r.get::<_, bool>(0)).unwrap());
+            assert_eq!(
+                crate::get_meta(conn, &format!("conversation_rcs_reported:{target}")).unwrap(),
+                None
+            );
+            if finish_backfill {
+                assert_eq!(
+                    crate::get_meta(conn, &format!("conversation_rcs_reported:{source}")).unwrap(),
+                    None
+                );
+            }
+            if finish_backfill {
+                assert!(
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=?)",
+                        [source.to_string()],
+                        |r| r.get::<_, bool>(0)
+                    )
+                    .unwrap()
+                );
+                assert_eq!(
+                    crate::get_meta(conn, "conversation_merge_rcs_repair_v1")
+                        .unwrap()
+                        .as_deref(),
+                    Some("1")
+                );
+                assert!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM rcs_conversation_metadata WHERE conversation_id=?)", [target.to_string()], |r| r.get::<_, bool>(0)).unwrap());
+            } else {
+                assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM rcs_link_eligibility_projection WHERE conversation_id=?)", [source.to_string()], |r| r.get::<_, bool>(0)).unwrap());
+                // Target still holds its unproven metadata row, so the unmerge stays deferred until backfill completes.
+                assert!(
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=?)",
+                        [source.to_string()],
+                        |r| r.get::<_, bool>(0)
+                    )
+                    .unwrap()
+                );
+            }
+        }
     }
 
     #[test]
