@@ -293,6 +293,7 @@ pub use group_name_change::{
 };
 
 const SCHEMA_VERSION: i64 = 70;
+const LAST_PREVIOUS_SCHEMA_VERSION: i64 = SCHEMA_VERSION - 1;
 const PENDING_COMMAND_ELIGIBILITY: &str = "a.command_id IS NULL AND l.historical=0 AND l.retired=0 AND l.subscription_id<>'' AND l.key_epoch=? AND NOT EXISTS(SELECT 1 FROM rcs_media_send_ledger m WHERE m.command_id=l.command_id) AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.command_id=l.command_id AND x.target_gateway_id=? AND x.state IN ('requested','confirmed'))";
 /// Shared encrypted MMS content format understood by upgraded gateways.
 pub const MMS_CONTENT_VERSION: u32 = 4;
@@ -13523,7 +13524,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             tx.commit()?;
         }
         // Additive, non-destructive upgrade of the SMS checkpoint schema.
-        Some(version @ (4..=68)) => {
+        Some(version @ (4..=LAST_PREVIOUS_SCHEMA_VERSION)) => {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if version <= 60 {
                 if version <= 4 {
