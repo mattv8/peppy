@@ -17461,12 +17461,14 @@ public object FfiConverterTypeNativeRcsLinkStatus: FfiConverterRustBuffer<Native
 
 /**
  * A mapping verification with the core's fixed refusal code. The code is a closed, content-free
- * name for diagnostics only; hosts decide on `verification` alone.
+ * name for diagnostics only; `command_retired` reports whether the send was settled.
  */
 data class NativeRcsMappingVerdict (
     var `verification`: NativeRcsMappingVerification
     , 
     var `refusalCode`: kotlin.String?
+    , 
+    var `commandRetired`: kotlin.Boolean = false 
     
 ){
     
@@ -17485,17 +17487,20 @@ public object FfiConverterTypeNativeRcsMappingVerdict: FfiConverterRustBuffer<Na
         return NativeRcsMappingVerdict(
             FfiConverterTypeNativeRcsMappingVerification.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
     override fun allocationSize(value: NativeRcsMappingVerdict) = (
             FfiConverterTypeNativeRcsMappingVerification.allocationSize(value.`verification`) +
-            FfiConverterOptionalString.allocationSize(value.`refusalCode`)
+            FfiConverterOptionalString.allocationSize(value.`refusalCode`) +
+            FfiConverterBoolean.allocationSize(value.`commandRetired`)
     )
 
     override fun write(value: NativeRcsMappingVerdict, buf: ByteBuffer) {
             FfiConverterTypeNativeRcsMappingVerification.write(value.`verification`, buf)
             FfiConverterOptionalString.write(value.`refusalCode`, buf)
+            FfiConverterBoolean.write(value.`commandRetired`, buf)
     }
 }
 

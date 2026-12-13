@@ -620,11 +620,13 @@ pub fn gateway_verify_rcs_mapping(
 }
 
 /// A mapping verification with the core's fixed refusal code. The code is a closed, content-free
-/// name for diagnostics only; hosts decide on `verification` alone.
+/// name for diagnostics only; `command_retired` reports whether the send was settled.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NativeRcsMappingVerdict {
     pub verification: NativeRcsMappingVerification,
     pub refusal_code: Option<String>,
+    #[uniffi(default = false)]
+    pub command_retired: bool,
 }
 
 #[uniffi::export]
@@ -636,7 +638,7 @@ pub fn gateway_verify_rcs_mapping_verdict(
     with_client(&client.client, |core| {
         core.verify_rcs_mapping(&mapping_observation(&observation_json)?, now_ms)
     })
-    .map(mapping_verdict)
+    .map(|outcome| mapping_verdict(outcome, false))
 }
 
 /// Verifies the bound target of one pending command. The mapping is stored on the command's own
@@ -652,9 +654,13 @@ pub fn gateway_verify_rcs_send_mapping_verdict(
         let command_id = command_id
             .parse()
             .map_err(|_| peppy_client_core::Error::InvalidRequest("invalid command id"))?;
-        core.verify_rcs_send_mapping(&mapping_observation(&observation_json)?, command_id, now_ms)
+        core.verify_rcs_send_mapping_with_retirement(
+            &mapping_observation(&observation_json)?,
+            command_id,
+            now_ms,
+        )
     })
-    .map(mapping_verdict)
+    .map(|(outcome, retired)| mapping_verdict(outcome, retired))
 }
 
 fn mapping_observation(
@@ -669,11 +675,12 @@ fn mapping_observation(
         .map_err(|_| peppy_client_core::Error::InvalidRequest("invalid observation"))
 }
 
-fn mapping_verdict(outcome: RcsMappingOutcome) -> NativeRcsMappingVerdict {
+fn mapping_verdict(outcome: RcsMappingOutcome, command_retired: bool) -> NativeRcsMappingVerdict {
     match outcome {
         RcsMappingOutcome::Mapped(_) => NativeRcsMappingVerdict {
             verification: NativeRcsMappingVerification::Mapped,
             refusal_code: None,
+            command_retired,
         },
         RcsMappingOutcome::Refused(refusal) => NativeRcsMappingVerdict {
             verification: match refusal {
@@ -683,6 +690,7 @@ fn mapping_verdict(outcome: RcsMappingOutcome) -> NativeRcsMappingVerdict {
                 _ => NativeRcsMappingVerification::Refused,
             },
             refusal_code: Some(refusal.code().to_owned()),
+            command_retired,
         },
     }
 }
