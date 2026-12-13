@@ -11,6 +11,41 @@ import org.junit.Test
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(sdk = [35])
 class RcsNativeSendCoordinatorTest {
+    @Test fun `retired mapping refusal schedules status without admission`() {
+        var uploads = 0
+        val harness = Harness(targetVerification = RcsNativeMappingVerification.RetiredRefused, onRefusalRecorded = { uploads++ })
+        val records = mutableListOf<String>()
+        dev.peppy.mobile.diagnostics.SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertEquals(RcsNativeSendOutcome.REFUSED, harness.execute())
+        }
+        assertTrue(records.any { it.endsWith("29=93") })
+        assertEquals(1, uploads)
+        assertEquals(0, harness.lease.prepareCalls)
+        assertEquals(0, harness.lease.beginCalls)
+        assertEquals("", harness.go.boundFacts)
+        assertEquals(0, harness.go.commitCalls)
+    }
+
+    @Test fun `nonretired mapping refusal does not schedule status`() {
+        var uploads = 0
+        val harness = Harness(targetVerification = RcsNativeMappingVerification.Refused, onRefusalRecorded = { uploads++ })
+        val records = mutableListOf<String>()
+        dev.peppy.mobile.diagnostics.SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertEquals(RcsNativeSendOutcome.REFUSED, harness.execute())
+        }
+        assertTrue(records.any { it.endsWith("29=93") })
+        assertEquals(0, uploads)
+    }
+
+    @Test fun `retired mapping callback failure remains refused and records diagnostic`() {
+        val records = mutableListOf<String>()
+        val harness = Harness(targetVerification = RcsNativeMappingVerification.RetiredRefused, onRefusalRecorded = { error("unavailable") })
+        dev.peppy.mobile.diagnostics.SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertEquals(RcsNativeSendOutcome.REFUSED, harness.execute())
+        }
+        assertTrue(records.any { it.endsWith("29=41") })
+        assertTrue(records.any { it.endsWith("29=93") })
+    }
     @Test fun `carrier route probe does not perform a send and records its result`() {
         val records = mutableListOf<String>()
         val harness = Harness()
@@ -701,6 +736,7 @@ class RcsNativeSendCoordinatorTest {
         private val carrierRouteRuleHeld: Boolean = false,
     ) : RcsNativeCoreLease {
         var carrierRouteCurrent = false
+        var prepareCalls = 0
         val carrierRouteVerified = mutableListOf<Pair<String, String>>()
         override fun verifyGroupCarrierRoute(commandId: String, exactObservationJson: String): Boolean {
             if (carrierRouteRuleHeld) throw RcsNativeRuleHeld()
@@ -720,6 +756,7 @@ class RcsNativeSendCoordinatorTest {
         override fun verifySendMapping(commandId: String, exactObservationJson: String): RcsNativeMappingVerification { verified += exactObservationJson; sendVerified += commandId to exactObservationJson; coreCalls++; return targetVerification }
         override fun classifyTarget(conversationId: String, recipient: String, exactSnapshotJson: String) = target.also { classifiedSnapshot = exactSnapshotJson; coreCalls++ }
         override fun prepare(commandId: String, nowMs: Long): RcsNativePreparation {
+            prepareCalls++
             coreCalls++; if (prepareFailure) throw IllegalStateException("prepare")
             if (prepareRuleHeld) throw RcsNativeRuleHeld()
             return object : RcsNativePreparation(FACTS, { observation, _ ->

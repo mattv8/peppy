@@ -11,6 +11,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import uniffi.peppy_mobile_bindings.MobileBindingsException
 import uniffi.peppy_mobile_bindings.NativeRcsMappingVerification
+import uniffi.peppy_mobile_bindings.NativeRcsMappingVerdict
 import uniffi.peppy_mobile_bindings.NativeRcsTargetDecision
 import uniffi.peppy_mobile_bindings.NativeRcsTargetReason
 import uniffi.peppy_mobile_bindings.NativeRcsTargetVerdict
@@ -26,6 +27,15 @@ import uniffi.peppy_mobile_bindings.gatewayRecordRcsOutcomeUnknown
 import uniffi.peppy_mobile_bindings.gatewayVerifyRcsGroupRoute
 
 class RcsNativeCoreAdapterTest {
+    @Test fun `mapping verdict records refusal and distinguishes retired commands`() {
+        val records = mutableListOf<String>()
+        dev.peppy.mobile.diagnostics.SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertEquals(RcsNativeMappingVerification.RetiredRefused, recordedMappingVerdict(NativeRcsMappingVerdict(NativeRcsMappingVerification.REFUSED, "mapping_conflict", true)))
+            assertEquals(RcsNativeMappingVerification.Refused, recordedMappingVerdict(NativeRcsMappingVerdict(NativeRcsMappingVerification.REFUSED, null, false)))
+            assertEquals(RcsNativeMappingVerification.Mapped, recordedMappingVerdict(NativeRcsMappingVerdict(NativeRcsMappingVerification.MAPPED, null, true)))
+        }
+        assertEquals(listOf("event=27 session=1 timestamp_ms=10 trace=0 29=219"), records)
+    }
     @Test fun `carrier route verification forwards exact values and rejects a closed lease`() {
         val port = FakePort()
         val lease = lease(port)
