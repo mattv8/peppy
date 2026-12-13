@@ -95,8 +95,12 @@ internal class RcsNativeSendCoordinator(
                     RcsNativeGroupVerification.MembersChanged -> return RcsNativeSendOutcome.MEMBERS_CHANGED
                     RcsNativeGroupVerification.Refused -> return trace.refused("proof_refused")
                 }
-            } else if (lease.verifySendMapping(command.commandId, observation) != RcsNativeMappingVerification.Mapped) {
-                return trace.refused("target_mapping_refused")
+            } else {
+                val verification = lease.verifySendMapping(command.commandId, observation)
+                if (verification != RcsNativeMappingVerification.Mapped) {
+                    if (verification == RcsNativeMappingVerification.RetiredRefused) notifyRefusalRecorded()
+                    return trace.refused("target_mapping_refused")
+                }
             }
             trace.reason = "facts_failed"
             preparation = lease.prepare(command.commandId, clock.wallTimeMs())
@@ -185,9 +189,13 @@ internal class RcsNativeSendCoordinator(
 
     private fun recordRefusal(lease: RcsNativeCoreLease, membersChanged: Boolean = false): RcsNativeSendOutcome {
         if (!lease.recordPreEffectRefusal(membersChanged)) return recordOutcomeUnknown(lease)
+        notifyRefusalRecorded()
+        return if (membersChanged) RcsNativeSendOutcome.MEMBERS_CHANGED else RcsNativeSendOutcome.REFUSED
+    }
+
+    private fun notifyRefusalRecorded() {
         runCatching(onRefusalRecorded)
             .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0L) }
-        return if (membersChanged) RcsNativeSendOutcome.MEMBERS_CHANGED else RcsNativeSendOutcome.REFUSED
     }
 
     /** Go's `members_changed` at commit is a definite not-sent: core fails the attempt and pauses the group. */

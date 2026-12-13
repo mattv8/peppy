@@ -44,6 +44,7 @@ internal sealed interface RcsNativeMappingVerification {
     data object Mapped : RcsNativeMappingVerification
     data object GoogleConversationAmbiguous : RcsNativeMappingVerification
     data object Refused : RcsNativeMappingVerification
+    data object RetiredRefused : RcsNativeMappingVerification
 }
 
 internal sealed interface RcsNativeCommitResult {

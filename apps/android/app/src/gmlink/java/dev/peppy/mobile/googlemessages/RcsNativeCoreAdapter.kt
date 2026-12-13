@@ -342,16 +342,10 @@ private class GeneratedNativeRcsCorePort(private val client: NativeClient) : Nat
     override fun nextMappingRevision(conversationId: String) = gatewayNextRcsMappingRevision(client, conversationId)
 
     override fun verifyMapping(observationJson: String, nowMs: Long) =
-        recorded(gatewayVerifyRcsMappingVerdict(client, observationJson, nowMs))
+        recordedMappingVerdict(gatewayVerifyRcsMappingVerdict(client, observationJson, nowMs))
 
     override fun verifySendMapping(commandId: String, observationJson: String, nowMs: Long) =
-        recorded(gatewayVerifyRcsSendMappingVerdict(client, observationJson, commandId, nowMs))
-
-    /** Records the core's fixed refusal name, so a refused send can be told apart on the phone. */
-    private fun recorded(verdict: NativeRcsMappingVerdict): RcsNativeMappingVerification {
-        verdict.refusalCode?.let { recordGoogleMessagesLinkEvent("mapping_refusal", it, 0L) }
-        return nativeRcsMappingVerification(verdict.verification)
-    }
+        recordedMappingVerdict(gatewayVerifyRcsSendMappingVerdict(client, observationJson, commandId, nowMs))
 
     override fun classifyTarget(conversationId: String, recipient: String, snapshotJson: String, nowMs: Long) =
         recordedTarget(gatewayClassifyRcsTargetVerdict(client, conversationId, recipient, snapshotJson, nowMs))
@@ -444,6 +438,15 @@ internal fun nativeRcsMappingVerification(value: NativeRcsMappingVerification) =
     NativeRcsMappingVerification.MAPPED -> RcsNativeMappingVerification.Mapped
     NativeRcsMappingVerification.GOOGLE_CONVERSATION_AMBIGUOUS -> RcsNativeMappingVerification.GoogleConversationAmbiguous
     NativeRcsMappingVerification.REFUSED -> RcsNativeMappingVerification.Refused
+}
+
+internal fun recordedMappingVerdict(verdict: NativeRcsMappingVerdict): RcsNativeMappingVerification {
+    verdict.refusalCode?.let { recordGoogleMessagesLinkEvent("mapping_refusal", it, 0L) }
+    return if (verdict.commandRetired && verdict.verification != NativeRcsMappingVerification.MAPPED) {
+        RcsNativeMappingVerification.RetiredRefused
+    } else {
+        nativeRcsMappingVerification(verdict.verification)
+    }
 }
 
 internal fun recordedTarget(verdict: NativeRcsTargetVerdict): RcsNativeTarget {
