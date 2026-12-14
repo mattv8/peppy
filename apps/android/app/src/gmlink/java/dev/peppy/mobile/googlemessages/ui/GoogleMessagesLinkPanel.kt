@@ -446,6 +446,7 @@ private fun GoogleMessagesLinkPanelContent(
                         val handle = (result as? LinkOpenResult.Open)?.handle
                         if (handle != null) {
                             busy = true
+                            checkResult = null
                             scope.launch {
                                 try { checkResult = withContext(Dispatchers.IO) { handle.checkHealth().toInt() } }
                                 catch (error: kotlinx.coroutines.CancellationException) { throw error }
