@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Clock, Lock, LoaderCircle, TriangleAlert } from "lucide-react";
 import type { SyncProgress as SyncProgressSnapshot } from "./bridge-contracts";
 import { canonicalCount } from "./canonicalCount";
-import { UPDATE_ANNOUNCEMENT, UPDATE_COMPLETE_ANNOUNCEMENT, UPDATE_COMPLETE_TITLE, UPDATE_DETAIL, UPDATE_LABEL, UPDATE_STATUS_TERM, UPDATE_TITLE } from "./updatePausedCopy";
+import { UPDATE_ANNOUNCEMENT, UPDATE_COMPLETE_ANNOUNCEMENT, UPDATE_COMPLETE_TITLE, UPDATE_LABEL, UPDATE_STATUS_TERM, UPDATE_TITLE } from "./updatePausedCopy";
 
 type SyncPhase = SyncProgressSnapshot["phase"];
 type ActivePhase = Exclude<SyncPhase, "current">;
@@ -21,7 +21,7 @@ const TITLES: Record<ActivePhase, string> = {
   updating: UPDATE_TITLE,
   receiving: "Loading your history…",
   applying: "Organizing downloaded history…",
-  waitingForKeys: "Waiting for vault keys to continue loading history…",
+  waitingForKeys: "Waiting for vault keys…",
   repairing: "History is incomplete",
   blocked: "Couldn't finish loading history",
 };
@@ -173,7 +173,7 @@ export function SyncProgress({ progress }: SyncProgressProps): ReactElement {
       id="sync-progress"
       className="sync-progress"
       aria-label={displayedPhase === "updating" ? UPDATE_STATUS_TERM : "History sync"}
-      aria-describedby={!complete && (displayedPhase === "updating" || displayedPhase === "repairing" || displayedPhase === "blocked") ? "sync-progress-detail" : undefined}
+      aria-describedby={!complete && (displayedPhase === "repairing" || displayedPhase === "blocked") ? "sync-progress-detail" : undefined}
       data-sync-progress
       data-sync-phase={complete ? "current" : displayedPhase}
       data-sync-after={complete && displayedPhase === "updating" ? "updating" : undefined}
@@ -195,7 +195,6 @@ export function SyncProgress({ progress }: SyncProgressProps): ReactElement {
         {!complete && countText && <p data-sync-count>{countText}</p>}
         {!complete && displayedPhase === "repairing" && <p id="sync-progress-detail" data-sync-detail>A repair is waiting to run. Some history may not show until it finishes.</p>}
         {!complete && displayedPhase === "blocked" && <p id="sync-progress-detail" data-sync-detail>Some history may be missing.</p>}
-        {!complete && displayedPhase === "updating" && <p id="sync-progress-detail" data-sync-detail>{UPDATE_DETAIL}</p>}
       </div>
     </section>}
     <span id="sync-progress-announcement" className="sr-only" role="status" aria-live="polite" data-sync-announcement>{announcement}</span>
