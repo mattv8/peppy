@@ -4,7 +4,6 @@ export const UPDATE_LABEL = "Updating your messages";
 export const UPDATE_STATUS_TERM = "Messages update";
 export const UPDATE_COMPLETE_TITLE = "Messages updated";
 export const UPDATE_SEND_REASON = "Peppy is updating your messages";
-export const UPDATE_DETAIL = "New messages, sending and changes to conversations, contacts and notification settings wait until this finishes. Your drafts are saved.";
 export const UPDATE_ANNOUNCEMENT = "Updating your messages. New messages, sending and settings changes are paused until it finishes.";
 export const UPDATE_COMPLETE_ANNOUNCEMENT = "Your messages are updated. Sending and changes are available again.";
 export const UPDATE_COMPOSER_MESSAGE = "Sending is paused while Peppy updates your messages.";

@@ -52,6 +52,16 @@ describe("SyncProgress", () => {
     expect(banner()).toBeNull();
   });
 
+  it("shows no detail text or description for an updating banner", () => {
+    vi.useFakeTimers();
+    render(<SyncProgress progress={progress({ phase: "updating", updateCompleted: "1", updateTotal: "4" })} />);
+    act(() => vi.advanceTimersByTime(SHOW_DELAY_MS));
+    const section = screen.getByRole("region", { name: "Messages update" });
+    expect(section).toHaveAttribute("data-sync-phase", "updating");
+    expect(section.querySelector("[data-sync-detail]")).toBeNull();
+    expect(section).not.toHaveAttribute("aria-describedby");
+  });
+
   it.each([["1", "0"], ["2", "1"], ["-1", "10"], ["1e2", "100"], ["9007199254740992", "9007199254740992"]])(
     "omits invalid update counts %s/%s", (updateCompleted, updateTotal) => {
       vi.useFakeTimers();
@@ -246,7 +256,7 @@ describe("SyncProgress", () => {
     render(<SyncProgress progress={progress({ phase: "waitingForKeys" })} />);
     const section = region();
     expect(section).toHaveAttribute("data-sync-phase", "waitingForKeys");
-    expect(section!.querySelector("[data-sync-title]")?.textContent).toBe("Waiting for vault keys to continue loading history…");
+    expect(section!.querySelector("[data-sync-title]")?.textContent).toBe("Waiting for vault keys…");
     expect(section!.textContent).not.toMatch(/complete|up to date|finished|done/i);
   });
 
