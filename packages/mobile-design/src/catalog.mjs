@@ -491,7 +491,6 @@ export const catalog = Object.freeze({
   google_messages_link_last_ok_never: "Not yet",
   google_messages_link_action_check_now: "Check now",
   google_messages_link_checking: "Checking…",
-  google_messages_link_check_ok: "Check passed. Google Messages answered.",
   google_messages_link_check_failed: "Check failed. Google Messages did not answer. Peppy keeps trying.",
   google_messages_link_action_reconnect: "Reconnect",
   google_messages_link_action_unlink: "Unlink",

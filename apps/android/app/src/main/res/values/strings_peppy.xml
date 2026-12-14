@@ -492,7 +492,6 @@
     <string name="peppy_google_messages_link_last_ok_never">Not yet</string>
     <string name="peppy_google_messages_link_action_check_now">Check now</string>
     <string name="peppy_google_messages_link_checking">Checking…</string>
-    <string name="peppy_google_messages_link_check_ok">Check passed. Google Messages answered.</string>
     <string name="peppy_google_messages_link_check_failed">Check failed. Google Messages did not answer. Peppy keeps trying.</string>
     <string name="peppy_google_messages_link_action_reconnect">Reconnect</string>
     <string name="peppy_google_messages_link_action_unlink">Unlink</string>
