@@ -1021,8 +1021,8 @@ private data class LinkPanelCallbacks(
                 manage = manage,
             )
         }
-        checkResult?.let {
-            Text(stringResource(if (it >= 0) R.string.peppy_google_messages_link_check_ok else R.string.peppy_google_messages_link_check_failed), Modifier.testTag("google-messages-link-check-result").semantics { liveRegion = LiveRegionMode.Polite })
+        if (checkResult != null && checkResult < 0) {
+            Text(stringResource(R.string.peppy_google_messages_link_check_failed), Modifier.testTag("google-messages-link-check-result").semantics { liveRegion = LiveRegionMode.Polite })
         }
         if (details) {
             HorizontalDivider()

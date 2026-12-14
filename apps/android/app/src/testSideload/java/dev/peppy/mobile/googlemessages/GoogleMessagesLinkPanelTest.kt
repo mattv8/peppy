@@ -342,9 +342,26 @@ class GoogleMessagesLinkPanelTest : GatewayTestBase() {
         }
     }
 
-    @Test fun `health check reports a completed result`() = panel("linked", PanelSurface.Details) {
+    @Test fun `health check success clears busy without a result message`() {
+        val checked = CountDownLatch(1)
+        val host = FakePanelHost(FakeHandle("linked").apply { checkAction = { checked.countDown(); 1L } }, notificationsGranted = true)
+        showPanel(host, PanelSurface.Details, readinessTag = "google-messages-link-check-now")
         compose.onNodeWithTag("google-messages-link-check-now").performClick()
+        compose.waitUntil(5_000) { checked.count == 0L }
+        awaitCheckNowEnabled()
+        check(compose.onAllNodesWithTag("google-messages-link-check-result").fetchSemanticsNodes().isEmpty())
+    }
+
+    @Test fun `health check failure shows the failed result`() {
+        val checked = CountDownLatch(1)
+        val host = FakePanelHost(FakeHandle("linked").apply { checkAction = { checked.countDown(); -1L } }, notificationsGranted = true)
+        showPanel(host, PanelSurface.Details, readinessTag = "google-messages-link-check-now")
+        compose.onNodeWithTag("google-messages-link-check-now").performClick()
+        compose.waitUntil(5_000) { checked.count == 0L }
+        awaitCheckNowEnabled()
         compose.waitUntil { compose.onAllNodesWithTag("google-messages-link-check-result").fetchSemanticsNodes().isNotEmpty() }
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        compose.onNodeWithText(context.getString(R.string.peppy_google_messages_link_check_failed)).fetchSemanticsNode()
     }
 
     @Test fun `signed out state never offers unlink`() = panel("signed_out", PanelSurface.Managed) {
@@ -1159,7 +1176,7 @@ class GoogleMessagesLinkPanelTest : GatewayTestBase() {
         check(host.permissionRequests == 1)
         check(shadowOf(application).nextStartedActivity == null)
         releaseCheck.countDown()
-        compose.waitUntil { compose.onAllNodesWithTag("google-messages-link-check-result").fetchSemanticsNodes().isNotEmpty() }
+        awaitCheckNowEnabled()
         compose.onNodeWithTag("google-messages-link-unlink").assertIsEnabled()
 
         confirm("google-messages-link-unlink")
@@ -1197,7 +1214,7 @@ class GoogleMessagesLinkPanelTest : GatewayTestBase() {
     @Test
     @Config(sdk = [35], qualifiers = "w320dp-h480dp")
     fun `large text keeps actions reachable and exposes merged live regions`() {
-        val host = FakePanelHost(FakeHandle("linked"), notificationsGranted = true)
+        val host = FakePanelHost(FakeHandle("linked").apply { checkAction = { -1L } }, notificationsGranted = true)
         LinkTestDeps.available = true
         compose.setContent {
             val density = LocalDensity.current
@@ -1346,6 +1363,10 @@ class GoogleMessagesLinkPanelTest : GatewayTestBase() {
     /** The typing toggle is disabled until the confirmed value loads from preferences. */
     private fun awaitTypingEnabled() {
         compose.waitUntil { runCatching { compose.onNodeWithTag("google-messages-link-typing-row").assertIsEnabled() }.isSuccess }
+    }
+
+    private fun awaitCheckNowEnabled() {
+        compose.waitUntil { runCatching { compose.onNodeWithTag("google-messages-link-check-now").assertIsEnabled() }.isSuccess }
     }
 
     /** Opens the details page from the card's Manage row and waits for its status to load. */

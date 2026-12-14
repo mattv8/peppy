@@ -4911,16 +4911,6 @@
         }
       }
     },
-    "peppy.google_messages_link_check_ok": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Check passed. Google Messages answered."
-          }
-        }
-      }
-    },
     "peppy.google_messages_link_check_failed": {
       "localizations": {
         "en": {
