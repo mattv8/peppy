@@ -265,7 +265,7 @@ fn existing_queued_send(
         return Err(Error::ExistingCommandConflict);
     }
     Ok(Some(QueuedSend {
-        conversation_id: payload_survivor,
+        conversation_id: payload.record.conversation_id,
         message_id,
         command_id: input.command_id,
         envelope_id: parse(&envelope_id)?,

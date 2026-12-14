@@ -516,6 +516,60 @@ fn quick_reply_retry_reconciles_against_resolved_conversation() {
 }
 
 #[test]
+fn quick_reply_reconciles_after_origin_sibling_merges() {
+    let f = Fixture::new(true);
+    let other_sibling = ConversationId::new();
+    f.sender
+        .capture_incoming(IncomingSms {
+            conversation_id: Some(other_sibling),
+            sender_address: PEER.into(),
+            body: "sibling-2".into(),
+            provider_message_id: Some("sibling-2".into()),
+            imported: false,
+        })
+        .unwrap();
+    let mut ids = [f.sibling, other_sibling];
+    ids.sort_by_key(ToString::to_string);
+    let [survivor, merged_source] = ids;
+    let input = QuickReplyInput {
+        command_id: CommandId::new(),
+        conversation_id: merged_source,
+        body: "reply".into(),
+        route: route(&f.gateway_config),
+        expected_transport: Transport::Sms,
+        expected_member_revision: None,
+    };
+    let queued = f.sender.queue_quick_reply(input.clone()).unwrap();
+    assert_eq!(queued.conversation_id, f.rcs);
+    while f.sender.converge_conversations(100).unwrap() {}
+    assert_eq!(
+        f.sender.conversation_redirect(merged_source).unwrap(),
+        Some(survivor)
+    );
+    assert_eq!(f.sender.conversation_redirect(f.rcs).unwrap(), None);
+    assert_eq!(
+        f.sender.reconcile_quick_reply(&input).unwrap(),
+        Some(queued.clone())
+    );
+    assert_eq!(
+        f.sender
+            .reconcile_quick_reply(&QuickReplyInput {
+                conversation_id: survivor,
+                ..input.clone()
+            })
+            .unwrap(),
+        Some(queued.clone())
+    );
+    assert!(matches!(
+        f.sender.reconcile_quick_reply(&QuickReplyInput {
+            conversation_id: f.rcs,
+            ..input
+        }),
+        Err(Error::ExistingCommandConflict)
+    ));
+}
+
+#[test]
 fn duplicate_recipient_spellings_do_not_redirect() {
     let f = Fixture::new(true);
     assert_eq!(
