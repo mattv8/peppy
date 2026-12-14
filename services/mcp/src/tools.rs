@@ -352,7 +352,7 @@ async fn send_image(
         request,
         args,
         "send_image",
-        conversation_id.unwrap_or_else(ConversationId::new),
+        conversation_id,
         SendContent {
             recipients,
             body,
@@ -399,14 +399,35 @@ async fn send_reaction_text(
     let target = id(args, "target_message_id")
         .map(MessageId)
         .map_err(|_| ("invalid_arguments", "target_message_id must be a UUID."))?;
-    let message = runtime
+    let conversation_id =
+        conversation(args)?.ok_or(("invalid_arguments", "conversation_id is required."))?;
+    let body = text(args)?;
+    let key = args
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 256)
+        .ok_or(("invalid_arguments", "idempotency_key is required."))?;
+    let request_hash = canonical_request_hash("send_reaction_text", args)?;
+    if let Some(replay) =
+        lookup_idempotent_command(runtime, request, "send_reaction_text", key, &request_hash)?
+    {
+        return Ok(replay);
+    }
+    let effective_conversation = runtime
+        .client()
+        .conversation_redirect(conversation_id)
+        .map_err(core_error)?
+        .unwrap_or(conversation_id);
+    runtime
         .client()
         .message_by_id(target)
         .map_err(core_error)?
         .ok_or(("not_found", "The target message is unavailable."))?;
-    let conversation_id =
-        conversation(args)?.ok_or(("invalid_arguments", "conversation_id is required."))?;
-    if message.payload.record.conversation_id != conversation_id {
+    if !runtime
+        .client()
+        .messages_belong_to_conversation(effective_conversation, &[target])
+        .map_err(core_error)?
+    {
         return Err(("not_found", "The target message is unavailable."));
     }
     queue_with_conversation(
@@ -414,13 +435,13 @@ async fn send_reaction_text(
         request,
         args,
         "send_reaction_text",
-        conversation_id,
+        Some(effective_conversation),
         SendContent {
             recipients: runtime
                 .client()
                 .reply_recipients(target)
                 .map_err(core_error)?,
-            body: text(args)?,
+            body,
             attachment_ids: Vec::new(),
         },
     )
@@ -451,22 +472,14 @@ async fn queue(
     tool: &str,
     content: SendContent,
 ) -> Result<Value, (&'static str, &'static str)> {
-    queue_with_conversation(
-        runtime,
-        request,
-        args,
-        tool,
-        conversation(args)?.unwrap_or_else(ConversationId::new),
-        content,
-    )
-    .await
+    queue_with_conversation(runtime, request, args, tool, conversation(args)?, content).await
 }
 async fn queue_with_conversation(
     runtime: &Runtime,
     request: &McpWorkerCallRequest,
     args: &Value,
     tool: &str,
-    conversation_id: ConversationId,
+    conversation_id: Option<ConversationId>,
     content: SendContent,
 ) -> Result<Value, (&'static str, &'static str)> {
     let key = args
@@ -493,6 +506,14 @@ async fn queue_with_conversation(
     {
         Ok(route) => route,
         Err(result) => return Ok(result),
+    };
+    let conversation_id = match conversation_id {
+        Some(id) => id,
+        None => runtime
+            .client()
+            .match_send_conversation(&content.recipients, &route)
+            .map_err(core_error)?
+            .unwrap_or_else(ConversationId::new),
     };
     ensure_grant_writable(runtime, request).await?;
     let queued = runtime
@@ -901,6 +922,201 @@ fn error_result(code: &str, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_RECIPIENT: &str = "+14155552671";
+
+    async fn routing_fixture() -> (tempfile::TempDir, Runtime, tokio::task::JoinHandle<()>) {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runtime = Runtime::test_runtime_for_registry(
+            directory.path().to_owned(),
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let device = runtime.device_id();
+        let devices = json!({"devices":[{"device_id":device,"role":"gateway","kind":"android","revoked":false}]});
+        let capabilities = json!({"capabilities":[{"device_id":device,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim-1","sms":"available","mms":"available","mms_content_version":2}]}}]});
+        let app = axum::Router::new()
+            .route(
+                "/v1/devices",
+                axum::routing::get(move || async move { axum::Json(devices) }),
+            )
+            .route(
+                "/v1/capabilities",
+                axum::routing::get(move || async move { axum::Json(capabilities) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (directory, runtime, server)
+    }
+
+    fn capture_test_message(
+        client: &Client,
+        conversation_id: ConversationId,
+        provider: &str,
+    ) -> peppy_client_core::Captured {
+        client
+            .capture_incoming(peppy_client_core::IncomingSms {
+                conversation_id: Some(conversation_id),
+                sender_address: TEST_RECIPIENT.into(),
+                body: provider.into(),
+                provider_message_id: Some(provider.into()),
+                imported: false,
+            })
+            .unwrap()
+    }
+
+    fn seed_rcs_conversation(runtime: &Runtime, conversation_id: ConversationId) {
+        use peppy_client_core::{
+            RcsCapabilityState, RcsEligibility, RcsEligibilityProjection, RcsLinkStatusEvent,
+        };
+        capture_test_message(runtime.client(), conversation_id, "rcs");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let gateway_device_id = runtime.device_id();
+        runtime
+            .client()
+            .publish_rcs_capability(
+                &RcsLinkStatusEvent {
+                    gateway_device_id,
+                    state: RcsCapabilityState::Linked,
+                    availability: true,
+                    health: true,
+                    phone_responsive: true,
+                    observed_at_ms: now,
+                    capability_revision: 1,
+                    feature_bits: 1,
+                    linked_since_ms: Some(now),
+                },
+                &[RcsEligibilityProjection {
+                    conversation_id,
+                    gateway_device_id,
+                    eligibility: RcsEligibility::Eligible,
+                    feature_bits: 1,
+                    mapping_revision: 1,
+                    observed_at_ms: now,
+                }],
+                now,
+            )
+            .unwrap();
+    }
+
+    fn send_request(runtime: &Runtime, name: &str, arguments: Value) -> McpWorkerCallRequest {
+        McpWorkerCallRequest {
+            vault_id: runtime.vault_id().0,
+            device_id: runtime.device_id().0,
+            grant_id: Uuid::new_v4(),
+            scopes: vec![McpScope::MessagesSend],
+            request: json!({"params":{"name":name,"arguments":arguments}}),
+        }
+    }
+
+    fn result_value(result: &Value) -> Value {
+        assert_ne!(result["isError"], true, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn send_message_without_conversation_reuses_rcs_thread() {
+        let (_directory, runtime, server) = routing_fixture().await;
+        let rcs = ConversationId::new();
+        seed_rcs_conversation(&runtime, rcs);
+        let request = send_request(
+            &runtime,
+            "send_message",
+            json!({"recipients":[TEST_RECIPIENT],"text":"hello","idempotency_key":"implicit"}),
+        );
+        let result = result_value(&call_tool(&runtime, &request).await.unwrap());
+        assert_eq!(result["conversation_id"], json!(rcs));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_message_redirects_sibling_and_replays_receipt() {
+        let (_directory, runtime, server) = routing_fixture().await;
+        let rcs = ConversationId::new();
+        seed_rcs_conversation(&runtime, rcs);
+        let sibling = ConversationId::new();
+        capture_test_message(runtime.client(), sibling, "sibling");
+        let request = send_request(
+            &runtime,
+            "send_message",
+            json!({"conversation_id":sibling,"recipients":[TEST_RECIPIENT],"text":"hello","idempotency_key":"explicit","gateway_id":runtime.device_id(),"sim_id":"sim-1"}),
+        );
+        let result = result_value(&call_tool(&runtime, &request).await.unwrap());
+        assert_eq!(result["conversation_id"], json!(rcs));
+        assert_eq!(
+            result_value(&call_tool(&runtime, &request).await.unwrap()),
+            result
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reaction_accepts_message_from_merged_child() {
+        let (_directory, runtime, server) = routing_fixture().await;
+        let first = ConversationId::new();
+        let second = ConversationId::new();
+        let (survivor, child) = if first.to_string() < second.to_string() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        capture_test_message(runtime.client(), survivor, "survivor");
+        let target = capture_test_message(runtime.client(), child, "child");
+        for _ in 0..100 {
+            if !runtime.client().converge_conversations(16).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(
+            runtime.client().conversation_redirect(child).unwrap(),
+            Some(survivor)
+        );
+        let request = send_request(
+            &runtime,
+            "send_reaction_text",
+            json!({"conversation_id":survivor,"target_message_id":target.message_id,"text":"liked","idempotency_key":"reaction"}),
+        );
+        let result = result_value(&call_tool(&runtime, &request).await.unwrap());
+        assert_eq!(result["conversation_id"], json!(survivor));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reaction_replays_original_receipt_after_child_merge() {
+        let (_directory, runtime, server) = routing_fixture().await;
+        let first = ConversationId::new();
+        let second = ConversationId::new();
+        let (survivor, child) = if first.to_string() < second.to_string() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let target = capture_test_message(runtime.client(), child, "child");
+        let request = send_request(
+            &runtime,
+            "send_reaction_text",
+            json!({"conversation_id":child,"target_message_id":target.message_id,"text":"liked","idempotency_key":"reaction-before-merge"}),
+        );
+        let original = result_value(&call_tool(&runtime, &request).await.unwrap());
+        assert_eq!(original["conversation_id"], json!(child));
+        capture_test_message(runtime.client(), survivor, "survivor");
+        for _ in 0..100 {
+            if !runtime.client().converge_conversations(16).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(
+            runtime.client().conversation_redirect(child).unwrap(),
+            Some(survivor)
+        );
+        assert_eq!(
+            result_value(&call_tool(&runtime, &request).await.unwrap()),
+            original
+        );
+        server.abort();
+    }
 
     #[test]
     fn catalogue_filters_write_tools_and_never_advertises_partial_grants() {
