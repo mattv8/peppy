@@ -97,7 +97,7 @@ tempfile = "3"
 peppy-client-core = { path = "../../../crates/client-core", version = "0.1.0", features = ["test-support"] }
 # Real local server/core loopback test (ignored unless TEST_DATABASE_URL is provided).
 peppy-server = { path = "../../../services/server", version = "0.1.0" }
-sqlx = { version = "=0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "migrate", "macros"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "migrate", "macros"] }
 axum = "=0.8.9"
 ed25519-dalek = "=3.0.0"
 p256 = { version = "=0.14.0", features = ["ecdsa", "pem"] }
