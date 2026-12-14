@@ -1,18 +1,19 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { formatDuration, StartupScreen } from "./StartupScreen";
+import { StartupScreen } from "./StartupScreen";
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe("StartupScreen", () => {
-  it("shows slow details after ten seconds without announcing ticks", () => {
+  it("shows slow detail after ten seconds without announcing ticks", () => {
     vi.useFakeTimers();
     render(<StartupScreen variant="main" progress={{ phase: "loading", elapsedMs: 9000, steps: [{ phase: "opening", durationMs: 400 }] }} />);
     expect(document.getElementById("startup-title")).toHaveTextContent("Loading conversations…");
     expect(document.getElementById("startup-steps")).toBeNull();
     act(() => vi.advanceTimersByTime(1000));
-    expect(document.getElementById("startup-steps")).toBeVisible();
+    expect(document.getElementById("startup-detail")).toHaveTextContent("This is taking longer than usual. Peppy is still working.");
+    expect(document.getElementById("startup-steps")).toBeNull();
     const announcement = document.getElementById("startup-announcer")?.textContent;
     act(() => vi.advanceTimersByTime(1000));
     expect(announcement).toBe("Loading conversations… This is taking longer than usual. Peppy is still working.");
@@ -70,7 +71,7 @@ describe("StartupScreen", () => {
     expect(document.getElementById("startup-title")).toHaveTextContent("Loading conversations…");
   });
 
-  it.each(["ready", "missing"] as const)("uses mount time for %s and never lists ready steps", phase => {
+  it.each(["ready", "missing"] as const)("uses mount time for %s to detect slow state", phase => {
     vi.useFakeTimers();
     const progress = phase === "ready" ? { phase: "ready" as const, elapsedMs: 600000, steps: [{ phase: "opening" as const, durationMs: 400 }] } : undefined;
     const { container, unmount } = render(<StartupScreen variant="main" progress={progress} />);
@@ -82,15 +83,10 @@ describe("StartupScreen", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("formats duration boundaries", () => {
-    expect([99, 100, 9999, 10000, 60000, 65000].map(formatDuration))
-      .toEqual(["<0.1 s", "0.1 s", "10.0 s", "10 s", "1 min 0 s", "1 min 5 s"]);
-  });
-
-  it("latches slow and does not duplicate an already completed current phase", () => {
+  it("latches slow after the progress phase changes", () => {
     vi.useFakeTimers();
     const { container, rerender } = render(<StartupScreen variant="main" progress={{ phase: "opening", elapsedMs: 10000, steps: [{ phase: "opening", durationMs: 400 }] }} />);
-    expect(container.querySelectorAll("#startup-step-opening")).toHaveLength(1);
+    expect(container.querySelector("#startup-screen")).toHaveAttribute("data-startup-slow", "true");
     rerender(<StartupScreen variant="main" progress={{ phase: "loading", elapsedMs: 100, steps: [] }} />);
     expect(container.querySelector("#startup-screen")).toHaveAttribute("data-startup-slow", "true");
   });
