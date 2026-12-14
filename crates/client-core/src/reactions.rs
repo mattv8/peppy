@@ -633,11 +633,19 @@ impl Client {
         let mut store = self.lock()?;
         let (conn, ctx) = store.parts();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let target_conversation_id =
+            crate::conversation_match::resolve_send_conversation_for_route(
+                &tx,
+                ctx.device_id,
+                conversation_id,
+                &recipients,
+                route,
+            )?;
         queue_message(
             &tx,
             &ctx,
             OutgoingSms {
-                conversation_id,
+                conversation_id: target_conversation_id,
                 recipients,
                 body: text,
             },

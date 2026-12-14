@@ -67,6 +67,7 @@ mod rcs_mapping;
 mod rcs_native_pending;
 mod rcs_restore;
 mod rcs_send;
+mod rcs_send_routing;
 mod recipient_identity;
 mod repair_dedup;
 mod replay_batch;
