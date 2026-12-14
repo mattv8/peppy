@@ -238,6 +238,7 @@ const EMPTY_TONE_OVERRIDES: Record<string, number> = {};
 const EMPTY_CONVERSATION_ROWS: Conversation[] = [];
 const EMPTY_FOLDER_COUNTS: Record<ConversationFolder, number> = { inbox: 0, archived: 0, spam: 0 };
 const PENDING_SEND_ECHO_WINDOW_MS = 5 * 60_000;
+const SENT_AGAIN_REVEAL_TIMEOUT_MS = 3000;
 /** Recent wheel input permits temporary reaction-hint suppression while unfocused. */
 const SCROLL_ATTENTION_MS = 1_000;
 const EMPTY_REACTION_IDS: ReadonlySet<string> = new Set();
@@ -1793,6 +1794,20 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     searchReadGate.current = false;
   };
   const currentSearchSessionKey = () => createSearchSessionKey(snapshotRef.current, Boolean(appLockRef.current?.locked));
+  const pendingSentAgainRevealRef = useRef<{ conversationId: string; messageId: string; epoch: number; session: string; timer: number } | undefined>(undefined);
+  const pendingFollowAnnouncementRef = useRef<{ conversationId: string; epoch: number; session: string } | undefined>(undefined);
+  const sentAgainRevealIsCurrent = (pending: NonNullable<typeof pendingSentAgainRevealRef.current>) =>
+    mountedRef.current && notificationNavigationEpoch.current === pending.epoch
+    && currentSearchSessionKey() === pending.session && activeViewRef.current === "conversations"
+    && (document.activeElement === document.body || Boolean(messageListRef.current?.contains(document.activeElement)));
+  const clearPendingSentAgainReveal = () => {
+    if (pendingSentAgainRevealRef.current) window.clearTimeout(pendingSentAgainRevealRef.current.timer);
+    pendingSentAgainRevealRef.current = undefined;
+  };
+  useEffect(() => () => {
+    clearPendingSentAgainReveal();
+    pendingFollowAnnouncementRef.current = undefined;
+  }, []);
   const currentCacheSessionKey = () => activeCacheSessionKey(snapshotRef.current, Boolean(appLockRef.current?.locked));
   const commitInvalidatingPartial = (state: DesktopSnapshot, readAt: number, hostSequence: number) => {
     revalidationSequenceRef.current += 1;
@@ -2770,6 +2785,20 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     }
     void refresh(key).catch(reportRefresh(""));
   };
+  const openSentAgainConversation = (conversationId: string, messageId: string) => {
+    if (conversationId === selectedRef.current) return;
+    clearPendingSentAgainReveal();
+    select(conversationId);
+    const pending = { conversationId, messageId, epoch: notificationNavigationEpoch.current, session: currentSearchSessionKey(), timer: 0 };
+    pending.timer = window.setTimeout(() => {
+      if (pendingSentAgainRevealRef.current !== pending) return;
+      const current = sentAgainRevealIsCurrent(pending);
+      clearPendingSentAgainReveal();
+      const targetAvailable = Boolean(selectedRef.current && snapshotRef.current?.conversations.some((item) => item.id === selectedRef.current));
+      if (current && targetAvailable) messageListRef.current?.focus({ preventScroll: true });
+    }, SENT_AGAIN_REVEAL_TIMEOUT_MS);
+    pendingSentAgainRevealRef.current = pending;
+  };
 
   const flushBeforeNavigation = async (failurePrefix: string) => {
     const activationGeneration = ++navigationGeneration.current;
@@ -3742,6 +3771,26 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     else requestAnimationFrame(release);
   }, [searchTargetId, messageIds, conversationLoaded]);
   useLayoutEffect(() => {
+    const pending = pendingSentAgainRevealRef.current;
+    if (!pending) return;
+    if (!sentAgainRevealIsCurrent(pending)) return clearPendingSentAgainReveal();
+    if (!conversationLoaded || selectedRef.current !== slotKey) return;
+    const row = messageRows.current.get(pending.messageId);
+    if (!row) return;
+    clearPendingSentAgainReveal();
+    revealReactionTarget(row);
+  }, [messageIds, conversationLoaded, slotKey]);
+  useEffect(() => {
+    const pending = pendingFollowAnnouncementRef.current;
+    if (!pending) return;
+    if (notificationNavigationEpoch.current !== pending.epoch || currentSearchSessionKey() !== pending.session || activeViewRef.current !== "conversations") {
+      pendingFollowAnnouncementRef.current = undefined;
+    } else if (selected === pending.conversationId && conversationLoaded) {
+      pendingFollowAnnouncementRef.current = undefined;
+      announceReaction(peppyCopy.message_sent_in_rcs_chat);
+    }
+  }, [selected, activeView, replySession, announceReaction, conversationLoaded]);
+  useLayoutEffect(() => {
     adjustMessageScrollForGeometry();
   }, [overlayHeight]);
   useLayoutEffect(() => {
@@ -3839,7 +3888,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   });
   const rcsBlock = rcsRoute.block;
   const rcsRetryBlock = rcsDownloadRetryBlock({ snapshot: snapshot ?? undefined, activeConversationId: active?.id, gatewayId: route.kind === "route" ? route.gateway.id : undefined, nowMs: Date.now(), locked: Boolean(appLock?.locked) });
-  const mmsRequired = !rcsRoute.current && requiresMms(content, active);
+  const mmsRequired = !(rcsRoute.current && (Boolean(active?.group) || content.recipientIds.length <= 1)) && requiresMms(content, active);
   const routeRecipients = recipientCount(content, active);
   const estimateBytes = draftEstimateBytes(content, attachmentViews);
   const mmsPlan = planDraftMms(content, route, attachmentViews);
@@ -4591,6 +4640,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     if (reviewedMembers) void store.edit(slotKey, { recipientIds: [...reviewedMembers] });
     autoAcknowledgeDraftSyncNotice();
     const session = currentSearchSessionKey();
+    const sendNavigationEpoch = notificationNavigationEpoch.current;
+    const isComposerFocused = () => Boolean(document.getElementById("composer-area")?.contains(document.activeElement) || document.getElementById("shared-composer")?.contains(document.activeElement));
+    const startedInComposerOrBody = document.activeElement === document.body || isComposerFocused();
     const sendComposeSessionId = composeSessionRef.current?.id;
     const sendComposeKey = newComposeKey;
     // The reply shown when Send was pressed, if it was chosen for this draft. Captured before the flush, so a merge during the flush cannot change it.
@@ -4647,10 +4699,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         const networkReason = networkSendBlock(networkSource);
         if (networkReason) return setComposerNotice(current.key, `Not sent: ${networkReason}.`);
       } else {
+        const latestRcsCurrent = currentRcsRoute({ snapshot: latestSnapshot ?? undefined, activeConversationId: current.conversationId, gatewayId: chosen.kind === "route" ? chosen.gateway.id : undefined, nowMs: Date.now(), locked: Boolean(appLockRef.current?.locked) }).current;
         const blocked = routeProblem(
           chosen,
           latestGateways,
-          !currentRcsRoute({ snapshot: latestSnapshot ?? undefined, activeConversationId: current.conversationId, gatewayId: chosen.kind === "route" ? chosen.gateway.id : undefined, nowMs: Date.now(), locked: Boolean(appLockRef.current?.locked) }).current && requiresMms(current.content, latestConversation),
+          !(latestRcsCurrent && (Boolean(latestConversation?.group) || current.content.recipientIds.length <= 1)) && requiresMms(current.content, latestConversation),
           recipientCount(current.content, latestConversation),
           latestMmsPlan,
           latestMmsPlan.kind === "error" ? attachmentViews[latestMmsPlan.imageId ?? ""]?.name : undefined,
@@ -4701,6 +4754,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       // The reply travels only with the draft it was chosen for. If a merge put another draft in the slot, this sends
       // that draft exactly as a plain Send does.
       const replyTo = reply && replyBelongsTo(reply, draftIdentityOf(current)) ? reply.messageId : undefined;
+      let followConversationId: string | undefined;
+      let wasComposerOrBodyFocused = false;
       try {
         inFlightSend.submit();
         const result = await bridge.send_draft({
@@ -4740,6 +4795,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         }
         const postSendSlot = store.get(current.key);
         const postSendContent = postSendSlot && postSendSlot.generation > sentGeneration ? postSendSlot.content : undefined;
+        if (mainWindow && result.conversationId && result.conversationId !== current.conversationId
+          && selectedRef.current === current.conversationId && activeViewRef.current === "conversations"
+          && sendComposeSessionId === undefined && !isLocalDraftKey(current.key) && !latestConversation?.group
+          && result.reason !== "create_not_rcs" && !postSendContent && notificationNavigationEpoch.current === sendNavigationEpoch) {
+          followConversationId = result.conversationId;
+          wasComposerOrBodyFocused = startedInComposerOrBody && (document.activeElement === document.body || isComposerFocused());
+        }
         store.markSent(
           current.key,
           sentGeneration,
@@ -4855,7 +4917,20 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         }
         return setComposerNotice(current.key, `Send failed: ${errorText(error)}`);
       }
-      await refresh(selectedRef.current === current.conversationId ? current.conversationId : undefined).catch(reportRefresh(""));
+      if (followConversationId && notificationNavigationEpoch.current === sendNavigationEpoch && selectedRef.current === current.conversationId && activeViewRef.current === "conversations") {
+        select(followConversationId);
+        const followEpoch = notificationNavigationEpoch.current;
+        const followSession = currentSearchSessionKey();
+        pendingFollowAnnouncementRef.current = { conversationId: followConversationId, epoch: followEpoch, session: followSession };
+        if (wasComposerOrBodyFocused) requestAnimationFrame(() => {
+          if (mountedRef.current && notificationNavigationEpoch.current === followEpoch && currentSearchSessionKey() === followSession && activeViewRef.current === "conversations"
+            && (document.activeElement === document.body || isComposerFocused())) {
+            document.getElementById(COMPOSER_TEXTAREA_ID)?.focus();
+          }
+        });
+      } else {
+        await refresh(selectedRef.current === current.conversationId ? current.conversationId : undefined).catch(reportRefresh(""));
+      }
     } finally {
       inFlightSend.settle("unsent");
       if (inFlightSendRef.current === inFlightSend) inFlightSendRef.current = null;
@@ -5562,6 +5637,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const stableLoadOlder = useEventCallback(loadOlderFromManualControl);
   const stableLoadNewer = useEventCallback((control: HTMLElement) => void loadNewerMessages(control));
   const stableGoToLatest = useEventCallback((...args: Parameters<typeof goToLatest>) => goToLatest(...args));
+  const stableOpenSentAgainConversation = useEventCallback(openSentAgainConversation);
   const stableStartNewMessage = useEventCallback(() => void startNewMessage());
   const stableOpenSender = useEventCallback((...args: Parameters<typeof openSender>) => openSender(...args));
   const stableOpenMedia = useEventCallback((item: { attachment: AttachmentView; message: MessageView }) => void openGalleryItem({ attachment: item.attachment, message: item.message }));
@@ -7269,7 +7345,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
                     id="conversation-stage"
                     style={{ ...(!slotKey ? { "--composer-overlay-height": "0px" } : overlayHeight === null ? {} : { "--composer-overlay-height": `${overlayHeight}px` }), "--recipient-rail-clearance": `${recipientPanel ? recipientClearance : 0}px` } as CSSProperties}
                   >
-                    <SendAgainHost conversation={active} gateways={gateways} routeLabel={stableSendAgainRouteLabel} serverOffline={serverOffline} writesPaused={isWritesPaused(snapshot)} onUpdateInProgress={stableSendAgainUpdateInProgress} onGoToLatest={stableGoToLatest}>{messages}</SendAgainHost>
+                    <SendAgainHost conversation={active} gateways={gateways} routeLabel={stableSendAgainRouteLabel} serverOffline={serverOffline} writesPaused={isWritesPaused(snapshot)} onUpdateInProgress={stableSendAgainUpdateInProgress} onGoToLatest={stableGoToLatest} onOpenConversation={stableOpenSentAgainConversation}>{messages}</SendAgainHost>
                     {recipientRail}
                     {slotKey && composer}
                   </div>

@@ -549,7 +549,7 @@ export class BrowserBridge implements DesktopBridge {
     return this.call("request_group_name_change", { input });
   }
   public async dismiss_group_name_change(requestId: string): Promise<void> { await this.call("dismiss_group_name_change", { requestId }); }
-  public send_again(input: { messageId: string; gatewayId: string; simId: string }): Promise<{ messageId: string }> { return this.call("send_again", input); }
+  public send_again(input: { messageId: string; gatewayId: string; simId: string }): Promise<{ messageId: string; conversationId?: string }> { return this.call("send_again", input); }
   public mark_seen(visibleMessageIds: string[]): Promise<void> { return this.call("mark_seen", { visibleMessageIds }); }
   /** Copies first; the read mark runs only after the clipboard accepts the code. */
   public async copy_one_time_code(target: OneTimeCodeTarget, code: string): Promise<void> {

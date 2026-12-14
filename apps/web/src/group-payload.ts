@@ -238,6 +238,7 @@ export function parseSendResult(value: unknown): SendResultView {
   return {
     accepted: value.accepted,
     status: value.status,
+    ...(typeof value.conversationId === "string" && value.conversationId.length > 0 ? { conversationId: value.conversationId } : {}),
     ...(reason === undefined ? {} : { reason }),
     ...(refusedAttachmentIds === undefined ? {} : { refusedAttachmentIds }),
     ...(typeof value.revision === "string" ? { revision: value.revision } : {}),

@@ -52,14 +52,14 @@ const original = (sendRecovery: SendRecovery = { kind: "not-sent", canSendAgain:
   ...overrides,
 });
 
-type HostOptions = Partial<Pick<SendAgainHostProps, "gateways" | "serverOffline" | "onGoToLatest" | "writesPaused">> & { messages?: MessageView[] };
+type HostOptions = Partial<Pick<SendAgainHostProps, "gateways" | "serverOffline" | "onGoToLatest" | "onOpenConversation" | "writesPaused">> & { messages?: MessageView[] };
 
 /** Renders the real flow: the host, the bubble notices, and the popover it opens. Rerender through the returned helper. */
 function renderHost(initial: HostOptions = {}) {
   const state: HostOptions & { version: number } = { messages: [original()], gateways: [phone()], serverOffline: false, onGoToLatest: vi.fn(), version: 0, ...initial };
   const build = () => {
     const messages = state.messages ?? [];
-    return <SendAgainHost conversation={{ ...conversationWireDefaults, id: "c1", name: "Ana", preview: "", unread: 0, messages }} gateways={state.gateways ?? []} routeLabel={routeLabel} serverOffline={state.serverOffline ?? false} writesPaused={state.writesPaused} onGoToLatest={state.onGoToLatest ?? (() => {})}>
+    return <SendAgainHost conversation={{ ...conversationWireDefaults, id: "c1", name: "Ana", preview: "", unread: 0, messages }} gateways={state.gateways ?? []} routeLabel={routeLabel} serverOffline={state.serverOffline ?? false} writesPaused={state.writesPaused} onGoToLatest={state.onGoToLatest ?? (() => {})} onOpenConversation={state.onOpenConversation}>
       {messages.map((message) => <SendRecoveryNotice key={`${message.id}-${state.version}`} message={message} />)}
     </SendAgainHost>;
   };
@@ -380,6 +380,37 @@ describe("SendAgainPopover: errors and blocks", () => {
 });
 
 describe("SendAgainPopover: pending, in-flight guard and host", () => {
+  it("focuses the done status without Show in a scoped window for a cross-conversation copy", async () => {
+    vi.spyOn(bridge, "send_again").mockResolvedValue({ messageId: "copy", conversationId: "rcs" });
+    renderHost();
+    openSendAgain();
+    fireEvent.click(confirmButton());
+    await waitFor(() => expect(document.getElementById("message-send-again-done-m1")).toHaveFocus());
+    expect(document.getElementById("message-send-again-done-m1")).toHaveAttribute("data-sent-again-conversation", "rcs");
+    expect(document.getElementById("message-send-again-show-m1")).toBeNull();
+  });
+
+  it.each(["transient", "snapshot"])("opens a cross-conversation %s copy in the main window", async (source) => {
+    const onOpenConversation = vi.fn();
+    const onGoToLatest = vi.fn();
+    vi.spyOn(bridge, "send_again").mockResolvedValue({ messageId: "copy", conversationId: "rcs" });
+    renderHost({ onOpenConversation, onGoToLatest, messages: [source === "snapshot" ? original(undefined, { sentAgain: { messageId: "copy", conversationId: "rcs" } }) : original()] });
+    if (source === "transient") {
+      openSendAgain();
+      fireEvent.click(confirmButton());
+      await waitFor(() => expect(document.getElementById("message-send-again-show-m1")).not.toBeNull());
+    }
+    fireEvent.click(document.getElementById("message-send-again-show-m1")!);
+    expect(onOpenConversation).toHaveBeenCalledWith("rcs", "copy");
+    expect(onGoToLatest).not.toHaveBeenCalled();
+  });
+
+  it("does not mark a snapshot copy in the same conversation as cross-conversation", () => {
+    renderHost({ messages: [original(undefined, { sentAgain: { messageId: "copy", conversationId: "c1" } })] });
+    expect(document.getElementById("message-send-again-done-m1")).not.toHaveAttribute("data-sent-again-conversation");
+    expect(document.getElementById("message-send-again-show-m1")).not.toBeNull();
+  });
+
   it("clears the transient link after a top-level sentAgain snapshot", async () => {
     vi.spyOn(bridge, "send_again").mockResolvedValue({ messageId: "copy" });
     const Probe = () => {

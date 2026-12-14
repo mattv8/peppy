@@ -29,7 +29,11 @@ function rcsGatewayContext({ snapshot, activeConversationId, gatewayId, locked }
   const gateway = snapshot.gateways.find((item) => item.id === gatewayId);
   if (!conversation || !gateway || gateway.simulated) return undefined;
   const gatewayStatus = snapshot.rcsStatus?.gateways.find((item) => item.gatewayId === gatewayId);
-  const eligibility = snapshot.rcsStatus?.eligibilities.find((item) => item.conversationId === activeConversationId && item.gatewayId === gatewayId);
+  const directEligibility = snapshot.rcsStatus?.eligibilities.find((item) => item.conversationId === activeConversationId && item.gatewayId === gatewayId && !item.sourceConversationId);
+  const siblingEligibility = !directEligibility && !conversation.group && (conversation.participants?.length ?? 0) <= 1
+    ? snapshot.rcsStatus?.eligibilities.find((item) => item.sourceConversationId === activeConversationId && item.gatewayId === gatewayId)
+    : undefined;
+  const eligibility = directEligibility ?? siblingEligibility;
   return { conversation, gatewayStatus, eligibility };
 }
 

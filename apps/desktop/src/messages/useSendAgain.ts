@@ -108,7 +108,7 @@ export function useSendAgain({ message, gateways, serverOffline, store, onClose 
     try {
       const result = await bridge.send_again({ messageId: id, gatewayId: selected.gateway.id, simId: selected.gateway.simId });
       callActiveRef.current = false;
-      store.settleCall(id, { kind: "sent", messageId: result.messageId });
+      store.settleCall(id, { kind: "sent", messageId: result.messageId, ...(result.conversationId ? { conversationId: result.conversationId } : {}) });
       finish();
     } catch (failure) {
       callActiveRef.current = false;

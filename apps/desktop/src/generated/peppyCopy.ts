@@ -1229,6 +1229,7 @@ export const peppyCopy = {
   plugin_rules_notif_body: "Tap to see its rules or turn them off.",
   message_send_details_label: "Details for %1$s",
   message_send_again_sent: "Sent again",
+  message_sent_in_rcs_chat: "Sent in your RCS chat.",
   message_send_history_action: "History",
   message_send_history_label: "Send history, %1$s attempts",
   message_send_history_delivered_label: "Delivery confirmed. Send history, %1$s attempts",
