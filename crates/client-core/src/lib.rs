@@ -1253,6 +1253,7 @@ pub struct OutgoingMms {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedSend {
+    pub conversation_id: ConversationId,
     pub message_id: MessageId,
     pub command_id: CommandId,
     pub envelope_id: EnvelopeId,
@@ -1273,6 +1274,7 @@ pub struct Message {
     pub send_cancel_requested: bool,
     /// The "Send again" copy of this message, when this device holds that copy.
     pub sent_again_message_id: Option<MessageId>,
+    pub sent_again_conversation_id: Option<ConversationId>,
     /// The route the original command was authored for, for an outgoing send. `None` when this device
     /// has neither a route record for the command nor the outbox row of its own command (unknown).
     /// "Send again" is offered and accepted only for `Some(SendRouteKind::Carrier)`.
@@ -1984,6 +1986,51 @@ fn enforce_installed_profile(
 }
 
 impl Client {
+    pub fn resolve_send_conversation_for_route(
+        &self,
+        current_conversation: ConversationId,
+        recipients: &[String],
+        route: &GatewayRoute,
+    ) -> Result<ConversationId, Error> {
+        let guard = self.lock()?;
+        conversation_match::resolve_send_conversation_for_route(
+            &guard.conn,
+            guard.config.device_id,
+            current_conversation,
+            recipients,
+            route,
+        )
+    }
+
+    pub fn match_send_conversation(
+        &self,
+        recipients: &[String],
+        route: &GatewayRoute,
+    ) -> Result<Option<ConversationId>, Error> {
+        let guard = self.lock()?;
+        let region = conversation_match::identity_region(&guard.conn)?;
+        let rostered = conversation_match::RosteredConversations::load(&guard.conn, &region)?;
+        conversation_match::conversation_for_recipients_with_gateway(
+            &guard.conn,
+            recipients,
+            &region,
+            &rostered,
+            Some(route_gateway_device_id(route)),
+        )
+    }
+
+    pub fn command_conversation_id(
+        &self,
+        command_id: CommandId,
+    ) -> Result<Option<ConversationId>, Error> {
+        let guard = self.lock()?;
+        let id: Option<String> = guard.conn.query_row(
+            "SELECT m.effective_conversation_id FROM commands c JOIN messages m ON m.id=c.message_id WHERE c.command_id=? ORDER BY c.rowid LIMIT 1",
+            [command_id.to_string()], |row| row.get(0),
+        ).optional()?;
+        id.map(|id| parse(&id)).transpose()
+    }
+
     pub fn device_id(&self) -> Result<DeviceId, Error> {
         Ok(self.lock()?.config.device_id)
     }
@@ -2650,6 +2697,46 @@ impl Client {
             gateway_device_id,
             now_ms,
         )
+    }
+
+    pub fn resolved_rcs_eligibility_projection(
+        &self,
+        conversation_id: ConversationId,
+        gateway_device_id: DeviceId,
+        now_ms: i64,
+    ) -> Result<Option<RcsEligibilityProjection>, Error> {
+        let guard = self.lock()?;
+        let direct =
+            rcs_capability::projection(&guard.conn, conversation_id, gateway_device_id, now_ms)?;
+        if matches!(&direct, Some(p) if p.eligibility == RcsEligibility::Eligible)
+            || rcs_group::is_group_conversation(&guard.conn, conversation_id)?
+        {
+            return Ok(direct);
+        }
+        let recipients = match quick_reply::current_recipients(&guard.conn, conversation_id) {
+            Ok(recipients) => recipients,
+            Err(Error::NotFound | Error::InvalidRequest(_)) => return Ok(direct),
+            Err(error) => return Err(error),
+        };
+        if recipients.len() == 1 {
+            let target = conversation_match::resolve_send_conversation_for_route(
+                &guard.conn,
+                guard.config.device_id,
+                conversation_id,
+                &recipients,
+                &GatewayRoute::RcsLink { gateway_device_id },
+            )?;
+            if target != conversation_id {
+                let sibling =
+                    rcs_capability::projection(&guard.conn, target, gateway_device_id, now_ms)?;
+                if direct.is_none()
+                    || matches!(&sibling, Some(p) if p.eligibility == RcsEligibility::Eligible)
+                {
+                    return Ok(sibling);
+                }
+            }
+        }
+        Ok(direct)
     }
 
     /// Stores a completed local carrier-only lookup bound to the current linked context.
@@ -5368,23 +5455,40 @@ impl Client {
         if let Some(target) = reply_to {
             validate_reply_target(&tx, draft.conversation_id, target)?;
         }
+        let send_conversation_id = if group.is_none() && group_fields.is_none() {
+            conversation_match::resolve_send_conversation_for_route(
+                &tx,
+                ctx.device_id,
+                draft.conversation_id,
+                &draft.recipients,
+                route,
+            )?
+        } else {
+            draft.conversation_id
+        };
+        let draft_survivor = conversation_merge::survivor(&tx, draft.conversation_id)?;
+        let effective_reply_to = reply_to.filter(|_| send_conversation_id == draft_survivor);
         let remote_claim_accepted = preset_command_id.is_some();
         let queued = if let Some(parts) = parts {
             queue_split_draft_messages(
                 &tx,
                 &ctx,
-                &draft,
+                OutgoingSms {
+                    conversation_id: send_conversation_id,
+                    recipients: draft.recipients.clone(),
+                    body: draft.text.clone(),
+                },
                 route,
                 preset_command_id,
                 parts,
-                reply_to,
+                effective_reply_to,
             )?
         } else {
             queue_message(
                 &tx,
                 &ctx,
                 OutgoingSms {
-                    conversation_id: draft.conversation_id,
+                    conversation_id: send_conversation_id,
                     recipients: draft.recipients.clone(),
                     body: draft.text.clone(),
                 },
@@ -5394,13 +5498,19 @@ impl Client {
                 None,
                 preset_command_id,
                 group_fields,
-                reply_to,
+                effective_reply_to,
             )?
         };
         let next = draft.revision.checked_add(1).ok_or(Error::Database)?;
         if clear_current {
             draft_sync::retire_sent_draft(&tx, draft_id, next, !remote_claim_accepted)?;
-            let clear_recipients = rcs_group::linked_group(&tx, draft.conversation_id)?.is_some();
+            let clear_recipients = rcs_group::linked_group(&tx, draft.conversation_id)?.is_some()
+                || (send_conversation_id != draft.conversation_id
+                    && !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?)",
+                        [draft.conversation_id.to_string()],
+                        |row| row.get::<_, bool>(0),
+                    )?);
             if clear_recipients {
                 tx.execute(
                     "UPDATE compose_drafts SET text='',recipients='[]',attachment_ids='[]',revision=?,draft_only=0 WHERE draft_id=?",
@@ -5530,7 +5640,7 @@ pub(crate) fn validate_draft_send_parts(
 fn queue_split_draft_messages(
     tx: &rusqlite::Transaction<'_>,
     ctx: &Ctx,
-    draft: &ComposeDraft,
+    sms: OutgoingSms,
     route: &GatewayRoute,
     preset_command_id: Option<CommandId>,
     parts: &DraftSendParts,
@@ -5545,8 +5655,8 @@ fn queue_split_draft_messages(
             tx,
             ctx,
             OutgoingSms {
-                conversation_id: draft.conversation_id,
-                recipients: draft.recipients.clone(),
+                conversation_id: sms.conversation_id,
+                recipients: sms.recipients.clone(),
                 body,
             },
             route,
@@ -5560,7 +5670,7 @@ fn queue_split_draft_messages(
         Ok::<_, Error>(queued)
     };
     let first = if parts.caption {
-        queue_part(draft.text.clone(), &[])?
+        queue_part(sms.body, &[])?
     } else {
         queue_part(String::new(), &parts.image_groups[0])?
     };
@@ -5999,6 +6109,7 @@ fn queue_message(
         &private,
     )?;
     Ok(QueuedSend {
+        conversation_id: sms.conversation_id,
         message_id,
         command_id,
         envelope_id,
@@ -8541,13 +8652,35 @@ impl Client {
         {
             return Err(Error::SendAgainNotAllowed);
         }
+        let survivor_conv = conversation_merge::survivor(&tx, message.record.conversation_id)?;
+        if survivor_conv != message.record.conversation_id
+            && rcs_group::is_group_conversation(&tx, survivor_conv)?
+        {
+            return Err(Error::SendAgainNotAllowed);
+        }
+        let target_conversation_id = conversation_match::resolve_send_conversation_for_route(
+            &tx,
+            ctx.device_id,
+            message.record.conversation_id,
+            &message.recipients,
+            &route,
+        )?;
+        if target_conversation_id != survivor_conv
+            && rcs_group::is_group_conversation(&tx, target_conversation_id)?
+        {
+            return Err(Error::SendAgainNotAllowed);
+        }
+        let reply_to = message.reply_to.filter(|target| {
+            target_conversation_id == survivor_conv
+                && validate_reply_target(&tx, message.record.conversation_id, *target).is_ok()
+        });
         let attachments = send_again_references(&tx, &message.record.attachments)?;
         let attachment_ids: Vec<AttachmentId> = attachments
             .iter()
             .map(|reference| reference.attachment_id)
             .collect();
         let sms = OutgoingSms {
-            conversation_id: message.record.conversation_id,
+            conversation_id: target_conversation_id,
             recipients: message.recipients,
             body: message.body,
         };
@@ -8575,7 +8708,7 @@ impl Client {
             message.subject,
             None,
             None,
-            message.reply_to,
+            reply_to,
         )?;
         set_meta(
             &tx,
@@ -11519,7 +11652,7 @@ fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
 #[derive(Default)]
 struct ReadEvidence {
     /// "Send again" copies that exist here, keyed by the original message id.
-    copies: HashMap<String, MessageId>,
+    copies: HashMap<String, (MessageId, ConversationId)>,
     /// Route kind per command id (`None` when no evidence exists).
     routes: HashMap<String, SendRouteKind>,
 }
@@ -11550,25 +11683,29 @@ fn read_evidence(conn: &Connection, rows: &[StoredMessage]) -> Result<ReadEviden
     }
     let json = serde_json::to_string(&keys).map_err(|_| Error::Database)?;
     let mut query = conn.prepare_cached(
-        "SELECT k,v,EXISTS(SELECT 1 FROM messages x WHERE x.id=metadata.v) FROM metadata WHERE k IN (SELECT value FROM json_each(?1))",
+        "SELECT k,v,(SELECT x.effective_conversation_id FROM messages x WHERE x.id=metadata.v) FROM metadata WHERE k IN (SELECT value FROM json_each(?1))",
     )?;
     let found = query
         .query_map([json], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
+                row.get::<_, Option<String>>(2)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut evidence = ReadEvidence::default();
     let mut recorded: HashMap<String, String> = HashMap::new();
-    for (key, value, exists) in found {
+    for (key, value, conversation) in found {
         if let Some(original) = key.strip_prefix(SEND_AGAIN_PREFIX) {
-            if exists {
-                evidence
-                    .copies
-                    .insert(original.to_owned(), parse::<MessageId>(&value)?);
+            if let Some(conversation) = conversation {
+                evidence.copies.insert(
+                    original.to_owned(),
+                    (
+                        parse::<MessageId>(&value)?,
+                        parse::<ConversationId>(&conversation)?,
+                    ),
+                );
             }
         } else if key.starts_with(COMMAND_ROUTE_PREFIX) {
             recorded.insert(key, value);
@@ -11646,7 +11783,8 @@ fn message_from_row(
         send_refusal: refusal.as_deref().map(refusal_from_code).transpose()?,
         target_gateway_id: gateway.as_deref().map(parse).transpose()?,
         send_cancel_requested: cancel,
-        sent_again_message_id: evidence.copies.get(&id).copied(),
+        sent_again_message_id: evidence.copies.get(&id).map(|copy| copy.0),
+        sent_again_conversation_id: evidence.copies.get(&id).map(|copy| copy.1),
         send_route: command
             .as_deref()
             .and_then(|command| evidence.routes.get(command).copied()),
@@ -20094,7 +20232,7 @@ fn redirect_target(
     Err(Error::Database)
 }
 
-fn route_gateway_device_id(route: &GatewayRoute) -> DeviceId {
+pub(crate) fn route_gateway_device_id(route: &GatewayRoute) -> DeviceId {
     match route {
         GatewayRoute::Carrier {
             gateway_device_id, ..

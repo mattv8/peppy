@@ -160,6 +160,7 @@ mod tests {
             target_gateway_id: Some(DeviceId::new()),
             send_cancel_requested: false,
             sent_again_message_id: None,
+            sent_again_conversation_id: None,
             send_route: Some(SendRouteKind::Carrier),
             reactions: Vec::new(),
             own_reaction_request: None,

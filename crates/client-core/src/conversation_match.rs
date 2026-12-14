@@ -212,7 +212,7 @@ fn verified_one_to_one_match(
     conversation_id: &str,
     expected: &BTreeSet<String>,
     region: &str,
-    rostered: &RosteredConversations,
+    rostered: Option<&RosteredConversations>,
     own_addresses: &mut OwnAddressCache,
     has_merges: bool,
 ) -> Result<Option<(ConversationId, i64, i64)>, Error> {
@@ -231,10 +231,12 @@ fn verified_one_to_one_match(
         return Ok(None);
     };
     let payload: MessagePayload = crate::decode(payload.as_bytes())?;
-    if rostered
-        .get(&survivor.to_string())
-        .is_some_and(|group| group.is_linked() || payload.transport == Transport::Rcs)
-    {
+    if match rostered {
+        Some(rostered) => rostered
+            .get(&survivor.to_string())
+            .is_some_and(|group| group.is_linked() || payload.transport == Transport::Rcs),
+        None => crate::rcs_group::is_group_conversation(conn, survivor)?,
+    } {
         return Ok(None);
     }
     Ok(
@@ -265,7 +267,43 @@ fn applicable_gateway(
     if !table_exists(conn, "rcs_link_status_projection")? || !table_exists(conn, "metadata")? {
         return Ok(None);
     }
-    let mut statement = conn.prepare("SELECT gateway_device_id, observed_at_ms FROM rcs_link_status_projection WHERE state='linked' AND availability=1 AND health=1 AND phone_responsive=1")?;
+    if let Some(target) = preferred {
+        let observed: Option<i64> = conn.query_row(
+            "SELECT observed_at_ms FROM rcs_link_status_projection WHERE gateway_device_id=? AND state='linked'",
+            [target.to_string()], |row| row.get(0),
+        ).optional()?;
+        if let Some(observed) = observed
+            && let Some(since) = crate::rcs_capability::linked_since(conn, target)?
+            && observed >= since
+        {
+            return Ok(Some((target.to_string(), since)));
+        }
+        return Ok(None);
+    }
+    let mut active = linked_gateways(
+        conn,
+        "state='linked' AND availability=1 AND health=1 AND phone_responsive=1",
+    )?;
+    if active.is_empty() {
+        active = linked_gateways(conn, "state='linked'")?;
+    }
+    let Some(max_observed) = active.iter().map(|(_, observed, _)| *observed).max() else {
+        return Ok(None);
+    };
+    active.retain(|(_, observed, _)| {
+        observed.saturating_add(crate::rcs_capability::RCS_CAPABILITY_STALE_MS) >= max_observed
+    });
+    Ok(if active.len() == 1 {
+        active.pop().map(|(gateway, _, since)| (gateway, since))
+    } else {
+        None
+    })
+}
+
+fn linked_gateways(conn: &Connection, condition: &str) -> Result<Vec<(String, i64, i64)>, Error> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT gateway_device_id, observed_at_ms FROM rcs_link_status_projection WHERE {condition}"
+    ))?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
@@ -279,23 +317,162 @@ fn applicable_gateway(
             active.push((gateway, observed, since));
         }
     }
-    if let Some(preferred) = preferred {
-        return Ok(active
-            .into_iter()
-            .find(|(gateway, _, _)| *gateway == preferred.to_string())
-            .map(|(gateway, _, since)| (gateway, since)));
-    }
-    let Some(max_observed) = active.iter().map(|(_, observed, _)| *observed).max() else {
-        return Ok(None);
-    };
-    active.retain(|(_, observed, _)| {
-        observed.saturating_add(crate::rcs_capability::RCS_CAPABILITY_STALE_MS) >= max_observed
-    });
-    Ok(if active.len() == 1 {
-        active.pop().map(|(gateway, _, since)| (gateway, since))
+    Ok(active)
+}
+
+pub(crate) fn resolve_send_conversation_for_route(
+    conn: &Connection,
+    local_device_id: crate::DeviceId,
+    current_conversation: ConversationId,
+    recipients: &[String],
+    route: &crate::GatewayRoute,
+) -> Result<ConversationId, Error> {
+    let has_merges = table_exists(conn, "conversation_merges")?;
+    let base = if has_merges {
+        crate::conversation_merge::survivor(conn, current_conversation)?
     } else {
+        current_conversation
+    };
+    if crate::rcs_group::is_group_conversation(conn, current_conversation)?
+        || (base != current_conversation && crate::rcs_group::is_group_conversation(conn, base)?)
+    {
+        return Ok(base);
+    }
+    let region = if table_exists(conn, "contact_books")? {
+        identity_region(conn)?
+    } else {
+        "US".into()
+    };
+    if recipients.len() != 1 {
+        return Ok(base);
+    }
+    let expected = recipient_set(recipients, Some(&region));
+    if expected.len() != 1 {
+        return Ok(base);
+    }
+    let single = expected.iter().next().expect("one recipient");
+    if (table_exists(conn, "mms_own_addresses")?
+        && crate::rcs_group::own_addresses(conn)?.contains(single))
+        || (table_exists(conn, "metadata")?
+            && crate::rcs_mapping::confirmed_own_identity(conn)?.as_deref()
+                == Some(single.as_str()))
+    {
+        return Ok(base);
+    }
+    let gateway = crate::route_gateway_device_id(route);
+    let projected = applicable_gateway(conn, Some(gateway))?;
+    let local_linked = local_device_id == gateway
+        && table_exists(conn, "rcs_conversation_mappings")?
+        && table_exists(conn, "metadata")?
+        && crate::rcs_mapping::recorded_link_lifecycle(conn)?
+            == Some(crate::RcsCapabilityState::Linked);
+    if projected.is_none() && !local_linked {
+        return Ok(base);
+    }
+    let has_effective: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='effective_conversation_id')", [], |row| row.get(0))?;
+    if !has_effective {
+        return Ok(base);
+    }
+    let mut own_addresses = OwnAddressCache::new();
+    let mut valid = |id: &str| -> Result<Option<(ConversationId, i64, i64)>, Error> {
+        verified_one_to_one_match(
+            conn,
+            id,
+            &expected,
+            &region,
+            None,
+            &mut own_addresses,
+            has_merges,
+        )
+    };
+    let mut choose = |ids: Vec<String>| -> Result<Option<ConversationId>, Error> {
+        let mut best = None;
+        for id in ids {
+            if let Some(candidate) = valid(&id)? {
+                if candidate.0 == base {
+                    return Ok(Some(base));
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|old: &(ConversationId, i64, i64)| {
+                        (candidate.1, candidate.2) > (old.1, old.2)
+                    })
+                {
+                    best = Some(candidate);
+                }
+            }
+        }
+        Ok(best.map(|candidate| candidate.0))
+    };
+    if let Some((ref gw, since)) = projected
+        && table_exists(conn, "conversation_counterparts")?
+        && table_exists(conn, "rcs_link_eligibility_projection")?
+    {
+        let mut stmt = conn.prepare("SELECT DISTINCT c.conversation_id FROM conversation_counterparts c JOIN rcs_link_eligibility_projection e ON e.conversation_id=c.conversation_id WHERE c.canonical_address=?1 AND c.counterparts=1 AND c.has_group=0 AND e.gateway_device_id=?2 AND e.eligibility='eligible' AND e.observed_at_ms>=?3")?;
+        let ids = stmt
+            .query_map(params![single, gw, since], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        if let Some(best) = choose(ids)? {
+            return Ok(best);
+        }
+    }
+    if local_linked && let Some(mapped) = crate::rcs_mapping::indexed_conversation(conn, single)? {
+        let survivor = if has_merges {
+            crate::conversation_merge::survivor(conn, mapped)?
+        } else {
+            mapped
+        };
+        if !crate::rcs_group::is_group_conversation(conn, survivor)? {
+            let mut mapping = crate::rcs_mapping::get(conn, mapped)?;
+            if mapping.is_none() && survivor != mapped {
+                mapping = crate::rcs_mapping::get(conn, survivor)?;
+            }
+            if let Some(m) = mapping
+                && m.class == crate::rcs_mapping::RcsMappingClass::OneToOne
+                && canonical_address(&m.proof.canonical_participant, Some(&region)) == *single
+            {
+                let has_messages: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?)",
+                    [survivor.to_string()],
+                    |row| row.get(0),
+                )?;
+                if !has_messages || choose(vec![survivor.to_string()])?.is_some() {
+                    return Ok(survivor);
+                }
+            }
+        }
+    }
+    if table_exists(conn, "conversation_counterparts")?
+        && table_exists(conn, "rcs_conversation_metadata")?
+    {
+        let mut stmt = conn.prepare("SELECT DISTINCT c.conversation_id FROM conversation_counterparts c JOIN rcs_conversation_metadata m ON m.conversation_id=c.conversation_id WHERE c.canonical_address=?1 AND c.counterparts=1 AND c.has_group=0 AND m.writer_device_id=?2 AND m.transport='rcs'")?;
+        let ids = stmt
+            .query_map(params![single, gateway.to_string()], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        if let Some(best) = choose(ids)? {
+            return Ok(best);
+        }
+    }
+    let owner = if !table_exists(conn, "addresses")? {
         None
-    })
+    } else if table_exists(conn, "contact_books")? {
+        address_conversation(conn, single)?
+    } else {
+        conn.query_row(
+            "SELECT conversation_id FROM addresses WHERE address=?",
+            [single],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|id| crate::parse(&id))
+        .transpose()?
+    };
+    if let Some(id) = owner
+        && let Some(best) = choose(vec![id.to_string()])?
+    {
+        return Ok(best);
+    }
+    Ok(base)
 }
 
 pub(crate) fn conversation_for_recipients_with_gateway(
@@ -330,7 +507,7 @@ pub(crate) fn conversation_for_recipients_with_gateway(
             let mut best: Option<(ConversationId, i64, i64)> = None;
             for id in ids {
                 if let Some(candidate) = verified_one_to_one_match(
-                    conn, &id?, &expected, region, rostered, &mut own_addresses, has_merges,
+                    conn, &id?, &expected, region, Some(rostered), &mut own_addresses, has_merges,
                 )? && best.as_ref().is_none_or(|current| (candidate.1, candidate.2) > (current.1, current.2)) {
                     best = Some(candidate);
                 }
@@ -351,7 +528,7 @@ pub(crate) fn conversation_for_recipients_with_gateway(
         };
         if let Some(id) = owner
             && let Some((survivor, _, _)) = verified_one_to_one_match(
-                conn, &id.to_string(), &expected, region, rostered, &mut own_addresses, has_merges,
+                conn, &id.to_string(), &expected, region, Some(rostered), &mut own_addresses, has_merges,
             )?
         {
             return Ok(Some(survivor));

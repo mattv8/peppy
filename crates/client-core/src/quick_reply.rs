@@ -6,6 +6,8 @@ use crate::{
 };
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
+const QUICK_REPLY_INPUT_CONVERSATION_PREFIX: &str = "quick_reply_input_conversation_v1/";
+
 /// A notification-authored text command pinned to a conversation, route, and displayed group
 /// revision. Recipients are always resolved from the current conversation in core.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,14 +77,25 @@ impl Client {
             return Err(Error::InvalidRequest("quick reply transport changed"));
         }
 
+        if input.body.trim().is_empty() {
+            return Err(Error::InvalidRequest("quick reply body"));
+        }
+        let target_conversation_id = if recipients.len() == 1 {
+            crate::conversation_match::resolve_send_conversation_for_route(
+                &tx,
+                ctx.device_id,
+                input.conversation_id,
+                &recipients,
+                &input.route,
+            )?
+        } else {
+            input.conversation_id
+        };
         let message = crate::OutgoingSms {
-            conversation_id: input.conversation_id,
+            conversation_id: target_conversation_id,
             recipients,
             body: input.body,
         };
-        if message.body.trim().is_empty() {
-            return Err(Error::InvalidRequest("quick reply body"));
-        }
         if transport == Transport::Sms {
             validate_outgoing(&message, &input.route)?;
         } else {
@@ -113,6 +126,16 @@ impl Client {
             input.command_id,
             input.expected_member_revision,
         )?;
+        if target_conversation_id != input.conversation_id {
+            crate::set_meta(
+                &tx,
+                &format!(
+                    "{QUICK_REPLY_INPUT_CONVERSATION_PREFIX}{}",
+                    input.command_id
+                ),
+                &input.conversation_id.to_string(),
+            )?;
+        }
         if let Some(fields) = &group {
             rcs_group::record_send_fields(&tx, input.command_id, fields)?;
         }
@@ -139,7 +162,7 @@ fn reply_transport(recipients: &[String], body: &str) -> Transport {
     compose_transport(recipients, body, NO_ATTACHMENTS)
 }
 
-fn current_recipients(
+pub(crate) fn current_recipients(
     conn: &Connection,
     conversation_id: ConversationId,
 ) -> Result<Vec<String>, Error> {
@@ -217,8 +240,22 @@ fn existing_queued_send(
     let original_expected_member_revision =
         rcs_group::quick_reply_expected_revision(conn, input.command_id)?
             .unwrap_or(stored_group.expected_member_revision);
-    if crate::conversation_merge::survivor(conn, payload.record.conversation_id)?
-        != crate::conversation_merge::survivor(conn, input.conversation_id)?
+    let payload_survivor =
+        crate::conversation_merge::survivor(conn, payload.record.conversation_id)?;
+    let input_survivor = crate::conversation_merge::survivor(conn, input.conversation_id)?;
+    let matches_conversation = if let Some(origin) = crate::get_meta(
+        conn,
+        &format!(
+            "{QUICK_REPLY_INPUT_CONVERSATION_PREFIX}{}",
+            input.command_id
+        ),
+    )? {
+        let origin_id: ConversationId = parse(&origin)?;
+        crate::conversation_merge::survivor(conn, origin_id)? == input_survivor
+    } else {
+        payload_survivor == input_survivor
+    };
+    if !matches_conversation
         || payload.body != input.body
         || payload.transport != input.expected_transport
         || stored_gateway != *expected_gateway
@@ -228,6 +265,7 @@ fn existing_queued_send(
         return Err(Error::ExistingCommandConflict);
     }
     Ok(Some(QueuedSend {
+        conversation_id: payload_survivor,
         message_id,
         command_id: input.command_id,
         envelope_id: parse(&envelope_id)?,

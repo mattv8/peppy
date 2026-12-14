@@ -76,10 +76,21 @@ impl Client {
         if transport != command.expected_transport {
             return Err(Error::InvalidRequest("transport changed; retry"));
         }
+        let target_conversation_id = if command.recipients.len() == 1 {
+            crate::conversation_match::resolve_send_conversation_for_route(
+                &tx,
+                ctx.device_id,
+                command.conversation_id,
+                &command.recipients,
+                &command.route,
+            )?
+        } else {
+            crate::conversation_merge::survivor(&tx, command.conversation_id)?
+        };
         if transport == Transport::Sms {
             validate_outgoing(
                 &OutgoingSms {
-                    conversation_id: command.conversation_id,
+                    conversation_id: target_conversation_id,
                     recipients: command.recipients.clone(),
                     body: command.body.clone(),
                 },
@@ -98,7 +109,7 @@ impl Client {
             &tx,
             &ctx,
             OutgoingSms {
-                conversation_id: command.conversation_id,
+                conversation_id: target_conversation_id,
                 recipients: command.recipients,
                 body: command.body,
             },
@@ -114,7 +125,7 @@ impl Client {
             message_id: result.message_id,
             command_id: result.command_id,
             envelope_id: result.envelope_id,
-            conversation_id: command.conversation_id,
+            conversation_id: result.conversation_id,
             attachment_ids: command.attachment_ids.clone(),
         };
         tx.execute("INSERT INTO mcp_command_receipts(grant_id,tool,idempotency_key,input_hash,response) VALUES(?,?,?,?,?)", params![command.grant_id.to_string(), command.tool, command.idempotency_key, hash, serde_json::to_string(&response).map_err(|_| Error::Database)?])?;
