@@ -12,6 +12,8 @@ import { SendAgainHost } from "./messages/SendAgainHost";
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.useRealTimers();
+  window.history.replaceState({}, "", "/");
 });
 
 const outgoing = (sendRecovery?: SendRecovery, overrides: Partial<MessageView> = {}): MessageView => ({
@@ -35,6 +37,9 @@ function storeStub(overrides: Partial<SendAgainStore> = {}): SendAgainStore {
     close: vi.fn(),
     showSentAgain: vi.fn(),
     sentAgainFor: () => undefined,
+    sentAgainConversationFor: () => undefined,
+    crossConversationId: (id) => id || undefined,
+    canShowSentAgain: () => true,
     isPending: () => false,
     errorFor: () => undefined,
     startCall: () => true,
@@ -198,7 +203,7 @@ describe("MessageMeta send recovery", () => {
       <MessageMeta message={outgoing({ kind: "not-sent", canSendAgain: false, sentAgain: { messageId: "m1-sent-again" } })} />
     </SendAgainStoreContext.Provider>);
     fireEvent.click(screen.getByRole("button", { name: peppyCopy.message_send_again_show_label }));
-    expect(store.showSentAgain).toHaveBeenCalledWith("m1-sent-again");
+    expect(store.showSentAgain).toHaveBeenCalledWith("m1-sent-again", undefined);
   });
 
   it("shows the done row from the store's sent-again result before the snapshot carries it", () => {
@@ -334,5 +339,248 @@ describe("sendAgainRouteLabel", () => {
     expect(sendAgainRouteLabel([delayed, delayed])(delayed).simLabel).toBeUndefined();
     expect(sendAgainRouteLabel([delayed, { ...delayed, simId: "sim-2" }])(delayed).simLabel).toBe("SIM 1");
     expect(sendAgainRouteLabel([{ ...delayed, simId: "" }])({ ...delayed, simId: "" }).simLabel).toBeUndefined();
+  });
+});
+
+describe("cross-conversation send again navigation", () => {
+  const originalMessage = outgoing({ kind: "not-sent", canSendAgain: false }, { sentAgain: { messageId: "copy", conversationId: "conv-river" } });
+  const copy = outgoing(undefined, { id: "copy", body: "Copy in RCS", status: "server-accepted" });
+
+  function mockConversations(options: { omitCopy?: boolean; waitForRiver?: Promise<void> } = {}) {
+    const load = bridge.load_state.bind(bridge);
+    return vi.spyOn(bridge, "load_state").mockImplementation(async (...args) => {
+      if (args[0] === "conv-river" && options.waitForRiver) await options.waitForRiver;
+      const snapshot = await load(...args);
+      return {
+        ...snapshot,
+        conversations: snapshot.conversations.map((conversation) => conversation.id === "conv-aurora"
+          ? { ...conversation, messages: snapshot.activeConversationId === "conv-aurora" ? [originalMessage] : [] }
+          : conversation.id === "conv-river" && snapshot.activeConversationId === "conv-river"
+            ? { ...conversation, messages: options.omitCopy ? [] : [copy] }
+            : conversation),
+      };
+    });
+  }
+
+  it("opens the destination and focuses the highlighted copy without detached history", async () => {
+    mockConversations();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.message_send_again_show_label }));
+    await waitFor(() => expect(document.querySelector('[data-message-id="copy"]')).toHaveAttribute("data-reaction-highlight", "true"));
+    expect(document.querySelector('[data-message-id="copy"]')).toHaveFocus();
+    expect(document.getElementById("detached-history-status")).toBeNull();
+    expect(document.getElementById("app-notice-banner")).toBeNull();
+  });
+
+  it("does not steal focus when another conversation is selected before loading", async () => {
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    mockConversations({ waitForRiver: waiting });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.message_send_again_show_label }));
+    fireEvent.click(await screen.findByText("5556"));
+    await waitFor(() => expect(screen.getByText("Short code")).toBeInTheDocument());
+    const list = document.getElementById("message-list")!;
+    list.focus();
+    await act(async () => { release(); await waiting; });
+    expect(list).toHaveFocus();
+    expect(document.querySelector('[data-message-id="copy"]')).toBeNull();
+    expect(document.querySelector("[data-reaction-highlight]")).toBeNull();
+  });
+
+  it("cancels a pending reveal when the composer receives focus", async () => {
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    mockConversations({ waitForRiver: waiting });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.message_send_again_show_label }));
+    const textarea = document.getElementById("composer-textarea")!;
+    textarea.focus();
+    await act(async () => { release(); await waiting; });
+    expect(textarea).toHaveFocus();
+    expect(document.querySelector("[data-reaction-highlight]")).toBeNull();
+  });
+
+  it("focuses the message list after the deadline when the copy is missing", async () => {
+    mockConversations({ omitCopy: true });
+    render(<App />);
+    const show = await screen.findByRole("button", { name: peppyCopy.message_send_again_show_label });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fireEvent.click(show);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(document.getElementById("message-list")).toHaveFocus();
+    expect(document.querySelector("[data-reaction-highlight]")).toBeNull();
+    expect(document.getElementById("detached-history-status")).toBeNull();
+    expect(document.getElementById("app-notice-banner")).toBeNull();
+  });
+
+  it("does not focus the message list when the destination is unavailable", async () => {
+    const load = bridge.load_state.bind(bridge);
+    const loadState = vi.spyOn(bridge, "load_state").mockImplementation(async (...args) => {
+      if (args[0] === "conv-missing") {
+        if (args[2]?.conversationOnly) throw { code: "not-found", message: "not found" };
+        const snapshot = await load();
+        return { ...snapshot, activeConversationId: undefined, conversations: [] };
+      }
+      const snapshot = await load(...args);
+      return { ...snapshot, conversations: snapshot.conversations.map((conversation) => conversation.id === "conv-aurora"
+        ? { ...conversation, messages: [outgoing({ kind: "not-sent", canSendAgain: false }, { sentAgain: { messageId: "copy", conversationId: "conv-missing" } })] }
+        : conversation) };
+    });
+    render(<App />);
+    const show = await screen.findByRole("button", { name: peppyCopy.message_send_again_show_label });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fireEvent.click(show);
+    await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
+    expect(loadState.mock.calls.some(([id, , options]) => id === "conv-missing" && !options?.conversationOnly)).toBe(true);
+    expect(document.getElementById("no-selection-state")).toBeInTheDocument();
+    (document.activeElement as HTMLElement).blur();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(document.getElementById("message-list")).not.toHaveFocus();
+  });
+});
+
+describe("redirected draft send", () => {
+  async function openSend(search = "", reason?: "create_not_rcs", options: { composeIntent?: boolean; largeAttachment?: boolean } = {}) {
+    window.history.replaceState({}, "", `/${search}`);
+    const load = bridge.load_state.bind(bridge);
+    const loadState = vi.spyOn(bridge, "load_state").mockImplementation(async (...args) => {
+      const snapshot = await load(...args);
+      const expiresAtMs = String(Date.now() + 60_000);
+      return { ...snapshot,
+        ...(options.largeAttachment ? {
+          mode: "native" as const,
+          gateways: snapshot.gateways.map((gateway) => ({ ...gateway, simulated: false, mmsMaxBytes: 1024 })),
+          rcsStatus: {
+            gateways: [{ gatewayId: "gateway-pixel8", state: "linked" as const, current: true, available: true, healthy: true, phoneResponsive: true, observedAtMs: "1", capabilityRevision: "1", expiresAtMs }],
+            eligibilities: [{ conversationId: "conv-river", sourceConversationId: "conv-aurora", gatewayId: "gateway-pixel8", eligibility: "eligible" as const, observedAtMs: "1", mappingRevision: "1", expiresAtMs }],
+          },
+        } : {}),
+        conversations: snapshot.conversations.map((conversation) => ({
+          ...conversation,
+          ...(conversation.id === "conv-aurora" && options.composeIntent ? { composeIntent: true } : {}),
+        })),
+        draft: snapshot.activeConversationId === "conv-aurora"
+        ? { id: "draft-redirect", conversationId: "conv-aurora", text: "", recipientIds: [], attachmentIds: options.largeAttachment ? ["att-large"] : [], attachments: options.largeAttachment ? [{ id: "att-large", name: "large.bin", byteSize: 2_000_000, state: "ready" as const, draftState: "local" as const, mediaType: "application/octet-stream" }] : [], gatewayId: "gateway-pixel8", simId: "sim-1", revision: "1" }
+        : undefined };
+    });
+    vi.spyOn(bridge, "save_draft").mockImplementation(async (input) => ({
+      id: input.id || "draft-redirect", conversationId: input.conversationId, text: input.text,
+      recipientIds: input.recipientIds, attachmentIds: input.attachmentIds, groupName: input.groupName,
+      gatewayId: input.gatewayId, simId: input.simId, revision: String(Number(input.expectedRevision) + 1),
+    }));
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const send = vi.spyOn(bridge, "send_draft").mockImplementation(async () => {
+      await pending;
+      return { accepted: true, status: "queued-local", conversationId: "conv-river", revision: "3", reason };
+    });
+    render(<App />);
+    const textarea = await screen.findByRole("textbox", { name: /message/i }) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Hello" } });
+    const button = await screen.findByRole("button", { name: "Send" });
+    await waitFor(() => expect(button).toBeEnabled());
+    textarea.focus();
+    fireEvent.click(button);
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    return { textarea, loadState, release: () => act(async () => { release(); await pending; }) };
+  }
+
+  it("follows an accepted redirect and announces it in the destination", async () => {
+    const { textarea, release } = await openSend();
+    expect(textarea).toHaveFocus();
+    const focusSpy = vi.spyOn(HTMLTextAreaElement.prototype, "focus");
+    await release();
+    await waitFor(() => expect(focusSpy).toHaveBeenCalled());
+    await waitFor(() => expect(document.getElementById("reaction-announcer")).toHaveTextContent("Sent in your RCS chat."));
+    await waitFor(() => expect(document.getElementById("composer-textarea")).toHaveFocus());
+    expect(screen.getAllByText("Attachment received").length).toBeGreaterThan(0);
+  });
+
+  it("sends an RCS attachment larger than the SIM MMS limit and follows", async () => {
+    const { release, loadState } = await openSend("", undefined, { largeAttachment: true });
+    await release();
+    await waitFor(() => expect(loadState.mock.calls.some(([id]) => id === "conv-river")).toBe(true));
+    await waitFor(() => expect(document.getElementById("reaction-announcer")).toHaveTextContent("Sent in your RCS chat."));
+  });
+
+  it("does not follow a compose session on a real conversation key", async () => {
+    const { release, loadState } = await openSend("", undefined, { composeIntent: true });
+    await release();
+    expect(loadState.mock.calls.some(([id]) => id === "conv-river")).toBe(false);
+    expect(document.getElementById("reaction-announcer")).not.toHaveTextContent("Sent in your RCS chat.");
+  });
+
+  it("does not follow after the user switches conversations during the send", async () => {
+    const { release } = await openSend();
+    fireEvent.click(await screen.findByText("5556"));
+    await release();
+    await waitFor(() => expect(screen.getByText("Short code")).toBeInTheDocument());
+    expect(document.getElementById("reaction-announcer")).not.toHaveTextContent("Sent in your RCS chat.");
+  });
+
+  it("does not follow after navigating away and back during the send", async () => {
+    const { release, loadState } = await openSend();
+    fireEvent.click(await screen.findByText("5556"));
+    await screen.findByText("Short code");
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-conversation-id="conv-aurora"]')!);
+    await release();
+    expect(loadState.mock.calls.some(([id]) => id === "conv-river")).toBe(false);
+    expect(document.getElementById("reaction-announcer")).not.toHaveTextContent("Sent in your RCS chat.");
+  });
+
+  it("restores composer focus after it blurs during the send", async () => {
+    const { textarea, release } = await openSend();
+    textarea.blur();
+    await release();
+    await waitFor(() => expect(document.getElementById("composer-textarea")).toHaveFocus());
+  });
+
+  it("does not steal focus moved after the redirect before its animation frame", async () => {
+    const { release } = await openSend();
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    await release();
+    const button = document.createElement("button");
+    document.body.append(button);
+    button.focus();
+    act(() => { for (const frame of frames) frame(0); });
+    expect(button).toHaveFocus();
+    button.remove();
+    raf.mockRestore();
+  });
+
+  it("does not follow when the user types more during the send", async () => {
+    const { textarea, release, loadState } = await openSend();
+    fireEvent.change(textarea, { target: { value: "More text" } });
+    await release();
+    await waitFor(() => expect(textarea).toHaveValue("More text"));
+    expect(document.getElementById("reaction-announcer")).not.toHaveTextContent("Sent in your RCS chat.");
+    expect(loadState.mock.calls.some(([id]) => id === "conv-river")).toBe(false);
+  });
+
+  it("does not follow a create-not-rcs result", async () => {
+    const { release, loadState } = await openSend("", "create_not_rcs");
+    await release();
+    expect(loadState.mock.calls.some(([id]) => id === "conv-river")).toBe(false);
+  });
+
+  it("does not follow when the user opens Settings during the send", async () => {
+    const { release, loadState } = await openSend();
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await release();
+    expect(document.getElementById("settings-view")).toBeInTheDocument();
+    expect(loadState.mock.calls.some(([id]) => id === "conv-river")).toBe(false);
+  });
+
+  it.each(["?window=composer&conversationId=conv-aurora", "?window=composer&conversationId=conv-aurora&head=1", "?head=1"])("does not follow from scoped window %s", async (search) => {
+    const { release, loadState } = await openSend(search);
+    await release();
+    expect(document.getElementById("reaction-announcer")).not.toHaveTextContent("Sent in your RCS chat.");
+    expect(loadState.mock.calls.some(([id]) => id === "conv-river")).toBe(false);
   });
 });

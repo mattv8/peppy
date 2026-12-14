@@ -16,6 +16,8 @@ export type SendAgainHostProps = {
   onUpdateInProgress?(error: unknown): void;
   /** The conversation's "jump to latest" action, used when a sent-again row is not rendered. */
   onGoToLatest(): void;
+  /** `onOpenConversation`: main window only. Omit it in ACL-scoped windows; `Show` is then left out for copies in another conversation. */
+  onOpenConversation?(conversationId: string, messageId: string): void;
   children: ReactNode;
 };
 
@@ -23,12 +25,12 @@ export type SendAgainHostProps = {
  * Owns the Send again popover and the store behind it. The store is React state and refs in this component
  * (no module state), so it lives exactly as long as the conversation view that renders it.
  */
-export function SendAgainHost({ conversation, gateways, routeLabel, serverOffline, writesPaused = false, onUpdateInProgress, onGoToLatest, children }: SendAgainHostProps) {
+export function SendAgainHost({ conversation, gateways, routeLabel, serverOffline, writesPaused = false, onUpdateInProgress, onGoToLatest, onOpenConversation, children }: SendAgainHostProps) {
   const [open, setOpen] = useState<OpenState>();
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
   const inFlight = useRef(new Set<string>());
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(() => new Map());
-  const [sentAgain, setSentAgain] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const [sentAgain, setSentAgain] = useState<ReadonlyMap<string, { messageId: string; conversationId?: string }>>(() => new Map());
   const doneFocus = useRef<{ messageId: string; timer: number } | undefined>(undefined);
   const messages = conversation?.messages;
   const found = open ? messages?.find((message) => message.id === open.messageId) : undefined;
@@ -65,7 +67,11 @@ export function SendAgainHost({ conversation, gateways, routeLabel, serverOfflin
       setOpen((current) => current?.messageId === message.id ? undefined : { messageId: message.id, trigger });
     },
     close: (messageId) => setOpen((current) => current?.messageId === messageId ? undefined : current),
-    showSentAgain: (messageId) => {
+    showSentAgain: (messageId, conversationId) => {
+      if (conversationId && conversationId !== conversation?.id && onOpenConversation) {
+        onOpenConversation(conversationId, messageId);
+        return;
+      }
       const row = Array.from(document.querySelectorAll<HTMLElement>("[data-message-id]")).find((element) => element.dataset.messageId === messageId)
         ?? Array.from(document.querySelectorAll<HTMLElement>("[data-resend-attempts]")).find((element) => element.dataset.resendAttempts?.split(" ").includes(messageId));
       if (!row) {
@@ -76,7 +82,10 @@ export function SendAgainHost({ conversation, gateways, routeLabel, serverOfflin
       row.tabIndex = -1;
       row.focus();
     },
-    sentAgainFor: (messageId) => sentAgain.get(messageId),
+    sentAgainFor: (messageId) => sentAgain.get(messageId)?.messageId,
+    sentAgainConversationFor: (messageId) => sentAgain.get(messageId)?.conversationId,
+    crossConversationId: (conversationId) => conversationId && conversationId !== conversation?.id ? conversationId : undefined,
+    canShowSentAgain: (conversationId) => !conversationId || conversationId === conversation?.id || onOpenConversation !== undefined,
     isPending: (messageId) => pending.has(messageId),
     errorFor: (messageId) => errors.get(messageId),
     startCall: (messageId) => {
@@ -89,7 +98,7 @@ export function SendAgainHost({ conversation, gateways, routeLabel, serverOfflin
     settleCall: (messageId, outcome: SendAgainOutcome) => {
       inFlight.current.delete(messageId);
       setPending(new Set(inFlight.current));
-      if (outcome.kind === "sent") setSentAgain((current) => new Map(current).set(messageId, outcome.messageId));
+      if (outcome.kind === "sent") setSentAgain((current) => new Map(current).set(messageId, { messageId: outcome.messageId, conversationId: outcome.conversationId && outcome.conversationId !== conversation?.id ? outcome.conversationId : undefined }));
       if (outcome.kind === "failed") setErrors((current) => new Map(current).set(messageId, outcome.code));
     },
     requestDoneFocus: (messageId) => {
@@ -103,7 +112,7 @@ export function SendAgainHost({ conversation, gateways, routeLabel, serverOfflin
       doneFocus.current = undefined;
       return true;
     },
-  }), [pending, errors, sentAgain, onGoToLatest, writesPaused, onUpdateInProgress]);
+  }), [pending, errors, sentAgain, onGoToLatest, writesPaused, onUpdateInProgress, conversation?.id, onOpenConversation]);
 
   return <SendAgainStoreContext.Provider value={store}>
     {children}

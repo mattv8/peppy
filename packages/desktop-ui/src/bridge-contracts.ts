@@ -99,7 +99,7 @@ export type MediaPageItem = { messageId: string; senderAddress?: string; timesta
 export type MediaPage = { items: MediaPageItem[]; nextCursor?: MediaCursor };
 export type MediaPageAround = { target: MediaPageItem; newer: MediaPageItem[]; older: MediaPageItem[]; newerCursor?: MediaCursor; olderCursor?: MediaCursor };
 export type MediaOpen = { state: "ready"; url: string; mediaType: string; byteSize: number } | { state: "pending" };
-export type SendResultView = { accepted: boolean; status: MessageStatus; reason?: "members_changed" | "update_required" | "withdrawn" | "create_unconfirmed" | "create_not_rcs" | string; refusedAttachmentIds?: string[]; revision?: string; parts?: number; group?: { members: string[]; memberRevision: string } };
+export type SendResultView = { accepted: boolean; status: MessageStatus; conversationId?: string; reason?: "members_changed" | "update_required" | "withdrawn" | "create_unconfirmed" | "create_not_rcs" | string; refusedAttachmentIds?: string[]; revision?: string; parts?: number; group?: { members: string[]; memberRevision: string } };
 /** Attachments are authoritative host views for the draft. */
 export type Draft = DraftView;
 export type PastedImage = { bytes: ArrayBuffer; name: string; mediaType: string };
@@ -302,7 +302,7 @@ export interface DesktopBridge {
   send_draft(input: SendDraftInput): Promise<SendResultView>;
   cancel_send?(input: { messageId: string }): Promise<SendCancellationView>;
   /** Creates a new outgoing message for the original's content on the given carrier route. Never automatic. Rejects with `already-sent-again`, `route-unavailable`, `attachments-unavailable` or `offline`. */
-  send_again(input: { messageId: string; gatewayId: string; simId: string }): Promise<{ messageId: string }>;
+  send_again(input: { messageId: string; gatewayId: string; simId: string }): Promise<{ messageId: string; conversationId?: string }>;
   react_to_message?(input: { messageId: string; emoji: string | null }): Promise<ReactionSubmitView>;
   dismiss_reaction_request?(input: { requestId: string }): Promise<void>;
   open_emoji_picker?(): Promise<void>;

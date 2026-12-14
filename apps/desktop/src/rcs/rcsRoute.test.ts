@@ -25,6 +25,29 @@ function snapshot(): DesktopSnapshot {
 }
 
 describe("currentRcsRoute", () => {
+  it("uses explicitly sourced sibling eligibility for an SMS-only row", () => {
+    const value = snapshot();
+    value.conversations[0].participants = undefined;
+    value.rcsStatus!.eligibilities[0].conversationId = "rcs-thread";
+    value.rcsStatus!.eligibilities[0].sourceConversationId = "conversation-a";
+    const input = { snapshot: value, activeConversationId: "conversation-a", gatewayId: "gateway-a", nowMs: 149, locked: false };
+    expect(currentRcsRoute(input)).toEqual({ current: true, expiresAtMs: 150 });
+    expect(rcsSendBlock(input)).toEqual({ kind: "none" });
+  });
+
+  it.each(["active participants", "active group", "different source", "missing source"] as const)("rejects sibling eligibility for %s", (kind) => {
+    const value = snapshot();
+    value.conversations[0].participants = ["+15551234567"];
+    value.rcsStatus!.eligibilities[0].conversationId = "sibling";
+    value.rcsStatus!.eligibilities[0].sourceConversationId = "conversation-a";
+    const group = { members: ["one", "two"], state: "live" as const, memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, canChangeName: false, memberChanges: [], memberChangeSettling: false, notices: [] };
+    if (kind === "active participants") value.conversations[0].participants = ["one", "two"];
+    if (kind === "active group") value.conversations[0].group = group;
+    if (kind === "different source") value.rcsStatus!.eligibilities[0].sourceConversationId = "another";
+    if (kind === "missing source") value.rcsStatus!.eligibilities[0].sourceConversationId = undefined;
+    expect(currentRcsRoute({ snapshot: value, activeConversationId: "conversation-a", gatewayId: "gateway-a", nowMs: 149, locked: false })).toEqual({ current: false });
+  });
+
   it("uses the earliest current gateway and conversation eligibility expiry", () => {
     expect(currentRcsRoute({ snapshot: snapshot(), activeConversationId: "conversation-a", gatewayId: "gateway-a", nowMs: 149, locked: false }))
       .toEqual({ current: true, expiresAtMs: 150 });

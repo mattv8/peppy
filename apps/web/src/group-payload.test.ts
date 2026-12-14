@@ -204,6 +204,14 @@ describe("Peppy-sent RCS read messages", () => {
 });
 
 describe("parseSendResult", () => {
+  it("preserves a non-empty destination conversation", () => {
+    expect(parseSendResult({ accepted: true, status: "sent", conversationId: "rcs" }).conversationId).toBe("rcs");
+  });
+
+  it.each([undefined, "", null, 3])("omits an invalid destination conversation %s", (conversationId) => {
+    expect(parseSendResult({ accepted: true, status: "sent", conversationId })).not.toHaveProperty("conversationId");
+  });
+
   it("keeps the members-changed refusal with the list the user must review", () => {
     expect(parseSendResult({ accepted: false, status: "failed-before-submit", reason: "members_changed", group: { members: ["+15551230001", "+15551230003"], memberRevision: "6" } })).toEqual({
       accepted: false,
