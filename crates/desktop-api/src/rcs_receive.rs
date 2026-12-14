@@ -1,7 +1,8 @@
+use crate::send_recovery::sent_again_view;
 use crate::{
     AttachmentStateDto, AttachmentView, MessageReplyView, MessageSender, MessageStatus,
     MessageTransport, MessageView, RcsAttachmentState, RcsSendStatus, SendCancellationStateDto,
-    SendCancellationView, SentAgainView, message_view as base_message_view, send_recovery_view,
+    SendCancellationView, message_view as base_message_view, send_recovery_view,
 };
 use peppy_client_core::{
     Client, Direction, Error, Message, MessageReplySummary, PageRcsProjection, RcsMediaReceiveView,
@@ -266,11 +267,7 @@ pub fn message_view_in_page(
     view.sent_again = if displays_as_rcs {
         None
     } else {
-        message
-            .sent_again_message_id
-            .map(|message_id| SentAgainView {
-                message_id: message_id.to_string(),
-            })
+        sent_again_view(client, message)?
     };
     view.send_recovery = if displays_as_rcs {
         None

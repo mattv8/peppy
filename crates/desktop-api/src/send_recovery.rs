@@ -30,6 +30,30 @@ pub struct SendRecoveryView {
 #[serde(rename_all = "camelCase")]
 pub struct SentAgainView {
     pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub conversation_id: Option<String>,
+}
+
+pub(crate) fn sent_again_view(
+    client: &Client,
+    message: &Message,
+) -> Result<Option<SentAgainView>, Error> {
+    let Some(message_id) = message.sent_again_message_id else {
+        return Ok(None);
+    };
+    let original = message.payload.record.conversation_id;
+    let original_effective = client.conversation_redirect(original)?.unwrap_or(original);
+    let conversation_id = if let Some(copy) = message.sent_again_conversation_id {
+        let effective = client.conversation_redirect(copy)?.unwrap_or(copy);
+        (effective != original_effective).then(|| effective.to_string())
+    } else {
+        None
+    };
+    Ok(Some(SentAgainView {
+        message_id: message_id.to_string(),
+        conversation_id,
+    }))
 }
 
 /// Projects the recovery state of one message. `revoked_devices` is the host's verified roster
@@ -60,11 +84,7 @@ pub fn send_recovery_view(
         }
         _ => return Ok(None),
     };
-    let sent_again = message
-        .sent_again_message_id
-        .map(|message_id| SentAgainView {
-            message_id: message_id.to_string(),
-        });
+    let sent_again = sent_again_view(client, message)?;
     // The core refuses a copy for any group conversation; `group_view` is the closest public fact.
     // It also reports a one-member roster as a group, which only hides the button (never shows one
     // the core would refuse). A route the core cannot establish (`None`) is shown but not offered.
@@ -315,9 +335,45 @@ mod tests {
         assert_eq!(
             view.sent_again,
             Some(SentAgainView {
-                message_id: copy.to_string()
+                message_id: copy.to_string(),
+                conversation_id: None,
             })
         );
+    }
+
+    #[test]
+    fn copy_conversation_is_only_serialized_when_different_in_both_projections() {
+        let fixture = fixture();
+        let original = ConversationId::new();
+        let other = ConversationId::new();
+        let mut outgoing = message(Transport::Sms, Direction::Outgoing, original);
+        outgoing.send_state = Some(SendState::FailedBeforeSubmission);
+        let copy = MessageId::new();
+        outgoing.sent_again_message_id = Some(copy);
+        for (conversation, expected) in [
+            (original, serde_json::json!({"messageId": copy.to_string()})),
+            (
+                other,
+                serde_json::json!({"messageId": copy.to_string(), "conversationId": other.to_string()}),
+            ),
+        ] {
+            outgoing.sent_again_conversation_id = Some(conversation);
+            let recovery = send_recovery_view(&fixture.client, &outgoing, &HashSet::new())
+                .unwrap()
+                .unwrap();
+            assert_eq!(serde_json::to_value(recovery.sent_again).unwrap(), expected);
+            let replies =
+                crate::rcs_receive::page_reply_summaries(&fixture.client, &[&outgoing]).unwrap();
+            let view = crate::rcs_receive::message_view_in_page(
+                &fixture.client,
+                &outgoing,
+                vec![],
+                &HashSet::new(),
+                &replies,
+            )
+            .unwrap();
+            assert_eq!(serde_json::to_value(view.sent_again).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -380,6 +436,7 @@ mod tests {
             can_send_again: false,
             sent_again: Some(SentAgainView {
                 message_id: "message-copy".into(),
+                conversation_id: None,
             }),
         };
         assert_eq!(

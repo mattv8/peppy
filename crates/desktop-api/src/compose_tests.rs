@@ -152,6 +152,359 @@ fn saved_draft(client: &Client, recipients: Vec<&str>) -> ComposeDraft {
         .unwrap()
 }
 
+const SPLIT_PEER: &str = "+12025550123";
+
+fn split_conversations(fixture: &Fixture) -> (ConversationId, ConversationId) {
+    let rcs = ConversationId::new();
+    let sibling = ConversationId::new();
+    for (conversation, provider) in [(rcs, "linked"), (sibling, "sibling")] {
+        fixture
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: Some(conversation),
+                sender_address: SPLIT_PEER.into(),
+                body: provider.into(),
+                provider_message_id: Some(provider.into()),
+                imported: false,
+            })
+            .unwrap();
+    }
+    let db = rusqlite::Connection::open(fixture._directory.path().join("compose.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+    )
+    .unwrap();
+    let (id, payload): (String, String) = db
+        .query_row(
+            "SELECT id,payload FROM messages WHERE effective_conversation_id=?",
+            [rcs.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let mut payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    payload["transport"] = serde_json::json!("rcs");
+    db.execute(
+        "UPDATE messages SET payload=? WHERE id=?",
+        rusqlite::params![payload.to_string(), id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO rcs_link_status_projection VALUES(?,'linked',1,1,1,1000,1,1,1)",
+        [GATEWAY_ID],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO metadata(k,v) VALUES(?,?)",
+        rusqlite::params![format!("rcs_linked_since_v1/{GATEWAY_ID}"), "1000"],
+    )
+    .unwrap();
+    db.execute("INSERT INTO rcs_link_eligibility_projection(gateway_device_id,conversation_id,eligibility,feature_bits,mapping_revision,observed_at_ms,producer_sequence) VALUES(?,?,'eligible',1,1,1000,1)",
+        rusqlite::params![GATEWAY_ID, rcs.to_string()]).unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .resolve_send_conversation_for_route(
+                sibling,
+                &[SPLIT_PEER.into()],
+                &GatewayRoute::Carrier {
+                    gateway_device_id: GATEWAY_ID.parse().unwrap(),
+                    subscription_id: "sim".into()
+                }
+            )
+            .unwrap(),
+        rcs
+    );
+    (rcs, sibling)
+}
+
+fn split_draft(
+    client: &Client,
+    conversation: ConversationId,
+    attachments: Vec<AttachmentId>,
+) -> ComposeDraft {
+    let draft = client.create_compose_draft(Some(conversation)).unwrap();
+    client
+        .save_compose_draft(
+            draft.draft_id,
+            draft.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "reply".into(),
+                recipients: vec![SPLIT_PEER.into()],
+                attachment_ids: attachments,
+                route: Some(GatewayRoute::Carrier {
+                    gateway_device_id: GATEWAY_ID.parse().unwrap(),
+                    subscription_id: "sim".into(),
+                }),
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn split_send_again_reports_and_projects_the_copy_conversation() {
+    let fixture = fixture();
+    let (rcs, sibling) = split_conversations(&fixture);
+    let old_phone = DeviceId::new();
+    let original = fixture
+        .client
+        .queue_send(
+            peppy_client_core::OutgoingSms {
+                conversation_id: sibling,
+                recipients: vec![SPLIT_PEER.into()],
+                body: "original".into(),
+            },
+            GatewayRoute::Carrier {
+                gateway_device_id: old_phone,
+                subscription_id: "sim".into(),
+            },
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(fixture._directory.path().join("compose.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+    )
+    .unwrap();
+    db.execute("INSERT INTO send_status(command_id,producer_device_id,producer_sequence,state,status_at_ms,refusal_reason) VALUES(?,?,1,'failed_before_submission',NULL,NULL)",
+        rusqlite::params![original.command_id.to_string(), old_phone.to_string()]).unwrap();
+    let phones = [gateway(GatewayAvailability::Connected)];
+    let result = send_again(
+        &fixture.client,
+        &SendAgainInput {
+            message_id: original.message_id.to_string(),
+            gateway_id: GATEWAY_ID.into(),
+            sim_id: "sim".into(),
+        },
+        Some(&phones),
+        &Default::default(),
+    )
+    .unwrap_or_else(|_| panic!("copy must send"));
+    assert_eq!(result.conversation_id, Some(rcs.to_string()));
+    let original = fixture
+        .client
+        .message_by_id(original.message_id)
+        .unwrap()
+        .unwrap();
+    let recovery = crate::send_recovery_view(&fixture.client, &original, &Default::default())
+        .unwrap()
+        .unwrap();
+    let expected =
+        serde_json::json!({"messageId": result.message_id, "conversationId": rcs.to_string()});
+    assert_eq!(serde_json::to_value(recovery.sent_again).unwrap(), expected);
+    let view =
+        crate::rcs_receive::message_view(&fixture.client, &original, vec![], &Default::default())
+            .unwrap();
+    assert_eq!(serde_json::to_value(view.sent_again).unwrap(), expected);
+}
+
+#[test]
+fn split_draft_sends_report_the_effective_conversation() {
+    let fixture = fixture();
+    let (rcs, sibling) = split_conversations(&fixture);
+    let gateways = [gateway(GatewayAvailability::Connected)];
+    let draft = split_draft(&fixture.client, sibling, vec![]);
+    let result = send_draft(&fixture.client, &input(&draft), Some(&gateways))
+        .unwrap_or_else(|_| panic!("split draft must send"));
+    assert!(result.accepted);
+    assert_eq!(result.conversation_id, Some(rcs.to_string()));
+    let draft = split_draft(&fixture.client, rcs, vec![]);
+    let result = send_draft(&fixture.client, &input(&draft), Some(&gateways))
+        .unwrap_or_else(|_| panic!("same conversation draft must send"));
+    assert!(result.accepted);
+    assert_eq!(result.conversation_id, None);
+}
+
+#[test]
+fn split_accepted_draft_reports_the_effective_conversation_on_replay() {
+    let fixture = fixture();
+    let (rcs, sibling) = split_conversations(&fixture);
+    let gateways = [gateway(GatewayAvailability::Connected)];
+    let draft = split_draft(&fixture.client, sibling, vec![]);
+    let ready = prepared(prepare_draft_send(
+        &fixture.client,
+        &input(&draft),
+        Some(&gateways),
+    ));
+    let draft_id = ready.id.parse().unwrap();
+    mark_synced(&fixture.client, draft_id);
+    let command = fixture
+        .client
+        .begin_draft_send(draft_id, ready.expected_revision.parse().unwrap(), None)
+        .unwrap()
+        .remote
+        .unwrap()
+        .command_id;
+    for _ in 0..2 {
+        let result = send_draft_accepted(&fixture.client, &ready, command)
+            .unwrap_or_else(|_| panic!("accepted split draft must send"));
+        assert!(result.accepted);
+        assert_eq!(result.conversation_id, Some(rcs.to_string()));
+    }
+}
+
+#[test]
+fn split_rcs_media_preflight_ignores_the_mms_size_limit() {
+    let fixture = fixture();
+    let (rcs, sibling) = split_conversations(&fixture);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let db = rusqlite::Connection::open(fixture._directory.path().join("compose.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE rcs_link_status_projection SET observed_at_ms=?",
+        [now_ms],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE rcs_link_eligibility_projection SET observed_at_ms=?",
+        [now_ms],
+    )
+    .unwrap();
+    let source = fixture._directory.path().join("large.bin");
+    std::fs::write(&source, vec![42; 98_304]).unwrap();
+    let attachment = fixture
+        .client
+        .prepare_attachment(&source, "application/octet-stream", "large.bin")
+        .unwrap();
+    let draft = split_draft(&fixture.client, sibling, vec![attachment.attachment_id]);
+    let mut phone = gateway(GatewayAvailability::Connected);
+    phone.mms_max_bytes = Some(100);
+    let snapshot = crate::rcs_status::snapshot_at(
+        &fixture.client,
+        &[phone.clone()],
+        &Default::default(),
+        crate::rcs_status::SnapshotAccess {
+            active_conversation: Some(sibling),
+            active_is_existing: true,
+            roster_validated: true,
+            unlocked: true,
+            now_ms,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        snapshot
+            .eligibilities
+            .iter()
+            .any(|p| p.conversation_id == rcs.to_string()
+                && p.source_conversation_id == Some(sibling.to_string()))
+    );
+    assert_eq!(crate::rcs_status::typing_target(&snapshot, sibling), None);
+    assert_eq!(crate::rcs_status::typing_target(&snapshot, rcs), None);
+    let ready = prepared(prepare_draft_send(
+        &fixture.client,
+        &input(&draft),
+        Some(&[phone.clone()]),
+    ));
+    assert!(
+        prepared_draft_send_parts(&fixture.client, &ready, Some(&[phone.clone()]))
+            .unwrap_or_else(|_| panic!("RCS media must not be planned as MMS"))
+            .is_none()
+    );
+    let sent = queue_prepared_draft_send(&fixture.client, &ready, Some(&[phone]))
+        .unwrap_or_else(|_| panic!("RCS media must queue"));
+    assert!(sent.accepted);
+    assert!(sent.parts.is_none());
+    assert_eq!(sent.conversation_id, Some(rcs.to_string()));
+}
+
+#[test]
+fn split_eligible_sms_projection_allows_rcs_media_without_typing_redirect() {
+    let fixture = fixture();
+    let (rcs, sibling) = split_conversations(&fixture);
+    let db = rusqlite::Connection::open(fixture._directory.path().join("compose.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+    )
+    .unwrap();
+    let (id, payload): (String, String) = db
+        .query_row(
+            "SELECT id,payload FROM messages WHERE effective_conversation_id=?",
+            [rcs.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let mut payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    payload["transport"] = serde_json::json!("sms");
+    db.execute(
+        "UPDATE messages SET payload=? WHERE id=?",
+        rusqlite::params![payload.to_string(), id],
+    )
+    .unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    db.execute(
+        "UPDATE rcs_link_status_projection SET observed_at_ms=?",
+        [now_ms],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE rcs_link_eligibility_projection SET observed_at_ms=?",
+        [now_ms],
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.client.messages(rcs).unwrap()[0].payload.transport,
+        Transport::Sms
+    );
+    let mut phone = gateway(GatewayAvailability::Connected);
+    phone.mms_max_bytes = Some(100);
+    let snapshot = crate::rcs_status::snapshot_at(
+        &fixture.client,
+        &[phone.clone()],
+        &Default::default(),
+        crate::rcs_status::SnapshotAccess {
+            active_conversation: Some(sibling),
+            active_is_existing: true,
+            roster_validated: true,
+            unlocked: true,
+            now_ms,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        snapshot
+            .eligibilities
+            .iter()
+            .any(|p| p.conversation_id == rcs.to_string()
+                && p.source_conversation_id == Some(sibling.to_string())
+                && p.eligibility == crate::rcs_status::RcsEligibilityState::Eligible)
+    );
+    assert_eq!(crate::rcs_status::typing_target(&snapshot, sibling), None);
+    assert_eq!(crate::rcs_status::typing_target(&snapshot, rcs), None);
+    let source = fixture._directory.path().join("oversized.bin");
+    std::fs::write(&source, vec![42; 98_304]).unwrap();
+    let attachment = fixture
+        .client
+        .prepare_attachment(&source, "application/octet-stream", "oversized.bin")
+        .unwrap();
+    let draft = split_draft(&fixture.client, sibling, vec![attachment.attachment_id]);
+    let ready = prepared(prepare_draft_send(
+        &fixture.client,
+        &input(&draft),
+        Some(&[phone.clone()]),
+    ));
+    assert!(
+        prepared_draft_send_parts(&fixture.client, &ready, Some(&[phone.clone()]))
+            .unwrap_or_else(|_| panic!("RCS media must not be planned as MMS"))
+            .is_none()
+    );
+    let sent = queue_prepared_draft_send(&fixture.client, &ready, Some(&[phone]))
+        .unwrap_or_else(|_| panic!("RCS media must queue"));
+    assert!(sent.accepted);
+    assert!(sent.parts.is_none());
+    assert_eq!(sent.conversation_id, Some(rcs.to_string()));
+}
+
 #[test]
 fn compose_intent_adapters_normalize_and_check_draft_ownership() {
     let fixture = fixture();

@@ -332,6 +332,7 @@ fn send_recovery_json_is_unchanged() {
         can_send_again: false,
         sent_again: Some(SentAgainView {
             message_id: "copy-1".into(),
+            conversation_id: None,
         }),
     };
     assert_eq!(
@@ -344,7 +345,8 @@ fn send_recovery_json_is_unchanged() {
     );
     assert_eq!(
         wire(&SentAgainView {
-            message_id: "copy-1".into()
+            message_id: "copy-1".into(),
+            conversation_id: None,
         }),
         json!({"messageId": "copy-1"})
     );
@@ -490,10 +492,12 @@ fn message_json_is_unchanged() {
             can_send_again: false,
             sent_again: Some(SentAgainView {
                 message_id: "copy-1".into(),
+                conversation_id: None,
             }),
         }),
         sent_again: Some(SentAgainView {
             message_id: "copy-2".into(),
+            conversation_id: None,
         }),
         reactions: Some(vec![MessageReactionView {
             emoji: "👍".into(),

@@ -144,6 +144,7 @@ fn the_sending_device_offers_one_copy_after_its_phone_is_removed() {
     )
     .ok()
     .unwrap();
+    assert_eq!(copy.conversation_id, None);
 
     let after = fixture.client.message_by_id(original).unwrap().unwrap();
     let view = send_recovery_view(&fixture.client, &after, &roster)
@@ -505,9 +506,18 @@ fn the_command_input_and_result_use_camel_case_fields() {
     assert_eq!(input.sim_id, "sim-1");
     assert_eq!(
         serde_json::to_value(compose::SendAgainResultView {
-            message_id: "message-2".into()
+            message_id: "message-2".into(),
+            conversation_id: None,
         })
         .unwrap(),
         serde_json::json!({"messageId": "message-2"})
+    );
+    assert_eq!(
+        serde_json::to_value(compose::SendAgainResultView {
+            message_id: "message-2".into(),
+            conversation_id: Some("conversation-2".into()),
+        })
+        .unwrap(),
+        serde_json::json!({"messageId": "message-2", "conversationId": "conversation-2"})
     );
 }

@@ -59,7 +59,7 @@ export type OwnReactionRequestView = { requestId: string,
  * `null` asks for the user's reaction to be removed.
  */
 emoji: string | null, previousEmoji?: string, state: OwnReactionRequestState, refusal?: OwnReactionRefusal, };
-export type SentAgainView = { messageId: string, };
+export type SentAgainView = { messageId: string, conversationId?: string, };
 export type SendRecoveryView = { kind: SendRecoveryKind, canSendAgain: boolean, 
 /**
  * The "Send again" copy of this message, when this device holds it.
