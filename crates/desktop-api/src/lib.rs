@@ -1132,6 +1132,8 @@ pub struct DraftConflictView {
 pub struct SendResultView {
     /// True only when the send was durably committed to the local encrypted outbox.
     pub accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
     pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

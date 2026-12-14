@@ -48,6 +48,9 @@ pub enum RcsGatewayState {
 #[ts(rename = "RcsConversationEligibility", rename_all = "camelCase")]
 pub struct RcsConversationEligibility {
     pub conversation_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_conversation_id: Option<String>,
     pub gateway_id: String,
     pub eligibility: RcsEligibilityState,
     pub observed_at_ms: String,
@@ -99,11 +102,16 @@ pub fn snapshot_at(
         if access.active_is_existing
             && current_gateway
             && let Some(conversation_id) = access.active_conversation
-            && let Some(projection) =
-                client.rcs_eligibility_projection(conversation_id, gateway_id, access.now_ms)?
+            && let Some(projection) = client.resolved_rcs_eligibility_projection(
+                conversation_id,
+                gateway_id,
+                access.now_ms,
+            )?
         {
             eligibilities.push(RcsConversationEligibility {
                 conversation_id: projection.conversation_id.to_string(),
+                source_conversation_id: (projection.conversation_id != conversation_id)
+                    .then(|| conversation_id.to_string()),
                 gateway_id: projection.gateway_device_id.to_string(),
                 eligibility: match projection.eligibility {
                     RcsEligibility::Eligible => RcsEligibilityState::Eligible,
@@ -146,6 +154,7 @@ pub fn typing_target(
         .iter()
         .filter(|eligibility| {
             eligibility.conversation_id == conversation_id.to_string()
+                && eligibility.source_conversation_id.is_none()
                 && eligibility.eligibility == RcsEligibilityState::Eligible
                 && snapshot.gateways.iter().any(|gateway| {
                     gateway.gateway_id == eligibility.gateway_id
@@ -330,6 +339,7 @@ mod tests {
         .unwrap();
 
         assert!(snapshot.gateways[0].current);
+        assert_eq!(snapshot.eligibilities[0].source_conversation_id, None);
         assert_eq!(
             snapshot.eligibilities[0].eligibility,
             RcsEligibilityState::Eligible
@@ -485,6 +495,7 @@ mod tests {
     ) -> RcsConversationEligibility {
         RcsConversationEligibility {
             conversation_id: conversation.to_string(),
+            source_conversation_id: None,
             gateway_id: gateway.to_string(),
             eligibility,
             observed_at_ms: "1".into(),
@@ -575,6 +586,22 @@ mod tests {
             )],
         );
         assert_eq!(typing_target(&snapshot, conversation), Some(gateway));
+    }
+
+    #[test]
+    fn typing_target_rejects_sibling_projection() {
+        let conversation = ConversationId::new();
+        let sibling = ConversationId::new();
+        let gateway = DeviceId::new();
+        let mut entry = eligibility_entry(conversation, gateway, RcsEligibilityState::Eligible);
+        assert_eq!(entry.source_conversation_id, None);
+        entry.source_conversation_id = Some(sibling.to_string());
+        let snapshot = snapshot_of(
+            vec![gateway_entry(gateway, RcsGatewayState::Linked, true)],
+            vec![entry],
+        );
+        assert_eq!(typing_target(&snapshot, conversation), None);
+        assert_eq!(typing_target(&snapshot, sibling), None);
     }
 
     #[test]

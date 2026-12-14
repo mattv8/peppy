@@ -3,5 +3,5 @@
 export type RcsGatewayState = "linked" | "unlinked" | "needs_relink" | "signed_out" | "unavailable";
 export type RcsEligibilityState = "eligible" | "not_eligible" | "unknown";
 export type RcsGatewayStatus = { gatewayId: string, state: RcsGatewayState, current: boolean, available: boolean, healthy: boolean, phoneResponsive: boolean, observedAtMs: string, capabilityRevision: string, expiresAtMs?: string, };
-export type RcsConversationEligibility = { conversationId: string, gatewayId: string, eligibility: RcsEligibilityState, observedAtMs: string, mappingRevision: string, expiresAtMs?: string, };
+export type RcsConversationEligibility = { conversationId: string, sourceConversationId?: string, gatewayId: string, eligibility: RcsEligibilityState, observedAtMs: string, mappingRevision: string, expiresAtMs?: string, };
 export type RcsStatusSnapshot = { gateways: Array<RcsGatewayStatus>, eligibilities: Array<RcsConversationEligibility>, };

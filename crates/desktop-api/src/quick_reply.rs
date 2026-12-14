@@ -121,7 +121,21 @@ pub fn queue_quick_reply(
     match input.route {
         GatewayRoute::Carrier { .. } => validate_carrier_route(client, &input, gateway)?,
         GatewayRoute::RcsLink { gateway_device_id } => {
-            validate_rcs_route(client, input.conversation_id, gateway_device_id)?;
+            let context = client
+                .quick_reply_context(input.conversation_id)
+                .map_err(ComposeError::Core)?;
+            let target = if context.recipients.len() == 1 {
+                client
+                    .resolve_send_conversation_for_route(
+                        input.conversation_id,
+                        &context.recipients,
+                        &input.route,
+                    )
+                    .map_err(ComposeError::Core)?
+            } else {
+                input.conversation_id
+            };
+            validate_rcs_route(client, target, gateway_device_id)?;
         }
     }
     client.queue_quick_reply(input).map_err(ComposeError::Core)

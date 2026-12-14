@@ -484,6 +484,8 @@ pub struct SendAgainResultView {
     /// The new message: an ordinary message with its own id. The link to the original is recorded
     /// on this device only.
     pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
 }
 
 /// Core refusals that mean the chosen carrier route cannot take this copy.
@@ -544,9 +546,31 @@ pub fn send_again(
     let queued = client
         .send_again(original, route)
         .map_err(send_again_error)?;
+    let conversation_id = different_conversation(
+        client,
+        message.payload.record.conversation_id,
+        queued.conversation_id,
+    )?;
     Ok(SendAgainResultView {
         message_id: queued.message_id.to_string(),
+        conversation_id,
     })
+}
+
+fn different_conversation(
+    client: &Client,
+    original: ConversationId,
+    queued: ConversationId,
+) -> Result<Option<String>, ComposeError> {
+    let original = client
+        .conversation_redirect(original)
+        .map_err(ComposeError::Core)?
+        .unwrap_or(original);
+    let queued = client
+        .conversation_redirect(queued)
+        .map_err(ComposeError::Core)?
+        .unwrap_or(queued);
+    Ok((queued != original).then(|| queued.to_string()))
 }
 
 fn route_unavailable() -> ComposeError {
@@ -625,8 +649,17 @@ pub fn send_draft_accepted(
             source,
             current_revision: revision,
         })?;
+    let queued_conv = client
+        .command_conversation_id(command_id)
+        .map_err(ComposeError::Core)?;
+    let input_conv = ConversationId::from_str(&input.conversation_id).ok();
+    let conversation_id = match (input_conv, queued_conv) {
+        (Some(original), Some(queued)) => different_conversation(client, original, queued)?,
+        _ => None,
+    };
     Ok(SendResultView {
         accepted: true,
+        conversation_id,
         status: "queued-local",
         reason: None,
         revision: Some((revision + 1).to_string()),
@@ -743,17 +776,15 @@ pub fn prepare_draft_send(
     let attachment_info = load_attachment_infos(client, &attachment_ids)?;
     check_attachments(client, &attachment_ids)?;
     let rcs_media_route = !attachment_info.is_empty()
-        && (latest_transport == Some(Transport::Rcs)
-            || group
-                .as_ref()
-                .is_some_and(|group| is_active_group_link(group.state))
-            || group_creation_media_route(
-                client,
-                group.as_ref(),
-                gateway_id,
-                recipients.len(),
-                input.group_create_confirm_duplicate.unwrap_or(false),
-            )?);
+        && rcs_media_route_for_conversation(
+            client,
+            stored.conversation_id,
+            &recipients,
+            latest_transport,
+            group.as_ref(),
+            &route,
+            input.group_create_confirm_duplicate.unwrap_or(false),
+        )?;
     let requires_mms = !rcs_media_route
         && compose_transport(&recipients, &stored.text, !attachment_info.is_empty())
             == Transport::Mms;
@@ -1097,9 +1128,7 @@ fn queue_prepared_draft_send(
         parts,
         reply_to,
     };
-    let sent = client
-        .send_compose_draft_with_options(draft_id, revision, options)
-        .map(|_| ());
+    let sent = client.send_compose_draft_with_options(draft_id, revision, options);
     if matches!(sent, Err(CoreError::GroupMembersChanged)) {
         let group =
             group_refusal_view(client, stored.conversation_id).map_err(ComposeError::Core)?;
@@ -1110,25 +1139,31 @@ fn queue_prepared_draft_send(
     {
         return Err(reply_target_unavailable());
     }
-    if let Err(source) = sent {
-        let current_revision = match &source {
-            CoreError::DraftMoved {
-                current_revision, ..
-            } => *current_revision,
-            _ => client
-                .compose_draft(draft_id)
-                .ok()
-                .flatten()
-                .map(|draft| draft.revision)
-                .unwrap_or(revision),
-        };
-        return Err(ComposeError::AfterRoute {
-            source,
-            current_revision,
-        });
-    }
+    let queued = match sent {
+        Ok(queued) => queued,
+        Err(source) => {
+            let current_revision = match &source {
+                CoreError::DraftMoved {
+                    current_revision, ..
+                } => *current_revision,
+                _ => client
+                    .compose_draft(draft_id)
+                    .ok()
+                    .flatten()
+                    .map(|draft| draft.revision)
+                    .unwrap_or(revision),
+            };
+            return Err(ComposeError::AfterRoute {
+                source,
+                current_revision,
+            });
+        }
+    };
+    let conversation_id =
+        different_conversation(client, stored.conversation_id, queued.conversation_id)?;
     Ok(SendResultView {
         accepted: true,
+        conversation_id,
         status: "queued-local",
         reason: None,
         revision: Some((revision + 1).to_string()),
@@ -1157,11 +1192,56 @@ fn is_active_group_link(state: GroupLinkState) -> bool {
     is_group_route_live(state) || state == GroupLinkState::Proving
 }
 
+fn rcs_media_route_for_conversation(
+    client: &Client,
+    conversation: ConversationId,
+    recipients: &[String],
+    latest_transport: Option<Transport>,
+    group: Option<&peppy_client_core::GroupView>,
+    route: &GatewayRoute,
+    confirm_duplicate: bool,
+) -> Result<bool, ComposeError> {
+    if latest_transport == Some(Transport::Rcs)
+        || group.is_some_and(|group| is_active_group_link(group.state))
+    {
+        return Ok(true);
+    }
+    let route_gateway = match route {
+        GatewayRoute::Carrier {
+            gateway_device_id, ..
+        }
+        | GatewayRoute::RcsLink { gateway_device_id } => *gateway_device_id,
+    };
+    if group.is_none() && recipients.len() == 1 {
+        let target = client
+            .resolve_send_conversation_for_route(conversation, recipients, route)
+            .map_err(ComposeError::Core)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        if target != conversation
+            && (conversation_context(client, target)?.1 == Some(Transport::Rcs)
+                || matches!(client.rcs_eligibility_projection(target, route_gateway, now)
+                .map_err(ComposeError::Core)?, Some(p) if p.eligibility == peppy_client_core::RcsEligibility::Eligible))
+        {
+            return Ok(true);
+        }
+    }
+    group_creation_media_route(
+        client,
+        group,
+        route_gateway,
+        recipients.len(),
+        confirm_duplicate,
+    )
+}
+
 /// Advisory compose policy only. The gateway still owns the one-use create and send permits.
 fn group_creation_media_route(
     client: &Client,
     group: Option<&peppy_client_core::GroupView>,
-    gateway_id: &str,
+    gateway: DeviceId,
     recipient_count: usize,
     confirm_duplicate: bool,
 ) -> Result<bool, ComposeError> {
@@ -1173,8 +1253,6 @@ fn group_creation_media_route(
     }) {
         return Ok(false);
     }
-    let gateway = DeviceId::from_str(gateway_id)
-        .map_err(|_| ui("invalid-route", "The phone ID is invalid."))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1211,6 +1289,7 @@ fn refused_before_submit(
 ) -> SendResultView {
     SendResultView {
         accepted: false,
+        conversation_id: None,
         status: "failed-before-submit",
         reason: Some(reason.code().to_owned()),
         revision: Some(revision.to_string()),
@@ -1257,18 +1336,28 @@ pub fn prepared_draft_send_parts(
         return Ok(None);
     };
     if let Ok(conversation) = ConversationId::from_str(&input.conversation_id)
-        && group_creation_media_route(
-            client,
-            client
-                .group_view(conversation)
-                .map_err(ComposeError::Core)?
-                .as_ref(),
-            gateway_id,
-            input.recipient_ids.len(),
-            input.group_create_confirm_duplicate.unwrap_or(false),
-        )?
+        && let Ok(route) = parse_route(gateway_id, sim_id)
     {
-        return Ok(None);
+        let group = client
+            .group_view(conversation)
+            .map_err(ComposeError::Core)?;
+        let (derived_recipients, latest_transport) = conversation_context(client, conversation)?;
+        let recipients = if input.recipient_ids.is_empty() {
+            derived_recipients
+        } else {
+            input.recipient_ids.clone()
+        };
+        if rcs_media_route_for_conversation(
+            client,
+            conversation,
+            &recipients,
+            latest_transport,
+            group.as_ref(),
+            &route,
+            input.group_create_confirm_duplicate.unwrap_or(false),
+        )? {
+            return Ok(None);
+        }
     }
     let images = input
         .attachment_ids

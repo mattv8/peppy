@@ -2234,6 +2234,7 @@ impl Session {
         self.notify();
         self.request_work();
         Ok(peppy_desktop_api::SendResultView {
+            conversation_id: None,
             accepted: true,
             status: "queued-local",
             reason: None,
