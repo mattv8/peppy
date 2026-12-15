@@ -119,6 +119,10 @@ type Link struct {
 	ticketNow                       func() time.Time
 	sendMessage                     func(context.Context, *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
 	sendReaction                    func(context.Context, *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error)
+	markRead                        func(context.Context, string, string) error
+	reportedReadThrough             map[string]int64
+	pendingReadMarkers              map[string]int64
+	readMarkersDirty                bool
 	addParticipantToRCSGroup        func(context.Context, *gmproto.AddParticipantToRCSGroupRequest) (*gmproto.AddParticipantToRCSGroupResponse, error)
 	removeParticipantFromRCSGroup   func(context.Context, *gmproto.RemoveParticipantFromRCSGroupRequest) (*gmproto.RemoveParticipantFromRCSGroupResponse, error)
 	renameRCSGroup                  func(context.Context, string, string) (*gmproto.UpdateConversationResponse, error)
@@ -474,6 +478,7 @@ func (link *Link) Run() error {
 		return errPersistFailed
 	}
 	link.generation++
+	link.reportedReadThrough, link.pendingReadMarkers, link.readMarkersDirty = nil, nil, false
 	link.retirePhysicalSourceLocked()
 	link.typingIndicators = nil
 	generation := link.generation
@@ -794,6 +799,7 @@ func (link *Link) streamSourceMatchesLocked(source libgm.StreamSource) bool {
 
 func (link *Link) revokeLocked() {
 	link.generation++
+	link.reportedReadThrough, link.pendingReadMarkers, link.readMarkersDirty = nil, nil, false
 	link.ownerVerification = nil
 	link.retirePhysicalSourceLocked()
 	link.clearConversationIndexLocked()

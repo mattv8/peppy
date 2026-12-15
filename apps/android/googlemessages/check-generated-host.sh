@@ -40,12 +40,16 @@ grep -Eq 'commitPreparedReaction\(java\.lang\.String\)' "$signature" || {
 	printf '%s\n' 'generated Link.commitPreparedReaction is missing' >&2
 	return 1 2>/dev/null || exit 1
 }
-for method in prepareGroupMemberChange commitPreparedGroupMemberChange prepareGroupRename commitPreparedGroupRename uploadRcsMedia downloadRcsMedia createRcsGroup; do
+for method in prepareGroupMemberChange commitPreparedGroupMemberChange prepareGroupRename commitPreparedGroupRename uploadRcsMedia downloadRcsMedia createRcsGroup markConversationRead confirmConversationReadMarkers; do
 	grep -Eq "${method}\\(java\\.lang\\.String\\)" "$signature" || {
 		printf '%s\n' "generated Link.$method is missing" >&2
 		return 1 2>/dev/null || exit 1
 	}
 done
+grep -Eq 'pendingConversationReadMarkers\(\)' "$signature" || {
+	printf '%s\n' 'generated Link.pendingConversationReadMarkers is missing' >&2
+	return 1 2>/dev/null || exit 1
+}
 grep -Eq 'ensureConversationIndex\(\)' "$signature" || {
 	printf '%s\n' 'generated Link.ensureConversationIndex is missing' >&2
 	return 1 2>/dev/null || exit 1

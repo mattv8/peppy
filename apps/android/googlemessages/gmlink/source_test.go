@@ -28,24 +28,29 @@ var allowedLibgmCalls = map[string]bool{
 	"SetActiveSession": true,                        // Sends GET_UPDATES to activate the session (link.go); a pre-existing read RPC, not a send or membership call.
 	"UploadMedia":      true, "DownloadMedia": true, // Media transfer method values (media.go).
 	"GetFullSizeImage": true, // Read-only full-size media fetch RPC (media.go).
+	// Owner approved 2026-12-15: marks one supported RCS conversation read after a fresh unread + latest-id check (read.go only).
+	"MarkRead": true,
 }
 
 // forbiddenRPCNames are the unapproved read, send, open, delete and Bugle-revoke methods. LeaveRCSGroup is
 // not backported: the link adds and removes one participant, and never leaves a group.
 var forbiddenRPCNames = []string{
-	"MarkRead", "DeleteMessage",
+	"DeleteMessage",
 	"UpdateConversation", "UpdateSettings", "UnpairBugle", "Unpair", "RevokeRelayPairing", "LeaveRCSGroup",
 }
 
 // parseSources parses the package's non-test sources. The scans read the code
 // itself, so a new literal or call is checked without a list to update.
-func parseSources(t *testing.T) []*ast.File {
+func parseSources(t *testing.T, sets ...*token.FileSet) []*ast.File {
 	t.Helper()
 	paths, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	fset := token.NewFileSet()
+	if len(sets) > 0 {
+		fset = sets[0]
+	}
 	var files []*ast.File
 	for _, path := range paths {
 		if strings.HasSuffix(path, "_test.go") {
@@ -58,6 +63,27 @@ func parseSources(t *testing.T) []*ast.File {
 		files = append(files, file)
 	}
 	return files
+}
+
+func TestMarkReadSelectorOnlyInReadGo(t *testing.T) {
+	fset := token.NewFileSet()
+	files := parseSources(t, fset)
+	count := 0
+	for _, file := range files {
+		ast.Inspect(file, func(node ast.Node) bool {
+			if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "MarkRead" {
+				count++
+				path := fset.Position(selector.Pos()).Filename
+				if path != "read.go" {
+					t.Errorf("MarkRead selector in %s", path)
+				}
+			}
+			return true
+		})
+	}
+	if count != 1 {
+		t.Fatalf("MarkRead selectors = %d, want 1", count)
+	}
 }
 
 func walkNodes(files []*ast.File, visit func(node ast.Node)) {

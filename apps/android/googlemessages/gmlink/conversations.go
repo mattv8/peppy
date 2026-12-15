@@ -613,6 +613,7 @@ func (link *Link) indexConversationsLocked(conversations []*gmproto.Conversation
 		if conversation == nil || conversation.GetConversationID() == "" {
 			continue
 		}
+		link.captureReadMarkerLocked(conversation)
 		link.removeConversationLocked(conversation.GetConversationID())
 		link.conversationRecords[conversation.GetConversationID()] = conversation
 		others := visibleOtherParticipants(conversation)
@@ -975,6 +976,7 @@ func (link *Link) transitionAbsenceBlockedLocked() {
 }
 
 func (link *Link) drainAbsenceEvents() {
+	link.drainReadMarkers()
 	link.absenceEmitMu.Lock()
 	link.mu.Lock()
 	events, revision := link.pendingAbsenceEvents, link.stateRevision
