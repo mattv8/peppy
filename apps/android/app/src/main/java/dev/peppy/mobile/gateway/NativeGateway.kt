@@ -8,6 +8,7 @@ import dev.peppy.mobile.RemoteMessagingService
 import dev.peppy.mobile.account.HostedAccountClient
 import dev.peppy.mobile.contacts.ContactSyncHost
 import dev.peppy.mobile.contacts.ContactSyncPreferences
+import dev.peppy.mobile.diagnostics.DiagnosticsController
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.enrollment.HostedProvisioningStorage
 import dev.peppy.mobile.gateway.GatewayStorageHelpers.archiveId
@@ -464,6 +465,7 @@ object NativeGateway {
             // publication revalidates this generation before it can publish.
             relayArchiveHook?.invoke()
             RelayWakeRuntime.archiveEnrollment(context)
+            DiagnosticsController.wipeAutoShareIfInitialized()
             return synchronized(lock) {
                 if (retirement !== retirementToken || generation != retirementToken.generation + 1 || client != null) return@synchronized false
                 val prefs = prefs(context)

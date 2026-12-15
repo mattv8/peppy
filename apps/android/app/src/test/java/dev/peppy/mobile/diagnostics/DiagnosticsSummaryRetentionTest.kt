@@ -219,6 +219,7 @@ class DiagnosticsSummaryRetentionTest {
             },
             { emptyList() },
             SessionStartRecord(session = { 7L }, elapsedMs = { 1L }, wallClockMs = { 2L }, uptimeMs = { 3L }),
+            null,
             onState,
         )
 

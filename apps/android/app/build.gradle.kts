@@ -1,4 +1,10 @@
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.net.URI
+import java.net.URISyntaxException
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.CharacterCodingException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.MessageDigest
@@ -159,6 +165,58 @@ fun validatedVersionName(value: String): String {
     require(Regex("[0-9A-Za-z._+\\-]{1,64}").matches(value)) {
         "peppyVersionName must contain 1-64 ASCII letters, digits, dots, underscores, pluses, or hyphens"
     }
+    return value
+}
+
+fun validatedDiagnosticsIngestUrl(value: String): String {
+    fun reject(reason: String): Nothing =
+        throw GradleException("peppyDiagnosticsIngestUrl $reason")
+    if (value.isEmpty() || value.any { it.isWhitespace() || it.isISOControl() }) {
+        reject("must not contain whitespace or control characters")
+    }
+    var index = 0
+    while (index < value.length) {
+        if (value[index] != '%') {
+            index++
+            continue
+        }
+        val bytes = ByteArrayOutputStream()
+        while (index < value.length && value[index] == '%') {
+            if (index + 2 >= value.length) reject("contains an invalid escape")
+            val byte = value.substring(index + 1, index + 3).toIntOrNull(16)
+                ?: reject("contains an invalid escape")
+            bytes.write(byte)
+            index += 3
+        }
+        val decoded = try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes.toByteArray()))
+        } catch (_: CharacterCodingException) {
+            reject("contains invalid UTF-8")
+        }
+        if (decoded.any { it.isISOControl() }) reject("must not contain control characters")
+    }
+    val uri = try {
+        URI(value)
+    } catch (_: URISyntaxException) {
+        reject("must be a valid URI")
+    }
+    if (uri.scheme != "https") reject("must use https")
+    val host = uri.host ?: reject("must include a host")
+    if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
+        reject("must not include credentials, a query, or a fragment")
+    }
+    if (uri.port != -1 && uri.port !in 1..65535) reject("must use a valid port")
+    val octet = "(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+    val label = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    val hostValid = if (host.all { it.isDigit() || it == '.' }) {
+        Regex("$octet(?:\\.$octet){3}").matches(host)
+    } else {
+        host.length <= 253 && Regex("$label(?:\\.$label)*").matches(host)
+    }
+    if (!hostValid) reject("must use a DNS or IPv4 host")
     return value
 }
 
@@ -389,6 +447,15 @@ android {
         buildConfigField("String", "PEPPY_SOURCE_DIFF_SHA256", "\"$sourceDiffSha256\"")
         buildConfigField("String", "PEPPY_NATIVE_PROFILE", "\"$nativeProfile\"")
         buildConfigField("String", "PEPPY_DISTRIBUTION", "\"$peppyDistribution\"")
+        val diagnosticsIngestUrl = providers.gradleProperty("peppyDiagnosticsIngestUrl").orElse(
+            providers.environmentVariable("PEPPY_DIAGNOSTICS_INGEST_URL"),
+        ).orNull.orEmpty()
+        if (diagnosticsIngestUrl.isNotEmpty()) validatedDiagnosticsIngestUrl(diagnosticsIngestUrl)
+        buildConfigField(
+            "String",
+            "PEPPY_DIAGNOSTICS_INGEST_URL",
+            "\"${diagnosticsIngestUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+        )
         manifestPlaceholders["peppyDistribution"] = peppyDistribution
         // Native bindings are verified and packaged for physical ARM64 and x86_64 emulators.
         ndk {

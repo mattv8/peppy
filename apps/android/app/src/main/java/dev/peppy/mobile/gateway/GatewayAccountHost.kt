@@ -5,6 +5,7 @@ import dev.peppy.mobile.attachments.AttachmentStorageCleanup
 import dev.peppy.mobile.attachments.AttachmentStorageLoad
 import dev.peppy.mobile.attachments.AttachmentStorageSnapshot
 import dev.peppy.mobile.attachments.AttachmentStorageUnavailableReason
+import dev.peppy.mobile.diagnostics.DiagnosticsController
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
@@ -96,10 +97,14 @@ internal object GatewayAccountHost {
         val stillCurrent = NativeGateway.accountCredential(context)
         return if (target == credential.deviceId) {
             val expectedIdentity = stillCurrent?.let { it.deviceId == credential.deviceId && it.bearerToken == credential.bearerToken } == true
-            // A self-revoke can commit before a connection drops.  A now-invalid token (401) or
-            // already-revoked conflict (409) is evidence sufficient to stop this exact identity;
-            // do not apply that inference to another device's revoke request.
-            expectedIdentity && (result.ok || result.code == 401 || result.code == 409) && NativeGateway.archiveEnrollment(context)
+            // A self-revoke can commit before a connection drops.  A now-invalid token (401) or a
+            // 409 with errorCode "device_already_revoked" is evidence sufficient to stop this exact
+            // identity.  A 409 "last_active_owner" is a refusal that leaves the owner active, so it
+            // must not wipe auto-share or archive.  Do not apply this inference to another device's revoke.
+            val revokedSelf = expectedIdentity && (result.ok || result.code == 401 || (result.code == 409 && result.errorCode == "device_already_revoked"))
+            // Auto-share is wiped before the archive, so a failed local archive cannot leave it armed.
+            if (revokedSelf) DiagnosticsController.wipeAutoShareIfInitialized()
+            revokedSelf && NativeGateway.archiveEnrollment(context)
         } else result.ok
     }
 
@@ -125,8 +130,10 @@ internal object GatewayAccountHost {
         val http = GatewayHttp(credential.origin, credential.bearerToken)
         val result = try { http.deleteJson("/v1/vault", JSONObject().put("vault_id", credential.vaultId).toString()) } catch (_: Exception) { return false }
         val stillCurrent = NativeGateway.accountCredential(context)
-        return result.ok && stillCurrent?.let { it.deviceId == credential.deviceId && it.bearerToken == credential.bearerToken } == true &&
-            NativeGateway.archiveEnrollment(context)
+        val confirmed = result.ok && stillCurrent?.let { it.deviceId == credential.deviceId && it.bearerToken == credential.bearerToken } == true
+        // Auto-share is wiped before the archive, so a failed local archive cannot leave it armed.
+        if (confirmed) DiagnosticsController.wipeAutoShareIfInitialized()
+        return confirmed && NativeGateway.archiveEnrollment(context)
     }
 
     fun publishWake(context: Context, routeId: String, wakeCredential: String) {

@@ -12,6 +12,7 @@ import dev.peppy.mobile.account.AccountAccessState
 import dev.peppy.mobile.contacts.ContactPhotoTransfer
 import dev.peppy.mobile.contacts.ContactSyncHost
 import dev.peppy.mobile.diagnostics.BackgroundDiagnostics
+import dev.peppy.mobile.diagnostics.DiagnosticsController
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.SyncTraceEvent
 import dev.peppy.mobile.diagnostics.SyncTraceField
@@ -224,6 +225,7 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
         val result = try {
             sync.run()
         } catch (_: GatewayAuthException) {
+            if (NativeGateway.isCurrent(applicationContext, session)) DiagnosticsController.wipeAutoShareIfInitialized()
             return Result.failure()
         } catch (_: StaleGatewaySessionException) {
             return Result.success()
