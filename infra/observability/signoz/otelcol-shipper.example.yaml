@@ -1,0 +1,33 @@
+# Example: a host-side collector that ships its own logs to the diagnostics endpoint.
+# Copy, adapt the receiver to your log source, and inject the grant token through the
+# environment. Never commit a real token.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 128
+  batch:
+    send_batch_size: 512
+    timeout: 5s
+
+exporters:
+  otlphttp/diagnostics:
+    endpoint: https://diagnostics.example.com
+    compression: gzip
+    headers:
+      Authorization: "Bearer ${env:DIAGNOSTICS_GRANT_TOKEN}"
+    sending_queue:
+      enabled: true
+      queue_size: 100
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/diagnostics]

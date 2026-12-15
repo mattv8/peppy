@@ -1,0 +1,212 @@
+# Edge collector: the only component HAProxy talks to.
+# Two OTLP/HTTP receivers:
+#   otlp/authenticated  :4318  OIDC bearer token required (continuous auto-share)
+#   otlp/public_report  :4319  unauthenticated one-click reports, locked-down OTTL firewall
+# Request bodies are capped at 4 MiB after decompression (http.MaxBytesReader).
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  oidc:
+    attribute: authorization
+    providers:
+      - issuer_url: ${env:DIAGNOSTICS_OIDC_ISSUER_URL}
+        audience: ${env:DIAGNOSTICS_OIDC_AUDIENCE}
+        jwks_url: ${env:DIAGNOSTICS_OIDC_JWKS_URL}
+
+receivers:
+  otlp/authenticated:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 4194304
+        auth:
+          authenticator: oidc
+  otlp/public_report:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4319
+        max_request_body_size: 4194304
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+    spike_limit_mib: 64
+
+  # Report pipeline, step 1. Nothing here truncates: a value outside the contract is
+  # replaced by a fixed marker (or rejected by filter/report), never shortened, so a
+  # long free-text string can never leave the edge as a 64-character prefix.
+  transform/report:
+    log_statements:
+      - context: resource
+        statements:
+          - keep_keys(resource.attributes, ["service.namespace", "service.name", "deployment.environment", "client.platform"])
+          - set(resource.attributes["service.name"], "peppy-client-diagnostics") where resource.attributes["service.namespace"] == "peppy"
+          - set(resource.attributes["service.name"], "unknown") where resource.attributes["service.name"] == nil or not IsString(resource.attributes["service.name"]) or not IsMatch(resource.attributes["service.name"], "^[a-z][a-z0-9_-]{1,48}$")
+          - set(resource.attributes["deployment.environment"], "unknown") where resource.attributes["deployment.environment"] == nil or not IsString(resource.attributes["deployment.environment"]) or not IsMatch(resource.attributes["deployment.environment"], "^(production|development)$")
+          - set(resource.attributes["client.platform"], "unknown") where resource.attributes["client.platform"] == nil or not IsString(resource.attributes["client.platform"]) or not IsMatch(resource.attributes["client.platform"], "^(desktop|web|android|ios)$")
+          - set(resource.attributes["diagnostics.ingest_kind"], "report")
+      - context: log
+        statements:
+          - set(time, Now())
+          - set(observed_time, Now())
+          - set(severity_text, "")
+          - set(severity_number, SEVERITY_NUMBER_UNSPECIFIED)
+          - set(flags, 0)
+          - set(trace_id, TraceID(0x00000000000000000000000000000000))
+          - set(span_id, SpanID(0x0000000000000000))
+          - keep_keys(instrumentation_scope.attributes, [])
+          - set(instrumentation_scope.name, "peppy.diagnostics")
+          - set(instrumentation_scope.version, "0") where not IsMatch(instrumentation_scope.version, "^[0-9]{1,4}$")
+          # Step a: drop every top-level key outside the allowlist first. A "peppy" container map
+          # is removed here. Nested maps and arrays are never flattened into allowlisted keys.
+          - keep_matching_keys(attributes, "^peppy\\.(report_id|category|app_version|source_commit|native_profile|session_token|client_timestamp_ms|estimated_wall_clock_ms|event_code|event_name|trace_seq|field\\.[a-z0-9_]{1,40})$")
+          # Step b: fixed-name integers become digit strings, in this one place, so filter/report
+          # checks a single string contract for them. Desktop and Web send session_token as an
+          # integer; Android and iOS send it as a string. peppy.field.* integers stay native.
+          - set(attributes["peppy.session_token"], String(attributes["peppy.session_token"])) where IsInt(attributes["peppy.session_token"])
+          - set(attributes["peppy.client_timestamp_ms"], String(attributes["peppy.client_timestamp_ms"])) where IsInt(attributes["peppy.client_timestamp_ms"])
+          - set(attributes["peppy.estimated_wall_clock_ms"], String(attributes["peppy.estimated_wall_clock_ms"])) where IsInt(attributes["peppy.estimated_wall_clock_ms"])
+          - set(attributes["peppy.event_code"], String(attributes["peppy.event_code"])) where IsInt(attributes["peppy.event_code"])
+          - set(attributes["peppy.trace_seq"], String(attributes["peppy.trace_seq"])) where IsInt(attributes["peppy.trace_seq"])
+          - replace_all_patterns(attributes, "value", "^$|.*[^A-Za-z0-9_.:/-].*|.{65,}", "__INVALID_VALUE__")
+          # Step c: type gate and attribute cap. Serialize the allowlisted attributes with every
+          # string replaced by "S". Only string and int values serialize to the pattern, so a
+          # kvlistValue, arrayValue, bytesValue, boolValue, fractional doubleValue, or any record
+          # with more than 64 attributes leaves the marker unset, and filter/report drops it.
+          - set(cache["attrs"], attributes)
+          - replace_all_patterns(cache["attrs"], "value", "^[\\s\\S]*$", "S")
+          - set(attributes["peppy._type_ok"], "1") where Len(attributes) <= 64 and IsMatch(String(cache["attrs"]), "^\\{(\"[a-z0-9._]+\":(\"S\"|-?[0-9]+))(,\"[a-z0-9._]+\":(\"S\"|-?[0-9]+))*\\}$")
+
+  # Report pipeline, step 2. Drop records whose identifiers or enumerations are invalid.
+  filter/report:
+    logs:
+      log_record:
+        - 'resource.attributes["service.namespace"] == nil or not IsString(resource.attributes["service.namespace"]) or not IsMatch(resource.attributes["service.namespace"], "^[a-z][a-z0-9_-]{1,31}$")'
+        - 'attributes["peppy.report_id"] == nil or not IsString(attributes["peppy.report_id"])'
+        - 'resource.attributes["service.namespace"] == "peppy" and not IsMatch(attributes["peppy.report_id"], "^PEPPY-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$")'
+        - 'resource.attributes["service.namespace"] != "peppy" and not IsMatch(attributes["peppy.report_id"], "^[A-Z][A-Z0-9]{1,15}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$")'
+        - 'resource.attributes["service.namespace"] == "peppy" and (attributes["peppy.category"] == nil or not IsString(attributes["peppy.category"]) or not IsMatch(attributes["peppy.category"], "^(sending|receiving|rcs_link|typing|contacts|notifications|sync_performance|other)$"))'
+        - 'attributes["peppy.session_token"] != nil and (not IsString(attributes["peppy.session_token"]) or not IsMatch(attributes["peppy.session_token"], "^[A-Za-z0-9_.:/-]{1,64}$"))'
+        - 'attributes["peppy.app_version"] != nil and (not IsString(attributes["peppy.app_version"]) or not IsMatch(attributes["peppy.app_version"], "^[A-Za-z0-9_.:/-]{1,64}$"))'
+        - 'attributes["peppy.source_commit"] != nil and (not IsString(attributes["peppy.source_commit"]) or not IsMatch(attributes["peppy.source_commit"], "^[A-Za-z0-9_.:/-]{1,64}$"))'
+        - 'attributes["peppy.native_profile"] != nil and (not IsString(attributes["peppy.native_profile"]) or not IsMatch(attributes["peppy.native_profile"], "^[A-Za-z0-9_.:/-]{1,64}$"))'
+        - 'attributes["peppy.event_name"] != nil and (not IsString(attributes["peppy.event_name"]) or not IsMatch(attributes["peppy.event_name"], "^[A-Za-z0-9_.:/-]{1,64}$"))'
+        - 'attributes["peppy.client_timestamp_ms"] != nil and (not IsString(attributes["peppy.client_timestamp_ms"]) or not IsMatch(attributes["peppy.client_timestamp_ms"], "^-?[0-9]{1,20}$"))'
+        - 'attributes["peppy.estimated_wall_clock_ms"] != nil and (not IsString(attributes["peppy.estimated_wall_clock_ms"]) or not IsMatch(attributes["peppy.estimated_wall_clock_ms"], "^-?[0-9]{1,20}$"))'
+        - 'attributes["peppy.event_code"] != nil and (not IsString(attributes["peppy.event_code"]) or not IsMatch(attributes["peppy.event_code"], "^-?[0-9]{1,20}$"))'
+        - 'attributes["peppy.trace_seq"] != nil and (not IsString(attributes["peppy.trace_seq"]) or not IsMatch(attributes["peppy.trace_seq"], "^-?[0-9]{1,20}$"))'
+        # Drops any record whose attributes held a value the type gate in transform/report rejected.
+        - 'attributes["peppy._type_ok"] != "1"'
+
+  # Report pipeline, step 3. Redaction masks every string value that is not a token: markers,
+  # bearer/JWT-shaped strings, and free text. Maps and arrays never reach this step: the
+  # type gate in transform/report drops any record that carries one (filter/report).
+  # Fixed-name integers were converted to strings above. Dynamic integers are not strings, so
+  # the redaction processor (which reads string values only) passes them through unmasked.
+  # Bytes, bools, and doubles never reach this step: filter/report drops them.
+  redaction/report:
+    allow_all_keys: true
+    blocked_values:
+      - '^__INVALID_VALUE__$'
+      - '[^A-Za-z0-9_.:/-]'
+      - '.{65,}'
+      - 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'
+
+  # Report pipeline, step 4. The report contract carries no log body, and the internal type
+  # marker never leaves the edge.
+  transform/report_finalize:
+    log_statements:
+      - context: log
+        statements:
+          - set(body, "")
+          - delete_key(attributes, "peppy._type_ok")
+
+  # Continuous pipelines: keep low-cardinality resource attributes only.
+  transform/authenticated_logs:
+    log_statements:
+      - context: log
+        statements:
+          - set(observed_time, Now())
+          - set(attributes["service.version"], resource.attributes["service.version"]) where IsString(resource.attributes["service.version"]) and IsMatch(resource.attributes["service.version"], "^[A-Za-z0-9_.:/-]{1,32}$")
+      - context: resource
+        statements:
+          - keep_keys(resource.attributes, ["service.namespace", "service.name", "deployment.environment", "client.platform"])
+          - set(resource.attributes["service.namespace"], "unknown") where resource.attributes["service.namespace"] == nil or not IsString(resource.attributes["service.namespace"]) or not IsMatch(resource.attributes["service.namespace"], "^[a-z][a-z0-9_-]{1,31}$")
+          - set(resource.attributes["service.name"], "unknown") where resource.attributes["service.name"] == nil or not IsString(resource.attributes["service.name"]) or not IsMatch(resource.attributes["service.name"], "^[a-z][a-z0-9_-]{1,48}$")
+          - set(resource.attributes["deployment.environment"], "unknown") where resource.attributes["deployment.environment"] == nil or not IsString(resource.attributes["deployment.environment"]) or not IsMatch(resource.attributes["deployment.environment"], "^(production|development|staging)$")
+          - set(resource.attributes["client.platform"], "server") where resource.attributes["client.platform"] == nil or not IsString(resource.attributes["client.platform"]) or not IsMatch(resource.attributes["client.platform"], "^(desktop|web|android|ios|server)$")
+          - set(resource.attributes["diagnostics.ingest_kind"], "continuous")
+
+  transform/authenticated_traces:
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["service.version"], resource.attributes["service.version"]) where IsString(resource.attributes["service.version"]) and IsMatch(resource.attributes["service.version"], "^[A-Za-z0-9_.:/-]{1,32}$")
+      - context: resource
+        statements:
+          - keep_keys(resource.attributes, ["service.namespace", "service.name", "deployment.environment", "client.platform"])
+          - set(resource.attributes["service.namespace"], "unknown") where resource.attributes["service.namespace"] == nil or not IsString(resource.attributes["service.namespace"]) or not IsMatch(resource.attributes["service.namespace"], "^[a-z][a-z0-9_-]{1,31}$")
+          - set(resource.attributes["service.name"], "unknown") where resource.attributes["service.name"] == nil or not IsString(resource.attributes["service.name"]) or not IsMatch(resource.attributes["service.name"], "^[a-z][a-z0-9_-]{1,48}$")
+          - set(resource.attributes["deployment.environment"], "unknown") where resource.attributes["deployment.environment"] == nil or not IsString(resource.attributes["deployment.environment"]) or not IsMatch(resource.attributes["deployment.environment"], "^(production|development|staging)$")
+          - set(resource.attributes["client.platform"], "server") where resource.attributes["client.platform"] == nil or not IsString(resource.attributes["client.platform"]) or not IsMatch(resource.attributes["client.platform"], "^(desktop|web|android|ios|server)$")
+          - set(resource.attributes["diagnostics.ingest_kind"], "continuous")
+
+  transform/authenticated_metrics:
+    metric_statements:
+      - context: resource
+        statements:
+          - keep_keys(resource.attributes, ["service.namespace", "service.name", "deployment.environment", "client.platform"])
+          - set(resource.attributes["service.namespace"], "unknown") where resource.attributes["service.namespace"] == nil or not IsString(resource.attributes["service.namespace"]) or not IsMatch(resource.attributes["service.namespace"], "^[a-z][a-z0-9_-]{1,31}$")
+          - set(resource.attributes["service.name"], "unknown") where resource.attributes["service.name"] == nil or not IsString(resource.attributes["service.name"]) or not IsMatch(resource.attributes["service.name"], "^[a-z][a-z0-9_-]{1,48}$")
+          - set(resource.attributes["deployment.environment"], "unknown") where resource.attributes["deployment.environment"] == nil or not IsString(resource.attributes["deployment.environment"]) or not IsMatch(resource.attributes["deployment.environment"], "^(production|development|staging)$")
+          - set(resource.attributes["client.platform"], "server") where resource.attributes["client.platform"] == nil or not IsString(resource.attributes["client.platform"]) or not IsMatch(resource.attributes["client.platform"], "^(desktop|web|android|ios|server)$")
+          - set(resource.attributes["diagnostics.ingest_kind"], "continuous")
+
+  redaction/authenticated:
+    allow_all_keys: true
+    blocked_values:
+      - 'Bearer\s+[A-Za-z0-9._~+/=-]+'
+      - 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'
+
+  batch:
+    send_batch_size: 1000
+    timeout: 5s
+
+exporters:
+  otlphttp/signoz:
+    endpoint: http://signoz-otel-collector:4318
+    compression: gzip
+    timeout: 15s
+    sending_queue:
+      enabled: true
+      queue_size: 200
+  otlp/signoz:
+    endpoint: signoz-otel-collector:4317
+    tls:
+      insecure: true
+    compression: gzip
+    timeout: 15s
+    sending_queue:
+      enabled: true
+      queue_size: 200
+
+service:
+  extensions: [health_check, oidc]
+  pipelines:
+    logs/report:
+      receivers: [otlp/public_report]
+      processors: [memory_limiter, transform/report, filter/report, redaction/report, transform/report_finalize, batch]
+      exporters: [otlphttp/signoz]
+    logs/authenticated:
+      receivers: [otlp/authenticated]
+      processors: [memory_limiter, transform/authenticated_logs, redaction/authenticated, batch]
+      exporters: [otlp/signoz]
+    traces/authenticated:
+      receivers: [otlp/authenticated]
+      processors: [memory_limiter, transform/authenticated_traces, redaction/authenticated, batch]
+      exporters: [otlp/signoz]
+    metrics/authenticated:
+      receivers: [otlp/authenticated]
+      processors: [memory_limiter, transform/authenticated_metrics, redaction/authenticated, batch]
+      exporters: [otlp/signoz]

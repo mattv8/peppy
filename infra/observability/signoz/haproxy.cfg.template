@@ -1,0 +1,148 @@
+# HAProxy front door for the diagnostics ingest endpoint.
+# Rendered from this template with the values in .env (see README.md).
+# Uppercase brace placeholders are substituted from .env before HAProxy starts.
+#
+# Public routes (all others: 404):
+#   POST /v1/logs, /v1/traces, /v1/metrics      -> otelcol-edge:4318 (Bearer grant required)
+#   POST /report/v1/logs                        -> otelcol-edge:4319 (path rewritten to /v1/logs)
+#   OPTIONS preflight on the same four paths    -> 204 for CORS_ALLOWED_ORIGIN, otherwise 403
+
+global
+    log stdout format raw local0 info
+    maxconn 512
+    # One thread: each request's quota check and byte reservation run to completion on one
+    # thread, so the daily counters cannot race between threads.
+    nbthread 1
+    # Stick tables and sample fetches only; no admin socket is exposed.
+    tune.ssl.default-dh-param 2048
+
+defaults
+    mode http
+    log global
+    option httplog
+    option dontlognull
+    timeout connect 5s
+    timeout client 30s
+    timeout server 60s
+    timeout http-request 10s
+    timeout http-keep-alive 5s
+    timeout queue 10s
+
+# Per-token stick table (token = digest of the Authorization header).
+# gpc_rate(1,86400s) is the 24-hour byte reservation. HAProxy estimates it from two buckets:
+# the current window and the previous one, whose weight decays linearly over 86,400 seconds.
+# That is a bounded, O(1)-memory estimate per key, not an exact log of request timestamps.
+# sc-add-gpc reserves each admitted request's Content-Length immediately, before the request is
+# forwarded. With nbthread 1, the quota check and the reservation run to completion on one
+# thread. A 429 reserves nothing. http_req_rate(60s) caps burst rate.
+backend auth_tbl_backend
+    stick-table type string len 64 size 100k expire 2d store gpc(1),gpc_rate(1,86400s),http_req_rate(60s)
+
+# Global report budget (single key): the same 24-hour byte reservation for anonymous reports.
+backend report_tbl_backend
+    stick-table type integer size 1 expire 2d store gpc(1),gpc_rate(1,86400s),http_req_rate(60s)
+
+frontend diagnostics_in
+    bind 0.0.0.0:8080
+
+    # Host allowlist: anything but the configured diagnostics host gets 421.
+    http-request return status 421 content-type text/plain string "misdirected\n" unless { req.hdr(host),field(1,:) -m str ${DIAGNOSTICS_HOST} }
+
+    # Client IP: trust the trusted header only from the edge proxy CIDR, only if it appears
+    # exactly once, and only if it is a complete IPv4 literal, IPv6 literal, or IPv6 literal with
+    # an embedded dotted IPv4 suffix. CIDR, port, brackets, zone IDs, commas, and whitespace fail
+    # the match. The header is removed unconditionally below, so no backend ever receives it.
+    acl from_edge_proxy src ${EDGE_PROXY_CIDR}
+    acl single_client_ip_hdr req.hdr_cnt(${TRUSTED_CLIENT_IP_HEADER}) eq 1
+    acl client_ip_literal req.fhdr(${TRUSTED_CLIENT_IP_HEADER}) -m reg ^([0-9]{1,3}[.]){3}[0-9]{1,3}$|^[0-9A-Fa-f:]{2,39}$|^[0-9A-Fa-f:]{1,30}:([0-9]{1,3}[.]){3}[0-9]{1,3}$
+    acl client_ip_parses req.fhdr(${TRUSTED_CLIENT_IP_HEADER}),ipmask(32,128) -m found
+    http-request set-src req.fhdr(${TRUSTED_CLIENT_IP_HEADER}),ipmask(32,128) if from_edge_proxy single_client_ip_hdr client_ip_literal client_ip_parses
+
+    # Forwarding and identity headers never reach a backend. Removed after the client IP is read.
+    http-request del-header ${TRUSTED_CLIENT_IP_HEADER}
+    http-request del-header Forwarded
+    http-request del-header X-Forwarded-For
+    http-request del-header X-Real-IP
+    http-request del-header CF-Connecting-IP
+    http-request del-header True-Client-IP
+    http-request del-header X-Client-IP
+    http-request del-header X-Forwarded-Host
+    http-request del-header X-Forwarded-Proto
+    http-request del-header Cookie
+
+    acl is_post method POST
+    acl is_options method OPTIONS
+    acl is_authenticated_path path -m str /v1/logs /v1/traces /v1/metrics
+    acl is_report_path path -m str /report/v1/logs
+    acl is_cors_path path -m str /report/v1/logs /v1/logs /v1/traces /v1/metrics
+    acl origin_single req.hdr_cnt(origin) eq 1
+    acl origin_allowed req.fhdr(origin) -m str ${CORS_ALLOWED_ORIGIN}
+
+    # Browser CORS: exactly one configured origin. Preflights are answered here. The POST
+    # response headers are added after the response, for every POST answer HAProxy produces.
+    http-request return status 204 hdr access-control-allow-origin ${CORS_ALLOWED_ORIGIN} hdr access-control-allow-methods "POST, OPTIONS" hdr access-control-allow-headers "authorization, content-encoding, content-type" hdr access-control-max-age 86400 hdr vary Origin if is_options is_cors_path origin_single origin_allowed
+    http-request return status 403 content-type text/plain string "forbidden\n" if is_options is_cors_path
+    http-request set-var(txn.cors_ok) bool(true) if is_post origin_single origin_allowed
+    http-after-response set-header Access-Control-Allow-Origin ${CORS_ALLOWED_ORIGIN} if { var(txn.cors_ok) -m bool }
+    http-after-response set-header Vary Origin if { var(txn.cors_ok) -m bool }
+
+    acl single_authorization req.hdr_cnt(authorization) eq 1
+    acl valid_authorization req.fhdr(authorization) -m reg ^Bearer\ [A-Za-z0-9._~+/=-]{16,4096}$
+    acl has_single_content_length req.hdr_cnt(content-length) eq 1
+    acl has_transfer_encoding req.hdr(transfer-encoding) -m found
+    # Canonical decimal with at least 8 significant digits. Every such value exceeds the 1.5 MiB
+    # cap, so it is refused here before req.hdr_val converts it to an integer.
+    acl huge_content_length req.fhdr(content-length) -m reg ^0*[1-9][0-9]{7,}$
+    # Plain decimal digits, leading zeros allowed. The HTTP/1 parser answers 400 before these rules
+    # for a malformed, negative, or conflicting Content-Length, and collapses identical duplicates
+    # to one value. This match is a guard for any value the parser passes through.
+    acl valid_content_length req.fhdr(content-length) -m reg ^[0-9]+$
+
+    # Framing order: missing Content-Length (411), then any Transfer-Encoding (411), then values
+    # above 1.5 MiB (413), then the decimal guard (411). Chunked uploads are refused so the
+    # Content-Length caps below bound the full wire size.
+    http-request return status 411 content-type text/plain string "length required\n" if is_post is_authenticated_path !has_single_content_length
+    http-request return status 411 content-type text/plain string "length required\n" if is_post is_report_path !has_single_content_length
+    http-request return status 411 content-type text/plain string "length required\n" if has_transfer_encoding
+    http-request return status 413 content-type text/plain string "payload too large\n" if huge_content_length
+    http-request return status 413 content-type text/plain string "payload too large\n" if { req.hdr_val(content-length) gt 1572864 }
+    http-request return status 411 content-type text/plain string "length required\n" if is_post is_authenticated_path !valid_content_length
+    http-request return status 411 content-type text/plain string "length required\n" if is_post is_report_path !valid_content_length
+    http-request set-var(txn.content_length) req.hdr_val(content-length) if is_post
+
+    # Authenticated OTLP: require one bearer grant, then a 24-hour byte budget per grant digest.
+    # The budget is prospective: the bytes reserved in the last 24 hours plus this request's
+    # Content-Length must stay within 128 MiB. Bytes are reserved only for requests that are
+    # admitted, and before they are forwarded, so a 429 reserves nothing.
+    http-request return status 401 content-type text/plain string "unauthorized\n" if is_post is_authenticated_path !single_authorization
+    http-request return status 401 content-type text/plain string "unauthorized\n" if is_post is_authenticated_path !valid_authorization
+    http-request track-sc0 req.fhdr(authorization),sha2(256),hex table auth_tbl_backend if is_post is_authenticated_path
+    http-request set-var(txn.auth_projected) sc_gpc_rate(0,0),add(txn.content_length) if is_post is_authenticated_path
+    http-request return status 429 content-type text/plain string "rate limited\n" if is_post is_authenticated_path { var(txn.auth_projected) -m int gt 134217728 }
+    http-request return status 429 content-type text/plain string "rate limited\n" if is_post is_authenticated_path { sc0_http_req_rate gt 120 }
+    http-request sc-add-gpc(0,0) var(txn.content_length) if is_post is_authenticated_path
+
+    # Anonymous one-click reports: global 24-hour byte budget, reserved the same way, with no
+    # credentials forwarded.
+    http-request track-sc1 int(0) table report_tbl_backend if is_post is_report_path
+    http-request set-var(txn.report_projected) sc_gpc_rate(0,1),add(txn.content_length) if is_post is_report_path
+    http-request return status 429 content-type text/plain string "rate limited\n" if is_post is_report_path { var(txn.report_projected) -m int gt 67108864 }
+    http-request return status 429 content-type text/plain string "rate limited\n" if is_post is_report_path { sc1_http_req_rate gt 300 }
+    http-request sc-add-gpc(0,1) var(txn.content_length) if is_post is_report_path
+
+    use_backend edge_report if is_post is_report_path
+    use_backend edge_authenticated if is_post is_authenticated_path
+    default_backend deny_all
+
+backend edge_authenticated
+    server otelcol_edge otelcol-edge:4318 check
+
+backend edge_report
+    # Strip the grant token: the anonymous report route must never see credentials.
+    http-request del-header Authorization
+    http-request del-header Cookie
+    http-request set-path /v1/logs
+    server otelcol_edge_report otelcol-edge:4319 check
+
+backend deny_all
+    http-request return status 404 content-type text/plain string "not found\n"
