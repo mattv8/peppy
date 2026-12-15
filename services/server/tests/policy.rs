@@ -16,7 +16,8 @@ use peppy_server::{
     ServerBuilder,
     api::{
         AccessPolicy, AccessPrincipal, AttachmentStoragePolicy, CommunityAccessPolicy,
-        DeviceAccountAccessError, Operation, PolicyFuture, create_owner,
+        DeviceAccountAccessError, DeviceDiagnosticsGrantError, Operation, PolicyFuture,
+        create_owner,
     },
     config::Config,
 };
@@ -1853,6 +1854,198 @@ async fn full_quota_restart_preregisters_protection_before_reserve_and_finalize(
 }
 
 const ACCOUNT_ACCESS_ROUTE: &str = "/v1/account/access";
+
+#[tokio::test]
+async fn community_diagnostics_grant_is_unsupported() {
+    let server = TestServer::start_configured(
+        Arc::new(CommunityAccessPolicy),
+        5,
+        PushConfigAdvertisement::default(),
+        false,
+    )
+    .await;
+    let device = server.owner().await;
+    let (status, body) = server
+        .request(
+            "POST",
+            peppy_hosted_api::diagnostics::GRANT_ROUTE,
+            &device.device_token,
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["code"], "unsupported");
+    server.shutdown().await;
+}
+
+#[derive(Default)]
+struct DiagnosticsPolicy {
+    calls: std::sync::Mutex<
+        Vec<(
+            AccessPrincipal,
+            peppy_hosted_api::diagnostics::DiagnosticsGrantRequest,
+        )>,
+    >,
+    error: std::sync::Mutex<Option<DeviceDiagnosticsGrantError>>,
+}
+
+impl AccessPolicy for DiagnosticsPolicy {
+    fn authorize(&self, _: AccessPrincipal, _: Operation) -> PolicyFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    fn device_diagnostics_grant(
+        &self,
+        principal: AccessPrincipal,
+        request: peppy_hosted_api::diagnostics::DiagnosticsGrantRequest,
+    ) -> PolicyFuture<
+        '_,
+        Result<
+            peppy_hosted_api::diagnostics::DiagnosticsGrantResponse,
+            DeviceDiagnosticsGrantError,
+        >,
+    > {
+        self.calls.lock().unwrap().push((principal, request));
+        let error = *self.error.lock().unwrap();
+        Box::pin(async move {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            Ok(peppy_hosted_api::diagnostics::DiagnosticsGrantResponse {
+                grant_token: "grant".into(),
+                expires_at: 123,
+                daily_bytes: 456,
+                ingest_url: "https://example.com".into(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_grant_authenticates_limits_and_delegates() {
+    let policy = Arc::new(DiagnosticsPolicy::default());
+    let server =
+        TestServer::start_configured(policy.clone(), 5, PushConfigAdvertisement::default(), false)
+            .await;
+    let device = server.owner().await;
+    let route = peppy_hosted_api::diagnostics::GRANT_ROUTE;
+    let send = |token: Option<&str>, body: String| {
+        let mut request = Request::builder().method("POST").uri(route);
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        server
+            .router
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+    };
+    for token in [None, Some("invalid")] {
+        let response = send(token, "{".into()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        send(None, "x".repeat(1025)).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    sqlx::query(
+        "UPDATE device_credentials SET revoked_at=now() WHERE vault_id=$1 AND device_id=$2",
+    )
+    .bind(device.vault_id)
+    .bind(device.device_id)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        send(Some(&device.device_token), "{}".into())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    sqlx::query("UPDATE device_credentials SET revoked_at=NULL WHERE vault_id=$1 AND device_id=$2")
+        .bind(device.vault_id)
+        .bind(device.device_id)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(Some(&device.device_token), "x".repeat(1025))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    for body in ["{", r#"{"unknown":true}"#] {
+        let response = send(Some(&device.device_token), body.into()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["code"],
+            "invalid_request"
+        );
+    }
+    assert!(policy.calls.lock().unwrap().is_empty());
+    for (error, status, code) in [
+        (
+            DeviceDiagnosticsGrantError::Unsupported,
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported",
+        ),
+        (
+            DeviceDiagnosticsGrantError::InvalidRequest,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            DeviceDiagnosticsGrantError::Forbidden,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            DeviceDiagnosticsGrantError::RateLimited {
+                retry_after_secs: 42,
+            },
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+        ),
+        (
+            DeviceDiagnosticsGrantError::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        ),
+    ] {
+        *policy.error.lock().unwrap() = Some(error);
+        let response = send(Some(&device.device_token), "{}".into()).await.unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(response.headers()[header::RETRY_AFTER], "42");
+        }
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["code"],
+            code
+        );
+    }
+    *policy.error.lock().unwrap() = None;
+    let response = send(Some(&device.device_token), r#"{"project":"peppy"}"#.into())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"grant_token":"grant","expires_at":123,"daily_bytes":456,"ingest_url":"https://example.com"})
+    );
+    {
+        let calls = policy.calls.lock().unwrap();
+        let (principal, request) = calls.last().unwrap();
+        assert_eq!(principal.vault_id, device.vault_id);
+        assert_eq!(principal.device_id, device.device_id);
+        assert_eq!(request.project.as_deref(), Some("peppy"));
+    }
+    server.shutdown().await;
+}
 
 /// Denies every `authorize` call. The account-access route must not depend on it.
 struct AccountAccessPolicy;

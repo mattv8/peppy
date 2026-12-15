@@ -4,6 +4,7 @@ mod attachments;
 mod auth;
 mod connectors;
 mod devices;
+mod diagnostics_grant;
 mod drafts;
 mod ingest;
 mod instance;
@@ -69,6 +70,15 @@ pub enum DeviceAccountAccessError {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceDiagnosticsGrantError {
+    Unsupported,
+    InvalidRequest,
+    Forbidden,
+    RateLimited { retry_after_secs: u64 },
+    Unavailable,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttachmentStoragePolicy {
     pub allow_upload: bool,
@@ -119,6 +129,20 @@ pub trait AccessPolicy: Send + Sync {
         Result<peppy_hosted_api::account_access::AccountAccessResponse, DeviceAccountAccessError>,
     > {
         Box::pin(async { Err(DeviceAccountAccessError::Unsupported) })
+    }
+    /// Owns authorization and minting. The handler authenticates the device only.
+    fn device_diagnostics_grant(
+        &self,
+        _principal: AccessPrincipal,
+        _request: peppy_hosted_api::diagnostics::DiagnosticsGrantRequest,
+    ) -> PolicyFuture<
+        '_,
+        Result<
+            peppy_hosted_api::diagnostics::DiagnosticsGrantResponse,
+            DeviceDiagnosticsGrantError,
+        >,
+    > {
+        Box::pin(async { Err(DeviceDiagnosticsGrantError::Unsupported) })
     }
 }
 
@@ -813,6 +837,11 @@ fn build_router_with_live_backend(
         .route(
             peppy_hosted_api::account_access::routes::DEVICE_ACCOUNT_ACCESS,
             get(account_access::device_account_access),
+        )
+        .route(
+            peppy_hosted_api::diagnostics::GRANT_ROUTE,
+            post(diagnostics_grant::device_diagnostics_grant)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(
             "/v1/attachments/{attachment_id}/upload",
