@@ -205,10 +205,10 @@ check_invariants() {
 # signoz-collector has no validate subcommand: it starts immediately and exits on a
 # config error. Start it detached and inspect its fatal line. A failure to reach
 # ClickHouse (no clickhouse host on this machine: 'lookup clickhouse') is expected and is
-# not a config error.
+# not a config error. --dns-search . stops a host search domain from resolving the bare name.
 check_signoz_collector_config() {
     local name="signoz-validate-$$"
-    docker run -d --name "$name" -v "$SCRIPT_DIR:/cfg:ro" --entrypoint /signoz-collector \
+    docker run -d --name "$name" --dns-search . -v "$SCRIPT_DIR:/cfg:ro" --entrypoint /signoz-collector \
         "$SIGNOZ_COLLECTOR_IMAGE" --config /cfg/otelcol-signoz.yaml >/dev/null
     sleep 15
     local logs
