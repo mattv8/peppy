@@ -487,4 +487,98 @@ mod tests {
             Some(DeviceId::from_str(&gateway.to_string()).unwrap())
         );
     }
+
+    /// Stores the redirect a converged merge leaves behind, the same row the core writes.
+    fn seed_converged_merge(
+        path: &std::path::Path,
+        source: ConversationId,
+        target: ConversationId,
+    ) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_merges(source_id,target_id) VALUES(?,?)",
+            rusqlite::params![source.to_string(), target.to_string()],
+        )
+        .unwrap();
+    }
+
+    /// The copy as both projections serialize it: (recovery view, message view).
+    fn sent_again_json(
+        fixture: &Fixture,
+        outgoing: &Message,
+    ) -> (serde_json::Value, serde_json::Value) {
+        let recovery = project(&fixture.client, outgoing, &HashSet::new()).unwrap();
+        let replies =
+            crate::rcs_receive::page_reply_summaries(&fixture.client, &[outgoing]).unwrap();
+        let view = crate::rcs_receive::message_view_in_page(
+            &fixture.client,
+            outgoing,
+            vec![],
+            &HashSet::new(),
+            &replies,
+        )
+        .unwrap();
+        (
+            serde_json::to_value(recovery.sent_again).unwrap(),
+            serde_json::to_value(view.sent_again).unwrap(),
+        )
+    }
+
+    #[test]
+    fn merged_carrier_source_into_rcs_target_omits_copy_conversation_id() {
+        for carrier_is_lower in [true, false] {
+            let fixture = fixture();
+            let (first, second) = (ConversationId::new(), ConversationId::new());
+            let (low, high) = if first.to_string() < second.to_string() {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let (carrier, rcs) = if carrier_is_lower {
+                (low, high)
+            } else {
+                (high, low)
+            };
+            let copy = MessageId::new();
+            let mut outgoing = message(Transport::Sms, Direction::Outgoing, carrier);
+            outgoing.send_state = Some(SendState::FailedBeforeSubmission);
+            outgoing.sent_again_message_id = Some(copy);
+            outgoing.sent_again_conversation_id = Some(rcs);
+
+            assert_eq!(fixture.client.conversation_redirect(carrier).unwrap(), None);
+            let before = serde_json::json!({
+                "messageId": copy.to_string(),
+                "conversationId": rcs.to_string()
+            });
+            assert_eq!(
+                sent_again_json(&fixture, &outgoing),
+                (before.clone(), before),
+                "carrier {carrier} into rcs {rcs} before convergence"
+            );
+
+            seed_converged_merge(&fixture.path, carrier, rcs);
+            assert_eq!(
+                fixture.client.conversation_redirect(carrier).unwrap(),
+                Some(rcs)
+            );
+            let recovery = project(&fixture.client, &outgoing, &HashSet::new()).unwrap();
+            assert_eq!(
+                recovery.sent_again,
+                Some(SentAgainView {
+                    message_id: copy.to_string(),
+                    conversation_id: None,
+                })
+            );
+            let after = serde_json::json!({"messageId": copy.to_string()});
+            assert_eq!(
+                sent_again_json(&fixture, &outgoing),
+                (after.clone(), after),
+                "carrier {carrier} into rcs {rcs} after convergence"
+            );
+        }
+    }
 }
