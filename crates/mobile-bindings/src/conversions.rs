@@ -1,5 +1,36 @@
 use super::*;
 
+pub(super) fn native_rcs_read_attempt_decision(
+    value: peppy_client_core::RcsReadAttemptDecision,
+) -> NativeRcsReadAttemptDecision {
+    match value {
+        peppy_client_core::RcsReadAttemptDecision::Permit {
+            google_conversation_id,
+            accepted_latest_ids,
+            attempt_token,
+        } => NativeRcsReadAttemptDecision::Permit {
+            google_conversation_id,
+            accepted_latest_ids,
+            attempt_token,
+        },
+        peppy_client_core::RcsReadAttemptDecision::Wait => NativeRcsReadAttemptDecision::Wait,
+        peppy_client_core::RcsReadAttemptDecision::Dropped => NativeRcsReadAttemptDecision::Dropped,
+    }
+}
+
+pub(super) fn rcs_read_outcome(value: NativeRcsReadOutcome) -> peppy_client_core::RcsReadOutcome {
+    match value {
+        NativeRcsReadOutcome::Marked => peppy_client_core::RcsReadOutcome::Marked,
+        NativeRcsReadOutcome::AlreadyRead => peppy_client_core::RcsReadOutcome::AlreadyRead,
+        NativeRcsReadOutcome::NotLatest => peppy_client_core::RcsReadOutcome::NotLatest,
+        NativeRcsReadOutcome::NotLatestFromMe => peppy_client_core::RcsReadOutcome::NotLatestFromMe,
+        NativeRcsReadOutcome::Rejected => peppy_client_core::RcsReadOutcome::Rejected,
+        NativeRcsReadOutcome::Busy => peppy_client_core::RcsReadOutcome::Busy,
+        NativeRcsReadOutcome::Unavailable => peppy_client_core::RcsReadOutcome::Unavailable,
+        NativeRcsReadOutcome::OutcomeUnknown => peppy_client_core::RcsReadOutcome::OutcomeUnknown,
+    }
+}
+
 pub(super) fn parse_id<T: FromStr>(value: &str) -> Result<T, MobileBindingsError> {
     value
         .parse()
