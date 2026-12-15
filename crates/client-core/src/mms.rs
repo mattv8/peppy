@@ -653,6 +653,28 @@ impl Client {
         if input.body.is_empty() && attachments.is_empty() {
             return Err(Error::InvalidRequest("MMS requires text or parts"));
         }
+        let (conversation_id, sequence) = if MmsAcquisitionState::parse(&state)
+            != Some(MmsAcquisitionState::Unavailable)
+            && let Some(mirror_id) = mirrored_message_id(&input)
+        {
+            let resolved = match conversation_for_proven_roster(&tx, &input)? {
+                Some(group) => Some(group),
+                None => conversation_for_proven_one_to_one_mirror(&tx, &ctx, &mirror_id, &input)?,
+            };
+            if let Some(resolved) = resolved.filter(|resolved| *resolved != conversation_id) {
+                let next = next_acquisition_sequence(&tx, resolved, ctx.device_id)?;
+                let next = super::to_i64(next.0)?;
+                tx.execute(
+                    "UPDATE mms_acquisitions SET conversation_id=?,source_sequence=? WHERE acquisition_id=?",
+                    params![resolved.to_string(), next, id],
+                )?;
+                (resolved, next)
+            } else {
+                (conversation_id, sequence)
+            }
+        } else {
+            (conversation_id, sequence)
+        };
         // Recorded before a link copy is looked for: a second row naming the same Google
         // message id makes the id untrusted, and then neither row is taken for that copy.
         if let Some(mirror_id) = mirrored_message_id(&input) {
@@ -664,7 +686,7 @@ impl Client {
             crate::rcs_mirror::record(&tx, captured, message_id)?;
         }
         let link_delivered = if attachments.is_empty() {
-            text_the_link_delivered(&tx, &input, conversation_id)?
+            text_the_link_delivered(&tx, &ctx, &input, conversation_id)?
         } else {
             None
         };
@@ -1089,6 +1111,181 @@ fn conversation_for_proven_roster(
     })
 }
 
+fn trusted_link_text_delivered(
+    conn: &rusqlite::Connection,
+    mirror_id: &str,
+    conversation_id: ConversationId,
+) -> Result<bool, Error> {
+    let delivered = MirrorKey {
+        mirror_id,
+        conversation_id,
+        source: MirrorSource::Link,
+    };
+    let Some(message_id) = crate::rcs_mirror::message(conn, delivered)? else {
+        return Ok(false);
+    };
+    crate::rcs_receive::text_mirror_delivered(conn, message_id, mirror_id)
+}
+
+/// Extracts one external participant without suffix-based own-number matching.
+fn exact_mms_single_participant(
+    conn: &rusqlite::Connection,
+    ctx: &crate::Ctx<'_>,
+    input: &MmsAcquisitionInput,
+) -> Result<Option<String>, Error> {
+    let region = crate::conversation_match::identity_region(conn)?;
+    let own = conn.query_row(
+        "SELECT address FROM mms_own_addresses WHERE source_device_id=?1 AND subscription_id=?2",
+        params![ctx.device_id.to_string(), input.source.subscription_id],
+        |row| row.get::<_, String>(0),
+    ).optional()?.map(|own| crate::conversation_match::canonical_address(&own, Some(&region)));
+    let mut set = std::collections::BTreeSet::new();
+    if input.direction == Direction::Outgoing {
+        if input.recipients.is_empty() {
+            return Ok(None);
+        }
+        if let Some(sender) = input.sender_address.as_deref()
+            && (sender.trim().is_empty()
+                || crate::rcs_mapping::canonical_recipient(sender).is_none()
+                || own.as_deref()
+                    != Some(
+                        crate::conversation_match::canonical_address(sender, Some(&region))
+                            .as_str(),
+                    ))
+        {
+            return Ok(None);
+        }
+    }
+    let addresses = input
+        .sender_address
+        .iter()
+        .filter(|_| input.direction == Direction::Incoming)
+        .chain(input.recipients.iter());
+    for address in addresses {
+        if address.trim().is_empty() || crate::rcs_mapping::canonical_recipient(address).is_none() {
+            return Ok(None);
+        }
+        set.insert(crate::conversation_match::canonical_address(
+            address,
+            Some(&region),
+        ));
+    }
+    if set.len() > 1 {
+        let Some(ref own) = own else { return Ok(None) };
+        if !set.remove(own) {
+            return Ok(None);
+        }
+    }
+    if set.len() != 1 {
+        return Ok(None);
+    }
+    let single = set.into_iter().next().expect("one participant");
+    if !single.starts_with('+')
+        || !phonenumber::parse(None, &single).is_ok_and(|n| n.is_valid())
+        || own.as_deref() == Some(single.as_str())
+    {
+        return Ok(None);
+    }
+    Ok(Some(single))
+}
+
+fn is_exact_one_to_one_mirror_candidate(
+    conn: &rusqlite::Connection,
+    ctx: &crate::Ctx<'_>,
+    input: &MmsAcquisitionInput,
+    conversation_id: ConversationId,
+) -> Result<bool, Error> {
+    let addresses: Vec<String> = input
+        .sender_address
+        .iter()
+        .chain(input.recipients.iter())
+        .cloned()
+        .collect();
+    if addresses.is_empty() {
+        return Ok(false);
+    }
+    let (active, invalidated) =
+        crate::rcs_receive::matched_one_to_one_proof_conversations(conn, &addresses)?;
+    if active.contains(&conversation_id) || invalidated.contains(&conversation_id) {
+        return Ok(true);
+    }
+    let has_proof: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rcs_mapping_proofs WHERE peppy_conversation_id=?1)",
+        [conversation_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if has_proof {
+        return Ok(false);
+    }
+    let Some(single) = exact_mms_single_participant(conn, ctx, input)? else {
+        return Ok(false);
+    };
+    Ok(conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM conversation_counterparts WHERE conversation_id=?1 AND (counterparts<>1 OR has_group<>0 OR canonical_address IS NOT ?2))",
+        params![conversation_id.to_string(), single],
+        |row| row.get(0),
+    )?)
+}
+
+/// Places a mirrored one-to-one row by proof or by a uniquely matching link delivery.
+fn conversation_for_proven_one_to_one_mirror(
+    conn: &rusqlite::Connection,
+    ctx: &crate::Ctx<'_>,
+    mirror_id: &str,
+    input: &MmsAcquisitionInput,
+) -> Result<Option<ConversationId>, Error> {
+    let addresses = input
+        .sender_address
+        .iter()
+        .chain(input.recipients.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    let (active, invalidated) = if addresses.is_empty() {
+        (
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        )
+    } else {
+        crate::rcs_receive::matched_one_to_one_proof_conversations(conn, &addresses)?
+    };
+    let mut candidates: std::collections::BTreeSet<_> =
+        active.iter().chain(&invalidated).copied().collect();
+    if let Some(single) = exact_mms_single_participant(conn, ctx, input)? {
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT r.conversation_id FROM rcs_mirror_ids r
+             JOIN conversation_counterparts c ON c.conversation_id=r.conversation_id
+             WHERE r.mirror_id=?1 AND r.source='link' AND r.conflicted=0
+               AND c.counterparts=1 AND c.has_group=0 AND c.canonical_address=?2",
+        )?;
+        let ids = statement.query_map(params![mirror_id, single], |row| row.get::<_, String>(0))?;
+        for id in ids {
+            candidates.insert(super::parse(&id?)?);
+        }
+    }
+    let mut matched = std::collections::BTreeSet::new();
+    for id in candidates {
+        let survivor = crate::conversation_merge::survivor(conn, id)?;
+        if !crate::rcs_group::is_group_conversation(conn, id)?
+            && !crate::rcs_group::is_group_conversation(conn, survivor)?
+            && trusted_link_text_delivered(conn, mirror_id, id)?
+        {
+            matched.insert(id);
+        }
+    }
+    if !matched.is_empty() {
+        return Ok((matched.len() == 1).then(|| *matched.iter().next().unwrap()));
+    }
+    for id in active {
+        let survivor = crate::conversation_merge::survivor(conn, id)?;
+        if !crate::rcs_group::is_group_conversation(conn, id)?
+            && !crate::rcs_group::is_group_conversation(conn, survivor)?
+        {
+            matched.insert(survivor);
+        }
+    }
+    Ok((matched.len() == 1).then(|| *matched.iter().next().unwrap()))
+}
+
 /// Chooses the conversation for a newly reserved acquisition and links its provider thread
 /// when the mapping is new or carrier-resolved.
 fn resolve_new_acquisition_conversation(
@@ -1117,9 +1314,12 @@ fn resolve_new_acquisition_conversation(
         .is_none()
         .then(|| mirrored_message_id(input))
         .flatten();
-    // A proven roster places a mirrored chat row without rebinding an already mapped thread.
-    let group_match = if unavailable_reason.is_none() && mirror_id.is_some() {
-        conversation_for_proven_roster(conn, input)?
+    // A proven chat or roster places a mirrored row without rebinding an already mapped thread.
+    let mirror_match = if let Some(mirror_id) = mirror_id.as_deref() {
+        match conversation_for_proven_roster(conn, input)? {
+            Some(group) => Some(group),
+            None => conversation_for_proven_one_to_one_mirror(conn, ctx, mirror_id, input)?,
+        }
     } else {
         None
     };
@@ -1133,7 +1333,7 @@ fn resolve_new_acquisition_conversation(
         }
         _ => None,
     };
-    let conversation_id = group_match
+    let conversation_id = mirror_match
         .or(carrier_override)
         .or(fallback)
         .unwrap_or_else(ConversationId::new);
@@ -1762,12 +1962,18 @@ enum Reconciliation {
 /// only when the row names its separately verified caption.
 fn text_the_link_delivered(
     conn: &rusqlite::Connection,
+    ctx: &crate::Ctx<'_>,
     input: &MmsAcquisitionInput,
     conversation_id: ConversationId,
 ) -> Result<Option<Reconciliation>, Error> {
     let Some(mirror_id) = mirrored_message_id(input) else {
         return Ok(None);
     };
+    if !crate::rcs_group::is_group_conversation(conn, conversation_id)?
+        && !is_exact_one_to_one_mirror_candidate(conn, ctx, input, conversation_id)?
+    {
+        return Ok(None);
+    }
     let delivered = MirrorKey {
         mirror_id: &mirror_id,
         conversation_id,
