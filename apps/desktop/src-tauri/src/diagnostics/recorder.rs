@@ -6,7 +6,7 @@
 //! and anything that touches staged exports, takes `storage` first, so a batch being appended is
 //! never interleaved with a disable, a clear, or an export.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use super::{EVENT_DIAGNOSTIC_STATE, FIELD_DROPPED, FIELD_ENABLED};
+use super::{spool::AutoShareSpool, EVENT_DIAGNOSTIC_STATE, FIELD_DROPPED, FIELD_ENABLED};
 
 pub const QUEUE_CAPACITY: usize = 256;
 pub const BATCH_SIZE: usize = 64;
@@ -87,6 +87,11 @@ enum Control {
     Discard {
         path: PathBuf,
     },
+    ReadReport {
+        max_bytes: u64,
+        max_lines: usize,
+        reply: Sender<Result<Vec<String>, Failure>>,
+    },
 }
 
 enum Work {
@@ -114,6 +119,7 @@ struct Shared {
     worker: AtomicBool,
     header: String,
     storage: Mutex<Storage>,
+    spool: AutoShareSpool,
 }
 
 pub struct DiagnosticsLog {
@@ -134,6 +140,7 @@ impl DiagnosticsLog {
             worker: AtomicBool::new(false),
             header,
             storage: Mutex::new(Storage::new(directory.clone())),
+            spool: AutoShareSpool::default(),
         };
         Self {
             directory,
@@ -162,6 +169,26 @@ impl DiagnosticsLog {
 
     pub fn enabled(&self) -> bool {
         self.shared.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_auto_share_active(&self, active: bool) {
+        self.shared.spool.set_active(active);
+    }
+
+    pub fn is_auto_share_active(&self) -> bool {
+        self.shared.spool.is_active()
+    }
+
+    pub fn peek_spool_batch(&self) -> Vec<String> {
+        self.shared.spool.peek_batch()
+    }
+
+    pub fn acknowledge_spool_batch(&self, count: usize) {
+        self.shared.spool.acknowledge(count);
+    }
+
+    pub fn clear_spool(&self) {
+        self.shared.spool.clear();
     }
 
     /// Nonblocking recording generation, advanced on switch changes and clear.
@@ -300,6 +327,27 @@ impl DiagnosticsLog {
             let _storage = lock(&self.shared.storage);
             self.submit(Control::Clear { reply }, true);
         }
+        self.finish(receiver)
+    }
+
+    /// Returns the newest retained records that fit in `max_bytes` (newline included) and
+    /// `max_lines`, oldest first. Records accepted before the call are written first. Each session
+    /// whose `session_start` fell outside the window keeps that anchor, so the export can still
+    /// estimate wall-clock times. Never creates the log directory.
+    pub fn read_report_lines(
+        &self,
+        max_bytes: u64,
+        max_lines: usize,
+    ) -> Result<Vec<String>, Failure> {
+        let (reply, receiver) = mpsc::channel();
+        self.submit(
+            Control::ReadReport {
+                max_bytes,
+                max_lines,
+                reply,
+            },
+            false,
+        );
         self.finish(receiver)
     }
 
@@ -493,7 +541,10 @@ impl Shared {
                 let lines = self.admit(entries);
                 match storage.append_records(&lines) {
                     Ok(()) if lines.is_empty() => {}
-                    Ok(()) => self.set_storage_error(false),
+                    Ok(()) => {
+                        self.spool.append_accepted(&lines);
+                        self.set_storage_error(false);
+                    }
                     Err(_) => {
                         storage.recover();
                         self.set_storage_error(true);
@@ -530,7 +581,23 @@ impl Shared {
                     let _ = fs::remove_file(&path);
                 }
             }
+            Work::Control(Control::ReadReport {
+                max_bytes,
+                max_lines,
+                reply,
+            }) => {
+                let result = storage
+                    .report_lines(max_bytes, max_lines)
+                    .map_err(|_| Failure::Storage);
+                if result.is_err() {
+                    storage.recover();
+                    self.set_storage_error(true);
+                }
+                self.publish(&storage);
+                let _ = reply.send(result);
+            }
             Work::Control(Control::Clear { reply }) => {
+                self.spool.clear();
                 let result = storage.clear().map_err(|_| Failure::Storage);
                 // Every staged snapshot is gone from the queue, even when a removal failed.
                 lock(&self.queue).staged.clear();
@@ -724,6 +791,14 @@ impl Storage {
         }
     }
 
+    /// Valid records of both files, oldest first, selected for an upload report.
+    fn report_lines(&mut self, max_bytes: u64, max_lines: usize) -> io::Result<Vec<String>> {
+        self.ensure_repaired()?;
+        let mut lines = read_valid_lines(&self.previous_path())?;
+        lines.extend(read_valid_lines(&self.current_path())?);
+        Ok(newest_with_anchors(&lines, max_bytes, max_lines))
+    }
+
     fn newest_records(&self, budget: u64) -> io::Result<Vec<String>> {
         let mut lines = read_valid_lines(&self.previous_path())?;
         lines.extend(read_valid_lines(&self.current_path())?);
@@ -775,6 +850,79 @@ impl Storage {
         self.refresh_lengths();
         failure.map_or(Ok(()), Err)
     }
+}
+
+/// The newest records within both caps. Each session in that window keeps its latest
+/// `session_start` anchor, placed before its records; the anchor's room is reserved first, so
+/// the caps still hold.
+fn newest_with_anchors(lines: &[String], max_bytes: u64, max_lines: usize) -> Vec<String> {
+    let mut reserved = (0u64, 0usize);
+    loop {
+        let start = newest_window_start(
+            lines,
+            max_bytes.saturating_sub(reserved.0),
+            max_lines.saturating_sub(reserved.1),
+        );
+        let anchors = missing_anchors(lines, start);
+        let needed = (
+            anchors
+                .iter()
+                .map(|&index| line_len(&lines[index]))
+                .sum::<u64>(),
+            anchors.len(),
+        );
+        if needed.0 <= reserved.0 && needed.1 <= reserved.1 {
+            let mut selected: Vec<String> =
+                anchors.iter().map(|&index| lines[index].clone()).collect();
+            selected.extend(lines[start..].iter().cloned());
+            return selected;
+        }
+        reserved = (reserved.0.max(needed.0), reserved.1.max(needed.1));
+    }
+}
+
+/// Index of the oldest line of the newest contiguous run that fits both caps.
+fn newest_window_start(lines: &[String], max_bytes: u64, max_lines: usize) -> usize {
+    let mut start = lines.len();
+    let mut total = 0u64;
+    while start > 0 && lines.len() - start < max_lines {
+        let size = line_len(&lines[start - 1]);
+        if total + size > max_bytes {
+            break;
+        }
+        total += size;
+        start -= 1;
+    }
+    start
+}
+
+/// For each session present in `lines[start..]` without its `session_start` inside that window,
+/// the index of its latest `session_start` before `start`, oldest first.
+fn missing_anchors(lines: &[String], start: usize) -> Vec<usize> {
+    let window = &lines[start..];
+    let sessions: BTreeSet<u64> = window.iter().filter_map(|line| session_of(line)).collect();
+    let mut anchors = BTreeSet::new();
+    for session in sessions {
+        if window.iter().any(|line| is_session_start(line, session)) {
+            continue;
+        }
+        if let Some(index) = (0..start)
+            .rev()
+            .find(|&index| is_session_start(&lines[index], session))
+        {
+            anchors.insert(index);
+        }
+    }
+    anchors.into_iter().collect()
+}
+
+fn session_of(line: &str) -> Option<u64> {
+    line.split(' ')
+        .find_map(|field| field.strip_prefix("session=")?.parse::<u64>().ok())
+}
+
+fn is_session_start(line: &str, session: u64) -> bool {
+    line.starts_with("event=38 ") && session_of(line) == Some(session)
 }
 
 fn file_len(path: &Path) -> u64 {
@@ -930,4 +1078,91 @@ fn bounded_prefix(value: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &value[..end]
+}
+
+#[cfg(test)]
+mod spool_tests {
+    use super::*;
+
+    #[test]
+    fn only_admitted_records_are_spooled_and_clear_removes_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = DiagnosticsLog::new(directory.path().to_path_buf(), "header".into());
+        log.set_auto_share_active(true);
+        assert!(log.is_auto_share_active());
+        let ordinary = "event=29 session=1 timestamp_ms=2 trace=0".to_string();
+        let draft = "event=37 session=1 timestamp_ms=3 trace=1 74=2".to_string();
+        log.accept(ordinary.clone());
+        log.set_enabled(true);
+        log.accept("invalid".into());
+        log.accept(ordinary.clone());
+        log.accept_generation(draft.clone(), log.generation(), || true);
+        log.process_pending();
+        assert_eq!(log.peek_spool_batch(), vec![ordinary, draft]);
+        log.acknowledge_spool_batch(1);
+        assert_eq!(log.peek_spool_batch().len(), 1);
+        log.clear().unwrap();
+        assert!(log.peek_spool_batch().is_empty());
+        log.clear_spool();
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    const ANCHOR: &str = "event=38 session=7 timestamp_ms=100 trace=0 75=1000";
+
+    fn record(session: u64, timestamp: u64) -> String {
+        format!("event=29 session={session} timestamp_ms={timestamp} trace=0")
+    }
+
+    fn bytes_of(lines: &[String]) -> u64 {
+        lines.iter().map(|line| line_len(line)).sum()
+    }
+
+    #[test]
+    fn read_report_lines_flushes_pending_records_and_respects_caps() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = DiagnosticsLog::new(directory.path().join("diagnostics"), "header".into());
+        log.set_enabled(true);
+        for timestamp in 0..10 {
+            log.accept(record(8, timestamp));
+        }
+        let lines = log.read_report_lines(u64::MAX, 3).unwrap();
+        assert_eq!(lines, vec![record(8, 7), record(8, 8), record(8, 9)]);
+        let budget = bytes_of(&lines[1..]);
+        let lines = log.read_report_lines(budget, 100).unwrap();
+        assert_eq!(lines, vec![record(8, 8), record(8, 9)]);
+        assert!(bytes_of(&lines) <= budget);
+    }
+
+    #[test]
+    fn read_report_lines_keeps_an_older_session_anchor_within_caps() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = DiagnosticsLog::new(directory.path().join("diagnostics"), "header".into());
+        log.set_enabled(true);
+        log.accept(ANCHOR.to_owned());
+        for timestamp in 0..5 {
+            log.accept(record(8, timestamp));
+        }
+        log.accept(record(7, 300));
+        let lines = log.read_report_lines(u64::MAX, 2).unwrap();
+        assert_eq!(lines, vec![ANCHOR.to_owned(), record(7, 300)]);
+        let budget = bytes_of(&[ANCHOR.to_owned(), record(7, 300)]);
+        let lines = log.read_report_lines(budget, 100).unwrap();
+        assert!(bytes_of(&lines) <= budget);
+        assert_eq!(lines.first().map(String::as_str), Some(ANCHOR));
+        assert_eq!(lines.last(), Some(&record(7, 300)));
+    }
+
+    #[test]
+    fn read_report_lines_creates_no_directory_when_off() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("diagnostics");
+        let log = DiagnosticsLog::new(path.clone(), "header".into());
+        log.accept(record(8, 1));
+        assert!(log.read_report_lines(u64::MAX, 10).unwrap().is_empty());
+        assert!(!path.exists());
+    }
 }

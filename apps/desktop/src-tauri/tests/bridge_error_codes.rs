@@ -345,6 +345,9 @@ fn bridge_error_codes_match_fixture() {
         ("session.rs", "code", 1),
         // Production snapshot refusal uses this constant.
         ("sync.rs", "SNAPSHOT_TOO_LARGE_CODE", 1),
+        // Diagnostics upload refusals use these constants.
+        ("diagnostics/upload.rs", "UPLOAD_CODE", 5),
+        ("diagnostics/upload.rs", "AUTO_SHARE_CODE", 1),
         // The webhook mapper forwards an entry from WEBHOOK_ERRORS.
         ("mcp.rs", "known", 1),
         // The connector mapper forwards an entry from CONNECTOR_ERRORS.
@@ -370,6 +373,9 @@ fn bridge_error_codes_match_fixture() {
     }
     let sync = read_source(src.join("sync.rs"));
     codes.insert(literal_after(&sync, "const SNAPSHOT_TOO_LARGE_CODE: &str =").to_owned());
+    let upload = read_source(src.join("diagnostics/upload.rs"));
+    codes.insert(literal_after(&upload, "const UPLOAD_CODE: &str =").to_owned());
+    codes.insert(literal_after(&upload, "const AUTO_SHARE_CODE: &str =").to_owned());
     let enrollment = read_source(src.join("enrollment.rs"));
     let mapping = enrollment
         .split_once("fn known_claim_error_code(")

@@ -84,11 +84,13 @@ fn draft_trace_survives_the_recorder_export() {
         .any(|line| is_valid_record(line) && line.contains("trace=42 74=2 29=2 4=12")));
 }
 
-const COMMANDS: [&str; 4] = [
+const COMMANDS: [&str; 6] = [
     "get_diagnostics_state",
     "set_diagnostics_enabled",
     "clear_diagnostics_log",
     "export_diagnostics_log",
+    "send_diagnostics_report",
+    "set_diagnostics_auto_share",
 ];
 
 fn directory(root: &Path) -> PathBuf {
@@ -745,6 +747,11 @@ fn state_and_export_results_serialize_to_the_contract_shapes() {
         limit_bytes: MAX_TOTAL_BYTES,
         dropped_events: 2,
         storage_error: false,
+        can_send_report: false,
+        ingest_host: None,
+        can_auto_share: false,
+        auto_share_enabled: false,
+        auto_share_expires_at_ms: None,
     };
     assert_eq!(
         serde_json::to_value(state).unwrap(),
@@ -754,6 +761,9 @@ fn state_and_export_results_serialize_to_the_contract_shapes() {
             "limitBytes": 4_194_304,
             "droppedEvents": 2,
             "storageError": false,
+            "canSendReport": false,
+            "canAutoShare": false,
+            "autoShareEnabled": false,
         })
     );
     let saved = DiagnosticsExportResult {

@@ -195,6 +195,8 @@
     "allow-set-diagnostics-enabled",
     "allow-clear-diagnostics-log",
     "allow-export-diagnostics-log",
+    "allow-send-diagnostics-report",
+    "allow-set-diagnostics-auto-share",
     "allow-plugins-list",
     "allow-plugins-developer-folders-status",
     "allow-plugins-set-developer-folders",

@@ -665,7 +665,9 @@ pub async fn hosted_sign_out(
 ) -> BridgeResult<()> {
     let _operation = crate::admit_update_operation(&state)?;
     crate::require_main(window.label())?;
-    tombstone_session(&*state.store, &hosted, &hosted_origin()?).await
+    tombstone_session(&*state.store, &hosted, &hosted_origin()?).await?;
+    crate::diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -676,7 +678,9 @@ pub(crate) async fn hosted_delete_account(
 ) -> BridgeResult<String> {
     let _operation = crate::admit_update_operation(&state)?;
     crate::require_main(window.label())?;
-    delete_account_core(&*state.store, &hosted, &hosted_origin()?).await
+    let deleted = delete_account_core(&*state.store, &hosted, &hosted_origin()?).await?;
+    crate::diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
+    Ok(deleted)
 }
 
 #[derive(Serialize)]

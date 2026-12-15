@@ -4,16 +4,20 @@
 //! recording is off.
 
 pub(crate) mod drafts;
+pub(crate) mod otlp;
 mod recorder;
+pub(crate) mod spool;
 #[cfg(test)]
 mod tests;
+pub(crate) mod upload;
 
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use peppy_client_core::{DatabaseFault, DatabaseFaultKind, LiveTypingCause};
 use serde::Serialize;
@@ -30,6 +34,7 @@ pub const EVENT_TYPING_SEND: u32 = 31;
 pub const EVENT_TYPING_INBOUND: u32 = 32;
 pub const EVENT_HEAD_TYPING: u32 = 33;
 pub const EVENT_DATABASE_FAULT: u32 = 36;
+pub const EVENT_SESSION_START: u32 = 38;
 
 pub const FIELD_DELAY_MS: u32 = 4;
 pub const FIELD_ATTEMPT: u32 = 5;
@@ -42,6 +47,7 @@ pub const FIELD_SQLITE_CODE: u32 = 70;
 pub const FIELD_SITE: u32 = 71;
 pub const FIELD_LINE: u32 = 72;
 pub const FIELD_AGE_MS: u32 = 73;
+pub const FIELD_WALL_CLOCK_MS: u32 = 75;
 
 /// `reason` values of event 30 (`live_socket`).
 pub mod live_socket_reason {
@@ -88,6 +94,8 @@ pub mod head_typing_outcome {
 
 const DIRECTORY: &str = "diagnostics";
 const PREFERENCE_FILE: &str = "enabled";
+/// Marks the Auto-share stream that the stored grant belongs to. Exists only while Auto-share is on.
+const AUTO_SHARE_STREAM_FILE: &str = "auto_share_stream";
 
 static ACTIVE: OnceLock<DiagnosticsLog> = OnceLock::new();
 static SESSION: OnceLock<u64> = OnceLock::new();
@@ -287,27 +295,70 @@ pub fn install(app: &tauri::AppHandle) {
         header(&app.package_info().version.to_string()),
     );
     log.set_enabled(read_preference(&directory));
+    if log.enabled() {
+        record_session_start(&log);
+    }
     log.spawn_worker();
     let _ = ACTIVE.set(log);
+}
+
+pub(super) fn record_session_start(log: &DiagnosticsLog) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    record_traced_to(log, EVENT_SESSION_START, 0, &[(FIELD_WALL_CLOCK_MS, now)]);
 }
 
 fn read_preference(directory: &Path) -> bool {
     fs::read(directory.join(PREFERENCE_FILE)).is_ok_and(|bytes| bytes == b"1")
 }
 
-fn write_preference(directory: &Path, enabled: bool) -> io::Result<()> {
+pub(super) fn write_preference(directory: &Path, enabled: bool) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     let bytes: &[u8] = if enabled { b"1" } else { b"0" };
     crate::fsutil::write_private_atomic(&directory.join(PREFERENCE_FILE), bytes)
+}
+
+/// Removes the preference file. Falls back to writing `0` only when the removal fails for another
+/// reason, so ordinary disablement leaves no file behind.
+pub(super) fn disable_preference_if_present(directory: &Path) -> io::Result<()> {
+    match fs::remove_file(directory.join(PREFERENCE_FILE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => write_preference(directory, false),
+    }
+}
+
+/// Records the stream that the stored Auto-share grant belongs to.
+pub(super) fn write_auto_share_stream(directory: &Path, stream_id: &str) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    crate::fsutil::write_private_atomic(
+        &directory.join(AUTO_SHARE_STREAM_FILE),
+        stream_id.as_bytes(),
+    )
+}
+
+/// The stream recorded by `write_auto_share_stream`, or `None` when it is absent or unreadable.
+pub(super) fn read_auto_share_stream(directory: &Path) -> Option<String> {
+    fs::read_to_string(directory.join(AUTO_SHARE_STREAM_FILE)).ok()
+}
+
+pub(super) fn remove_auto_share_stream_if_present(directory: &Path) -> io::Result<()> {
+    match fs::remove_file(directory.join(AUTO_SHARE_STREAM_FILE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Header line of every export, written by the desktop app. Lists the events, fields and reason
 /// tables that the Android header also uses, so both exports read the same way.
 fn header(version: &str) -> String {
     let mut header = format!("schema=2 platform=desktop version={}", version);
-    header.push_str(" events=24:diagnostic_state,29:live_typing(reason=cause,count=delta),30:live_socket,31:typing_send,32:typing_inbound,33:head_typing,36:database_fault(reason=kind),37:draft");
+    header.push_str(" events=24:diagnostic_state,29:live_typing(reason=cause,count=delta),30:live_socket,31:typing_send,32:typing_inbound,33:head_typing,36:database_fault(reason=kind),37:draft,38:session_start");
     header.push_str(
-        " fields=4:delay_ms,5:attempt,19:count,28:outcome,29:reason,34:dropped,35:enabled,70:sqlite_code,71:site,72:line,73:age_ms,74:draft_stage",
+        " fields=4:delay_ms,5:attempt,19:count,28:outcome,29:reason,34:dropped,35:enabled,70:sqlite_code,71:site,72:line,73:age_ms,74:draft_stage,75:wall_clock_ms",
     );
     header.push_str(" live_socket_reasons=1:connecting,2:hello_ok,3:hello_rejected,4:connect_failed,5:closed,6:backoff,7:context_wake,8:typing_enabled,9:typing_no_context,10:typing_disabled,11:suspend_detected");
     header.push_str(
@@ -340,6 +391,20 @@ mod header_tests {
     use super::*;
 
     #[test]
+    fn session_start_records_wall_clock() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = DiagnosticsLog::new(directory.path().to_path_buf(), header("test"));
+        log.set_auto_share_active(true);
+        log.set_enabled(true);
+        record_session_start(&log);
+        log.process_pending();
+        let lines = log.peek_spool_batch();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("event=38 "));
+        assert!(lines[0].contains(" 75="));
+    }
+
+    #[test]
     fn live_typing_causes_lists_every_core_cause_in_code_order() {
         let header = header("test");
         let listed = header
@@ -368,7 +433,7 @@ mod header_tests {
             .expect("header carries the field table");
         assert_eq!(
             fields,
-            "4:delay_ms,5:attempt,19:count,28:outcome,29:reason,34:dropped,35:enabled,70:sqlite_code,71:site,72:line,73:age_ms,74:draft_stage"
+            "4:delay_ms,5:attempt,19:count,28:outcome,29:reason,34:dropped,35:enabled,70:sqlite_code,71:site,72:line,73:age_ms,74:draft_stage,75:wall_clock_ms"
         );
     }
 
@@ -404,6 +469,13 @@ pub struct DiagnosticsState {
     pub limit_bytes: u64,
     pub dropped_events: u64,
     pub storage_error: bool,
+    pub can_send_report: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest_host: Option<String>,
+    pub can_auto_share: bool,
+    pub auto_share_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_share_expires_at_ms: Option<i64>,
 }
 
 impl From<Status> for DiagnosticsState {
@@ -414,8 +486,20 @@ impl From<Status> for DiagnosticsState {
             limit_bytes: MAX_TOTAL_BYTES,
             dropped_events: status.dropped,
             storage_error: status.storage_error,
+            can_send_report: false,
+            ingest_host: None,
+            can_auto_share: false,
+            auto_share_enabled: false,
+            auto_share_expires_at_ms: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsReportResult {
+    pub report_id: String,
+    pub received_events: usize,
 }
 
 #[derive(Serialize)]
@@ -437,7 +521,7 @@ fn active() -> BridgeResult<&'static DiagnosticsLog> {
         .ok_or_else(|| BridgeError::new("diagnostics-unavailable", "Diagnostics is unavailable."))
 }
 
-fn storage_error() -> BridgeError {
+pub(super) fn storage_error() -> BridgeError {
     BridgeError::new(
         "diagnostics-storage",
         "The diagnostic log could not be written. Check free space and try again.",
@@ -484,7 +568,12 @@ pub async fn get_diagnostics_state(
 ) -> BridgeResult<DiagnosticsState> {
     let _operation = crate::admit_update_operation(&state)?;
     crate::require_main(window.label())?;
-    Ok(active()?.status().into())
+    let is_hosted = upload::session_grant_context(&state)
+        .await
+        .is_some_and(|ctx| ctx.is_hosted);
+    Ok(upload::global()
+        .state(active()?, &*state.store, is_hosted)
+        .await)
 }
 
 #[tauri::command]
@@ -495,14 +584,12 @@ pub async fn set_diagnostics_enabled(
 ) -> BridgeResult<DiagnosticsState> {
     let _operation = crate::admit_update_operation(&state)?;
     crate::require_main(window.label())?;
-    let log = active()?;
-    blocking(move || {
-        write_preference(log.directory(), enabled).map_err(|_| storage_error())?;
-        log.set_enabled(enabled);
-        Ok(())
-    })
-    .await?;
-    Ok(log.status().into())
+    let is_hosted = upload::session_grant_context(&state)
+        .await
+        .is_some_and(|ctx| ctx.is_hosted);
+    upload::global()
+        .set_verbose_enabled(active()?, &*state.store, is_hosted, enabled)
+        .await
 }
 
 #[tauri::command]
@@ -512,9 +599,88 @@ pub async fn clear_diagnostics_log(
 ) -> BridgeResult<DiagnosticsState> {
     let _operation = crate::admit_update_operation(&state)?;
     crate::require_main(window.label())?;
-    let log = active()?;
-    blocking(move || log.clear().map_err(export_error)).await?;
-    Ok(log.status().into())
+    let is_hosted = upload::session_grant_context(&state)
+        .await
+        .is_some_and(|ctx| ctx.is_hosted);
+    upload::global()
+        .clear_logs(active()?, &*state.store, is_hosted)
+        .await
+}
+
+/// Uploads the retained records once, tagged with the selected category. No credentials are sent.
+#[tauri::command]
+pub async fn send_diagnostics_report(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    category: peppy_hosted_api::diagnostics::DiagnosticCategory,
+) -> BridgeResult<DiagnosticsReportResult> {
+    let _operation = crate::admit_update_operation(&state)?;
+    crate::require_main(window.label())?;
+    upload::global().send_report(active()?, category).await
+}
+
+/// Turns the 7-day Hosted Auto-share on or off. Turning it on mints a grant and forces Verbose on.
+#[tauri::command]
+pub async fn set_diagnostics_auto_share(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    enabled: bool,
+) -> BridgeResult<DiagnosticsState> {
+    let _operation = crate::admit_update_operation(&state)?;
+    crate::require_main(window.label())?;
+    upload::global()
+        .set_auto_share(
+            active()?,
+            &*state.store,
+            || upload::session_grant_context(&state),
+            enabled,
+        )
+        .await
+}
+
+/// Ends Auto-share for a sign-out, account deletion, start-over or device revocation. Writes
+/// nothing when no grant is stored.
+pub async fn wipe_auto_share_on_lifecycle_end(store: &dyn crate::secure_store::SecretStore) {
+    match ACTIVE.get() {
+        Some(log) => upload::global().wipe_on_lifecycle_end(log, store).await,
+        None if matches!(
+            upload::stored_grant_presence(store),
+            upload::StoredGrantPresence::Present
+        ) =>
+        {
+            let _ = store.delete(upload::GRANT_ACCOUNT);
+        }
+        None => {}
+    }
+}
+
+/// Interval between spool flush attempts. A failed flush waits for the next tick or its backoff.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Hydrates the stored Auto-share grant once, then drains one bounded spool batch every ten
+/// minutes. Skips a tick while the app lock is being checked or its storage is unavailable.
+pub fn start_background_worker(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        if let (Some(log), Some(state)) = (ACTIVE.get(), app.try_state::<crate::AppState>()) {
+            upload::global().hydrate(log, &*state.store).await;
+        }
+        loop {
+            tokio::time::sleep(FLUSH_INTERVAL).await;
+            let Some(state) = app.try_state::<crate::AppState>() else {
+                continue;
+            };
+            let gated = state.app_lock_checking.load(Ordering::Acquire)
+                || !state.app_lock_storage_available.load(Ordering::Acquire);
+            if gated {
+                continue;
+            }
+            if let Some(log) = ACTIVE.get() {
+                upload::global()
+                    .flush_spool_if_due(log, &*state.store)
+                    .await;
+            }
+        }
+    });
 }
 
 /// Snapshots the log first, then asks for a destination. The webview never receives a path.

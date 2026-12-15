@@ -730,7 +730,9 @@ pub async fn enrollment_start_over(
 ) -> BridgeResult<EnrollmentView> {
     let _operation = crate::admit_update_operation(&state)?;
     crate::require_main(window.label())?;
-    start_over_core(&state.enrollment, &*state.store, fetch_instance).await
+    let view = start_over_core(&state.enrollment, &*state.store, fetch_instance).await?;
+    crate::diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
+    Ok(view)
 }
 
 pub(crate) struct DiscoveryState {
@@ -1721,11 +1723,14 @@ pub async fn enrollment_sign_out(
 ) -> BridgeResult<()> {
     let _operation = crate::admit_update_operation(&state)?;
     crate::require_main(window.label())?;
-    let mut controller = state
-        .enrollment
-        .lock()
-        .map_err(|_| BridgeError::host_state())?;
-    controller.admin_session = None;
-    controller.hosted_account_session = false;
+    {
+        let mut controller = state
+            .enrollment
+            .lock()
+            .map_err(|_| BridgeError::host_state())?;
+        controller.admin_session = None;
+        controller.hosted_account_session = false;
+    }
+    crate::diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
     Ok(())
 }
