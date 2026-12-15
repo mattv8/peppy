@@ -351,7 +351,12 @@ fn apply_effect(
     match effect {
         Action::Archive => tolerate(archive_in(tx, ctx, conversation)),
         Action::Pin => tolerate(pin_unpinned(tx, ctx, conversation)),
-        Action::MarkSeen => tolerate(Client::mark_seen_in(tx, ctx, planned.message_id)),
+        Action::MarkSeen => tolerate(Client::mark_seen_in(
+            tx,
+            ctx,
+            planned.message_id,
+            crate::rcs_read::ReadOrigin::Rule,
+        )),
         _ => Ok(false),
     }
 }

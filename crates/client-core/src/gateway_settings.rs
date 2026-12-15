@@ -114,6 +114,9 @@ impl Client {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         save(&tx, &settings)?;
+        if settings.phone_read_enabled {
+            super::rcs_read::ensure_indexes(&tx)?;
+        }
         if !settings.phone_read_enabled {
             super::phone_read::retire_all_phone_read_effects(&tx)?;
         }
@@ -240,7 +243,7 @@ pub(crate) fn load(conn: &Connection) -> Result<GatewaySettings, Error> {
     ).map_err(Into::into)
 }
 
-fn save(conn: &Connection, settings: &GatewaySettings) -> Result<(), Error> {
+pub(crate) fn save(conn: &Connection, settings: &GatewaySettings) -> Result<(), Error> {
     conn.execute(
         "UPDATE gateway_settings SET mirroring_enabled=?,mirroring_wifi_only=?,skip_silent=?,sms_sync_enabled=?,mms_sync_enabled=?,media_wifi_only=?,phone_read_enabled=?,notification_mark_read_enabled=? WHERE id=1",
         params![settings.mirroring_enabled, settings.mirroring_wifi_only, settings.skip_silent, settings.sms_sync_enabled, settings.mms_sync_enabled, settings.media_wifi_only, settings.phone_read_enabled, settings.notification_mark_read_enabled],

@@ -149,6 +149,7 @@ mod rcs_capability;
 mod rcs_mapping;
 mod rcs_media;
 mod rcs_mirror;
+mod rcs_read;
 pub use quick_reply::{QuickReplyContext, QuickReplyInput};
 pub use rcs_media::PendingReceiveTask;
 pub use rcs_media::{RcsMediaReceiveView, ReceiveDownloadAdmission};
@@ -243,6 +244,9 @@ pub use rcs_native::{
     NativeRcsParticipant, NativeRcsPreparation, NativeRcsPreparationTarget,
     NativeRcsPrepareRequest, NativeRcsSimPayload, NativeRcsTargetClass, NativeSettingsCurrentness,
     NativeSettingsProvenance, PendingNativeRcsCommand, restricted_native_rcs_handoff_schema,
+};
+pub use rcs_read::{
+    RcsReadAttemptDecision, RcsReadEffect, RcsReadMarker, RcsReadMarkerReport, RcsReadOutcome,
 };
 pub use rcs_receive::{
     PageRcsProjection, RcsContextExpectation, RcsConversationMetadata, RcsConversationTransport,
@@ -2528,6 +2532,7 @@ impl Client {
             ) {
                 rcs_mapping::invalidate_all_mappings(&tx, "link_lifecycle_terminal")?;
                 rcs_mapping::clear_accepted_carrier_route(&tx)?;
+                rcs_read::clear_read_state(&tx)?;
             }
             tx.execute(
                 "DELETE FROM metadata WHERE k LIKE 'rcs_carrier_only_proof_v1/%'",
@@ -9531,7 +9536,7 @@ impl Client {
         let mut guard = self.lock()?;
         let (conn, ctx) = guard.parts();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = Self::mark_seen_in(&tx, &ctx, message_id)?;
+        let changed = Self::mark_seen_in(&tx, &ctx, message_id, rcs_read::ReadOrigin::User)?;
         tx.commit()?;
         Ok(changed)
     }
@@ -9541,6 +9546,7 @@ impl Client {
         tx: &Transaction<'_>,
         ctx: &Ctx<'_>,
         message_id: MessageId,
+        origin: rcs_read::ReadOrigin,
     ) -> Result<bool, Error> {
         let seen: bool = tx
             .query_row(
@@ -9554,7 +9560,13 @@ impl Client {
             return Ok(false);
         }
         record_seen(tx, message_id)?;
-        phone_read::enqueue_phone_read_effect_tx(tx, message_id, notifications::now_ms())?;
+        phone_read::enqueue_phone_read_effect_tx(
+            tx,
+            message_id,
+            notifications::now_ms(),
+            ctx,
+            origin,
+        )?;
         enqueue(
             tx,
             ctx,
@@ -9733,7 +9745,13 @@ impl Client {
         }
         for message_id in &unread {
             record_seen(&tx, *message_id)?;
-            phone_read::enqueue_phone_read_effect_tx(&tx, *message_id, notifications::now_ms())?;
+            phone_read::enqueue_phone_read_effect_tx(
+                &tx,
+                *message_id,
+                notifications::now_ms(),
+                &ctx,
+                rcs_read::ReadOrigin::User,
+            )?;
             enqueue_without_sealing(
                 &tx,
                 &ctx,
@@ -13865,6 +13883,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
     mcp_commands::initialize(conn)?;
     phone_rules::schema::initialize(conn)?;
     rcs_mirror::initialize(conn)?;
+    rcs_read::initialize(conn)?;
     rcs_media::initialize_caption_ledger(conn)?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS rcs_mirror_ids_conversation ON rcs_mirror_ids(conversation_id)",
@@ -16311,7 +16330,14 @@ fn apply_record(
             // Read state from an inactive epoch remains historical message state, but must not
             // create a current-device carrier side effect after a cutover.
             if !historical && !already_seen && ctx.active_epoch == Some(envelope.key_epoch) {
-                phone_read::enqueue_phone_read_effect(conn, message_id, notifications::now_ms())?;
+                let origin = rcs_read::remote_read_origin(conn, producer)?;
+                phone_read::enqueue_phone_read_effect(
+                    conn,
+                    message_id,
+                    notifications::now_ms(),
+                    ctx,
+                    origin,
+                )?;
             }
         }
         (

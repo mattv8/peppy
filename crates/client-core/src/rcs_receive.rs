@@ -30,7 +30,7 @@ const LANE_BY_GOOGLE_ONE_TO_ONE: &str = "SELECT o.conversation_id,m.google_conve
 /// Link-owned lanes for group conversations that still receive (Live, Paused, or Proving).
 const LANE_BY_GOOGLE_GROUP: &str = "SELECT o.conversation_id,g.google_conversation_id,o.ownership_generation FROM rcs_lane_ownership o JOIN rcs_group_mapping g ON g.conversation_id=o.conversation_id JOIN metadata owner ON owner.k='rcs_link_owner_google:' || o.conversation_id AND owner.v=g.google_conversation_id WHERE g.google_conversation_id=? AND g.state IN ('live','paused','proving') AND o.owner='link'";
 /// Every link-owned lane, 1:1 and group, in one list for historical recovery.
-const LINK_OWNED_LANES: &str = "SELECT o.conversation_id,m.google_conversation_id,o.ownership_generation FROM rcs_lane_ownership o JOIN rcs_conversation_mappings m ON m.peppy_conversation_id=o.conversation_id JOIN metadata owner ON owner.k='rcs_link_owner_google:' || o.conversation_id AND owner.v=m.google_conversation_id JOIN metadata guarded ON guarded.k='rcs_receive_guarded:' || o.conversation_id AND guarded.v=CAST(m.mapping_revision AS TEXT) WHERE o.owner='link' AND m.invalidated_at_ms IS NULL UNION ALL SELECT o.conversation_id,g.google_conversation_id,o.ownership_generation FROM rcs_lane_ownership o JOIN rcs_group_mapping g ON g.conversation_id=o.conversation_id JOIN metadata owner ON owner.k='rcs_link_owner_google:' || o.conversation_id AND owner.v=g.google_conversation_id WHERE o.owner='link' AND g.state IN ('live','paused','proving') ORDER BY 1";
+pub(crate) const LINK_OWNED_LANES: &str = "SELECT o.conversation_id,m.google_conversation_id,o.ownership_generation FROM rcs_lane_ownership o JOIN rcs_conversation_mappings m ON m.peppy_conversation_id=o.conversation_id JOIN metadata owner ON owner.k='rcs_link_owner_google:' || o.conversation_id AND owner.v=m.google_conversation_id JOIN metadata guarded ON guarded.k='rcs_receive_guarded:' || o.conversation_id AND guarded.v=CAST(m.mapping_revision AS TEXT) WHERE o.owner='link' AND m.invalidated_at_ms IS NULL UNION ALL SELECT o.conversation_id,g.google_conversation_id,o.ownership_generation FROM rcs_lane_ownership o JOIN rcs_group_mapping g ON g.conversation_id=o.conversation_id JOIN metadata owner ON owner.k='rcs_link_owner_google:' || o.conversation_id AND owner.v=g.google_conversation_id WHERE o.owner='link' AND g.state IN ('live','paused','proving') ORDER BY 1";
 
 fn lane_by_google(
     conn: &Connection,
@@ -42,6 +42,16 @@ fn lane_by_google(
     })
     .optional()
     .map_err(Into::into)
+}
+
+pub(crate) fn read_lane_by_google(
+    conn: &Connection,
+    google_conversation_id: &str,
+) -> Result<Option<(String, String, i64)>, Error> {
+    match lane_by_google(conn, LANE_BY_GOOGLE_ONE_TO_ONE, google_conversation_id)? {
+        Some(lane) => Ok(Some(lane)),
+        None => lane_by_google(conn, LANE_BY_GOOGLE_GROUP, google_conversation_id),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1578,6 +1588,15 @@ impl Client {
                     None,
                     &PrivatePayload::Message(payload),
                 )?;
+                if record.direction == Direction::Incoming && !historical {
+                    crate::rcs_read::mark_ingested(
+                        &tx,
+                        &ctx,
+                        &record.google_conversation_id,
+                        message_id,
+                        record.sent_at_ms,
+                    )?;
+                }
                 rcs_media::record_receive_manifest(
                     &tx,
                     message_id,
@@ -3182,7 +3201,7 @@ fn unique_current_gateway(conn: &Connection, device_id: DeviceId) -> Result<bool
     Ok(count == 1 && crate::rcs_capability::current_gateway(conn, device_id, now_ms)?)
 }
 
-fn local_gateway(conn: &Connection, device_id: DeviceId) -> Result<bool, Error> {
+pub(crate) fn local_gateway(conn: &Connection, device_id: DeviceId) -> Result<bool, Error> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM rcs_link_status_projection WHERE gateway_device_id=?)",
         [device_id.to_string()],
