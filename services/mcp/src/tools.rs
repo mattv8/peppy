@@ -492,6 +492,10 @@ async fn queue_with_conversation(
         return Ok(replay);
     }
     validate_explicit_route(args)?;
+    let owner = match conversation_id {
+        Some(id) => linked_group_owner(runtime, args, id)?,
+        None => None,
+    };
     let expected_transport = runtime.client().mcp_send_transport(
         &content.recipients,
         &content.body,
@@ -501,6 +505,7 @@ async fn queue_with_conversation(
         runtime,
         args,
         expected_transport == peppy_client_core::Transport::Mms,
+        owner,
     )
     .await
     {
@@ -571,23 +576,75 @@ fn lookup_idempotent_command(
         json!({"message_id":queued.message_id,"command_id":queued.command_id,"conversation_id":queued.conversation_id,"attachment_ids":queued.attachment_ids,"status":"queued"})
     }))
 }
-async fn select_route(runtime: &Runtime, args: &Value, mms: bool) -> Result<GatewayRoute, Value> {
+/// The phone that owns a linked RCS group, when the conversation is one and may be sent to.
+/// Withdrawn groups and explicit routes to another phone are refused before any route is chosen.
+fn linked_group_owner(
+    runtime: &Runtime,
+    args: &Value,
+    conversation_id: ConversationId,
+) -> Result<Option<peppy_client_core::DeviceId>, (&'static str, &'static str)> {
+    let effective = runtime
+        .client()
+        .conversation_redirect(conversation_id)
+        .map_err(core_error)?
+        .unwrap_or(conversation_id);
+    let Some(linked) = runtime
+        .client()
+        .linked_group(effective)
+        .map_err(core_error)?
+    else {
+        return Ok(None);
+    };
+    check_group_owner(linked.state, linked.owner_device_id, args)
+}
+
+/// Whether two gateway ids name the same device. Ids compare as UUIDs, so case and braces do not
+/// matter, matching `validate_explicit_route`.
+fn same_gateway(a: &str, b: &str) -> bool {
+    matches!((Uuid::parse_str(a), Uuid::parse_str(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn check_group_owner(
+    state: peppy_client_core::GroupLinkState,
+    owner: Option<peppy_client_core::DeviceId>,
+    args: &Value,
+) -> Result<Option<peppy_client_core::DeviceId>, (&'static str, &'static str)> {
+    if state == peppy_client_core::GroupLinkState::Withdrawn {
+        return Err(GROUP_WITHDRAWN);
+    }
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    match args.get("gateway_id").and_then(Value::as_str) {
+        Some(explicit) if !same_gateway(explicit, &owner.to_string()) => Err(GROUP_ON_OTHER_PHONE),
+        _ => Ok(Some(owner)),
+    }
+}
+
+async fn select_route(
+    runtime: &Runtime,
+    args: &Value,
+    mms: bool,
+    owner: Option<peppy_client_core::DeviceId>,
+) -> Result<GatewayRoute, Value> {
     let views = runtime.gateway_views().await.map_err(|_| {
         error_result(
             "no_gateway",
             "No current SMS/MMS gateway route is available.",
         )
     })?;
-    select_route_from_views(&views, args, mms)
+    select_route_from_views(&views, args, mms, owner)
 }
 
 fn select_route_from_views(
     views: &[GatewayView],
     args: &Value,
     mms: bool,
+    owner: Option<peppy_client_core::DeviceId>,
 ) -> Result<GatewayRoute, Value> {
     let eligible: Vec<&GatewayView> = views
         .iter()
+        .filter(|view| owner.is_none_or(|owner| same_gateway(&view.id, &owner.to_string())))
         .filter(|view| {
             peppy_client_core::DeviceId::from_str(&view.id).is_ok()
                 && !view.sim_id.is_empty()
@@ -612,10 +669,11 @@ fn select_route_from_views(
     ) {
         (Some(id), Some(sim)) => eligible
             .into_iter()
-            .find(|view| view.id == id && view.sim_id == sim)
+            .find(|view| same_gateway(&view.id, id) && view.sim_id == sim)
             .ok_or_else(|| {
                 if views.iter().any(|view| {
-                    view.id == id && view.availability == GatewayAvailability::SettingUp
+                    same_gateway(&view.id, id)
+                        && view.availability == GatewayAvailability::SettingUp
                 }) {
                     error_result(
                         "no_gateway",
@@ -871,8 +929,21 @@ fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
         None
     }
 }
+/// Refusals for linked RCS groups, shared by the owner check and the core error mapping.
+const GROUP_WITHDRAWN: (&str, &str) = ("group_withdrawn", "This RCS group is no longer active.");
+const GROUP_ON_OTHER_PHONE: (&str, &str) = (
+    "invalid_route",
+    "This RCS group is linked on another phone.",
+);
+
 fn core_error(error: peppy_client_core::Error) -> (&'static str, &'static str) {
     match error {
+        peppy_client_core::Error::GroupMembersChanged => (
+            "group_members_changed",
+            "The group's members changed; reload the conversation and retry.",
+        ),
+        peppy_client_core::Error::InvalidRequest("group withdrawn") => GROUP_WITHDRAWN,
+        peppy_client_core::Error::InvalidRequest("group route") => GROUP_ON_OTHER_PHONE,
         peppy_client_core::Error::InvalidRequest(_) => {
             ("invalid_arguments", "The supplied arguments are invalid.")
         }
@@ -926,6 +997,13 @@ mod tests {
     const TEST_RECIPIENT: &str = "+14155552671";
 
     async fn routing_fixture() -> (tempfile::TempDir, Runtime, tokio::task::JoinHandle<()>) {
+        routing_fixture_with_phones(Vec::new()).await
+    }
+
+    /// As `routing_fixture`, plus `others` as further gateway phones, each with its own SIM.
+    async fn routing_fixture_with_phones(
+        others: Vec<Uuid>,
+    ) -> (tempfile::TempDir, Runtime, tokio::task::JoinHandle<()>) {
         let directory = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let runtime = Runtime::test_runtime_for_registry(
@@ -933,8 +1011,18 @@ mod tests {
             format!("http://{}", listener.local_addr().unwrap()),
         );
         let device = runtime.device_id();
-        let devices = json!({"devices":[{"device_id":device,"role":"gateway","kind":"android","revoked":false}]});
-        let capabilities = json!({"capabilities":[{"device_id":device,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim-1","sms":"available","mms":"available","mms_content_version":2}]}}]});
+        let mut devices =
+            vec![json!({"device_id":device,"role":"gateway","kind":"android","revoked":false})];
+        let mut capabilities = vec![
+            json!({"device_id":device,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim-1","sms":"available","mms":"available","mms_content_version":2}]}}),
+        ];
+        for other in others {
+            devices
+                .push(json!({"device_id":other,"role":"gateway","kind":"android","revoked":false}));
+            capabilities.push(json!({"device_id":other,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim-2","sms":"available","mms":"available","mms_content_version":2}]}}));
+        }
+        let devices = json!({"devices":devices});
+        let capabilities = json!({"capabilities":capabilities});
         let app = axum::Router::new()
             .route(
                 "/v1/devices",
@@ -1443,7 +1531,7 @@ mod tests {
             .collect();
         views.push(gateway("invalid uuid".into(), "sim-1", true));
         views.push(gateway(Uuid::new_v4().to_string(), "", true));
-        let result = select_route_from_views(&views, &json!({}), true).unwrap_err();
+        let result = select_route_from_views(&views, &json!({}), true, None).unwrap_err();
         assert_eq!(result["isError"], true);
         let detail: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -1454,13 +1542,14 @@ mod tests {
         for route in routes {
             assert_eq!(route.as_object().unwrap().len(), 3);
             assert_eq!(route["supported_types"], json!(["sms", "mms"]));
-            assert!(select_route_from_views(&views, route, true).is_ok());
+            assert!(select_route_from_views(&views, route, true, None).is_ok());
         }
         assert!(!result.to_string().contains("private phone name"));
         let result = select_route_from_views(
             &[gateway(Uuid::new_v4().to_string(), "sms-only", false)],
             &json!({}),
             true,
+            None,
         )
         .unwrap_err();
         let detail: Value =
@@ -1483,13 +1572,15 @@ mod tests {
             "availability":"delayed","settingUp":true
         }))
         .unwrap();
-        let result = select_route_from_views(&[delayed_setting_up], &json!({}), false).unwrap_err();
+        let result =
+            select_route_from_views(&[delayed_setting_up], &json!({}), false, None).unwrap_err();
         let detail: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(detail["code"], "no_gateway");
 
         let only_setting_up = vec![setting_up.clone()];
-        let result = select_route_from_views(&only_setting_up, &json!({}), false).unwrap_err();
+        let result =
+            select_route_from_views(&only_setting_up, &json!({}), false, None).unwrap_err();
         let detail: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(detail["code"], "no_gateway");
@@ -1501,7 +1592,7 @@ mod tests {
         let Ok(GatewayRoute::Carrier {
             gateway_device_id,
             subscription_id,
-        }) = select_route_from_views(&mixed, &json!({}), true)
+        }) = select_route_from_views(&mixed, &json!({}), true, None)
         else {
             panic!("the single ready route should be selected");
         };
@@ -1512,6 +1603,7 @@ mod tests {
             &mixed,
             &json!({"gateway_id": setting_up_id, "sim_id": ""}),
             true,
+            None,
         )
         .unwrap_err();
         let detail: Value =
@@ -1524,6 +1616,439 @@ mod tests {
                 .contains("still setting up")
         );
         assert!(!result.to_string().contains("private phone name"));
+    }
+
+    #[test]
+    fn linked_group_route_is_the_owner_phone_or_no_route() {
+        use peppy_client_core::DeviceId;
+
+        let owner = DeviceId::new();
+        let owner_view = gateway(owner.to_string(), "sim-2", true);
+        let other_view = gateway(Uuid::new_v4().to_string(), "sim-1", true);
+        let views = vec![other_view.clone(), owner_view.clone()];
+
+        // Without gateway_id, a multi-phone vault picks the owner instead of asking.
+        let Ok(GatewayRoute::Carrier {
+            gateway_device_id,
+            subscription_id,
+        }) = select_route_from_views(&views, &json!({}), true, Some(owner))
+        else {
+            panic!("the link owner should be selected");
+        };
+        assert_eq!(gateway_device_id, owner);
+        assert_eq!(subscription_id, "sim-2");
+
+        // An owner that cannot send leaves no route; another phone is never picked.
+        let offline_owner: GatewayView = serde_json::from_value(json!({
+            "id":owner.to_string(),"name":"private phone name","simId":"sim-2","online":false,
+            "simulated":false,"supportsSms":true,"supportsMms":true,"availability":"offline"
+        }))
+        .unwrap();
+        let result = select_route_from_views(
+            &[offline_owner, other_view.clone()],
+            &json!({}),
+            true,
+            Some(owner),
+        )
+        .unwrap_err();
+        assert_eq!(tool_error_code(&result), "no_gateway");
+
+        // Without a linked owner the ordinary multi-phone selection still applies.
+        let result = select_route_from_views(&views, &json!({}), true, None).unwrap_err();
+        assert_eq!(tool_error_code(&result), "gateway_selection_required");
+    }
+
+    #[test]
+    fn linked_group_owner_check_refuses_withdrawn_and_other_phone_routes() {
+        use peppy_client_core::{DeviceId, GroupLinkState};
+
+        let owner = DeviceId::new();
+        let other = DeviceId::new();
+        let none = json!({});
+        let to_owner = json!({"gateway_id":owner.to_string(),"sim_id":"sim-1"});
+        let to_other = json!({"gateway_id":other.to_string(),"sim_id":"sim-1"});
+
+        assert_eq!(
+            check_group_owner(GroupLinkState::Live, Some(owner), &none),
+            Ok(Some(owner))
+        );
+        assert_eq!(
+            check_group_owner(GroupLinkState::Live, Some(owner), &to_owner),
+            Ok(Some(owner))
+        );
+        assert_eq!(
+            check_group_owner(GroupLinkState::Live, Some(owner), &to_other),
+            Err(GROUP_ON_OTHER_PHONE)
+        );
+        // Uppercase UUID text names the same phone, as validate_explicit_route accepts it.
+        let uppercase_owner =
+            json!({"gateway_id":owner.to_string().to_uppercase(),"sim_id":"sim-1"});
+        assert_eq!(
+            check_group_owner(GroupLinkState::Live, Some(owner), &uppercase_owner),
+            Ok(Some(owner))
+        );
+        assert_eq!(
+            check_group_owner(GroupLinkState::Withdrawn, Some(owner), &to_owner),
+            Err(GROUP_WITHDRAWN)
+        );
+        assert_eq!(
+            check_group_owner(GroupLinkState::Withdrawn, None, &none),
+            Err(GROUP_WITHDRAWN)
+        );
+        assert_eq!(
+            check_group_owner(GroupLinkState::Live, None, &to_other),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn group_send_errors_map_to_stable_codes() {
+        assert_eq!(
+            core_error(peppy_client_core::Error::GroupMembersChanged),
+            (
+                "group_members_changed",
+                "The group's members changed; reload the conversation and retry."
+            )
+        );
+        assert_eq!(
+            core_error(peppy_client_core::Error::InvalidRequest("group withdrawn")),
+            GROUP_WITHDRAWN
+        );
+        assert_eq!(
+            core_error(peppy_client_core::Error::InvalidRequest("group route")),
+            GROUP_ON_OTHER_PHONE
+        );
+        assert_eq!(
+            core_error(peppy_client_core::Error::InvalidRequest("group split")),
+            ("invalid_arguments", "The supplied arguments are invalid.")
+        );
+    }
+
+    const GROUP_SELF: &str = "+14155550100";
+    const GROUP_OTHER_MEMBER: &str = "+14155552672";
+    const GROUP_MEMBERS: [&str; 2] = [TEST_RECIPIENT, GROUP_OTHER_MEMBER];
+    const GROUP_GOOGLE_ID: &str = "g-weekend";
+
+    fn test_now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    /// Google's member digest: SHA-256 of the sorted non-self numbers joined by LF.
+    fn group_digest(members: &[&str]) -> String {
+        let mut sorted = members.to_vec();
+        sorted.sort_unstable();
+        STANDARD.encode(Sha256::digest(sorted.join("\n").as_bytes()))
+    }
+
+    fn group_participant(number: &str, is_self: bool) -> Value {
+        json!({
+            "participant_id": format!("p-{number}"),
+            "identifier_type": 1,
+            "raw_number": number,
+            "formatted_number": number,
+            "participant_id_present": true,
+            "number_present": true,
+            "visible": true,
+            "self": is_self,
+            "canonical_address": number,
+            "canonical_address_present": true,
+            "display_name": "",
+        })
+    }
+
+    /// A complete candidate snapshot; an empty one withdraws every group it had.
+    fn group_snapshot(conversations: Vec<Value>) -> String {
+        json!({
+            "code": "conversation_candidate_snapshot",
+            "snapshot_token": "1:2:1",
+            "generation": 1,
+            "stream_epoch": 2,
+            "revision": 1,
+            "run_incarnation": "run",
+            "pairing_evidence_id": "pairing",
+            "complete": true,
+            "conversations": conversations,
+        })
+        .to_string()
+    }
+
+    fn group_entry(members: &[&str], at: i64) -> Value {
+        let mut participants = vec![group_participant(GROUP_SELF, true)];
+        participants.extend(
+            members
+                .iter()
+                .map(|number| group_participant(number, false)),
+        );
+        json!({
+            "google_conversation_id": GROUP_GOOGLE_ID,
+            "conversation_type": 2,
+            "conversation_status": 1,
+            "classification": "eligible",
+            "group": true,
+            "visible_non_self_count": members.len(),
+            "last_message_ms": at,
+            "participants": participants,
+            "name": "Weekend",
+            "is_group_chat": true,
+            "read_only": false,
+            "invisible_participant_count": 0,
+            "member_digest": group_digest(members),
+        })
+    }
+
+    /// A fresh observation of the group from this phone's SIM, proving its roster as linked.
+    fn group_observation(members: &[&str], at: i64) -> peppy_client_core::RcsMappingObservation {
+        use peppy_client_core::{
+            NativeCarrierRouteBinding, NativeOwnNumberSource, NativeRcsEvidence, NativeRcsLifetime,
+            NativeRcsOutgoing, NativeRcsSimPayload, NativeSettingsCurrentness,
+            NativeSettingsProvenance, RcsConversationType, RcsLinkState, RcsMappingObservation,
+            RcsParticipantObservation, RcsSendMode,
+        };
+        let sim_outgoing = || NativeRcsOutgoing {
+            outgoing_id: "google-outgoing".into(),
+            sim_participant_id: "google-outgoing".into(),
+            own_identity_raw: GROUP_SELF.into(),
+            sim_payload: NativeRcsSimPayload {
+                two: 2,
+                sim_number: 7,
+            },
+            rcs_chats_enabled: true,
+        };
+        let participants = std::iter::once(RcsParticipantObservation {
+            identity: GROUP_SELF.into(),
+            google_participant_id: "p-self".into(),
+            identifier_type: 1,
+            is_visible: true,
+            is_me: true,
+        })
+        .chain(members.iter().map(|member| RcsParticipantObservation {
+            identity: (*member).into(),
+            google_participant_id: format!("p-{member}"),
+            identifier_type: 1,
+            is_visible: true,
+            is_me: false,
+        }))
+        .collect();
+        RcsMappingObservation {
+            google_conversation_id: GROUP_GOOGLE_ID.into(),
+            google_candidate_count: 1,
+            participants,
+            conversation_type: RcsConversationType::Rcs,
+            status: "eligible".into(),
+            send_mode: RcsSendMode::Automatic,
+            read_only: false,
+            default_outgoing: true,
+            selected_sim_id: "android-subscription-7".into(),
+            selected_sim_own_identity: GROUP_SELF.into(),
+            carrier_binding: NativeCarrierRouteBinding {
+                carrier_route_id: "android-subscription-7".into(),
+                android_subscription_id: 7,
+                is_current_default_sms: true,
+                own_number_raw: GROUP_SELF.into(),
+                own_number_source: NativeOwnNumberSource::SubscriptionManagerPhoneNumber,
+                route_observed_at_ms: at,
+                route_context_revision: 1,
+                same_handset_evidence_id: "verified-handset".into(),
+            },
+            outgoing: sim_outgoing(),
+            native_evidence: NativeRcsEvidence {
+                lifetime: NativeRcsLifetime {
+                    runtime_id: "runtime".into(),
+                    run_generation: 1,
+                    link_generation: 1,
+                    session_generation: 1,
+                    context_revision: 1,
+                },
+                lookup_id: "lookup".into(),
+                lookup_complete: true,
+                google_candidate_count: 1,
+                settings_revision: 1,
+                settings_provenance: NativeSettingsProvenance::CurrentEvent,
+                settings_observed_at_ms: at,
+                settings_stream_epoch: 1,
+                settings_currentness: NativeSettingsCurrentness::ContinuousVerifiedFeed,
+                current_settings_sims: vec![sim_outgoing()],
+                settings_validated_at_ms: at,
+                conversation_observed_at_ms: at,
+            },
+            identity_region: "US".into(),
+            observed_at_ms: at,
+            context_revision: 1,
+            link_generation: 1,
+            session_generation: 1,
+            canonicalizer_revision: 1,
+            mapping_revision: 1,
+            link_state: RcsLinkState::Linked,
+        }
+    }
+
+    /// A linked group with `GROUP_MEMBERS`, owned by this runtime's phone. Returns its conversation.
+    /// The phone first sends to the members, as a group conversation exists before its link is
+    /// proven; the candidate snapshot then links that conversation.
+    async fn linked_group(runtime: &Runtime) -> (ConversationId, MessageId) {
+        use peppy_client_core::RcsCapabilityState;
+        let now = test_now_ms();
+        let book = json!({
+            "schema_version": 1,
+            "book": {
+                "id": "group-region", "owner_device_id": runtime.device_id().to_string(),
+                "generation": "1", "state": "active", "region": "US"
+            },
+            "contacts": []
+        });
+        // Contacts, like the group roster, fail closed until the server can compact retained control.
+        runtime
+            .client()
+            .set_server_compaction_state(true, true)
+            .unwrap();
+        runtime
+            .client()
+            .capture_contact_book(&book.to_string())
+            .unwrap();
+        runtime
+            .client()
+            .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, now, now)
+            .unwrap();
+        runtime
+            .client()
+            .verify_rcs_mapping(&group_observation(&GROUP_MEMBERS, now), now)
+            .unwrap();
+        let setup = send_request(
+            runtime,
+            "send_message",
+            json!({"recipients":GROUP_MEMBERS,"text":"before the link","idempotency_key":"group-setup","gateway_id":runtime.device_id().to_string(),"sim_id":"sim-1"}),
+        );
+        let queued = result_value(&call_tool(runtime, &setup).await.unwrap());
+        let group =
+            ConversationId(Uuid::parse_str(queued["conversation_id"].as_str().unwrap()).unwrap());
+        let message = MessageId(Uuid::parse_str(queued["message_id"].as_str().unwrap()).unwrap());
+        let report = runtime
+            .client()
+            .ingest_group_candidates(&group_snapshot(vec![group_entry(&GROUP_MEMBERS, now)]), now)
+            .unwrap();
+        assert_eq!(report.linked, 1, "{report:?}");
+        (group, message)
+    }
+
+    fn assert_no_receipt(runtime: &Runtime, request: &McpWorkerCallRequest, arguments: &Value) {
+        let key = arguments["idempotency_key"].as_str().unwrap();
+        let hash = canonical_request_hash("send_message", arguments).unwrap();
+        assert!(
+            runtime
+                .client()
+                .lookup_mcp_command(request.grant_id, "send_message", key, &hash)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn withdrawn_linked_group_refuses_send_without_receipt_or_outbox() {
+        let (_directory, runtime, server) = routing_fixture().await;
+        let (group, _) = linked_group(&runtime).await;
+        runtime
+            .client()
+            .ingest_group_candidates(&group_snapshot(Vec::new()), test_now_ms())
+            .unwrap();
+        let arguments = json!({"conversation_id":group,"recipients":GROUP_MEMBERS,"text":"hello","idempotency_key":"withdrawn"});
+        let request = send_request(&runtime, "send_message", arguments.clone());
+        let outbox = runtime.client().pending_outbox_count().unwrap();
+        let result = call_tool(&runtime, &request).await.unwrap();
+        assert_eq!(result["isError"], true);
+        assert_eq!(tool_error_code(&result), "group_withdrawn");
+        assert_no_receipt(&runtime, &request, &arguments);
+        assert_eq!(runtime.client().pending_outbox_count().unwrap(), outbox);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn one_recipient_send_into_linked_group_is_members_changed_without_receipt() {
+        let (_directory, runtime, server) = routing_fixture().await;
+        let (group, _) = linked_group(&runtime).await;
+        let arguments = json!({"conversation_id":group,"recipients":[TEST_RECIPIENT],"text":"hello","idempotency_key":"one-of-two"});
+        let request = send_request(&runtime, "send_message", arguments.clone());
+        let outbox = runtime.client().pending_outbox_count().unwrap();
+        let result = call_tool(&runtime, &request).await.unwrap();
+        assert_eq!(result["isError"], true);
+        assert_eq!(tool_error_code(&result), "group_members_changed");
+        assert_no_receipt(&runtime, &request, &arguments);
+        assert_eq!(runtime.client().pending_outbox_count().unwrap(), outbox);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_non_owner_gateway_for_linked_group_is_invalid_route_without_receipt() {
+        let (_directory, runtime, server) = routing_fixture().await;
+        let (group, _) = linked_group(&runtime).await;
+        let arguments = json!({"conversation_id":group,"recipients":GROUP_MEMBERS,"text":"hello","idempotency_key":"other-phone","gateway_id":Uuid::new_v4(),"sim_id":"sim-1"});
+        let request = send_request(&runtime, "send_message", arguments.clone());
+        let outbox = runtime.client().pending_outbox_count().unwrap();
+        let result = call_tool(&runtime, &request).await.unwrap();
+        assert_eq!(result["isError"], true);
+        assert_eq!(tool_error_code(&result), "invalid_route");
+        assert_no_receipt(&runtime, &request, &arguments);
+        assert_eq!(runtime.client().pending_outbox_count().unwrap(), outbox);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_phone_send_without_gateway_routes_linked_group_to_its_owner() {
+        let (_directory, runtime, server) = routing_fixture_with_phones(vec![Uuid::new_v4()]).await;
+        let (group, _) = linked_group(&runtime).await;
+        let arguments = json!({"conversation_id":group,"recipients":GROUP_MEMBERS,"text":"hello group","idempotency_key":"owner-route"});
+        let request = send_request(&runtime, "send_message", arguments.clone());
+        let outbox = runtime.client().pending_outbox_count().unwrap();
+        let result = call_tool(&runtime, &request).await.unwrap();
+        assert_ne!(result["isError"], true, "{result}");
+        let queued: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["conversation_id"], json!(group));
+        assert_eq!(runtime.client().pending_outbox_count().unwrap(), outbox + 1);
+        // The receipt is the durable proof the owner's command was queued under this key.
+        let replay = result_value(&call_tool(&runtime, &request).await.unwrap());
+        assert_eq!(replay, queued);
+        server.abort();
+    }
+
+    // Core refuses a reply to a linked group message before any group route is checked, so a
+    // reaction reports `invalid_arguments` and writes nothing, live, withdrawn, or on another phone.
+    #[tokio::test]
+    async fn reactions_into_linked_group_are_refused_before_queueing() {
+        let (_directory, runtime, server) = routing_fixture().await;
+        let (group, message) = linked_group(&runtime).await;
+        let reaction = |key: &str, extra: Value| {
+            let mut arguments = json!({"conversation_id":group,"target_message_id":message,"text":"ok","idempotency_key":key});
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            arguments
+        };
+        let other_phone = reaction(
+            "reaction-other-phone",
+            json!({"gateway_id":Uuid::new_v4(),"sim_id":"sim-1"}),
+        );
+        let request = send_request(&runtime, "send_reaction_text", other_phone.clone());
+        let outbox = runtime.client().pending_outbox_count().unwrap();
+        let result = call_tool(&runtime, &request).await.unwrap();
+        assert_eq!(tool_error_code(&result), "invalid_arguments");
+        assert_eq!(runtime.client().pending_outbox_count().unwrap(), outbox);
+
+        runtime
+            .client()
+            .ingest_group_candidates(&group_snapshot(Vec::new()), test_now_ms())
+            .unwrap();
+        let outbox = runtime.client().pending_outbox_count().unwrap();
+        let withdrawn = reaction("reaction-withdrawn", json!({}));
+        let request = send_request(&runtime, "send_reaction_text", withdrawn);
+        let result = call_tool(&runtime, &request).await.unwrap();
+        assert_eq!(tool_error_code(&result), "invalid_arguments");
+        assert_eq!(runtime.client().pending_outbox_count().unwrap(), outbox);
+        server.abort();
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {
