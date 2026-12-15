@@ -9,6 +9,7 @@ const DEVICE_TOKEN = /^[a-fA-F0-9]{96}$/;
 const SERVER_CODE = /^[a-z_]{1,64}$/;
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
 const ENCODED_BACKSLASH = /%5c/i;
+const DIAGNOSTICS_GRANT_PATH = "/hosted/v1/diagnostics/grant";
 const CREDENTIAL_QUERY_PARAMETER = /^(?:access_?token|authorization|bearer|device_?token|token)$/i;
 
 export type TransportErrorKind = "offline" | "revoked" | "status" | "too-large" | "invalid" | "cancelled";
@@ -38,6 +39,7 @@ export interface OriginTransportOptions {
 
 export interface JsonRequest {
   method: JsonMethod;
+  includeMutationProtocolHeader?: boolean;
   body?: unknown;
   signal?: AbortSignal;
   limit?: number;
@@ -80,7 +82,7 @@ export class OriginTransport {
     if (body !== undefined && new TextEncoder().encode(body).byteLength > MAX_SNAPSHOT_PAGE_BYTES) {
       throw new TransportError("too-large");
     }
-    const call = await this.request(path, request.method, body, request.signal, JSON_DEADLINE_MS, body === undefined ? undefined : "application/json", request.headers);
+    const call = await this.request(path, request.method, body, request.signal, JSON_DEADLINE_MS, body === undefined ? undefined : "application/json", request.headers, request.includeMutationProtocolHeader ?? true);
     return completeResponse(call, async () => {
       await assertSuccess(call.response, call.signal, request.expectedSuccessStatus);
       const bytes = await readBounded(call.response, limit, call.signal, request.signal);
@@ -101,7 +103,7 @@ export class OriginTransport {
       throw new TransportError("invalid");
     }
     if (body === undefined && request.body !== undefined) throw new TransportError("invalid");
-    const call = await this.request(path, request.method, body, request.signal, JSON_DEADLINE_MS, body === undefined ? undefined : "application/json", request.headers);
+    const call = await this.request(path, request.method, body, request.signal, JSON_DEADLINE_MS, body === undefined ? undefined : "application/json", request.headers, request.includeMutationProtocolHeader ?? true);
     await completeResponse(call, async () => {
       await assertSuccess(call.response, call.signal, request.expectedSuccessStatus);
       await readBounded(call.response, MAX_ERROR_BODY_BYTES, call.signal, request.signal);
@@ -255,7 +257,7 @@ function trustedOrigin(value: string): URL {
 }
 
 function requestUrl(origin: URL, path: string): string {
-  if (!path.startsWith("/v1/") || path.startsWith("//") || path.includes("\\") || ENCODED_BACKSLASH.test(path) || CONTROL_CHARACTER.test(path) || path.includes("#")) {
+  if ((!path.startsWith("/v1/") && path !== DIAGNOSTICS_GRANT_PATH) || path.startsWith("//") || path.includes("\\") || ENCODED_BACKSLASH.test(path) || CONTROL_CHARACTER.test(path) || path.includes("#")) {
     throw new TransportError("invalid");
   }
   let url: URL;
@@ -267,7 +269,7 @@ function requestUrl(origin: URL, path: string): string {
   } catch {
     throw new TransportError("invalid");
   }
-  if (!url.pathname.startsWith("/v1/") || url.origin !== origin.origin || [...url.searchParams.keys()].some((key) => CREDENTIAL_QUERY_PARAMETER.test(key))) {
+  if (!(url.pathname.startsWith("/v1/") || (url.pathname === DIAGNOSTICS_GRANT_PATH && url.search === "")) || url.origin !== origin.origin || [...url.searchParams.keys()].some((key) => CREDENTIAL_QUERY_PARAMETER.test(key))) {
     throw new TransportError("invalid");
   }
   return url.toString();

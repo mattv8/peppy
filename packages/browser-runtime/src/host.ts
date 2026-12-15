@@ -1,4 +1,6 @@
-import { type CoreResult } from "./core.js";
+import { BrowserCoreError, CoreRejectedError, type CoreResult } from "./core.js";
+import { CheckpointError } from "./checkpoint.js";
+import { BrowserDiagnosticsController, WEB_DIAGNOSTIC_EVENTS, WEB_DIAGNOSTIC_FIELDS, type DiagnosticCategory } from "./diagnostics.js";
 import { acquireWorkerOwner, type WorkerOwner } from "./owner.js";
 import { type SchedulerSyncProgress } from "./scheduler.js";
 import { TransportError } from "./transport.js";
@@ -13,6 +15,13 @@ export { DraftSyncPrompt, loadBrowserCore, browserOrigins, browserRememberedUnlo
 
 function decimalCursor(value: string): bigint | undefined {
   try { return BigInt(value); } catch { return undefined; }
+}
+
+const DATABASE_FAULT_OTHER = 4;
+const DIAGNOSTICS_COMMANDS = new Set(["get_diagnostics_state", "set_diagnostics_enabled", "clear_diagnostics_log", "export_diagnostics_log", "send_diagnostics_report", "set_diagnostics_auto_share"]);
+const DIAGNOSTIC_CATEGORIES = new Set(["sending", "receiving", "rcs_link", "typing", "contacts", "notifications", "sync_performance", "other"]);
+function isPossibleCommittedRevokeError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "revoke-refresh-failed";
 }
 
 function catchingUp(progress: SchedulerSyncProgress | undefined, replayPageInFlight = false): boolean {
@@ -50,8 +59,14 @@ export class BrowserWorkerHost {
   private producerAdmissionReady = false;
   private networkStarted = false;
   private networkStarting?: Promise<void>;
+  private readonly memoryDiagnostics = new BrowserDiagnosticsController();
 
   public constructor(private readonly dependencies: BrowserHostDependencies) {}
+
+  private diagnostics(): BrowserDiagnosticsController {
+    const source = this.dependencies.diagnostics;
+    return (typeof source === "function" ? source() : source) ?? this.memoryDiagnostics;
+  }
 
   public async attach(port: BrowserPort): Promise<void> {
     if (this.stopping) {
@@ -72,6 +87,7 @@ export class BrowserWorkerHost {
       port.start?.();
       port.postMessage({ event: "ready", version: 1 });
     } catch (error: unknown) {
+      this.recordDatabaseFault(error);
       port.postMessage({ id: -1, ok: false, error: errorFor(error) });
       port.postMessage({ event: "stopped", reason: "unavailable" });
       port.close();
@@ -84,7 +100,10 @@ export class BrowserWorkerHost {
       if (reason === "revoked") {
         try { await this.owner?.owner.clearRememberedUnlock?.(); } catch {}
       }
-      await this.finishStop(reason, acknowledge);
+      await this.finishStop(reason, async () => {
+        if (reason === "revoked") await this.diagnostics().wipeOnLifecycleEnd().catch(() => undefined);
+        acknowledge?.();
+      });
     } catch {
       await this.finishStop(reason, acknowledge);
     }
@@ -103,16 +122,17 @@ export class BrowserWorkerHost {
     return true;
   }
 
-  private async finishStop(reason: string, acknowledge?: () => void): Promise<void> {
+  private async finishStop(reason: string, acknowledge?: () => void | Promise<void>): Promise<void> {
     try {
       try { await this.dependencies.network?.stop(); } catch {}
       this.unsubscribeNetwork?.();
       this.unsubscribePollSettled?.();
       this.unsubscribeTyping?.();
       this.searchIndex.cancel();
-      this.owner?.owner.shutdown();
+      this.diagnostics().stopTimer();
+      try { await this.owner?.owner.shutdown(); } catch {}
       try { await this.owner?.owner.drain?.(); } catch {}
-      acknowledge?.();
+      await acknowledge?.();
       for (const port of this.ports) { port.postMessage({ event: "stopped", reason }); port.close(); }
       this.ports.clear();
       this.mediaLeases.clear();
@@ -136,6 +156,7 @@ export class BrowserWorkerHost {
     const owner = await acquireWorkerOwner({ locks: this.dependencies.locks, name: OWNER_NAME, start: signal => this.dependencies.boot(signal, error => { void this.fatal(error); }), stop: async session => { await session.shutdown(); await session.drain?.(); } });
     this.owner = owner;
     try {
+      if (owner.owner.phase !== "ready") await this.diagnostics().wipeOnLifecycleEnd().catch(() => undefined);
       this.presenter = new BannerPresenter(owner.owner, new MigratingCoreNotificationSettings(owner.owner, this.dependencies.legacySettings, () => { this.changed(); this.dependencies.network?.wake?.(); }), this.dependencies.notification ?? new BrowserNotificationAdapter(), () => {
         const recipient = this.selectedPresentationPort();
         return recipient ? candidate => {
@@ -181,7 +202,14 @@ export class BrowserWorkerHost {
       if (!this.beginStop()) return;
       let clearFailed = false;
       try { await this.owner.owner.clearRememberedUnlock?.(); } catch { clearFailed = true; }
-      await this.finishStop(clearFailed ? "locked-recovery-clear-failed" : "locked", () => port.postMessage(clearFailed ? { id: request.id, ok: false, error: RECOVERY_CLEAR_ERROR } : { id: request.id, ok: true, value: undefined }));
+      await this.finishStop(clearFailed ? "locked-recovery-clear-failed" : "locked", async () => {
+        try {
+          await this.diagnostics().wipeOnLifecycleEnd();
+          port.postMessage(clearFailed ? { id: request.id, ok: false, error: RECOVERY_CLEAR_ERROR } : { id: request.id, ok: true, value: undefined });
+        } catch (error) {
+          port.postMessage({ id: request.id, ok: false, error: errorFor(error) });
+        }
+      });
       return;
     }
     if (request.command === "disconnect") {
@@ -242,6 +270,10 @@ export class BrowserWorkerHost {
       this.presenter?.releaseDisplayed(ids);
       ids.forEach(id => this.presentationRecipients.delete(id));
       port.postMessage({ id: request.id, ok: true, value: undefined });
+      return;
+    }
+    if (DIAGNOSTICS_COMMANDS.has(request.command)) {
+      port.postMessage(await this.diagnosticsRpc(request));
       return;
     }
     if (request.command === "attachment_retention_status") {
@@ -333,12 +365,14 @@ export class BrowserWorkerHost {
     this.dispatchesInFlight += 1;
     try {
       const sessionScopeId = command === "load_state" ? await this.currentSessionScopeId() : undefined;
-      response = await dispatchValidatedBrowserRpc(this.owner.owner, request, this.dependencies.legacySettings, this.dependencies.publisher, this.portMediaLeases(port), this.dependencies.network?.syncProgress?.(), { sessionScopeId, onContactEditExpiry: expiry => this.scheduleContactEditExpiry(expiry) });
+      response = await dispatchValidatedBrowserRpc(this.owner.owner, request, this.dependencies.legacySettings, this.dependencies.publisher, this.portMediaLeases(port), this.dependencies.network?.syncProgress?.(), { sessionScopeId, onContactEditExpiry: expiry => this.scheduleContactEditExpiry(expiry), onFault: error => this.recordDatabaseFault(error) });
     } finally {
       this.dispatchesInFlight -= 1;
     }
     if (!response.ok && response.error.code === "device-revoked") {
-      try { await this.owner.owner.clearRememberedUnlock?.(); } catch {}
+      port.postMessage(response);
+      await this.stop("revoked");
+      return;
     }
     if (response.ok && command === "load_state" && this.dependencies.network?.epochStatus?.()) {
       const value = response.value;
@@ -385,6 +419,41 @@ export class BrowserWorkerHost {
     }
   }
 
+  private async diagnosticsRpc(request: RpcRequest): Promise<RpcResponse> {
+    if (this.owner?.owner.phase !== "ready") return { id: request.id, ok: false, error: { code: "locked", message: "Browser session is not ready." } };
+    const args = request.args;
+    const argCount = Object.keys(args).length;
+    const invalid: RpcResponse = { id: request.id, ok: false, error: { code: "invalid-request", message: "The request is invalid." } };
+    try {
+      switch (request.command) {
+        case "get_diagnostics_state":
+          if (argCount !== 0) return invalid;
+          return { id: request.id, ok: true, value: await this.diagnostics().getState() };
+        case "set_diagnostics_enabled":
+          if (argCount !== 1 || typeof args.enabled !== "boolean") return invalid;
+          return { id: request.id, ok: true, value: await this.diagnostics().setEnabled(args.enabled) };
+        case "clear_diagnostics_log":
+          if (argCount !== 0) return invalid;
+          return { id: request.id, ok: true, value: await this.diagnostics().clear() };
+        case "export_diagnostics_log":
+          if (argCount !== 0) return invalid;
+          return { id: request.id, ok: true, value: { content: await this.diagnostics().exportLog() } };
+        case "send_diagnostics_report": {
+          const category = args.category;
+          if (argCount !== 1 || typeof category !== "string" || !DIAGNOSTIC_CATEGORIES.has(category)) return invalid;
+          return { id: request.id, ok: true, value: await this.diagnostics().sendReport(category as DiagnosticCategory) };
+        }
+        case "set_diagnostics_auto_share":
+          if (argCount !== 1 || typeof args.enabled !== "boolean") return invalid;
+          return { id: request.id, ok: true, value: await this.diagnostics().setAutoShare(args.enabled) };
+        default:
+          return invalid;
+      }
+    } catch (error: unknown) {
+      return { id: request.id, ok: false, error: errorFor(error) };
+    }
+  }
+
   private async startNetwork(): Promise<void> {
     if (this.networkStarted) return;
     const owner = this.owner;
@@ -395,6 +464,7 @@ export class BrowserWorkerHost {
         if (this.owner !== owner || owner.owner.phase !== "ready" || this.stopping) return;
         this.networkStarted = true;
         this.producerAdmissionReady = ready !== false;
+        void this.diagnostics().hydrate().catch(() => undefined);
         void this.searchIndex.startWhenReady();
       });
     const starting = this.networkStarting;
@@ -563,10 +633,28 @@ export class BrowserWorkerHost {
         case "enrollment_status": value = await network.enrollmentStatus(); break;
         case "enrollment_approve": value = await network.enrollmentApprove(); break;
         case "enrollment_cancel": value = await network.enrollmentCancel(waitingOnly === true ? { waitingOnly: true } : undefined); break;
-        case "enrollment_sign_out": await network.enrollmentSignOut(); break;
+        case "enrollment_sign_out": await network.enrollmentSignOut(); await this.diagnostics().wipeOnLifecycleEnd(); break;
         case "enrollment_generate_secret": value = { passphrase: await network.enrollmentGenerateSecret() }; break;
         case "enrollment_management": value = await network.enrollmentManagement(); break;
-        case "enrollment_revoke_device": if (typeof request.args.deviceId === "string") value = await network.enrollmentRevokeDevice(request.args.deviceId); break;
+        case "enrollment_revoke_device": {
+          if (typeof request.args.deviceId === "string") {
+            const deviceId = request.args.deviceId;
+            const wipeSelfIfNeeded = async () => {
+              if (!(await this.diagnostics().hasActiveOrPendingAutoShare().catch(() => true))) return;
+              let currentDeviceId: string | undefined;
+              try { if (this.owner) currentDeviceId = requiredDeviceId(object(await this.owner.owner.query("_worker_identity_metadata", {})).deviceId); } catch {}
+              if (deviceId === currentDeviceId) await this.diagnostics().wipeOnLifecycleEnd().catch(() => undefined);
+            };
+            try {
+              value = await network.enrollmentRevokeDevice(deviceId);
+              await wipeSelfIfNeeded();
+            } catch (error: unknown) {
+              if (isPossibleCommittedRevokeError(error)) await wipeSelfIfNeeded();
+              throw error;
+            }
+          }
+          break;
+        }
         case "enrollment_list_vaults": value = await network.enrollmentListVaults(); break;
         case "enrollment_create_invite": value = await network.enrollmentCreateInvite(); break;
         case "enrollment_list_invites": value = await network.enrollmentListInvites(); break;
@@ -604,10 +692,15 @@ export class BrowserWorkerHost {
       const identity = object(await this.owner!.owner.query("_worker_identity_metadata", {}));
       currentDeviceId = requiredDeviceId(identity.deviceId);
       await network.revokeDevice(deviceId);
+      if (deviceId === currentDeviceId) {
+        try { await this.owner?.owner.clearRememberedUnlock?.(); } catch {}
+        await this.diagnostics().wipeOnLifecycleEnd().catch(() => undefined);
+      }
       return { id: request.id, ok: true, value: undefined };
     } catch (error: unknown) {
       if (shouldForgetRememberedUnlock(error, request, currentDeviceId)) {
         try { await this.owner?.owner.clearRememberedUnlock?.(); } catch {}
+        await this.diagnostics().wipeOnLifecycleEnd().catch(() => undefined);
       }
       return { id: request.id, ok: false, error: deviceManagementError(error) };
     }
@@ -641,8 +734,19 @@ export class BrowserWorkerHost {
   }
 
   private async fatal(error: Error): Promise<void> {
+    if (error instanceof TransportError && error.kind === "revoked") {
+      await this.stop("revoked");
+      return;
+    }
+    this.recordDatabaseFault(error);
     console.error("Browser worker fatal", fatalDiagnostic(error));
     await this.stop("fatal");
+  }
+
+  private recordDatabaseFault(error: unknown): void {
+    if (error instanceof CheckpointError || (error instanceof BrowserCoreError && !(error instanceof CoreRejectedError))) {
+      this.diagnostics().record(WEB_DIAGNOSTIC_EVENTS.DATABASE_FAULT, [[WEB_DIAGNOSTIC_FIELDS.REASON, DATABASE_FAULT_OTHER]]);
+    }
   }
 
   private portMediaLeases(port: BrowserPort): MediaLeases {

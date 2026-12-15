@@ -1,4 +1,6 @@
 import { OriginTransport, TransportError } from "./transport.js";
+import { CoreRejectedError } from "./core.js";
+import { WEB_DIAGNOSTIC_EVENTS, WEB_DIAGNOSTIC_FIELDS, WEB_TYPING_SEND_OUTCOMES, WEB_TYPING_INBOUND_OUTCOMES } from "./diagnostics.js";
 
 const TICKET_PATH = "/v1/live/tickets";
 const LIVE_PATH = "/v1/live";
@@ -7,6 +9,7 @@ const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 const INITIAL_BACKOFF_MAX_MS = 300_000;
 const HELLO_TIMEOUT_MS = 10_000;
+const LIVE_REASON = { connecting: 1, helloOk: 2, helloRejected: 3, connectFailed: 4, closed: 5, backoff: 6 } as const;
 
 export type LiveSocket = Pick<WebSocket, "close" | "send" | "protocol" | "readyState"> & {
   onopen: ((event: Event) => void) | null;
@@ -25,6 +28,7 @@ export interface LiveSupervisorOptions {
   onFrame?: (frameJson: string) => void;
   onReady?: () => void;
   onClosed?: () => void;
+  onDiagnostic?: (reason: number, fields?: Record<string, number>) => void;
 }
 
 export interface LiveCore {
@@ -52,6 +56,7 @@ export class LiveTypingEngine {
     private readonly transport: Pick<LiveSupervisor, "transmit">,
     private readonly clock: () => { wallMs: number; monoMs: number },
     private readonly display: (event: TypingDisplayEvent) => void,
+    private readonly onDiagnostic?: (event: number, fields: ReadonlyArray<readonly [number, number]>) => void,
   ) {}
 
   public async enable(): Promise<void> {
@@ -74,37 +79,77 @@ export class LiveTypingEngine {
   public async send(conversationId: string, state: "started" | "stopped"): Promise<boolean> {
     const expectedGeneration = this.generation;
     const incarnation = this.incarnation;
-    if (!expectedGeneration) return false;
-    const value = await this.core.invoke("_worker_typing_seal", {
-      conversationId,
-      origin: "vault_device",
-      state,
-      clock: this.clock(),
-    });
-    if (!this.isCurrent(incarnation, expectedGeneration) || value === null) return false;
+    if (!expectedGeneration) { this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_SEND, WEB_TYPING_SEND_OUTCOMES.NOT_CURRENT); return false; }
+    let value: unknown;
+    try {
+      value = await this.core.invoke("_worker_typing_seal", {
+        conversationId,
+        origin: "vault_device",
+        state,
+        clock: this.clock(),
+      });
+    } catch (error) {
+      if (error instanceof CoreRejectedError) {
+        this.diagnostic(
+          WEB_DIAGNOSTIC_EVENTS.TYPING_SEND,
+          this.isCurrent(incarnation, expectedGeneration)
+            ? WEB_TYPING_SEND_OUTCOMES.NOT_SEALED
+            : WEB_TYPING_SEND_OUTCOMES.NOT_CURRENT,
+        );
+      }
+      throw error;
+    }
+    if (!this.isCurrent(incarnation, expectedGeneration)) { this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_SEND, WEB_TYPING_SEND_OUTCOMES.NOT_CURRENT); return false; }
+    if (value === null) { this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_SEND, WEB_TYPING_SEND_OUTCOMES.NOT_SEALED); return false; }
     const sealed = record(value);
-    if (decimal(sealed.generation) !== expectedGeneration || typeof sealed.frameJson !== "string") return false;
-    if (!this.isCurrent(incarnation, expectedGeneration)) return false;
-    return this.transport.transmit(sealed.frameJson);
+    if (sealed.outcome === "no_target") { this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_SEND, WEB_TYPING_SEND_OUTCOMES.NO_TARGET); return false; }
+    if (sealed.outcome === "not_sealed") { this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_SEND, WEB_TYPING_SEND_OUTCOMES.NOT_SEALED); return false; }
+    if (decimal(sealed.generation) !== expectedGeneration || !this.isCurrent(incarnation, expectedGeneration)) { this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_SEND, WEB_TYPING_SEND_OUTCOMES.NOT_CURRENT); return false; }
+    if (typeof sealed.frameJson !== "string") return false;
+    const sent = this.transport.transmit(sealed.frameJson);
+    this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_SEND, sent ? WEB_TYPING_SEND_OUTCOMES.SEALED : WEB_TYPING_SEND_OUTCOMES.TRANSMIT_REFUSED);
+    return sent;
   }
 
   public async receive(frameJson: string): Promise<void> {
     const expectedGeneration = this.generation;
     const incarnation = this.incarnation;
-    if (!expectedGeneration) return;
-    const outcome = record(await this.core.invoke("_worker_typing_open", { frameJson, clock: this.clock() }));
-    if (!this.isCurrent(incarnation, expectedGeneration) || decimal(outcome.generation) !== expectedGeneration) return;
-    this.applySessionUpdate(outcome.sessionUpdate);
-    this.publishAction(outcome.action, incarnation, expectedGeneration);
-    if (typeof outcome.replyFrameJson === "string") {
-      if (!this.isCurrent(incarnation, expectedGeneration) || !this.transport.transmit(outcome.replyFrameJson)) return;
+    if (!expectedGeneration) { this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_INBOUND, WEB_TYPING_INBOUND_OUTCOMES.NOT_CURRENT); return; }
+    let value: unknown;
+    try {
+      value = await this.core.invoke("_worker_typing_open", { frameJson, clock: this.clock() });
+    } catch (error) {
+      if (error instanceof CoreRejectedError) this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_INBOUND, WEB_TYPING_INBOUND_OUTCOMES.NOTHING);
+      throw error;
     }
+    const outcome = record(value);
+    if (!this.isCurrent(incarnation, expectedGeneration) || decimal(outcome.generation) !== expectedGeneration) { this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_INBOUND, WEB_TYPING_INBOUND_OUTCOMES.NOT_CURRENT); return; }
+    this.applySessionUpdate(outcome.sessionUpdate);
+    const publishedState = this.publishAction(outcome.action, incarnation, expectedGeneration);
+    if (publishedState === "started") this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_INBOUND, WEB_TYPING_INBOUND_OUTCOMES.DISPLAY_STARTED);
+    else if (publishedState === "stopped") this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_INBOUND, WEB_TYPING_INBOUND_OUTCOMES.DISPLAY_STOPPED);
+    if (typeof outcome.replyFrameJson === "string") {
+      if (!this.isCurrent(incarnation, expectedGeneration)) { this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_INBOUND, WEB_TYPING_INBOUND_OUTCOMES.NOT_CURRENT); return; }
+      if (!this.transport.transmit(outcome.replyFrameJson)) { this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_INBOUND, WEB_TYPING_INBOUND_OUTCOMES.REPLY_REFUSED); return; }
+      this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_INBOUND, WEB_TYPING_INBOUND_OUTCOMES.REPLY_SENT);
+    } else if (publishedState === null) {
+      this.diagnostic(WEB_DIAGNOSTIC_EVENTS.TYPING_INBOUND, WEB_TYPING_INBOUND_OUTCOMES.NOTHING);
+    }
+    let count = 0;
     if (Array.isArray(outcome.followUpFramesJson)) {
       for (const frame of outcome.followUpFramesJson) {
         if (typeof frame !== "string") continue;
         if (!this.isCurrent(incarnation, expectedGeneration) || !this.transport.transmit(frame)) break;
+        count++;
       }
     }
+    if (typeof outcome.replyFrameJson === "string" && Array.isArray(outcome.followUpFramesJson) && outcome.followUpFramesJson.length > 0) {
+      this.onDiagnostic?.(WEB_DIAGNOSTIC_EVENTS.TYPING_INBOUND, [[WEB_DIAGNOSTIC_FIELDS.OUTCOME, WEB_TYPING_INBOUND_OUTCOMES.FOLLOW_UPS_SENT], [WEB_DIAGNOSTIC_FIELDS.COUNT, count]]);
+    }
+  }
+
+  private diagnostic(event: number, outcome: number): void {
+    this.onDiagnostic?.(event, [[WEB_DIAGNOSTIC_FIELDS.OUTCOME, outcome]]);
   }
 
   private retire(): symbol {
@@ -134,24 +179,24 @@ export class LiveTypingEngine {
     });
   }
 
-  private publishAction(value: unknown, incarnation: symbol, generation: string): void {
-    if (value === undefined || value === null) return;
+  private publishAction(value: unknown, incarnation: symbol, generation: string): "started" | "stopped" | null {
+    if (value === undefined || value === null) return null;
     const action = record(value);
     if (action.kind !== "display" || typeof action.peerDeviceId !== "string" || typeof action.conversationId !== "string"
-      || (action.state !== "started" && action.state !== "stopped")) return;
+      || (action.state !== "started" && action.state !== "stopped")) return null;
     const sessionToken = decimal(action.sessionToken);
     const sequence = BigInt(decimal(action.sequence));
     const deadlineMono = decimal(action.deadlineMono);
     const peer = this.peerSessions.get(action.peerDeviceId);
-    if (!peer || peer.sessionToken !== sessionToken) return;
+    if (!peer || peer.sessionToken !== sessionToken) return null;
     // Typing is keyed by conversation and group participant; a 1:1 signal carries no participant (null or absent).
     const participant = typeof action.participant === "string" ? action.participant : undefined;
     const key = participant === undefined ? action.conversationId : `${action.conversationId}\n${participant}`;
     const priorSequence = peer.sequences.get(key);
-    if (priorSequence !== undefined && sequence <= priorSequence) return;
-    if (!this.isCurrent(incarnation, generation) || BigInt(deadlineMono) <= monotonic(this.clock().monoMs)) return;
+    if (priorSequence !== undefined && sequence <= priorSequence) return null;
+    if (!this.isCurrent(incarnation, generation) || BigInt(deadlineMono) <= monotonic(this.clock().monoMs)) return null;
     peer.sequences.set(key, sequence);
-    if (!this.isCurrent(incarnation, generation)) return;
+    if (!this.isCurrent(incarnation, generation)) return null;
     this.display({
       event: "typing",
       peerDeviceId: action.peerDeviceId,
@@ -160,6 +205,7 @@ export class LiveTypingEngine {
       state: action.state,
       deadlineMono,
     });
+    return action.state;
   }
 }
 
@@ -183,6 +229,7 @@ export class LiveSupervisor {
   private cancelAttempt: (() => void) | undefined;
   private stopped = true;
   private backoffMs = BACKOFF_MIN_MS;
+  private attempt = 0;
   private everReady = false;
   private ready = false;
 
@@ -235,6 +282,8 @@ export class LiveSupervisor {
 
   private async connect(): Promise<void> {
     if (this.stopped || this.issueAbort) return;
+    this.attempt += 1;
+    this.options.onDiagnostic?.(LIVE_REASON.connecting, { attempt: this.attempt });
     const controller = new AbortController();
     this.issueAbort = controller;
     let ticket: TicketResponse | undefined;
@@ -244,7 +293,10 @@ export class LiveSupervisor {
       await this.open(ticket);
       this.backoffMs = BACKOFF_MIN_MS;
     } catch (error) {
-      if (!this.stopped && !controller.signal.aborted) this.retry(error);
+      if (!this.stopped && !controller.signal.aborted) {
+        this.options.onDiagnostic?.(LIVE_REASON.connectFailed, { attempt: this.attempt });
+        this.retry(error);
+      }
     } finally {
       ticket = undefined;
       if (this.issueAbort === controller) this.issueAbort = undefined;
@@ -314,11 +366,13 @@ export class LiveSupervisor {
         if (!helloReceived) {
           if (!typingCapability(event.data)) {
             refused = true;
+            this.options.onDiagnostic?.(LIVE_REASON.helloRejected, { attempt: this.attempt });
             socket.close();
             failAttempt(new TransportError("invalid"));
             return;
           }
           helloReceived = true;
+          this.options.onDiagnostic?.(LIVE_REASON.helloOk, { attempt: this.attempt });
           cancelOwnHello();
           this.everReady = true;
           this.ready = true;
@@ -331,6 +385,7 @@ export class LiveSupervisor {
       socket.onerror = () => { if (!helloReceived && isCurrent()) failAttempt(new TransportError("offline")); };
       socket.onclose = () => {
         if (!isCurrent()) return;
+        this.options.onDiagnostic?.(LIVE_REASON.closed, { attempt: this.attempt });
         this.socketValue = undefined;
         if (!helloReceived) failAttempt(new TransportError("offline"));
         else {
@@ -347,6 +402,7 @@ export class LiveSupervisor {
   private retry(_error?: unknown): void {
     if (this.stopped || this.retryHandle !== undefined) return;
     const delay = this.backoffMs;
+    this.options.onDiagnostic?.(LIVE_REASON.backoff, { attempt: this.attempt, delay_ms: delay });
     this.backoffMs = Math.min(this.backoffMs * 2, this.everReady ? BACKOFF_MAX_MS : INITIAL_BACKOFF_MAX_MS);
     this.retryHandle = (this.options.schedule ?? ((work, wait) => setTimeout(work, wait)))(() => {
       this.retryHandle = undefined;

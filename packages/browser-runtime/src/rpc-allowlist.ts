@@ -36,7 +36,7 @@ export const RECOVERY_CLEAR_ERROR: RpcError = { code: "recovery-clear-failed", m
 export type RpcError = { code: string; message: string; conversationId?: string; currentRevision?: string; draftId?: string; submittedRevision?: string };
 export type RpcResponse = { id: number; ok: true; value: unknown } | { id: number; ok: false; error: RpcError };
 export type RpcRequest = { id: number; command: string; args: Record<string, unknown> };
-export type BrowserDispatchContext = { sessionScopeId?: string; onContactEditExpiry?: (expiry: number) => void };
+export type BrowserDispatchContext = { sessionScopeId?: string; onContactEditExpiry?: (expiry: number) => void; onFault?: (error: unknown) => void };
 export type WorkerMessage = RpcRequest | { event: "changed" } | { event: "ready"; version: 1 } | { event: "stopped"; reason: string } | { event: "banner"; candidate: Record<string, unknown> } | { event: "typing"; signal: TypingSignal };
 
 export interface BrowserPort {
@@ -104,6 +104,7 @@ type Invocation = { coreCommand: string; mutation: boolean };
 
 /** Rejection codes the renderer may see; any other core or server code is reported as `unavailable`. */
 export const BROWSER_ERROR_CODES: ReadonlySet<string> = new Set([
+  "diagnostics-storage", "diagnostics-upload", "diagnostics-auto-share", "diagnostics-revocation-unpersisted",
   "already-open", "attachment-invalid", "attachment-local", "busy", "core", "database-key-mismatch", "gateway-offline", "gateway-unavailable", "gateway-unsupported", "gateways-unknown", "group-route-not-owner", "invalid-request", "locked", "not-found", "request-too-large", "stale-draft", "draft-moved", "draft-not-discardable", "recipientless-draft-exists", "draft-merge-overflow", "unknown-command", "unlock-failed", "update-in-progress", "invalid-contact-edit", "contact-book-read-only", "contact-book-deleted", "contact-book-not-deletable", "contact-field-read-only", "contact-photo-invalid", "identity-exists", "identity-unavailable", "epoch-mismatch", "invalid-rotation", "unavailable", "invalid-draft", "invalid-route", "invalid-recipient", "invalid-attachment", "empty-message", "message-too-long", "already-sent-again", "route-unavailable", "attachments-unavailable", "mms-unsupported", "mms-too-many-recipients", "mms-too-large", "media-pending", "public-copy-unsupported", "public-copy-too-large", "host-state", "device-revoked", "unsupported", "http-401", "http-403", "invalid_setup_token", "instance_already_claimed", "setup_window_closed",
 ]);
 
@@ -556,6 +557,7 @@ export async function dispatchValidatedBrowserRpc(session: HostSession, request:
     }
     return { id, ok: true, value };
   } catch (error: unknown) {
+    context?.onFault?.(error);
     return { id, ok: false, error: errorFor(error) };
   }
 }

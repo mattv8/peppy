@@ -573,7 +573,7 @@ export class BrowserEnrollment {
 
   public management(): Promise<InstanceManagement> { return this.managementRequest("/v1/instance/management", "GET"); }
 
-  public async revokeDevice(deviceId: string): Promise<InstanceManagement> {
+  public async revokeDevice(deviceId: string, onCommitted?: () => Promise<void>): Promise<InstanceManagement> {
     if (!isDeviceId(deviceId)) throw { code: "invalid-request" };
     try {
       await this.request(`/v1/instance/devices/${encodeURIComponent(deviceId)}/revoke`, "POST");
@@ -581,6 +581,7 @@ export class BrowserEnrollment {
       if (error instanceof HttpStatusError && (error.status === 401 || error.status === 403)) throw { code: `http-${error.status}` };
       throw error;
     }
+    await onCommitted?.().catch(() => undefined);
     try {
       return await this.management();
     } catch {
