@@ -723,7 +723,7 @@ export function SettingsView({
         />
       ))}
       <AdvancedSettings sessionKey={sessionScopeId ?? "unavailable"} unlocked={encryption === "unlocked"} serverOffline={serverOffline} browserHost={browserHost} onOpenDevices={() => { selectSection("devices"); window.setTimeout(() => document.getElementById("mcp-custody-review")?.focus(), 0); }} />
-      {diagnostics && <DiagnosticsSettings bridge={diagnostics} />}
+      {diagnostics && <DiagnosticsSettings bridge={diagnostics} browserHost={browserHost} openExternalUrl={bridge.open_external_url} />}
       <PrivacySettings browserHost={browserHost} bridge={bridge} />
       </div>
       </div>

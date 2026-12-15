@@ -1,23 +1,25 @@
 import { useEffect, useRef, useState } from "react";
-import type { DiagnosticsState } from "@peppy/desktop-ui/bridge-contracts";
+import type { DiagnosticCategory, DiagnosticsReportResult, DiagnosticsState } from "@peppy/desktop-ui/bridge-contracts";
+import { formatCopy, peppyCopy } from "../generated/peppyCopy";
 import type { DesktopBridge } from "../bridge/bridge";
 import { errorCode } from "../bridge/bridgeErrors";
 import { recordingText } from "./diagnosticsDisplay";
 import { useTransientMessage } from "./useTransientMessage";
 
-export type DiagnosticsBridge = Required<Pick<DesktopBridge, "get_diagnostics_state" | "set_diagnostics_enabled" | "export_diagnostics_log" | "clear_diagnostics_log">>;
+export type DiagnosticsBridge = Required<Pick<DesktopBridge, "get_diagnostics_state" | "set_diagnostics_enabled" | "export_diagnostics_log" | "clear_diagnostics_log" | "send_diagnostics_report" | "set_diagnostics_auto_share">>;
 
 /** Narrows the host to the diagnostics bridge only when every method exists. */
 export function hasDiagnosticsBridge<T extends DesktopBridge>(source: T): source is T & DiagnosticsBridge {
-  return Boolean(source.get_diagnostics_state && source.set_diagnostics_enabled && source.export_diagnostics_log && source.clear_diagnostics_log);
+  return Boolean(source.get_diagnostics_state && source.set_diagnostics_enabled && source.export_diagnostics_log && source.clear_diagnostics_log && source.send_diagnostics_report && source.set_diagnostics_auto_share);
 }
 
-export type DiagnosticsErrorKind = "load" | "setting" | "storage" | "export" | "clear";
-export type DiagnosticsBusy = "toggle" | "export" | "clear";
+export type DiagnosticsErrorKind = "load" | "setting" | "storage" | "export" | "clear" | "upload" | "autoShare" | "revocationUnpersisted";
+export type DiagnosticsBusy = "toggle" | "export" | "clear" | "report" | "autoShare";
 /** `skipped` means the action was refused (another action is running) or the section has unmounted. */
 export type DiagnosticsActionResult = "done" | "failed" | "skipped";
 
 const DIAGNOSTICS_STORAGE_CODE = "diagnostics-storage";
+const DIAGNOSTICS_REVOCATION_UNPERSISTED_CODE = "diagnostics-revocation-unpersisted";
 const POLL_INTERVAL_MS = 2_000;
 const WORKING_TEXT = "Working…";
 const EXPORTED_TEXT = "Log exported.";
@@ -26,7 +28,14 @@ const CLEARED_TEXT = "Logs cleared.";
 const isDocumentVisible = () => document.visibilityState !== "hidden";
 
 /** A rejection with the storage code names the cause for any action; otherwise the failing action decides. */
-const failureKind = (error: unknown, fallback: DiagnosticsErrorKind): DiagnosticsErrorKind => errorCode(error) === DIAGNOSTICS_STORAGE_CODE ? "storage" : fallback;
+const failureKind = (error: unknown, fallback: DiagnosticsErrorKind): DiagnosticsErrorKind => {
+  const code = errorCode(error);
+  if (code === DIAGNOSTICS_REVOCATION_UNPERSISTED_CODE) return "revocationUnpersisted";
+  if (code === DIAGNOSTICS_STORAGE_CODE) return "storage";
+  if (code === "diagnostics-upload") return "upload";
+  if (code === "diagnostics-auto-share") return "autoShare";
+  return fallback;
+};
 
 /**
  * Lifecycle of the diagnostics section: loading, polling while recording, focus and visibility refresh,
@@ -36,6 +45,7 @@ export function useDiagnostics(bridge: DiagnosticsBridge) {
   const [state, setState] = useState<DiagnosticsState | null>(null);
   const [busy, setBusy] = useState<DiagnosticsBusy | null>(null);
   const [error, setError] = useState<DiagnosticsErrorKind | null>(null);
+  const [report, setReport] = useState<(DiagnosticsReportResult & { category: DiagnosticCategory }) | null>(null);
   const [visible, setVisible] = useState(isDocumentVisible);
   const status = useTransientMessage();
   // Only an action invalidates loads sent before it. Among loads, a response applies only if it is newer than the last one applied.
@@ -64,6 +74,7 @@ export function useDiagnostics(bridge: DiagnosticsBridge) {
       const next = await bridge.get_diagnostics_state();
       if (isLive() && request > appliedLoad.current) {
         appliedLoad.current = request;
+        if (stateRef.current?.autoShareEnabled && !next.autoShareEnabled) status.show(peppyCopy.diagnostics_auto_share_ended);
         applyState(next);
         // A later successful read proves storage answers again, so a stale load failure goes.
         setError(previous => previous === "load" ? null : previous);
@@ -99,6 +110,15 @@ export function useDiagnostics(bridge: DiagnosticsBridge) {
   };
 
   const setRecording = (enabled: boolean) => runAction("toggle", "setting", () => bridge.set_diagnostics_enabled({ enabled }), applyState);
+  const setAutoShare = (enabled: boolean) => runAction("autoShare", "autoShare", () => bridge.set_diagnostics_auto_share({ enabled }), next => {
+    applyState(next);
+    const date = next.autoShareExpiresAtMs && new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(next.autoShareExpiresAtMs);
+    status.show(enabled ? (date ? formatCopy(peppyCopy.diagnostics_auto_share_turned_on, date) : peppyCopy.diagnostics_auto_share_on) : peppyCopy.diagnostics_auto_share_turned_off);
+  });
+  const sendReport = (category: DiagnosticCategory) => runAction("report", "upload", () => {
+    setReport(null);
+    return bridge.send_diagnostics_report({ category });
+  }, result => setReport({ ...result, category }));
 
   const exportLog = async () => {
     const result = await runAction("export", "export", () => bridge.export_diagnostics_log(), outcome => {
@@ -154,9 +174,13 @@ export function useDiagnostics(bridge: DiagnosticsBridge) {
     state,
     busy,
     errorKind: error ?? (state?.storageError ? "storage" : null),
-    statusText: busy === "export" || busy === "clear" ? WORKING_TEXT : status.text,
+    statusText: busy === "export" || busy === "clear" || busy === "autoShare" ? WORKING_TEXT : status.text,
     recordingLabel: state ? recordingText(state) : "",
     setRecording,
+    setAutoShare,
+    sendReport,
+    report,
+    dismissReport: () => setReport(null),
     exportLog,
     clearLogs,
     retryLoad,

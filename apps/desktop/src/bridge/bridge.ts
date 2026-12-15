@@ -275,6 +275,8 @@ export const tauriBridge: DesktopBridge = {
   set_diagnostics_enabled: ({ enabled }) => invoke<DiagnosticsState>("set_diagnostics_enabled", { enabled }),
   export_diagnostics_log: () => invoke<DiagnosticsExportResult>("export_diagnostics_log"),
   clear_diagnostics_log: () => invoke<DiagnosticsState>("clear_diagnostics_log"),
+  send_diagnostics_report: ({ category }) => invoke("send_diagnostics_report", { category }),
+  set_diagnostics_auto_share: ({ enabled }) => invoke("set_diagnostics_auto_share", { enabled }),
   set_conversation_tone: (seed, paletteIndex) => invoke("set_conversation_tone", { seed, paletteIndex }),
   cancel_send: ({ messageId }) => invoke("cancel_send", { messageId }),
   send_again: input => invoke("send_again", { input }),
@@ -348,8 +350,8 @@ const subscribeWindowEvent = (event: string, listener: (payload: unknown) => voi
   return Object.assign(() => { disposed = true; unlisten?.(); }, { ready });
 };
 const missingHost = (method: keyof DesktopBridge) => async () => { throw { code: "missing-native-host", message: `Native host is required for ${String(method)}.` } satisfies BridgeError; };
-// Hosts without native diagnostics omit all four methods so the settings section is absent.
-export const DIAGNOSTICS_METHOD_NAMES: ReadonlySet<string> = new Set(["get_diagnostics_state", "set_diagnostics_enabled", "export_diagnostics_log", "clear_diagnostics_log"]);
+// Hosts without diagnostics omit these methods so the settings section is absent.
+export const DIAGNOSTICS_METHOD_NAMES: ReadonlySet<string> = new Set(["get_diagnostics_state", "set_diagnostics_enabled", "export_diagnostics_log", "clear_diagnostics_log", "send_diagnostics_report", "set_diagnostics_auto_share"]);
 export const MISSING_HOST_METHOD_NAMES = [
   "begin_compose_intent",
   "end_compose_intent",

@@ -15,6 +15,7 @@ export type ModalProps = {
   opener?: RefObject<HTMLElement | null>;
   focusFallback?: RefObject<HTMLElement | null>;
   className?: string;
+  dataAutoShareActive?: boolean;
   /** The modal covers the titlebar; let presses on the area around the panel drag the host window. */
   windowDragOutside?: boolean;
 };
@@ -35,6 +36,7 @@ export function Modal({
   opener,
   focusFallback,
   className,
+  dataAutoShareActive,
   windowDragOutside = false,
 }: ModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -104,6 +106,7 @@ export function Modal({
     aria-labelledby={`${id}-title`}
     aria-describedby={describedBy}
     aria-busy={busy || undefined}
+    data-auto-share-active={dataAutoShareActive || undefined}
     data-tauri-drag-region={windowDragOutside || undefined}
     onCancel={(event) => {
       event.preventDefault();

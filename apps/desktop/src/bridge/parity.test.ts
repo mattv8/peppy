@@ -8,13 +8,13 @@ const FIXTURE_MISSING_NATIVE = [
   "open_emoji_picker", "open_media_viewer", "subscribe_launch_progress",
 ];
 
-// Native-only or currently unsupported browser integrations, including diagnostics and notifications.
+// Native-only or currently unsupported browser integrations, including notifications.
 const NATIVE_ONLY_INTEGRATIONS = [
   "ack_notification_reply_restore", "cancel_send", "claim_notification_reply_restore",
-  "clear_diagnostics_log", "connector_accounts", "connector_disable", "connector_enable",
+  "connector_accounts", "connector_disable", "connector_enable",
   "connector_login_cancel", "connector_login_input", "connector_login_start", "connector_login_steps",
   "connector_logout", "connectors_status", "copy_attachment_image", "discard_notification_reply",
-  "export_diagnostics_log", "get_diagnostics_state", "get_notification_quick_reply",
+  "get_notification_quick_reply",
   "get_notification_sound", "hydrate_media_preview", "launch_progress",
   "notification_reply_recoveries", "open_emoji_picker", "open_external_url",
   "open_mcp_oauth_redirect", "open_media_viewer", "plugin_action", "plugin_cancel_download",
@@ -22,7 +22,7 @@ const NATIVE_ONLY_INTEGRATIONS = [
   "plugin_reload", "plugin_remove", "plugin_render", "plugin_resolve_link", "plugin_set_enabled",
   "plugin_set_update_checks", "plugins_developer_folders_status", "plugins_list",
   "plugins_set_developer_folders", "release_notification_reply_restore",
-  "set_diagnostics_enabled", "set_notification_quick_reply", "set_notification_sound",
+  "set_notification_quick_reply", "set_notification_sound",
   "subscribe_drafts", "subscribe_launch_progress", "subscribe_plugins_changed",
 ];
 
