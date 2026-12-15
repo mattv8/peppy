@@ -301,6 +301,10 @@ func decodeFixedJSON(input string, output any) bool {
 		maxBytes, fields = maxGroupMemberChangeJSONBytes, requiredJSONFields("request_id", "google_conversation_id", "action", "member", "member_digest", "owner_generation")
 	case *groupRenameRequest:
 		maxBytes, fields = maxGroupRenameJSONBytes, requiredJSONFields("request_id", "google_conversation_id", "name", "owner_generation")
+	case *markConversationReadRequest:
+		maxBytes, fields = 8192, requiredJSONFields("google_conversation_id", "accepted_latest_ids", "owner_generation")
+	case *confirmReadMarkersRequest:
+		maxBytes, fields = 16384, requiredJSONFields("owner_generation", "markers")
 	default:
 		return false
 	}

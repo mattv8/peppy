@@ -26,6 +26,7 @@ var eventCodes = []eventCode{
 	{"session", "active_session_set"}, {"session", "refresh_requested"},
 	{"health", "ok"}, {"health", "failed"},
 	{"conversation", "updated"},
+	{"read", "markers"},
 	{"index", "stale"},
 	{"index", "absence_blocked"}, {"index", "absence_clear"},
 	{"typing", "projection_ignored"}, {"typing", "conversation_unknown"},
