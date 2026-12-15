@@ -7577,6 +7577,7 @@ describe("host state display", () => {
     await waitFor(() => expect(mark).toHaveBeenCalledTimes(expected));
     if (expected === 2) {
       expect(mark).toHaveBeenLastCalledWith(["m-aurora"]);
+      await act(async () => {});
       act(() => window.dispatchEvent(new Event("focus")));
       expect(mark).toHaveBeenCalledTimes(2);
     }

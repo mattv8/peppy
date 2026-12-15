@@ -236,17 +236,17 @@ const EMPTY_NOTIFICATIONS: MirroredNotification[] = [];
 const NO_MESSAGES: MessageView[] = Object.freeze([]) as unknown as MessageView[];
 const EMPTY_TONE_OVERRIDES: Record<string, number> = {};
 const EMPTY_CONVERSATION_ROWS: Conversation[] = [];
-
-/** Media metadata can be clipped even when the photo itself is visible. */
-function messageReadTarget(row: HTMLElement): Element {
-  return row.closest("[data-media-group]")?.querySelector("[data-media-message-content]") ?? row;
-}
 const EMPTY_FOLDER_COUNTS: Record<ConversationFolder, number> = { inbox: 0, archived: 0, spam: 0 };
 const PENDING_SEND_ECHO_WINDOW_MS = 5 * 60_000;
 const SENT_AGAIN_REVEAL_TIMEOUT_MS = 3000;
 /** Recent wheel input permits temporary reaction-hint suppression while unfocused. */
 const SCROLL_ATTENTION_MS = 1_000;
 const EMPTY_REACTION_IDS: ReadonlySet<string> = new Set();
+
+/** The element whose visibility marks a row read: a media row's bubble, because its metadata line can be clipped or empty while the photo is visible; otherwise the row. */
+function messageReadTarget(row: HTMLElement): Element {
+  return row.closest("[data-media-group]")?.querySelector("[data-media-message-content]") ?? row;
+}
 
 function shallowEqualNumberRecords(
   left: Record<string, number> | undefined,
@@ -3867,12 +3867,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         ? undefined
          : new IntersectionObserver((entries) => {
             if (!observing) return;
-             entries.forEach((entry) => targetRows.get(entry.target)?.forEach((row) =>
-               row.setAttribute("data-visible", String(!row.hasAttribute("data-reaction-marker") && entry.isIntersecting && entry.intersectionRect?.width > 0 && entry.intersectionRect?.height > 0)),
-             ));
+            entries.forEach((entry) => targetRows.get(entry.target)?.forEach((row) =>
+              row.setAttribute("data-visible", String(entry.isIntersecting && entry.intersectionRect?.width > 0 && entry.intersectionRect?.height > 0)),
+            ));
             markVisible();
           }, { root: listNode, rootMargin: `0px 0px -${overlayMargin}px 0px` });
-    targetRows.forEach((_, target) => observer?.observe(target));
+    for (const target of targetRows.keys()) observer?.observe(target);
     window.addEventListener("focus", markVisible);
     document.addEventListener("visibilitychange", markVisible);
     return () => {
