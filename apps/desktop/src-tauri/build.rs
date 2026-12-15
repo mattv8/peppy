@@ -188,6 +188,8 @@ const COMMANDS: &[&str] = &[
     "set_diagnostics_enabled",
     "clear_diagnostics_log",
     "export_diagnostics_log",
+    "send_diagnostics_report",
+    "set_diagnostics_auto_share",
     "plugins_list",
     "plugins_developer_folders_status",
     "plugins_set_developer_folders",
@@ -210,6 +212,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PEPPY_DEV_TLS_CERT");
     println!("cargo:rerun-if-env-changed=PEPPY_UPDATE_CHANNEL");
     println!("cargo:rerun-if-env-changed=PEPPY_UPDATE_PUBLIC_KEY");
+    println!("cargo:rerun-if-env-changed=PEPPY_DIAGNOSTICS_INGEST_URL");
     link_storekit_bridge();
     #[cfg(feature = "dev-local-tls")]
     embed_development_tls_ca();

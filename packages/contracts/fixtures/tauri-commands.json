@@ -660,6 +660,10 @@
     "args": ["input"]
   },
   {
+    "command": "send_diagnostics_report",
+    "args": ["category"]
+  },
+  {
     "command": "send_draft",
     "args": ["input"]
   },
@@ -702,6 +706,10 @@
   {
     "command": "set_conversation_tone",
     "args": ["paletteIndex", "seed"]
+  },
+  {
+    "command": "set_diagnostics_auto_share",
+    "args": ["enabled"]
   },
   {
     "command": "set_diagnostics_enabled",

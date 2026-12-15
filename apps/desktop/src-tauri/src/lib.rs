@@ -2544,6 +2544,7 @@ async fn configure_server(
     // Credentials bound to another origin are deactivated (kept in secure storage, never sent to
     // the new origin); a binding previously imported for this origin is reactivated.
     let updated = state.update_config(|config| config.select_origin(&origin))?;
+    let switched = switching || previous.active_binding() != updated.active_binding();
     let preserve_heads = previous.active_binding() == updated.active_binding();
     state.close_session_preserving_heads(preserve_heads).await;
     if let Err(error) = state.session_admitted(&operation).await {
@@ -2552,6 +2553,9 @@ async fn configure_server(
         state.close_session_preserving_heads(preserve_heads).await;
         let _ = state.session_admitted(&operation).await;
         return Err(error);
+    }
+    if switched {
+        diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
     }
     if let Some(permit) = permit {
         permit.finish().await?;
@@ -2574,7 +2578,8 @@ async fn activate_native_credential(
     drop(bytes);
     let _import = state.import_lock.lock().await;
     let previous = state.config()?;
-    let permit = if previous.active_binding() != Some(&credential.binding()) {
+    let switched_binding = previous.active_binding() != Some(&credential.binding());
+    let permit = if switched_binding {
         Some(lifecycle::prepare_switch(app).await?)
     } else {
         None
@@ -2589,6 +2594,9 @@ async fn activate_native_credential(
         let rollback = previous.clone();
         let _ = state.update_config(|config| *config = rollback);
         return Err(error);
+    }
+    if switched_binding {
+        diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
     }
     if let Some(permit) = permit {
         permit.finish().await?;
@@ -2890,7 +2898,16 @@ async fn revoke_device(state: State<'_, AppState>, device_id: String) -> BridgeR
     let operation = admit_update_operation(&state)?;
     let session = state.require_session_admitted(&operation).await?;
     connectors::refuse_connector_device(&session, &device_id).await?;
-    devices::revoke(&session, &device_id).await
+    let is_self = uuid::Uuid::from_str(device_id.trim()).ok()
+        == uuid::Uuid::from_str(&session.binding.device_id).ok();
+    let result = devices::revoke(&session, &device_id).await;
+    if is_self
+        && (matches!(&result, Ok(()))
+            || matches!(&result, Err(err) if err.code == "invalid_bearer"))
+    {
+        diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
+    }
+    result
 }
 
 #[tauri::command]
@@ -3932,6 +3949,29 @@ pub fn run() {
             }
             live_typing::install_events(app.handle());
             diagnostics::install(app.handle());
+            diagnostics::start_background_worker(app.handle().clone());
+            let revocation_handle = app.handle().clone();
+            // A revoked device credential ends Auto-share and wipes its grant. Idempotent: it
+            // writes nothing once no grant is stored.
+            app.listen(STATE_EVENT, move |_| {
+                let handle = revocation_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let Some(state) = handle.try_state::<AppState>() else {
+                        return;
+                    };
+                    let session = state.session.lock().await.clone();
+                    let revoked = session.is_some_and(|session| {
+                        session
+                            .status
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .revoked
+                    });
+                    if revoked {
+                        diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
+                    }
+                });
+            });
             notification_icon::recover_at_startup(app.handle());
             let handle = app.handle().clone();
             // State hints only; no payload, no focus or window changes.
@@ -4479,6 +4519,8 @@ pub fn run() {
         diagnostics::set_diagnostics_enabled,
         diagnostics::clear_diagnostics_log,
         diagnostics::export_diagnostics_log,
+        diagnostics::send_diagnostics_report,
+        diagnostics::set_diagnostics_auto_share,
         $($extra,)*
     ] };
     }
