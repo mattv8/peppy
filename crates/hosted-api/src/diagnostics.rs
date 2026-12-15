@@ -15,6 +15,13 @@ pub const REPORT_LOGS_PATH: &str = "/report/v1/logs";
 pub const AUTHENTICATED_LOGS_PATH: &str = "/v1/logs";
 /// Hosted diagnostic grant endpoint.
 pub const GRANT_ROUTE: &str = "/hosted/v1/diagnostics/grant";
+pub mod error_codes {
+    pub const UNSUPPORTED: &str = "unsupported";
+    pub const INVALID_REQUEST: &str = "invalid_request";
+    pub const FORBIDDEN: &str = "forbidden";
+    pub const RATE_LIMITED: &str = "rate_limited";
+    pub const UNAVAILABLE: &str = "unavailable";
+}
 /// Maximum decompressed report body size.
 pub const MAX_REPORT_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum size of the continuous-upload spool.
