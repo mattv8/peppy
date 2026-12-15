@@ -41,28 +41,22 @@ pub(super) async fn device_diagnostics_grant(
             ApiError(StatusCode::TOO_MANY_REQUESTS, error_codes::RATE_LIMITED),
         )
             .into_response(),
-        Err(error) => {
-            let (status, code) = match error {
-                DeviceDiagnosticsGrantError::Unsupported => {
-                    (StatusCode::NOT_IMPLEMENTED, error_codes::UNSUPPORTED)
-                }
-                DeviceDiagnosticsGrantError::InvalidRequest => {
-                    (StatusCode::BAD_REQUEST, error_codes::INVALID_REQUEST)
-                }
-                DeviceDiagnosticsGrantError::Forbidden => {
-                    (StatusCode::FORBIDDEN, error_codes::FORBIDDEN)
-                }
-                DeviceDiagnosticsGrantError::Unavailable => {
-                    tracing::warn!(
-                        route = GRANT_ROUTE,
-                        error_class = "device_diagnostics_grant_callback_unavailable",
-                        "device diagnostics grant callback failed"
-                    );
-                    (StatusCode::SERVICE_UNAVAILABLE, error_codes::UNAVAILABLE)
-                }
-                DeviceDiagnosticsGrantError::RateLimited { .. } => unreachable!(),
-            };
-            ApiError(status, code).into_response()
+        Err(DeviceDiagnosticsGrantError::Unsupported) => {
+            ApiError(StatusCode::NOT_IMPLEMENTED, error_codes::UNSUPPORTED).into_response()
+        }
+        Err(DeviceDiagnosticsGrantError::InvalidRequest) => {
+            ApiError(StatusCode::BAD_REQUEST, error_codes::INVALID_REQUEST).into_response()
+        }
+        Err(DeviceDiagnosticsGrantError::Forbidden) => {
+            ApiError(StatusCode::FORBIDDEN, error_codes::FORBIDDEN).into_response()
+        }
+        Err(DeviceDiagnosticsGrantError::Unavailable) => {
+            tracing::warn!(
+                route = GRANT_ROUTE,
+                error_class = "device_diagnostics_grant_callback_unavailable",
+                "device diagnostics grant callback failed"
+            );
+            ApiError(StatusCode::SERVICE_UNAVAILABLE, error_codes::UNAVAILABLE).into_response()
         }
     }
 }
