@@ -7,7 +7,85 @@ use crate::{
 const MERGE_MOVE_ROWS: i64 = 256;
 const BACKFILL_ROWS: i64 = 64;
 const UNRESOLVED_RESUMMARIZE_ROWS: i64 = 64;
+const CONVERSATION_UNRESOLVED_COUNTS_SEEDED_META: &str = "conversation_unresolved_counts_v1";
 const MERGE_MEMBER_PAGE_SQL: &str = "SELECT local_order FROM messages INDEXED BY messages_conversation WHERE conversation_id=?1 AND local_order>?2 ORDER BY local_order LIMIT ?3";
+
+pub(crate) fn initialize_unresolved_counts(conn: &Connection) -> Result<(), Error> {
+    if !conversation_match::table_exists(conn, "conversation_counterpart_messages")? {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS conversation_unresolved_counts(
+           conversation_id TEXT NOT NULL,
+           generation INTEGER NOT NULL,
+           unresolved_count INTEGER NOT NULL,
+           PRIMARY KEY(conversation_id, generation)
+         );
+         CREATE TRIGGER IF NOT EXISTS conversation_unresolved_counts_insert
+         AFTER INSERT ON conversation_counterpart_messages WHEN NEW.unresolved<>0 BEGIN
+           INSERT INTO conversation_unresolved_counts(conversation_id, generation, unresolved_count)
+           SELECT cid, NEW.generation, 1
+           FROM (
+             SELECT COALESCE(NULLIF(NEW.conversation_id, ''), (SELECT conversation_id FROM messages WHERE id = NEW.message_id)) AS cid
+           )
+           WHERE cid IS NOT NULL AND cid <> ''
+           ON CONFLICT(conversation_id, generation) DO UPDATE SET unresolved_count = unresolved_count + 1;
+         END;
+         CREATE TRIGGER IF NOT EXISTS conversation_unresolved_counts_delete
+         AFTER DELETE ON conversation_counterpart_messages WHEN OLD.unresolved<>0 BEGIN
+           UPDATE conversation_unresolved_counts
+           SET unresolved_count = unresolved_count - 1
+           WHERE conversation_id = COALESCE(NULLIF(OLD.conversation_id, ''), (SELECT conversation_id FROM messages WHERE id = OLD.message_id))
+             AND generation = OLD.generation;
+           DELETE FROM conversation_unresolved_counts
+           WHERE conversation_id = COALESCE(NULLIF(OLD.conversation_id, ''), (SELECT conversation_id FROM messages WHERE id = OLD.message_id))
+             AND generation = OLD.generation
+             AND unresolved_count <= 0;
+         END;
+         CREATE TRIGGER IF NOT EXISTS conversation_unresolved_counts_update
+         AFTER UPDATE ON conversation_counterpart_messages
+         WHEN OLD.unresolved <> NEW.unresolved
+           OR OLD.generation <> NEW.generation
+           OR (OLD.conversation_id <> '' AND NEW.conversation_id <> OLD.conversation_id)
+         BEGIN
+           UPDATE conversation_unresolved_counts
+           SET unresolved_count = unresolved_count - 1
+           WHERE OLD.unresolved <> 0
+             AND conversation_id = COALESCE(NULLIF(OLD.conversation_id, ''), (SELECT conversation_id FROM messages WHERE id = OLD.message_id))
+             AND generation = OLD.generation;
+           DELETE FROM conversation_unresolved_counts
+           WHERE OLD.unresolved <> 0
+             AND conversation_id = COALESCE(NULLIF(OLD.conversation_id, ''), (SELECT conversation_id FROM messages WHERE id = OLD.message_id))
+             AND generation = OLD.generation
+             AND unresolved_count <= 0;
+           INSERT INTO conversation_unresolved_counts(conversation_id, generation, unresolved_count)
+           SELECT cid, NEW.generation, 1
+           FROM (
+             SELECT COALESCE(NULLIF(NEW.conversation_id, ''), (SELECT conversation_id FROM messages WHERE id = NEW.message_id)) AS cid
+           )
+           WHERE NEW.unresolved <> 0 AND cid IS NOT NULL AND cid <> ''
+           ON CONFLICT(conversation_id, generation) DO UPDATE SET unresolved_count = unresolved_count + 1;
+         END;",
+    )?;
+    if crate::get_meta(conn, CONVERSATION_UNRESOLVED_COUNTS_SEEDED_META)?.as_deref() != Some("1") {
+        conn.execute_batch(
+            "UPDATE conversation_counterpart_messages
+             SET conversation_id = COALESCE((SELECT m.conversation_id FROM messages m WHERE m.id = conversation_counterpart_messages.message_id), '')
+             WHERE conversation_id = '';
+             DELETE FROM conversation_unresolved_counts;
+             INSERT INTO conversation_unresolved_counts(conversation_id, generation, unresolved_count)
+             SELECT COALESCE(NULLIF(u.conversation_id, ''), m.conversation_id) AS cid, u.generation, COUNT(*)
+             FROM conversation_counterpart_messages u
+             LEFT JOIN messages m ON m.id = u.message_id
+             WHERE u.unresolved <> 0
+               AND COALESCE(NULLIF(u.conversation_id, ''), m.conversation_id) IS NOT NULL
+               AND COALESCE(NULLIF(u.conversation_id, ''), m.conversation_id) <> ''
+             GROUP BY cid, u.generation;",
+        )?;
+        crate::set_meta(conn, CONVERSATION_UNRESOLVED_COUNTS_SEEDED_META, "1")?;
+    }
+    Ok(())
+}
 
 pub(crate) fn excluded_rcs_or_group_sql(id_expr: &str) -> String {
     format!("(
@@ -489,6 +567,7 @@ fn resummarize_unresolved(conn: &mut Connection) -> Result<bool, Error> {
         rows.collect::<Result<_, _>>()?
     };
     if rows.is_empty() {
+        tx.commit()?;
         return Ok(false);
     }
     for (id, payload) in rows {
@@ -518,6 +597,7 @@ fn backfill_step(conn: &mut Connection) -> Result<bool, Error> {
         rows.collect::<Result<_, _>>()?
     };
     if rows.is_empty() {
+        tx.commit()?;
         return Ok(false);
     }
     let last_order = rows.last().map(|row| row.0).ok_or(Error::Database)?;
@@ -1814,6 +1894,7 @@ mod tests {
             "conversation_merge_jobs",
             "conversation_merge_job_members",
             "conversation_message_counts",
+            "conversation_unresolved_counts",
             "addresses",
             "mms_thread_conversations",
             "banner_candidates",

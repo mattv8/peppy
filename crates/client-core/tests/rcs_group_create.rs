@@ -1159,6 +1159,58 @@ fn replayed_command_on_nonowner_waits_and_owner_keeps_group_policy() {
         owner.begin_send_attempt(right.command_id).unwrap(),
         PermitDecision::Blocked(PermitBlock::GroupRefused(SendRefusalReason::UpdateRequired))
     ));
+    let owner_db = sqlcipher(&owner_config.database_path);
+    let retired: bool = owner_db
+        .query_row(
+            "SELECT retired FROM command_ledger WHERE command_id=?",
+            [right.command_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(retired);
+    assert!(
+        !owner
+            .pending_commands()
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == right.command_id)
+    );
+    assert!(
+        !owner
+            .pending_automatic_commands()
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == right.command_id)
+    );
+    assert!(
+        !owner
+            .pending_native_rcs_commands()
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == right.command_id)
+    );
+    let outbox: i64 = owner_db
+        .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        owner.begin_send_attempt(right.command_id).unwrap(),
+        PermitDecision::Blocked(PermitBlock::GroupRefused(SendRefusalReason::UpdateRequired))
+    );
+    assert_eq!(
+        owner
+            .begin_automatic_send_attempt(right.command_id, None, now_ms())
+            .unwrap(),
+        peppy_client_core::AutomaticPermitDecision::Blocked(PermitBlock::GroupRefused(
+            SendRefusalReason::UpdateRequired
+        ))
+    );
+    assert_eq!(
+        owner_db
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        outbox
+    );
     assert_no_create_permit(&sqlcipher(&fixture.config.database_path), wrong.command_id);
     assert_eq!(
         attempt_evidence(&sqlcipher(&fixture.config.database_path), wrong.command_id),
@@ -2100,4 +2152,63 @@ fn a_retained_settlement_is_retried_at_the_next_gateway_boundary_on_a_live_clien
         live.client.group_create_state(active).unwrap(),
         GroupCreateState::Begun
     );
+}
+
+#[test]
+fn retired_group_create_enforces_conversation_and_eligibility_before_repeating_refusal() {
+    let fixture = fixture(true);
+    let (conversation, command) = group_send(&fixture, &[ALEX, SAM], false);
+    let other_conversation = ConversationId::new();
+    let db = sqlcipher(&fixture.config.database_path);
+    // Simulate a command retired only via group send_reason (no rcs_group_create_terminal row).
+    db.execute(
+        "UPDATE command_ledger SET retired=1 WHERE command_id=?",
+        [command.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO metadata(k,v) VALUES(?,?)",
+        rusqlite::params![
+            format!("rcs_group_send_reason_v1/{command}"),
+            "\"members_changed\""
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        fixture
+            .client
+            .begin_rcs_group_create(other_conversation, command, now_ms()),
+        Err(Error::InvalidRequest("group create not permitted"))
+    ));
+    assert_eq!(
+        fixture
+            .client
+            .begin_rcs_group_create(conversation, command, now_ms())
+            .unwrap(),
+        GroupCreateBegin::Refused(SendRefusalReason::MembersChanged)
+    );
+    assert_no_create_permit(&db, command);
+
+    db.execute(
+        "UPDATE command_ledger SET historical=1 WHERE command_id=?",
+        [command.to_string()],
+    )
+    .unwrap();
+    assert!(matches!(
+        fixture
+            .client
+            .begin_rcs_group_create(conversation, command, now_ms()),
+        Err(Error::InvalidRequest("historical command"))
+    ));
+    db.execute(
+        "UPDATE command_ledger SET historical=0, key_epoch=key_epoch-1 WHERE command_id=?",
+        [command.to_string()],
+    )
+    .unwrap();
+    assert!(matches!(
+        fixture
+            .client
+            .begin_rcs_group_create(conversation, command, now_ms()),
+        Err(Error::InvalidRequest("stale epoch"))
+    ));
 }

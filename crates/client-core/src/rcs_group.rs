@@ -218,6 +218,216 @@ pub(crate) fn linked_group(
         }))
 }
 
+pub(crate) fn ensure_not_underpopulated_group_send(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    recipients: &[String],
+) -> Result<(), Error> {
+    let withdrawn = group_is_withdrawn(conn, conversation_id)?;
+    if (withdrawn
+        || is_group_conversation(conn, conversation_id)?
+        || is_legacy_carrier_group_conversation(conn, conversation_id)?)
+        && (recipients.len() < 2 || group_send_members(conn, recipients)?.len() < 2)
+    {
+        return if withdrawn {
+            Err(Error::InvalidRequest("group withdrawn"))
+        } else {
+            Err(Error::GroupMembersChanged)
+        };
+    }
+    Ok(())
+}
+
+/// Returns the most recent positively identified carrier group roster, if no RCS authority exists.
+pub(crate) fn legacy_carrier_group_members(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<BTreeSet<String>>, Error> {
+    if is_group_conversation(conn, conversation_id)?
+        || rcs_mapping::has_link_authority(conn, conversation_id)?
+    {
+        return Ok(None);
+    }
+    if let Some(fast) = legacy_carrier_group_fast(conn, conversation_id)? {
+        return Ok(fast);
+    }
+    legacy_carrier_group_scan(conn, conversation_id)
+}
+
+/// Summary-table fast path: resolves absent/ordinary 1:1 threads in O(1) without touching
+/// `conversation_counterpart_messages` or decoding payloads, and bounds any unresolved lookup to
+/// the conversation's own indexed `(conversation_id, unresolved, generation)` rows.
+fn legacy_carrier_group_fast(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<Option<BTreeSet<String>>>, Error> {
+    if !conversation_match::table_exists(conn, "conversation_message_counts")?
+        || !conversation_match::table_exists(conn, "conversation_counterparts")?
+        || !conversation_match::table_exists(conn, "conversation_counterpart_messages")?
+        || !conversation_match::table_exists(conn, "conversation_unresolved_counts")?
+        || !conversation_match::table_exists(conn, "conversation_merges")?
+        || !conversation_match::table_exists(conn, "metadata")?
+        || rcs_mapping::merge_pending(conn, conversation_id)?
+    {
+        return Ok(None);
+    }
+    let id_str = conversation_id.to_string();
+    let any_child_link: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_merges m WHERE m.target_id=?1 AND (
+            EXISTS(SELECT 1 FROM rcs_conversation_mappings r WHERE r.peppy_conversation_id=m.source_id)
+            OR EXISTS(SELECT 1 FROM rcs_lane_ownership l WHERE l.conversation_id=m.source_id)
+            OR EXISTS(SELECT 1 FROM rcs_conversation_metadata md WHERE md.conversation_id=m.source_id)
+            OR EXISTS(SELECT 1 FROM rcs_link_eligibility_projection e WHERE e.conversation_id=m.source_id AND e.eligibility='eligible')
+            OR EXISTS(SELECT 1 FROM rcs_mirror_ids rm WHERE rm.conversation_id=m.source_id AND rm.source='link')
+            OR EXISTS(SELECT 1 FROM metadata k WHERE k.k=('conversation_rcs_reported:'||m.source_id))
+        ))",
+        [&id_str],
+        |row| row.get(0),
+    )?;
+    if any_child_link {
+        return Ok(Some(None));
+    }
+    let (total, processed, any_non_carrier, any_has_group): (i64, i64, bool, bool) =
+        conn.query_row(
+            "WITH ids(id) AS (SELECT ?1 UNION SELECT source_id FROM conversation_merges WHERE target_id=?1)
+             SELECT
+               COALESCE((SELECT SUM(mc.total) FROM conversation_message_counts mc WHERE mc.conversation_id IN ids), 0),
+               COALESCE((SELECT SUM(mc.processed) FROM conversation_message_counts mc WHERE mc.conversation_id IN ids), 0),
+               EXISTS(SELECT 1 FROM conversation_counterparts cc WHERE cc.conversation_id IN ids AND cc.carrier_only=0),
+               EXISTS(SELECT 1 FROM conversation_counterparts cc WHERE cc.conversation_id IN ids AND cc.has_group<>0)",
+            [&id_str],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    if any_non_carrier {
+        return Ok(Some(None));
+    }
+    if total == 0 {
+        let has_messages: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?1 OR conversation_id=?1)",
+            [&id_str],
+            |row| row.get(0),
+        )?;
+        return Ok((!has_messages).then_some(None));
+    }
+    if total != processed {
+        let unresolved_current: i64 = conn.query_row(
+            "WITH ids(id) AS (SELECT ?1 UNION SELECT source_id FROM conversation_merges WHERE target_id=?1)
+             SELECT COALESCE(SUM(u.unresolved_count), 0)
+             FROM conversation_unresolved_counts u
+             WHERE u.conversation_id IN ids
+               AND u.generation = COALESCE((SELECT CAST(v AS INTEGER) FROM metadata WHERE k='conversation_mms_generation'), 0)",
+            [&id_str],
+            |row| row.get(0),
+        )?;
+        if total != processed + unresolved_current {
+            return Ok(None);
+        }
+    }
+    if !any_has_group {
+        return Ok(Some(None));
+    }
+    let has_mms_capture: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rcs_mirror_ids WHERE conversation_id IN (SELECT ?1 UNION SELECT source_id FROM conversation_merges WHERE target_id=?1) AND source='capture')",
+        [&id_str],
+        |row| row.get(0),
+    )?;
+    if has_mms_capture {
+        return Ok(None);
+    }
+    let latest_mms: Option<String> = conn
+        .prepare_cached(
+            "SELECT payload FROM messages WHERE effective_conversation_id=? AND json_extract(payload,'$.transport')='mms' ORDER BY sort_at_ms DESC, local_order DESC LIMIT 1",
+        )?
+        .query_row([&id_str], |row| row.get(0))
+        .optional()?;
+    let Some(latest_json) = latest_mms else {
+        return Ok(None);
+    };
+    let payload: MessagePayload = crate::decode(latest_json.as_bytes())?;
+    if payload.rcs_capture {
+        return Ok(Some(None));
+    }
+    let region = conversation_match::identity_region(conn)?;
+    let mut own = conversation_match::OwnAddressCache::new();
+    let participants = message_recipient_set(conn, &payload, Some(&region), &mut own)?
+        .filter(|set| set.len() >= 2);
+    if participants.is_some() {
+        return Ok(Some(participants));
+    }
+    Ok(None)
+}
+
+fn legacy_carrier_group_scan(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<BTreeSet<String>>, Error> {
+    let region = conversation_match::identity_region(conn)?;
+    let mut own = conversation_match::OwnAddressCache::new();
+    let id_str = conversation_id.to_string();
+    let mut child_states: HashMap<String, bool> = HashMap::new();
+    let mut statement = conn.prepare(
+        "SELECT conversation_id, payload FROM messages WHERE effective_conversation_id=?1 ORDER BY sort_at_ms DESC, local_order DESC",
+    )?;
+    let rows = statement.query_map([&id_str], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut members = None;
+    for row in rows {
+        let (orig_id_str, payload_json) = row?;
+        if orig_id_str != id_str {
+            let active_child = match child_states.get(&orig_id_str) {
+                Some(&active) => active,
+                None => {
+                    let active_merged: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=?1 AND target_id=?2)
+                           AND NOT EXISTS(SELECT 1 FROM conversation_merge_jobs WHERE source_id=?1 AND state='reverting')",
+                        params![&orig_id_str, &id_str],
+                        |r| r.get(0),
+                    )?;
+                    if active_merged {
+                        let orig_id = crate::parse(&orig_id_str)?;
+                        if rcs_mapping::has_link_authority(conn, orig_id)? {
+                            return Ok(None);
+                        }
+                    }
+                    child_states.insert(orig_id_str.clone(), active_merged);
+                    active_merged
+                }
+            };
+            if !active_child {
+                continue;
+            }
+        }
+        let payload: MessagePayload = crate::decode(payload_json.as_bytes())?;
+        if payload.transport == crate::Transport::Rcs || payload.rcs_capture {
+            return Ok(None);
+        }
+        if members.is_none() {
+            let participants = message_recipient_set(conn, &payload, Some(&region), &mut own)?;
+            members = participants.filter(|set| set.len() >= 2);
+        }
+    }
+    Ok(members)
+}
+
+pub(crate) fn is_legacy_carrier_group_conversation(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<bool, Error> {
+    Ok(legacy_carrier_group_members(conn, conversation_id)?.is_some())
+}
+
+pub(crate) fn is_polluted_group_holder(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<bool, Error> {
+    Ok(is_group_conversation(conn, conversation_id)?
+        || (!rcs_mapping::has_link_authority(conn, conversation_id)?
+            && !rcs_mapping::merge_pending(conn, conversation_id)?
+            && crate::conversation_merge::survivor(conn, conversation_id)? == conversation_id
+            && is_legacy_carrier_group_conversation(conn, conversation_id)?))
+}
+
 pub(crate) fn check_linked_group_send(
     conn: &Connection,
     conversation_id: ConversationId,
@@ -1179,6 +1389,24 @@ pub(crate) fn prepare_quick_reply_group_send(
     now_ms: i64,
 ) -> Result<Option<GroupSendFields>, Error> {
     let members = group_send_members(conn, recipients)?;
+    prepare_quick_reply_group_send_with_members(
+        conn,
+        ctx,
+        conversation_id,
+        &members,
+        expected_member_revision,
+        now_ms,
+    )
+}
+
+pub(crate) fn prepare_quick_reply_group_send_with_members(
+    conn: &Connection,
+    ctx: &Ctx<'_>,
+    conversation_id: ConversationId,
+    members: &BTreeSet<String>,
+    expected_member_revision: Option<u64>,
+    now_ms: i64,
+) -> Result<Option<GroupSendFields>, Error> {
     if members.len() < 2 {
         return Ok(None);
     }
@@ -1192,12 +1420,12 @@ pub(crate) fn prepare_quick_reply_group_send(
             ctx,
             conversation_id,
             None,
-            &members,
+            members,
             now_ms,
         )?)
     } else {
         if group_metadata::member_revision(conn, conversation_id)? != expected_member_revision
-            || roster != members
+            || &roster != members
         {
             return Err(Error::GroupMembersChanged);
         }

@@ -1417,6 +1417,11 @@ impl Client {
                 current_revision: draft.revision,
             });
         }
+        crate::rcs_group::ensure_not_underpopulated_group_send(
+            &store.conn,
+            draft.conversation_id,
+            &draft.recipients,
+        )?;
         if let Some(route) = draft.route.as_ref() {
             let gateway = match route {
                 GatewayRoute::Carrier {
