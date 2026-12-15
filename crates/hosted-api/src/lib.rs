@@ -5,6 +5,7 @@
 //! roundtripping with explicit error handling for unknown enum variants.
 
 pub mod connectors;
+pub mod diagnostics;
 pub mod mcp;
 
 use serde::{Deserialize, Serialize};

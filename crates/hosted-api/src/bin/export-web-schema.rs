@@ -6,7 +6,8 @@
 
 use peppy_hosted_api::{
     SessionRenewalResponse, attachments, auth_web as auth, beta_seats as beta,
-    billing_web as billing, plugin_reviews, tester_admin as testers, tester_admin_v2 as testers_v2,
+    billing_web as billing, diagnostics, plugin_reviews, tester_admin as testers,
+    tester_admin_v2 as testers_v2,
 };
 use std::{path::Path, process::ExitCode};
 
@@ -65,6 +66,9 @@ struct HostedWebContracts {
     plugin_review_challenge_request: plugin_reviews::AdminPluginChallengeRequest,
     plugin_review_challenge_response: plugin_reviews::AdminPluginChallengeResponse,
     plugin_review_decision_request: plugin_reviews::AdminPluginDecisionRequest,
+    diagnostics_category: diagnostics::DiagnosticCategory,
+    diagnostics_grant_request: diagnostics::DiagnosticsGrantRequest,
+    diagnostics_grant_response: diagnostics::DiagnosticsGrantResponse,
 }
 
 /// Returns the exact bytes printed by the default mode, including the trailing newline.
@@ -117,6 +121,7 @@ fn render() -> String {
         "pluginReviewAccess": plugin_reviews::routes::ACCESS,
         "pluginReviewChallenge": plugin_reviews::routes::CHALLENGE,
         "pluginReviewDecide": plugin_reviews::routes::DECIDE,
+        "diagnosticsGrant": diagnostics::GRANT_ROUTE,
     });
     format!("{}\n", serde_json::to_string_pretty(&schema).unwrap())
 }
@@ -209,5 +214,24 @@ mod tests {
         assert!(rendered.ends_with("}\n"));
         let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(value["x-peppy-routes"]["session"], auth::routes::SESSION);
+    }
+
+    #[test]
+    fn rendered_schema_includes_diagnostics_grant_contract() {
+        let value: serde_json::Value = serde_json::from_str(&render()).unwrap();
+        assert_eq!(
+            value["x-peppy-routes"]["diagnosticsGrant"],
+            "/hosted/v1/diagnostics/grant"
+        );
+        for definition in [
+            "DiagnosticCategory",
+            "DiagnosticsGrantRequest",
+            "DiagnosticsGrantResponse",
+        ] {
+            assert!(
+                value["$defs"][definition].is_object(),
+                "missing definition {definition}"
+            );
+        }
     }
 }
