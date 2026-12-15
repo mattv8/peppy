@@ -1065,10 +1065,25 @@ mod tests {
         let cache = client.export_native_key_cache(1).unwrap();
         {
             let store = client.lock().unwrap();
+            let dirty_triggers: Vec<String> = store
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'conversation_unmerge_dirty_%'")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for trigger in dirty_triggers {
+                store
+                    .conn
+                    .execute_batch(&format!("DROP TRIGGER {trigger}"))
+                    .unwrap();
+            }
             store
                 .conn
                 .execute_batch(
-                    "DROP TRIGGER IF EXISTS messages_effective_default;
+                    "DROP TABLE IF EXISTS conversation_unmerge_dirty;
+                     DROP TRIGGER IF EXISTS messages_effective_default;
                      DROP TRIGGER IF EXISTS conversation_counts_insert;
                      DROP TRIGGER IF EXISTS conversation_counts_delete;
                      DROP TRIGGER IF EXISTS conversation_processed_insert;
@@ -1085,7 +1100,7 @@ mod tests {
                      DROP TABLE IF EXISTS conversation_counterpart_messages;
                      DROP TABLE IF EXISTS conversation_message_counts;
                      DROP TABLE IF EXISTS conversation_unresolved_counts;
-                     DELETE FROM metadata WHERE k IN ('conversation_counterpart_cursor','conversation_unresolved_counts_v1','conversation_merge_dirty');
+                     DELETE FROM metadata WHERE k IN ('conversation_counterpart_cursor','conversation_unresolved_counts_v1','conversation_unmerge_dirty_v1','conversation_merge_rcs_one_to_one_v1','conversation_merge_dirty');
                      UPDATE messages SET effective_conversation_id='';
                      UPDATE schema_meta SET version=63;",
                 )

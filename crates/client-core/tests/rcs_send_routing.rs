@@ -156,6 +156,9 @@ impl Fixture {
                 1_000,
             )
             .unwrap();
+        let mut server = Server::default();
+        server.upload(&gateway);
+        server.sync(&sender);
         let sibling = ConversationId::new();
         sender
             .capture_incoming(IncomingSms {
@@ -166,9 +169,6 @@ impl Fixture {
                 imported: false,
             })
             .unwrap();
-        let mut server = Server::default();
-        server.upload(&gateway);
-        server.sync(&sender);
         Self {
             _dir: dir,
             sender,
@@ -285,6 +285,10 @@ fn send_again_uses_linked_gateway_conversation_and_records_copy() {
     f.server.upload(&f.other);
     f.server.sync(&f.sender);
     assert_eq!(
+        f.sender.conversation_redirect(f.sibling).unwrap(),
+        Some(f.rcs)
+    );
+    assert_eq!(
         f.sender
             .message_by_id(original.message_id)
             .unwrap()
@@ -311,7 +315,7 @@ fn send_again_uses_linked_gateway_conversation_and_records_copy() {
             .unwrap()
             .payload
             .reply_to,
-        None
+        Some(target)
     );
     f.server.upload(&f.sender);
     f.server.sync(&f.gateway);
@@ -370,6 +374,56 @@ fn health_blip_does_not_change_send_routing() {
             .unwrap()
             .conversation_id,
         f.rcs
+    );
+}
+
+#[test]
+fn send_again_to_unmerged_rcs_thread_drops_reply() {
+    let f = Fixture::new(true);
+    let target = f.sender.messages(f.sibling).unwrap()[0]
+        .payload
+        .record
+        .message_id;
+    let initial = f.sender.create_compose_draft(Some(f.sibling)).unwrap();
+    let draft = f
+        .sender
+        .save_compose_draft(
+            initial.draft_id,
+            initial.revision,
+            ComposeDraftUpdate {
+                text: "reply".into(),
+                recipients: vec![PEER.into()],
+                attachment_ids: vec![],
+                route: Some(route(&f.other_config)),
+                group_name: None,
+            },
+        )
+        .unwrap();
+    let original = f
+        .sender
+        .send_compose_draft_with_options(
+            draft.draft_id,
+            draft.revision,
+            ComposeSendOptions {
+                reply_to: Some(target),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(f.sender.conversation_redirect(f.sibling).unwrap(), None);
+    let copy = f
+        .sender
+        .send_again(original.message_id, route(&f.gateway_config))
+        .unwrap();
+    assert_eq!(copy.conversation_id, f.rcs);
+    assert_eq!(
+        f.sender
+            .message_by_id(copy.message_id)
+            .unwrap()
+            .unwrap()
+            .payload
+            .reply_to,
+        None
     );
 }
 
@@ -544,7 +598,11 @@ fn quick_reply_reconciles_after_origin_sibling_merges() {
     while f.sender.converge_conversations(100).unwrap() {}
     assert_eq!(
         f.sender.conversation_redirect(merged_source).unwrap(),
-        Some(survivor)
+        Some(f.rcs)
+    );
+    assert_eq!(
+        f.sender.conversation_redirect(survivor).unwrap(),
+        Some(f.rcs)
     );
     assert_eq!(f.sender.conversation_redirect(f.rcs).unwrap(), None);
     assert_eq!(
@@ -560,9 +618,18 @@ fn quick_reply_reconciles_after_origin_sibling_merges() {
             .unwrap(),
         Some(queued.clone())
     );
+    assert_eq!(
+        f.sender
+            .reconcile_quick_reply(&QuickReplyInput {
+                conversation_id: f.rcs,
+                ..input.clone()
+            })
+            .unwrap(),
+        Some(queued)
+    );
     assert!(matches!(
         f.sender.reconcile_quick_reply(&QuickReplyInput {
-            conversation_id: f.rcs,
+            conversation_id: ConversationId::new(),
             ..input
         }),
         Err(Error::ExistingCommandConflict)

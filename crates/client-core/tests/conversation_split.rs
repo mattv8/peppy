@@ -480,6 +480,272 @@ fn rcs_mapped_conversation_is_not_merged() {
 }
 
 #[test]
+fn synced_rcs_thread_absorbs_carrier_history_and_reconciles_send_again_and_mirror() {
+    for carrier_is_lower in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::new();
+        let desktop_config = config(&dir, "desktop", &vault);
+        let gateway_config = config(&dir, "gateway", &vault);
+        let other_config = config(&dir, "other", &vault);
+        let desktop = unlocked(&desktop_config, &vault);
+        let gateway = unlocked(&gateway_config, &vault);
+        let other = unlocked(&other_config, &vault);
+        let mut server = Server::default();
+        let mut ids = [ConversationId::new(), ConversationId::new()];
+        ids.sort_by_key(|id| id.to_string());
+        let (carrier, rcs) = if carrier_is_lower {
+            (ids[0], ids[1])
+        } else {
+            (ids[1], ids[0])
+        };
+
+        let rcs_history = explicitly_captured(&gateway, rcs, "rcs history", "rcs-history");
+        gateway
+            .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, 1_000, 1_000)
+            .unwrap();
+        let mut observation = mapping_observation();
+        observation.identity_region = "US".into();
+        assert!(matches!(
+            gateway.verify_rcs_mapping(&observation, 1_000).unwrap(),
+            RcsMappingOutcome::Mapped(ref mapping) if mapping.conversation_id == rcs
+        ));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        gateway
+            .publish_rcs_capability(
+                &RcsLinkStatusEvent {
+                    gateway_device_id: gateway_config.device_id,
+                    state: RcsCapabilityState::Linked,
+                    availability: true,
+                    health: true,
+                    phone_responsive: true,
+                    observed_at_ms: now,
+                    capability_revision: 2,
+                    feature_bits: 1,
+                    linked_since_ms: Some(now),
+                },
+                &[RcsEligibilityProjection {
+                    conversation_id: rcs,
+                    gateway_device_id: gateway_config.device_id,
+                    eligibility: RcsEligibility::Eligible,
+                    feature_bits: 1,
+                    mapping_revision: 1,
+                    observed_at_ms: now,
+                }],
+                now,
+            )
+            .unwrap();
+        let carrier_history =
+            explicitly_captured(&gateway, carrier, "carrier history", "carrier-history");
+        let db = rusqlite::Connection::open(&gateway_config.database_path).unwrap();
+        db.execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO rcs_mirror_ids(mirror_id,conversation_id,source,message_id,recorded_at_ms) VALUES('old-capture',?1,'capture',?2,1)",
+            rusqlite::params![carrier.to_string(), carrier_history.message_id.to_string()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?1,'phone-install-a','android-subscription-7','thread-micha',?2)",
+            rusqlite::params![gateway_config.device_id.to_string(), carrier.to_string()],
+        ).unwrap();
+
+        let owner = gateway.begin_rcs_link_ownership(rcs, 0).unwrap();
+        for (id, mirror, direction, body) in [
+            (
+                "g-out-1",
+                "MxOutMirror1234567890123",
+                Direction::Outgoing,
+                "Christmas letter",
+            ),
+            (
+                "g-in-1",
+                "MxInMirror1234567890123",
+                Direction::Incoming,
+                "reply",
+            ),
+        ] {
+            let outcome = gateway
+                .ingest_rcs_projected_record(
+                    rcs,
+                    owner.ownership_generation,
+                    RcsProjectedRecord {
+                        google_message_id: id.into(),
+                        google_conversation_id: "google-conversation".into(),
+                        direction,
+                        body: body.into(),
+                        sent_at_ms: Some(2_000),
+                        tmp_id: None,
+                        rcs_reported: true,
+                        e2ee_reported: Some(true),
+                        alternate_message_ids: vec![mirror.into()],
+                        attachments: vec![],
+                    },
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    RcsReceiveOutcome::Inserted | RcsReceiveOutcome::UnmatchedOutgoing
+                ),
+                "{outcome:?}"
+            );
+        }
+        let projected_ids = message_ids(&gateway, rcs);
+
+        server.upload(&gateway);
+        server.sync(&desktop);
+        let mut originals = Vec::new();
+        for body in ["first failed send", "second failed send"] {
+            let draft = desktop.create_compose_draft(Some(carrier)).unwrap();
+            let draft = desktop
+                .save_compose_draft(
+                    draft.draft_id,
+                    draft.revision,
+                    ComposeDraftUpdate {
+                        text: body.into(),
+                        recipients: vec![ADDRESS.into()],
+                        attachment_ids: vec![],
+                        route: Some(route(&other_config)),
+                        group_name: None,
+                    },
+                )
+                .unwrap();
+            originals.push(
+                desktop
+                    .send_compose_draft_with_options(
+                        draft.draft_id,
+                        draft.revision,
+                        Default::default(),
+                    )
+                    .unwrap(),
+            );
+        }
+        server.upload(&desktop);
+        let records: Vec<_> = server
+            .log
+            .iter()
+            .enumerate()
+            .map(|(index, envelope)| SnapshotRecord {
+                cursor: Cursor(index as u64 + 1),
+                envelope: envelope.clone(),
+            })
+            .collect();
+        let snapshot = other
+            .begin_snapshot(
+                Cursor(records.len() as u64),
+                records.len() as u64,
+                SnapshotPurpose::Resync,
+            )
+            .unwrap();
+        other
+            .append_snapshot_page(snapshot.generation, &records)
+            .unwrap();
+        other.finish_snapshot(snapshot.generation).unwrap();
+        other.apply_pending(usize::MAX).unwrap();
+        assert_eq!(other.retire_swallowed_commands().unwrap(), 2);
+        server.upload(&other);
+        server.sync(&desktop);
+        let mut expected = projected_ids;
+        expected.insert(carrier_history.message_id.to_string());
+        expected.insert(rcs_history.message_id.to_string());
+        for original in originals {
+            assert_eq!(
+                desktop
+                    .message_by_id(original.message_id)
+                    .unwrap()
+                    .unwrap()
+                    .send_state,
+                Some(SendState::FailedBeforeSubmission)
+            );
+            expected.insert(original.message_id.to_string());
+            let copy = desktop
+                .send_again(original.message_id, route(&gateway_config))
+                .unwrap();
+            assert_eq!(copy.conversation_id, rcs);
+            expected.insert(copy.message_id.to_string());
+        }
+        server.upload(&desktop);
+        server.sync(&gateway);
+        converge(&desktop);
+        converge(&gateway);
+        server.upload(&gateway);
+        server.sync(&desktop);
+        for client in [&desktop, &gateway] {
+            let rows = client.list_conversations().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].conversation_id, rcs);
+            assert_eq!(client.conversation_redirect(carrier).unwrap(), Some(rcs));
+            assert_eq!(client.conversation_redirect(rcs).unwrap(), None);
+            assert_eq!(message_ids(client, rcs), expected);
+            assert!(!client.sync_work_status().unwrap().pending_apply);
+        }
+        let mapped: String = db.query_row("SELECT conversation_id FROM mms_thread_conversations WHERE provider_thread_id='thread-micha'", [], |row| row.get(0)).unwrap();
+        assert_eq!(mapped, rcs.to_string());
+        let mapped: String = db
+            .query_row(
+                "SELECT conversation_id FROM addresses WHERE address=?1",
+                [ADDRESS],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mapped, rcs.to_string());
+        gateway
+            .set_mms_own_address("android-subscription-7", "+12025550100")
+            .unwrap();
+        for (id, direction) in [
+            ("MxOutMirror1234567890123", Direction::Outgoing),
+            ("MxInMirror1234567890123", Direction::Incoming),
+        ] {
+            let acquisition = gateway
+                .begin_mms_acquisition(MmsAcquisitionInput {
+                    source: MmsSource {
+                        source_generation: "phone-install-a".into(),
+                        subscription_id: "android-subscription-7".into(),
+                        provider_message_id: id.into(),
+                        provider_thread_id: Some("thread-micha".into()),
+                    },
+                    direction,
+                    sender_address: Some(
+                        if direction == Direction::Outgoing {
+                            "+12025550100"
+                        } else {
+                            ADDRESS
+                        }
+                        .into(),
+                    ),
+                    recipients: vec![
+                        if direction == Direction::Outgoing {
+                            ADDRESS
+                        } else {
+                            "+12025550100"
+                        }
+                        .into(),
+                    ],
+                    subject: None,
+                    body: "mirror".into(),
+                    imported: false,
+                    observed_at_ms: 2_000,
+                    provider_read: None,
+                    transaction_id: Some(mirrored_transaction_id(id)),
+                })
+                .unwrap();
+            assert_eq!(acquisition.conversation_id, rcs);
+            assert!(
+                gateway
+                    .complete_mms_acquisition(&acquisition.acquisition_id)
+                    .unwrap()
+                    .duplicate
+            );
+            assert_eq!(message_ids(&gateway, rcs), expected);
+        }
+    }
+}
+
+#[test]
 fn reapplying_same_message_after_merge_does_not_quarantine() {
     let dir = TempDir::new().unwrap();
     let vault = Vault::new();
