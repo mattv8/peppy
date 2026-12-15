@@ -36,6 +36,7 @@ import dev.peppy.mobile.RemoteMessagingPreferences
 import dev.peppy.mobile.RemoteMessagingRuntime
 import dev.peppy.mobile.RemoteMessagingStatus
 import dev.peppy.mobile.billing.PlayDeletionContext
+import dev.peppy.mobile.diagnostics.DiagnosticsController
 import dev.peppy.mobile.gateway.GatewayAccountHost
 import dev.peppy.mobile.gateway.GatewayAccountState
 import dev.peppy.mobile.gateway.GatewayStatus
@@ -132,6 +133,9 @@ internal fun SettingsScreen(
             delay(LIVE_STATUS_POLL_MS)
         }
     }
+    LaunchedEffect(state.origin, state.gatewayStatus?.enrolled) {
+        DiagnosticsController.refreshEnrollmentContext(if (state.gatewayStatus?.enrolled == true) state.origin else null)
+    }
     LaunchedEffect(state.keysReady) {
         if (!state.keysReady) {
             state.account = null
@@ -193,6 +197,7 @@ internal fun SettingsScreen(
         )
         SettingsRoute.Advanced -> AdvancedSettingsPage(
             state = state,
+            isPlay = isPlay,
             onBack = { route = SettingsRoute.Root },
         )
     }

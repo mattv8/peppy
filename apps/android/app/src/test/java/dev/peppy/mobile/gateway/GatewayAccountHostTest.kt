@@ -2,8 +2,23 @@ package dev.peppy.mobile.gateway
 
 import dev.peppy.mobile.LoopbackHttpServer
 import dev.peppy.mobile.attachments.AttachmentStorageLoad
+import dev.peppy.mobile.diagnostics.DiagnosticsController
+import dev.peppy.mobile.diagnostics.DiagnosticsGrantStore
+import dev.peppy.mobile.diagnostics.DiagnosticsGrantWireResponse
+import dev.peppy.mobile.diagnostics.DiagnosticsLog
+import dev.peppy.mobile.diagnostics.DiagnosticsPreferences
+import dev.peppy.mobile.diagnostics.DiagnosticsTransport
+import dev.peppy.mobile.diagnostics.DiagnosticsUploadSpool
+import dev.peppy.mobile.diagnostics.FileDiagnosticsRevocationStore
+import dev.peppy.mobile.security.AesGcmSecretBox
+import androidx.work.Configuration
+import androidx.work.testing.SynchronousExecutor
+import androidx.work.testing.WorkManagerTestInitHelper
 import dev.peppy.mobile.security.CredentialParser
+import java.io.File
 import java.util.UUID
+import javax.crypto.KeyGenerator
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -176,10 +191,143 @@ class GatewayAccountHostTest : GatewayTestBase() {
         }
     }
 
+    @Test fun deleteVaultWipesArmedAutoShare() {
+        val grants = armAutoShare()
+        LoopbackHttpServer { LoopbackHttpServer.Response(200) }.use { server ->
+            enrollLoopback(server.origin)
+            GatewayAccountHost.deleteVault(context)
+        }
+        assertAutoShareWiped(grants)
+    }
+
+    @Test fun selfRevokeWipesArmedAutoShare() {
+        val grants = armAutoShare()
+        LoopbackHttpServer { LoopbackHttpServer.Response(401) }.use { server ->
+            enrollLoopback(server.origin)
+            GatewayAccountHost.revoke(context, deviceId)
+        }
+        assertAutoShareWiped(grants)
+    }
+
+    @Test fun selfRevokeLastActiveOwnerConflictPreservesEnrollmentAndAutoShare() {
+        val grants = armAutoShare()
+        LoopbackHttpServer { LoopbackHttpServer.Response(409, """{"code":"last_active_owner"}""") }.use { server ->
+            enrollLoopback(server.origin)
+            assertFalse(GatewayAccountHost.revoke(context, deviceId))
+            assertNotNull(NativeGateway.accountIdentity(context))
+        }
+        assertNotNull(grants.read())
+        assertTrue(DiagnosticsController.state.value.autoShareEnabled)
+    }
+
+    @Test fun selfRevokeAlreadyRevokedConflictWipesAutoShareAndArchives() {
+        val grants = armAutoShare()
+        LoopbackHttpServer { LoopbackHttpServer.Response(409, """{"code":"device_already_revoked"}""") }.use { server ->
+            enrollLoopback(server.origin)
+            assertTrue(GatewayAccountHost.revoke(context, deviceId))
+            assertNull(NativeGateway.accountIdentity(context))
+        }
+        assertAutoShareWiped(grants)
+    }
+
+    @Test fun deleteVaultWipesAutoShareEvenWhenLocalArchiveFails() {
+        val grants = armAutoShare()
+        // A regular file where the archive directory belongs makes archiveEnrollment fail after the wipe.
+        val archiveRoot = File(context.noBackupFilesDir, "peppy-archives")
+        assertTrue(archiveRoot.createNewFile())
+        try {
+            LoopbackHttpServer { LoopbackHttpServer.Response(200) }.use { server ->
+                enrollLoopback(server.origin)
+                assertFalse(GatewayAccountHost.deleteVault(context))
+            }
+            assertAutoShareWiped(grants)
+        } finally {
+            archiveRoot.delete()
+        }
+    }
+
+    @Test fun revokingAnotherDeviceLeavesAutoShareArmed() {
+        val grants = armAutoShare()
+        val otherId = UUID.randomUUID().toString()
+        LoopbackHttpServer { LoopbackHttpServer.Response(200) }.use { server ->
+            enrollLoopback(server.origin)
+            assertTrue(GatewayAccountHost.revoke(context, otherId))
+        }
+        assertNotNull(grants.read())
+        assertTrue(DiagnosticsController.state.value.autoShareEnabled)
+    }
+
+    @Test fun failedSelfRevokeLeavesAutoShareArmed() {
+        val grants = armAutoShare()
+        LoopbackHttpServer { LoopbackHttpServer.Response(500) }.use { server ->
+            enrollLoopback(server.origin)
+            assertFalse(GatewayAccountHost.revoke(context, deviceId))
+        }
+        assertNotNull(grants.read())
+        assertTrue(DiagnosticsController.state.value.autoShareEnabled)
+    }
+
+    /** Installs the controller with fakes in a fresh sandbox, then arms Auto-share as a hosted-origin enrollment. */
+    private fun armAutoShare(): DiagnosticsGrantStore {
+        // The enrollment archive schedules relay-wake work, so the test WorkManager must exist before it runs.
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, Configuration.Builder().setExecutor(SynchronousExecutor()).build())
+        val root = File(context.noBackupFilesDir, "auto-share-test").apply { mkdirs() }
+        val grants = DiagnosticsGrantStore(File(root, "grant"), AesGcmSecretBox { autoShareKey })
+        val spool = DiagnosticsUploadSpool(File(root, "spool"))
+        DiagnosticsController.initializeForTest(
+            context = context,
+            preferences = DiagnosticsPreferences(context),
+            log = DiagnosticsLog(context, spool = spool) { _, _, _ -> },
+            spool = spool,
+            grantStore = grants,
+            transport = AutoShareTransport(),
+            configuredIngestUrl = AUTO_SHARE_INGEST_URL,
+            enrolledContextProvider = { Triple(true, true, HOSTED_ORIGIN to "device-bearer") },
+            scheduler = {},
+            nowMs = System::currentTimeMillis,
+            revocationStore = FileDiagnosticsRevocationStore(File(root, "revoked-streams")),
+        )
+        assertTrue(runBlocking { DiagnosticsController.setAutoShare(context, true) })
+        assertTrue(DiagnosticsController.state.value.autoShareEnabled)
+        return grants
+    }
+
+    private fun assertAutoShareWiped(grants: DiagnosticsGrantStore) {
+        assertNull(grants.read())
+        assertFalse(DiagnosticsController.state.value.autoShareEnabled)
+        assertFalse(DiagnosticsController.state.value.enabled)
+    }
+
+    private class AutoShareTransport : DiagnosticsTransport {
+        override fun uploadReport(ingestBaseUrl: String, gzippedPayload: ByteArray): Int = 200
+
+        override fun mintGrant(deviceBearer: String, hostedOrigin: String): DiagnosticsGrantWireResponse =
+            DiagnosticsGrantWireResponse(
+                grantToken = "grant-token",
+                expiresAtEpochSeconds = System.currentTimeMillis() / 1000 + GRANT_SECONDS,
+                dailyBytes = 1024,
+                ingestUrl = AUTO_SHARE_INGEST_URL,
+            )
+
+        override fun uploadContinuous(
+            ingestBaseUrl: String, grantToken: String, gzippedPayload: ByteArray, canProceed: () -> Boolean,
+        ): Int = 200
+
+        override fun cancelContinuousUploads() = Unit
+    }
+
     private fun enrollLoopback(origin: String) {
         val credential = checkNotNull(CredentialParser.parse(credentialJson(origin, vaultId, deviceId).toByteArray(), allowDebugLoopback = true))
         assertEquals(ImportResult.IMPORTED, NativeGateway.persistVerified(context, credential, vaultMaterial()))
     }
 
     private fun statusBody() = """{"used_bytes":12345,"limit_bytes":23456,"base_bytes":10000,"pack_bytes":2345,"protected_bytes":8765,"removed_bytes":1234,"cleanup_state":"blocked","cleanup_unavailable_reason":"device_not_ready"}"""
+
+    private val autoShareKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+
+    private companion object {
+        const val HOSTED_ORIGIN = "https://peppy.pro"
+        const val AUTO_SHARE_INGEST_URL = "https://ingest.example.com"
+        const val GRANT_SECONDS = 604_800L
+    }
 }

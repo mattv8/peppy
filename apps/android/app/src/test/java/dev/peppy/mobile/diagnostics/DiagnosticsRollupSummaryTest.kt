@@ -422,6 +422,7 @@ class DiagnosticsRollupSummaryTest {
             { file -> Uri.fromFile(file) },
             { emptyList() },
             SessionStartRecord(session = { 7L }, elapsedMs = { 1L }, wallClockMs = { 2L }, uptimeMs = { gate.read() }),
+            null,
             { _, _, _ -> gate.onPublish() },
         )
 

@@ -33,6 +33,8 @@ internal class DiagnosticsLog(
     },
     private val causeNames: () -> List<NativeLiveTypingCauseName> = ::liveTypingCauseNames,
     private val sessionStart: SessionStartRecord = SessionStartRecord(linkIncluded = { GoogleMessagesLink.available(context) }),
+    /** Bounded upload spool fed, on the owner thread, with every record written while auto-share is active. */
+    private val spool: DiagnosticsUploadSpool? = null,
     private val onState: (Long, Long, DiagnosticsError?) -> Unit,
 ) {
     private data class Record(val generation: Long, val sequence: Long, val text: String)
@@ -158,6 +160,44 @@ internal class DiagnosticsLog(
         }
     }
 
+    /**
+     * The newest retained records for a one-click report: the state record first, then summary and detail records.
+     * State, session anchors and retained records share the report line and byte budgets. Non-anchor records are
+     * ranked by wall-clock estimate, so a rebooted session's records outrank an older session's high elapsed time.
+     */
+    suspend fun readRetainedReportLines(): List<String> = onOwner {
+        repairRetainedFiles()
+        if (retainedBytes == 0L) return@onOwner emptyList()
+        sampleRollupOnOwner(forced = false)
+        val summaryLines = readRecords(summary).map { String(it, StandardCharsets.UTF_8) }
+        val detailLines = readRecords(detail).takeLast(MAX_REPORT_DETAIL_RECORDS).map { String(it, StandardCharsets.UTF_8) }
+        if (summaryLines.isEmpty() && detailLines.isEmpty()) {
+            emptyList()
+        } else {
+            val state = stateRecord()
+            var bytes = state.toByteArray(StandardCharsets.UTF_8).size + NEWLINE_BYTES
+            val candidates = summaryLines + detailLines
+            val anchors = sessionAnchors(candidates)
+            val wallClocks = wallClockEstimates(summaryLines, anchors) + wallClockEstimates(detailLines, anchors)
+            val selected = BooleanArray(candidates.size)
+            var count = 1
+            fun select(index: Int) {
+                val size = candidates[index].toByteArray(StandardCharsets.UTF_8).size + NEWLINE_BYTES
+                if (count < MAX_REPORT_LINES && bytes + size <= REPORT_BYTES) {
+                    selected[index] = true
+                    count++
+                    bytes += size
+                }
+            }
+            candidates.indices.reversed().filter { isSessionStart(candidates[it]) }.forEach(::select)
+            candidates.indices
+                .filterNot { isSessionStart(candidates[it]) }
+                .sortedWith(compareByDescending<Int> { wallClocks[it] }.thenByDescending { it })
+                .forEach(::select)
+            listOf(state) + candidates.filterIndexed { index, _ -> selected[index] }
+        }
+    }
+
     suspend fun clear() {
         clearing.set(true)
         // No lifecycle while the reset is in flight: owner tasks still queued from before must not start recording
@@ -173,6 +213,7 @@ internal class DiagnosticsLog(
                 var failed = false
                 failed = deleteContents(directory) || failed
                 failed = deleteContents(shareDirectory) || failed
+                failed = runCatching { spool?.clear() }.isFailure || failed
                 retentions.forEach(Retention::measure)
                 repaired = true
                 publishReset(reset)
@@ -260,6 +301,7 @@ internal class DiagnosticsLog(
     /** Owns the open stream for one retained class during a single append; a summary file always opens with a session record. */
     private inner class Appender(private val retention: Retention) {
         private var output: BufferedOutputStream? = null
+        private val spooled = ArrayList<String>()
 
         fun add(line: String) {
             val bytes = line.toByteArray(StandardCharsets.UTF_8)
@@ -270,21 +312,32 @@ internal class DiagnosticsLog(
             // A summary file always opens with a session record. Rows whose session token has no session record in the
             // file (after a repair dropped a damaged one) stay in place and are simply unattributed.
             if (retention === summary && retention.currentSize == 0L && !isSessionStart(line)) {
-                writeBytes(sessionStart.line().toByteArray(StandardCharsets.UTF_8))
+                writeLine(sessionStart.line())
             }
-            writeBytes(bytes)
+            writeLine(line)
         }
 
         fun close() {
             output?.close()
             output = null
+            if (spooled.isNotEmpty()) {
+                try {
+                    spool?.appendBatch(spooled)
+                } catch (_: Exception) {
+                    // Best effort, as in writeLine: local retention is unaffected.
+                } finally {
+                    spooled.clear()
+                }
+            }
         }
 
-        private fun writeBytes(bytes: ByteArray) {
+        private fun writeLine(line: String) {
+            val bytes = line.toByteArray(StandardCharsets.UTF_8)
             val stream = output ?: BufferedOutputStream(FileOutputStream(retention.current, true)).also { output = it }
             stream.write(bytes)
             stream.write(NEWLINE)
             retention.currentSize += bytes.size + NEWLINE_BYTES
+            spooled.add(line)
         }
     }
 
@@ -524,6 +577,9 @@ internal class DiagnosticsLog(
         private const val SUMMARY_CURRENT_FILE = "summary-current.log"
         private const val SUMMARY_PREVIOUS_FILE = "summary-previous.log"
         private const val NEWLINE_BYTES = 1
+        private const val MAX_REPORT_DETAIL_RECORDS = 3000
+        private const val MAX_REPORT_LINES = 3_500
+        private const val REPORT_BYTES = 384 * 1024
         private const val SESSION_START_PREFIX = "event=31 "
         private val SUMMARY_PREFIXES = listOf("event=31 ", "event=32 ", "event=33 ")
         private val NEWLINE = byteArrayOf('\n'.code.toByte())
@@ -548,6 +604,45 @@ internal class DiagnosticsLog(
             }
             return records.subList(first, records.size)
         }
+        private const val SESSION_WALL_CLOCK_FIELD = "74"
+
+        private class SessionAnchor(val wallClockMs: Long, val elapsedMs: Long)
+
+        private fun sessionToken(line: String): String = line.substringAfter(" session=").substringBefore(' ')
+
+        private fun elapsedOf(line: String): Long? = line.substringAfter(" timestamp_ms=").substringBefore(' ').toLongOrNull()
+
+        private fun sessionWallClock(line: String): Long? = line.split(' ').drop(4)
+            .firstOrNull { it.startsWith("$SESSION_WALL_CLOCK_FIELD=") }?.substringAfter('=')?.toLongOrNull()
+
+        /** The latest session_start with a wall clock, per session token, across every retained file. */
+        private fun sessionAnchors(lines: List<String>): Map<String, SessionAnchor> {
+            val anchors = HashMap<String, SessionAnchor>()
+            lines.forEach { line ->
+                val wallClock = sessionWallClock(line)
+                val elapsed = elapsedOf(line)
+                if (line.startsWith(SESSION_START_PREFIX) && wallClock != null && elapsed != null) {
+                    anchors[sessionToken(line)] = SessionAnchor(wallClock, elapsed)
+                }
+            }
+            return anchors
+        }
+
+        /**
+         * Wall-clock estimate for each line of one retained file, walked in file order. An anchored line takes its
+         * session's wall clock plus the in-session elapsed delta; any other line inherits the previous estimate.
+         */
+        private fun wallClockEstimates(lines: List<String>, anchors: Map<String, SessionAnchor>): LongArray {
+            var previous = Long.MIN_VALUE
+            return LongArray(lines.size) { index ->
+                val line = lines[index]
+                val anchor = anchors[sessionToken(line)]
+                val elapsed = elapsedOf(line)
+                if (anchor != null && elapsed != null) previous = anchor.wallClockMs + (elapsed - anchor.elapsedMs)
+                previous
+            }
+        }
+
         @VisibleForTesting val RECORD_PATTERN = Regex("event=\\d+ session=\\d+ timestamp_ms=\\d+ trace=\\d+(?: \\d+=-?\\d+)*")
         private val HEADER = "schema=3 version=${BuildConfig.VERSION_NAME}/${BuildConfig.VERSION_CODE} source=${BuildConfig.PEPPY_SOURCE_COMMIT} dirty=${BuildConfig.PEPPY_SOURCE_DIRTY_STATE} diff_sha256=${BuildConfig.PEPPY_SOURCE_DIFF_SHA256} nativeProfile=${BuildConfig.PEPPY_NATIVE_PROFILE} events=1:observer_hint,2:observer_dispatch,3:capture_enqueue,4:capture_start,5:capture_end,6:capture_retry,7:capture_continuation,8:capture_plan,9:capture_summary,10:provider_query,11:native_open,12:gateway_enqueue,13:gateway_start,14:gateway_end,15:gateway_phase,16:http_request,17:outbox_ack,18:capture_progress,19:native_call,20:gateway_progress(rows=live_received,pending=snapshot_received,processed=applied_quarantine_drained_superseded,count=uploaded,remaining=snapshot_remaining,ready=contacts_ready,backfill_pending=local_backfill_pending),21:contact_progress(more=more_contact_work),22:socket_state(rows=ready_frames,captured=event_frames,processed=resync_frames,pending=other_frames),23:notification_progress(rows=active,processed=reconciled,count=dismissed),24:diagnostic_state,25:mms_capture_pass(fields=rows,processed,captured,pending,unavailable,provider_reads,provider_failures,page_queries,provider_duration_ms,provider_cpu_ms,budget_exhausted,more,reason,provider_failure_high_water_page,provider_failure_row_read,provider_failure_part_text_read,provider_failure_part_copy,provider_failure_security,provider_failure_io,provider_failure_state_argument,provider_failure_other,provider_failure_provider,recheck_verified,recheck_progress,recheck_awaiting_provider,recheck_unchanged_unavailable,recheck_unchanged_part_unavailable,recheck_transient_failure,recheck_provider_changed,recheck_feedback_failed,recheck_identity_mismatch,pause),26:phone_read_pass(fields=outcome,provider_reads,rows,provider_duration_ms) fields=1:trace_id,2:parent_id,3:enqueued_ms,4:delay_ms,5:attempt,6:duration_ms,7:cpu_ms,8:success,9:source,10:captured,11:pending,12:unavailable,13:paused,14:more,15:provider_error,16:core_error,17:imported,18:rows,19:count,20:phase,21:method,22:route,23:status,24:request_bytes,25:response_bytes,26:cold,28:outcome,29:reason,30:processed,31:advanced,32:wrapped,33:budget_exhausted,34:dropped,35:enabled,36:stage,37:remaining,38:backfill_pending,39:ready,40:provider_reads,41:provider_failures,42:page_queries,43:provider_duration_ms,44:provider_cpu_ms,45:provider_failure_high_water_page,46:provider_failure_row_read,47:provider_failure_part_text_read,48:provider_failure_part_copy,49:provider_failure_security,50:provider_failure_io,51:provider_failure_state_argument,52:provider_failure_other,53:recheck_verified,54:recheck_progress,55:recheck_awaiting_provider,56:recheck_unchanged_unavailable,57:recheck_unchanged_part_unavailable,58:recheck_transient_failure,59:recheck_provider_changed,60:provider_failure_provider,61:recheck_feedback_failed,62:recheck_identity_mismatch,63:pause,64:mark_read_attempted,65:mark_read_sent,66:mark_read_canceled,67:mark_read_failed,68:version_code,69:source_commit_prefix,70:source_dirty,71:distribution,72:native_profile,73:link_included,74:wall_clock_ms,75:uptime_ms,78:window_ms,79:awake_ms,80:process_cpu_ms,81:uid_rx_bytes,82:uid_tx_bytes,89:records_accepted,90:kind,91:key,92:rpc_entered,93:trigger,94:index_outcome,95:progress stages=1:sms_live,2:sms_history,3:sms_recheck,4:sms_reconciliation,5:mms,6:gateway,7:contact_full,8:contact_incremental,9:socket,10:notification,11:mms_high_water,12:mms_migrate,13:mms_plans,14:mms_scan_page,15:mms_recheck_selection_unclassified,16:mms_recheck_attempts reasons=0:unknown,1:more,2:hint,3:budget,4:provider_error,5:core_error,6:complete,7:connected,8:reconnecting,9:locked"
             .plus(" gateway_progress phase=20:mms_cleanup(count=marked,processed=unlinked,pending=pending_unlink) gateway_phase_core_error=1:transport_io,2:json,3:invalid_request,4:conflict,5:snapshot_too_large,9:other_mobile_bindings,10:other phone_read_outcomes=1:skipped_no_candidate,2:skipped_unchanged,3:no_match,4:blocked,5:acted,6:error,7:completed_only")

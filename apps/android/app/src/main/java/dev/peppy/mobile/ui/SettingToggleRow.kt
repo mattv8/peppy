@@ -33,6 +33,7 @@ internal fun SettingToggleRow(
     onCheckedChange: (Boolean) -> Unit,
     tag: String,
     subtitle: String? = null,
+    subtitleTag: String = "$tag-subtitle",
     onClickLabel: String? = null,
     stateDescription: String? = null,
     titleTrailing: (@Composable () -> Unit)? = null,
@@ -76,7 +77,7 @@ internal fun SettingToggleRow(
                     InfoTargetFootprint { titleTrailing() }
                 }
             }
-            subtitle?.let { Text(it, Modifier.testTag("$tag-subtitle"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
+            subtitle?.let { Text(it, Modifier.testTag(subtitleTag), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
         }
         Switch(checked, onCheckedChange = null, enabled = enabled, modifier = Modifier.testTag("$tag-switch"))
     }

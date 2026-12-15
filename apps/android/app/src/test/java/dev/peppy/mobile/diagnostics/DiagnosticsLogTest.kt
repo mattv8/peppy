@@ -33,6 +33,57 @@ class DiagnosticsLogTest {
     private val retainedDirectory = File(context.noBackupFilesDir, "diagnostics")
     private val shareDirectory = File(context.cacheDir, "diagnostics-share")
 
+    @Test fun reportSharesBudgetsAndPreservesOldSessionAnchor() = runBlocking {
+        retainedDirectory.mkdirs()
+        val anchor = "event=31 session=7 timestamp_ms=1 trace=0 74=1000"
+        val padding = (1..8).joinToString("") { " $it=123456789" }
+        File(retainedDirectory, "summary-current.log").bufferedWriter().use { out ->
+            out.appendLine(anchor)
+            repeat(1800) { out.appendLine("event=32 session=7 timestamp_ms=${it + 2} trace=0$padding") }
+        }
+        File(retainedDirectory, "current.log").bufferedWriter().use { out ->
+            repeat(3000) { out.appendLine("event=1 session=7 timestamp_ms=${it + 2000} trace=0$padding") }
+        }
+        val log = DiagnosticsLog(context) { _, _, _ -> }
+        val lines = log.readRetainedReportLines()
+        assertTrue(lines.size <= 3500)
+        assertTrue(lines.sumOf { it.toByteArray(Charsets.UTF_8).size + 1 } <= 384 * 1024)
+        assertTrue(lines.contains(anchor))
+        assertTrue(lines.any { it.startsWith("event=24 ") })
+    }
+
+    @Test fun reportCountsStateWithinLineLimit() = runBlocking {
+        retainedDirectory.mkdirs()
+        File(retainedDirectory, "summary-current.log").bufferedWriter().use { out ->
+            out.appendLine("event=31 session=7 timestamp_ms=1 trace=0 74=1000")
+            repeat(1000) { out.appendLine("event=32 session=7 timestamp_ms=$it trace=0") }
+        }
+        File(retainedDirectory, "current.log").bufferedWriter().use { out ->
+            repeat(3000) { out.appendLine("event=1 session=7 timestamp_ms=$it trace=0") }
+        }
+        val log = DiagnosticsLog(context) { _, _, _ -> }
+        assertEquals(3500, log.readRetainedReportLines().size)
+    }
+
+    @Test fun postRebootRecordsOutrankOlderSessionWithHigherElapsedTime() = runBlocking {
+        retainedDirectory.mkdirs()
+        val padding = (1..8).joinToString("") { " $it=123456789" }
+        File(retainedDirectory, "summary-current.log").writeText(
+            "event=31 session=7 timestamp_ms=999999999 trace=0 74=1000\n" +
+                "event=31 session=8 timestamp_ms=100 trace=0 74=5000000\n",
+        )
+        File(retainedDirectory, "current.log").bufferedWriter().use { out ->
+            repeat(2000) { out.appendLine("event=1 session=7 timestamp_ms=${999_999_999 + it} trace=$it$padding") }
+            repeat(2000) { out.appendLine("event=1 session=8 timestamp_ms=${100 + it} trace=$it$padding") }
+        }
+        val log = DiagnosticsLog(context) { _, _, _ -> }
+
+        val lines = log.readRetainedReportLines()
+
+        assertTrue(lines.sumOf { it.toByteArray(Charsets.UTF_8).size + 1 } <= 384 * 1024)
+        (0 until 2000).forEach { assertTrue(lines.contains("event=1 session=8 timestamp_ms=${100 + it} trace=$it$padding")) }
+    }
+
     @Before fun resetFileProviderCache() {
         val cacheField = FileProvider::class.java.getDeclaredField("sCache").apply { isAccessible = true }
         val cache = cacheField.get(null) as MutableMap<*, *>

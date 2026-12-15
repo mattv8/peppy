@@ -2,6 +2,7 @@ package dev.peppy.mobile.account
 
 import android.content.Context
 import dev.peppy.mobile.billing.BillingSessionSnapshot
+import dev.peppy.mobile.diagnostics.DiagnosticsController
 import dev.peppy.mobile.enrollment.HostedProvisioningStorage
 import dev.peppy.mobile.gateway.HostedHttp
 import dev.peppy.mobile.gateway.HttpResult
@@ -278,6 +279,7 @@ internal class HostedAccountClient(
             }
         }
         resetRenewalGate()
+        DiagnosticsController.wipeAutoShareIfInitialized()
         if (old != null) {
             try { transport.delete("/hosted/v1/auth/session", old.token) }
             catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
