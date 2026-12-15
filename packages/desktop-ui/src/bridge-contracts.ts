@@ -81,7 +81,14 @@ export type DiagnosticsState = {
   droppedEvents: number;
   /** The native writer could not write, rotate or read the log. */
   storageError: boolean;
+  canSendReport: boolean;
+  ingestHost?: string;
+  canAutoShare: boolean;
+  autoShareEnabled: boolean;
+  autoShareExpiresAtMs?: number;
 };
+export type DiagnosticCategory = "sending" | "receiving" | "rcs_link" | "typing" | "contacts" | "notifications" | "sync_performance" | "other";
+export type DiagnosticsReportResult = { reportId: string; receivedEvents: number };
 /** `cancelled` when the person closes the native save panel; that is not an error. */
 export type DiagnosticsExportResult = { outcome: "saved" | "cancelled" };
 
@@ -384,6 +391,8 @@ export interface DesktopBridge {
   export_diagnostics_log?(): Promise<DiagnosticsExportResult>;
   /** Deletes retained logs and any pending export copy; returns the state after the clear. */
   clear_diagnostics_log?(): Promise<DiagnosticsState>;
+  send_diagnostics_report?(input: { category: DiagnosticCategory }): Promise<DiagnosticsReportResult>;
+  set_diagnostics_auto_share?(input: { enabled: boolean }): Promise<DiagnosticsState>;
   subscribe_typing?(listener: (signal: TypingSignal) => void): (() => void) & { ready?: Promise<void> };
   subscribe_lifecycle(listener: (request: { id: string; action: "quit" | "close" | "collapse" }) => void): () => void;
   subscribe_lifecycle_finished(listener: (result: { id: string; ok: boolean }) => void): () => void;

@@ -576,8 +576,22 @@
 #settings-diagnostics #diagnostics-actions button[aria-disabled="true"]:hover:not(:disabled) { background: transparent; }
 #settings-diagnostics #diagnostics-status-message { margin: 0 0 0 4px; color: var(--peppy-text-secondary); font-size: 12px; line-height: 1.4; }
 #settings-diagnostics #diagnostics-status-message:empty { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+#settings-diagnostics #diagnostics-report { display: grid; gap: 8px; border-top: 1px solid var(--peppy-border); padding-top: 16px; }
+#settings-diagnostics #diagnostics-report h3, #settings-diagnostics #diagnostics-report h4 { margin: 0; }
+#settings-diagnostics #diagnostics-report-form { display: flex; align-items: end; gap: 8px; }
+#settings-diagnostics #diagnostics-report-topic-field { flex: 1; min-width: 0; }
+#settings-diagnostics #diagnostics-report-result { display: grid; gap: 8px; }
+#settings-diagnostics #diagnostics-report-reference-list { margin: 0; }
+#settings-diagnostics #diagnostics-report-reference { margin: 0; font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; user-select: all; color: var(--peppy-text-primary); }
+#settings-diagnostics #diagnostics-report-result-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#settings-diagnostics #diagnostics-report-copy-status { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+#settings-diagnostics .settings-switch > input[aria-disabled="true"] { cursor: default; }
+#settings-diagnostics .settings-switch > input[aria-disabled="true"] + span { opacity: 0.55; }
+#settings-diagnostics #diagnostics-report button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 
 @container diagnostics (max-width: 420px) {
+  #settings-diagnostics #diagnostics-report-form { flex-wrap: wrap; }
+  #settings-diagnostics #diagnostics-report-topic-field { flex-basis: 100%; }
   #settings-diagnostics dl#diagnostics-status > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 
@@ -588,6 +602,9 @@
 @media (forced-colors: active) {
   #settings-diagnostics #diagnostics-size-bar { border-color: CanvasText; background: Canvas; }
   #settings-diagnostics #diagnostics-size-bar > span { background: Highlight; }
+  #settings-diagnostics #diagnostics-report-reference { color: CanvasText; }
   #settings-diagnostics dl#diagnostics-status > div + div { border-top-color: CanvasText; }
-  #settings-diagnostics #diagnostics-actions button[aria-disabled="true"] { opacity: 1; color: GrayText; border-color: GrayText; }
+  #settings-diagnostics #diagnostics-actions button[aria-disabled="true"],
+  #settings-diagnostics #diagnostics-report button[aria-disabled="true"] { opacity: 1; color: GrayText; border-color: GrayText; }
+  #settings-diagnostics .settings-switch > input[aria-disabled="true"] + span { opacity: 1; }
 }

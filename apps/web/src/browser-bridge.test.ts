@@ -1604,6 +1604,80 @@ describe("BrowserBridge", () => {
     vi.useRealTimers();
   });
 
+  it("sends each diagnostics RPC with its exact argument shape", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const stateValue = { enabled: true, retainedBytes: 0, limitBytes: 4194304, droppedEvents: 0, storageError: false, canSendReport: true, ingestHost: "ingest.example.test", canAutoShare: false, autoShareEnabled: false };
+    const results = [
+      bridge.get_diagnostics_state(),
+      bridge.set_diagnostics_enabled({ enabled: true }),
+      bridge.clear_diagnostics_log(),
+      bridge.send_diagnostics_report({ category: "rcs_link" }),
+      bridge.set_diagnostics_auto_share({ enabled: false }),
+    ];
+
+    expect(port.sent).toEqual([
+      { id: 1, command: "get_diagnostics_state", args: {} },
+      { id: 2, command: "set_diagnostics_enabled", args: { enabled: true } },
+      { id: 3, command: "clear_diagnostics_log", args: {} },
+      { id: 4, command: "send_diagnostics_report", args: { category: "rcs_link" } },
+      { id: 5, command: "set_diagnostics_auto_share", args: { enabled: false } },
+    ]);
+    const reportValue = { reportId: "PEPPY-23456789", receivedEvents: 2 };
+    [stateValue, stateValue, stateValue, reportValue, stateValue].forEach((value, index) => port.reply({ id: index + 1, ok: true, value }));
+    await expect(Promise.all(results)).resolves.toEqual([stateValue, stateValue, stateValue, reportValue, stateValue]);
+  });
+
+  it("rejects a diagnostics report upload with the bridge error code", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const sent = bridge.send_diagnostics_report({ category: "sending" });
+    port.reply({ id: 1, ok: false, error: { code: "diagnostics-upload", message: "Browser operation failed." } });
+    await expect(sent).rejects.toMatchObject({ code: "diagnostics-upload" });
+  });
+
+  it("exports the diagnostics log as a UTC-dated text download", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-14T10:11:12.345Z"));
+    const port = new TestPort();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const create = vi.fn((_blob: Blob) => "blob:diagnostics");
+    const revoke = vi.fn();
+    Object.assign(URL, { createObjectURL: create, revokeObjectURL: revoke });
+    const downloads: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) { downloads.push(this.download); });
+    // Capture only the zero-delay revoke; the request timeout is never needed because the reply arrives first.
+    const deferredRevokes: Array<() => void> = [];
+    const timeout = vi.spyOn(window, "setTimeout").mockImplementation(((handler: () => void, delay?: number) => {
+      if (delay === 0) deferredRevokes.push(handler);
+      return 0;
+    }) as unknown as typeof window.setTimeout);
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+
+    const exported = bridge.export_diagnostics_log();
+    port.reply({ id: 1, ok: true, value: { content: "schema=1 platform=web\n" } });
+
+    await expect(exported).resolves.toEqual({ outcome: "saved" });
+    expect(port.sent).toEqual([{ id: 1, command: "export_diagnostics_log", args: {} }]);
+    const blob = create.mock.calls[0][0];
+    expect(blob.type).toBe("text/plain;charset=utf-8");
+    const text = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(blob);
+    });
+    expect(text).toBe("schema=1 platform=web\n");
+    expect(downloads).toEqual(["peppy-diagnostics-20261214T101112Z.log.txt"]);
+    deferredRevokes.forEach(revokeLater => revokeLater());
+    expect(revoke).toHaveBeenCalledWith("blob:diagnostics");
+    timeout.mockRestore();
+    click.mockRestore();
+    Object.assign(URL, { createObjectURL: originalCreate, revokeObjectURL: originalRevoke });
+    vi.useRealTimers();
+  });
+
   it("does not create an inline URL for active document media", async () => {
     const port = new TestPort();
     const originalCreate = URL.createObjectURL;

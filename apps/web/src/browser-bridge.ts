@@ -8,6 +8,7 @@ import type {
   BillingSummaryView, HostedSignInProvider, PurchaseOptions, StartupStatus, StoreProduct,
   AccountAccessResult, AttachmentRetentionStateDto, AttachmentRetentionStatusResult, ConversationFolder, NotificationPersistence, NotificationPersistenceSettings, PastedImage, ReactionSubmitView,
   TypingSignal, BrowserUnlockResult, GroupMemberChangeReason, GroupNameChangeReason,
+  DiagnosticCategory, DiagnosticsExportResult, DiagnosticsReportResult, DiagnosticsState,
 } from "@peppy/desktop-ui/bridge-contracts";
 import { DEFAULT_NOTIFICATION_PERSISTENCE, notificationPersistence } from "@peppy/desktop-ui/bridge-contracts";
 import { MCP_ENABLE_TIMEOUT_MS } from "@peppy/browser-runtime/enrollment-deadlines";
@@ -327,6 +328,12 @@ async function readContactPhoto(): Promise<{ dataUrl: string; naturalWidth: numb
     image.src = dataUrl;
   });
   return { dataUrl, ...dimensions };
+}
+
+/** UTC name such as peppy-diagnostics-20261214T101112Z.log.txt, matching the export's download name. */
+function diagnosticsFilename(now: Date): string {
+  const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  return `peppy-diagnostics-${stamp}.log.txt`;
 }
 
 export class BrowserBridge implements DesktopBridge {
@@ -652,6 +659,22 @@ export class BrowserBridge implements DesktopBridge {
   public subscribe_lifecycle(): () => void { return () => undefined; }
   public subscribe_lifecycle_finished(): () => void { return () => undefined; }
   public lock_sync(): Promise<void> { return this.call("lock_sync"); }
+  public get_diagnostics_state(): Promise<DiagnosticsState> { return this.call("get_diagnostics_state"); }
+  public set_diagnostics_enabled(input: { enabled: boolean }): Promise<DiagnosticsState> { return this.call("set_diagnostics_enabled", { enabled: input.enabled }); }
+  public clear_diagnostics_log(): Promise<DiagnosticsState> { return this.call("clear_diagnostics_log"); }
+  public async export_diagnostics_log(): Promise<DiagnosticsExportResult> {
+    const { content } = await this.call<{ content: string }>("export_diagnostics_log");
+    const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
+    this.blobUrls.add(url);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = diagnosticsFilename(new Date());
+    link.click();
+    window.setTimeout(() => { URL.revokeObjectURL(url); this.blobUrls.delete(url); }, 0);
+    return { outcome: "saved" };
+  }
+  public send_diagnostics_report(input: { category: DiagnosticCategory }): Promise<DiagnosticsReportResult> { return this.call("send_diagnostics_report", { category: input.category }); }
+  public set_diagnostics_auto_share(input: { enabled: boolean }): Promise<DiagnosticsState> { return this.call("set_diagnostics_auto_share", { enabled: input.enabled }); }
 
   public async unlock_sync(): Promise<void> { const secret = await secretDialog({ id: "browser-unlock", title: "Unlock Peppy", description: "Enter your Vault key phrase to access your messages. This is not your account or admin password.", confirm: "Unlock", fields: [{ name: "passphrase", label: "Vault key phrase", autocomplete: "current-password" }] }); if (secret) await this.call("unlock", { passphrase: secret.passphrase, remember: false }); }
   public async unlock_with_passphrase(passphrase: string, remember: boolean): Promise<BrowserUnlockResult> {

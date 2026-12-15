@@ -653,7 +653,7 @@ const fixtureOtherRecipientlessDraft = (excludeId: string) => [...fixtureDrafts.
 let fixtureNotificationSound = false;
 const FIXTURE_DIAGNOSTICS_LIMIT_BYTES = 4 * 1024 * 1024;
 const FIXTURE_DIAGNOSTICS_GROWTH_BYTES = 64 * 1024;
-const initialFixtureDiagnostics = (): DiagnosticsState => ({ enabled: false, retainedBytes: 1.5 * 1024 * 1024, limitBytes: FIXTURE_DIAGNOSTICS_LIMIT_BYTES, droppedEvents: 0, storageError: false });
+const initialFixtureDiagnostics = (): DiagnosticsState => ({ enabled: false, retainedBytes: 1.5 * 1024 * 1024, limitBytes: FIXTURE_DIAGNOSTICS_LIMIT_BYTES, droppedEvents: 0, storageError: false, canSendReport: false, canAutoShare: false, autoShareEnabled: false });
 let fixtureDiagnostics = initialFixtureDiagnostics();
 /** Recording grows the retained log on each read, capped at the limit, as a real writer would. */
 const readFixtureDiagnostics = (): DiagnosticsState => {
@@ -1528,13 +1528,18 @@ export const fixtureBridge: DesktopBridge = {
   send_typing: async () => undefined,
   set_typing_sharing: async () => undefined,
   get_diagnostics_state: async () => readFixtureDiagnostics(),
+  send_diagnostics_report: async () => ({ reportId: "PEPPY-23456789", receivedEvents: 1 }),
+  set_diagnostics_auto_share: async ({ enabled }) => {
+    fixtureDiagnostics = { ...fixtureDiagnostics, autoShareEnabled: enabled, enabled };
+    return { ...fixtureDiagnostics };
+  },
   set_diagnostics_enabled: async ({ enabled }) => {
     fixtureDiagnostics = { ...fixtureDiagnostics, enabled };
     return { ...fixtureDiagnostics };
   },
   export_diagnostics_log: async (): Promise<DiagnosticsExportResult> => ({ outcome: fixtureDiagnostics.retainedBytes > 0 ? "saved" : "cancelled" }),
   clear_diagnostics_log: async () => {
-    fixtureDiagnostics = { ...fixtureDiagnostics, retainedBytes: 0, storageError: false };
+    fixtureDiagnostics = { ...fixtureDiagnostics, retainedBytes: 0, storageError: false, enabled: fixtureDiagnostics.autoShareEnabled ? false : fixtureDiagnostics.enabled, autoShareEnabled: false };
     return { ...fixtureDiagnostics };
   },
   subscribe_typing: () => () => undefined,
