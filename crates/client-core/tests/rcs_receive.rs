@@ -1828,6 +1828,362 @@ fn message_count(gateway: &SendProofGateway) -> usize {
     gateway.client.messages(gateway.conversation).unwrap().len()
 }
 
+#[test]
+fn group_mms_with_own_number_suffix_collision_is_not_discarded_as_one_to_one_mirror() {
+    for thread in ["thread-group", "thread-unmapped", "thread-mirror"] {
+        let (gateway, generation) = link_owned_gateway();
+        gateway
+            .client
+            .ingest_rcs_projected_record(gateway.conversation, generation, link_record())
+            .unwrap();
+        let carrier = ConversationId::new();
+        capture_from(&gateway.client, carrier, CLAIM_PARTICIPANT, "group-carrier");
+        let db = sqlcipher(&gateway.config.database_path);
+        db.execute(
+            "INSERT OR REPLACE INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?1,'phone-install-a','android-subscription-7','thread-group',?2)",
+            rusqlite::params![gateway.config.device_id.to_string(), carrier.to_string()],
+        ).unwrap();
+        let mut prior = mirrored_acquisition("prior-one-to-one");
+        prior.transaction_id = None;
+        let prior = gateway.client.begin_mms_acquisition(prior).unwrap();
+        assert_eq!(prior.conversation_id, gateway.conversation);
+        gateway
+            .client
+            .complete_mms_acquisition(&prior.acquisition_id)
+            .unwrap();
+        let mut input = mirrored_acquisition(&format!("suffix-collision-{thread}"));
+        input.source.provider_thread_id = Some(thread.into());
+        input.recipients.push("+442025550100".into());
+        let acquisition = gateway.client.begin_mms_acquisition(input).unwrap();
+        // A provider thread keeps its own conversation; only the proof may move a row out of it.
+        match thread {
+            "thread-group" => assert_eq!(acquisition.conversation_id, carrier),
+            "thread-mirror" => assert_eq!(acquisition.conversation_id, gateway.conversation),
+            _ => {}
+        }
+        let stored_before = gateway
+            .client
+            .messages(acquisition.conversation_id)
+            .unwrap()
+            .len();
+        let completed = gateway
+            .client
+            .complete_mms_acquisition(&acquisition.acquisition_id)
+            .unwrap();
+        assert!(!completed.duplicate, "{thread}");
+        assert_eq!(completed.conversation_id, acquisition.conversation_id);
+        assert_eq!(
+            gateway
+                .client
+                .messages(acquisition.conversation_id)
+                .unwrap()
+                .len(),
+            stored_before + 1,
+            "{thread}"
+        );
+        let mapped: String = db.query_row("SELECT conversation_id FROM mms_thread_conversations WHERE source_device_id=?1 AND source_generation='phone-install-a' AND subscription_id='android-subscription-7' AND provider_thread_id='thread-mirror'", [gateway.config.device_id.to_string()], |row| row.get(0)).unwrap();
+        assert_eq!(mapped, gateway.conversation.to_string());
+    }
+}
+
+/// A phone that does not report its own number cannot tell a mirrored row's party from itself.
+/// The row still belongs to its provider thread's conversation.
+#[test]
+fn mirrored_row_without_a_known_own_number_stays_in_its_mapped_thread() {
+    const PARTY: &str = "+14155552671";
+    let gateway = send_proof_gateway();
+    let carrier = ConversationId::new();
+    capture_from(&gateway.client, carrier, PARTY, "carrier-no-own");
+    let db = sqlcipher(&gateway.config.database_path);
+    db.execute("INSERT OR REPLACE INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?1,'phone-install-a','android-subscription-7','thread-mirror',?2)", rusqlite::params![gateway.config.device_id.to_string(), carrier.to_string()]).unwrap();
+    for row in ["no-own-first", "no-own-second"] {
+        let mut input = mirrored_acquisition(row);
+        input.sender_address = Some(PARTY.into());
+        let acquisition = gateway.client.begin_mms_acquisition(input).unwrap();
+        assert_eq!(acquisition.conversation_id, carrier, "{row}");
+    }
+}
+
+/// Without a proof, only a link delivery that still names a stored text of the same single
+/// party places a mirrored row.
+#[test]
+fn only_a_trusted_link_delivery_routes_an_unproven_one_to_one_mms() {
+    const PARTY: &str = "+14155552671";
+    for delivery in ["trusted", "conflicted", "unmaterialized"] {
+        let gateway = send_proof_gateway();
+        gateway
+            .client
+            .set_mms_own_address("android-subscription-7", OWN_NUMBER)
+            .unwrap();
+        let chat = ConversationId::new();
+        capture_from(&gateway.client, chat, PARTY, "unproven-chat");
+        let db = sqlcipher(&gateway.config.database_path);
+        let delivered: String = db
+            .query_row(
+                "SELECT id FROM messages WHERE conversation_id=?1",
+                [chat.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO rcs_mirror_ids(mirror_id,conversation_id,source,message_id,conflicted,recorded_at_ms) VALUES(?1,?2,'link',?3,?4,1)",
+            rusqlite::params![
+                MIRRORED_MESSAGE_ID,
+                chat.to_string(),
+                if delivery == "unmaterialized" {
+                    "synthetic-not-in-messages"
+                } else {
+                    delivered.as_str()
+                },
+                delivery == "conflicted",
+            ],
+        )
+        .unwrap();
+        let carrier = ConversationId::new();
+        capture_from(&gateway.client, carrier, PARTY, "unproven-carrier");
+        db.execute("INSERT OR REPLACE INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?1,'phone-install-a','android-subscription-7','thread-mirror',?2)", rusqlite::params![gateway.config.device_id.to_string(), carrier.to_string()]).unwrap();
+        while gateway.client.converge_conversations(100).unwrap() {}
+        let mut input = mirrored_acquisition("unproven-mirror");
+        input.sender_address = Some(PARTY.into());
+        let acquisition = gateway.client.begin_mms_acquisition(input).unwrap();
+        let is_trusted = delivery == "trusted";
+        assert_eq!(
+            acquisition.conversation_id,
+            if is_trusted { chat } else { carrier },
+            "{delivery}"
+        );
+        assert_eq!(
+            gateway
+                .client
+                .complete_mms_acquisition(&acquisition.acquisition_id)
+                .unwrap()
+                .duplicate,
+            is_trusted,
+            "{delivery}"
+        );
+    }
+}
+
+#[test]
+fn pending_mms_reserved_before_link_delivery_reconciles_at_completion_without_rebinding_thread() {
+    let mut gateway = send_proof_gateway();
+    gateway
+        .client
+        .set_mms_own_address("android-subscription-7", OWN_NUMBER)
+        .unwrap();
+    let carrier = ConversationId::new();
+    capture_from(
+        &gateway.client,
+        carrier,
+        CLAIM_PARTICIPANT,
+        "carrier-pending",
+    );
+    let db = sqlcipher(&gateway.config.database_path);
+    db.execute("INSERT OR REPLACE INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?1,'phone-install-a','android-subscription-7','thread-mirror',?2)", rusqlite::params![gateway.config.device_id.to_string(), carrier.to_string()]).unwrap();
+    let acquisition = gateway
+        .client
+        .begin_mms_acquisition(mirrored_acquisition("pending-mirror"))
+        .unwrap();
+    assert_eq!(acquisition.conversation_id, carrier);
+    assert_eq!(acquisition.state, MmsAcquisitionState::Pending);
+    gateway.prove_by_send("sender-pending", 1);
+    let RcsLinkOwnershipClaimOutcome::Claimed(ownership) = gateway.claim(1) else {
+        panic!("claim failed")
+    };
+    gateway
+        .client
+        .ingest_rcs_projected_record(
+            gateway.conversation,
+            ownership.ownership_generation,
+            link_record(),
+        )
+        .unwrap();
+    let before_carrier = gateway.client.messages(carrier).unwrap().len();
+    let before_rcs = message_count(&gateway);
+    let completed = gateway
+        .client
+        .complete_mms_acquisition(&acquisition.acquisition_id)
+        .unwrap();
+    assert!(completed.duplicate);
+    assert_eq!(completed.conversation_id, gateway.conversation);
+    assert_eq!(
+        gateway.client.messages(carrier).unwrap().len(),
+        before_carrier
+    );
+    assert_eq!(message_count(&gateway), before_rcs);
+    let mapped: String = db.query_row("SELECT conversation_id FROM mms_thread_conversations WHERE source_device_id=?1 AND source_generation='phone-install-a' AND subscription_id='android-subscription-7' AND provider_thread_id='thread-mirror'", [gateway.config.device_id.to_string()], |row| row.get(0)).unwrap();
+    assert_eq!(mapped, carrier.to_string());
+}
+
+#[test]
+fn active_proof_on_new_conversation_does_not_hide_link_delivery_in_previous_rcs_conversation() {
+    let (gateway, generation) = link_owned_gateway();
+    let old = gateway.conversation;
+    gateway
+        .client
+        .ingest_rcs_projected_record(old, generation, link_record())
+        .unwrap();
+    let carrier = ConversationId::new();
+    let new_rcs = ConversationId::new();
+    capture_from(
+        &gateway.client,
+        carrier,
+        CLAIM_PARTICIPANT,
+        "handover-carrier",
+    );
+    capture_from(&gateway.client, new_rcs, CLAIM_PARTICIPANT, "handover-new");
+    let db = sqlcipher(&gateway.config.database_path);
+    db.execute("INSERT OR REPLACE INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?1,'phone-install-a','android-subscription-7','thread-mirror',?2)", rusqlite::params![gateway.config.device_id.to_string(), carrier.to_string()]).unwrap();
+    db.execute(
+        "UPDATE rcs_conversation_mappings SET invalidated_at_ms=1 WHERE peppy_conversation_id=?1",
+        [old.to_string()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO rcs_conversation_mappings SELECT ?1,google_conversation_id || '-new',class,proof_version,proof_hash,mapping_revision,verified_at_ms,NULL,NULL FROM rcs_conversation_mappings WHERE peppy_conversation_id=?2", rusqlite::params![new_rcs.to_string(), old.to_string()]).unwrap();
+    db.execute("INSERT INTO rcs_mapping_proofs SELECT ?1,mapping_revision,canonical_participant,identity_region,own_identity FROM rcs_mapping_proofs WHERE peppy_conversation_id=?2", rusqlite::params![new_rcs.to_string(), old.to_string()]).unwrap();
+    let before: Vec<_> = [old, new_rcs, carrier]
+        .iter()
+        .map(|id| gateway.client.messages(*id).unwrap().len())
+        .collect();
+    let acquisition = gateway
+        .client
+        .begin_mms_acquisition(mirrored_acquisition("handover-mirror"))
+        .unwrap();
+    assert_eq!(acquisition.conversation_id, old);
+    let completed = gateway
+        .client
+        .complete_mms_acquisition(&acquisition.acquisition_id)
+        .unwrap();
+    assert!(completed.duplicate);
+    assert_eq!(completed.conversation_id, old);
+    let after: Vec<_> = [old, new_rcs, carrier]
+        .iter()
+        .map(|id| gateway.client.messages(*id).unwrap().len())
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn mirrored_mms_prefers_proven_chat_over_carrier_thread() {
+    for (direction, invalidated) in [
+        (Direction::Incoming, false),
+        (Direction::Outgoing, false),
+        (Direction::Incoming, true),
+        (Direction::Outgoing, true),
+    ] {
+        let (gateway, generation) = link_owned_gateway();
+        gateway
+            .client
+            .ingest_rcs_projected_record(gateway.conversation, generation, link_record())
+            .unwrap();
+        let carrier = ConversationId::new();
+        capture_from(
+            &gateway.client,
+            carrier,
+            CLAIM_PARTICIPANT,
+            "carrier-sibling",
+        );
+        let db = sqlcipher(&gateway.config.database_path);
+        db.execute(
+            "INSERT OR REPLACE INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?1,'phone-install-a','android-subscription-7','thread-mirror',?2)",
+            rusqlite::params![gateway.config.device_id.to_string(), carrier.to_string()],
+        ).unwrap();
+        if invalidated {
+            db.execute("UPDATE rcs_conversation_mappings SET invalidated_at_ms=1 WHERE peppy_conversation_id=?1", [gateway.conversation.to_string()]).unwrap();
+        }
+        let mut input = mirrored_acquisition("carrier-mirror");
+        input.direction = direction;
+        if direction == Direction::Outgoing {
+            input.sender_address = Some(OWN_NUMBER.into());
+            input.recipients = vec![CLAIM_PARTICIPANT.into()];
+        }
+        let rcs_count = gateway.client.messages(gateway.conversation).unwrap().len();
+        let carrier_count = gateway.client.messages(carrier).unwrap().len();
+        let acquisition = gateway.client.begin_mms_acquisition(input).unwrap();
+        assert_eq!(acquisition.conversation_id, gateway.conversation);
+        assert!(
+            gateway
+                .client
+                .complete_mms_acquisition(&acquisition.acquisition_id)
+                .unwrap()
+                .duplicate
+        );
+        assert_eq!(
+            gateway.client.messages(gateway.conversation).unwrap().len(),
+            rcs_count
+        );
+        assert_eq!(
+            gateway.client.messages(carrier).unwrap().len(),
+            carrier_count
+        );
+        let mapped: String = db.query_row("SELECT conversation_id FROM mms_thread_conversations WHERE source_device_id=?1 AND source_generation='phone-install-a' AND subscription_id='android-subscription-7' AND provider_thread_id='thread-mirror'", [gateway.config.device_id.to_string()], |row| row.get(0)).unwrap();
+        assert_eq!(mapped, carrier.to_string());
+        let mut genuine = mirrored_acquisition("genuine-carrier");
+        genuine.transaction_id = None;
+        let genuine = gateway.client.begin_mms_acquisition(genuine).unwrap();
+        assert_eq!(genuine.conversation_id, carrier);
+        assert!(
+            !gateway
+                .client
+                .complete_mms_acquisition(&genuine.acquisition_id)
+                .unwrap()
+                .duplicate
+        );
+    }
+}
+
+#[test]
+fn stale_one_to_one_proof_does_not_make_active_lane_ambiguous() {
+    let (gateway, generation) = link_owned_gateway();
+    fix_routing_proof_time(&gateway);
+    gateway
+        .client
+        .ingest_rcs_projected_record(gateway.conversation, generation, link_record())
+        .unwrap();
+    let old = ConversationId::new();
+    let db = sqlcipher(&gateway.config.database_path);
+    db.execute(
+        "INSERT INTO rcs_conversation_mappings(peppy_conversation_id,google_conversation_id,class,proof_version,proof_hash,mapping_revision,verified_at_ms,invalidated_at_ms,invalidation_code) SELECT ?1, google_conversation_id || '-old',class,proof_version,proof_hash,mapping_revision,verified_at_ms,1,'stale' FROM rcs_conversation_mappings WHERE peppy_conversation_id=?2",
+        rusqlite::params![old.to_string(), gateway.conversation.to_string()],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO rcs_mapping_proofs(peppy_conversation_id,mapping_revision,canonical_participant,identity_region,own_identity) SELECT ?1,mapping_revision,canonical_participant,identity_region,own_identity FROM rcs_mapping_proofs WHERE peppy_conversation_id=?2",
+        rusqlite::params![old.to_string(), gateway.conversation.to_string()],
+    ).unwrap();
+    let route = gateway
+        .client
+        .route_rcs_provider_row_result(mirrored_row(
+            Some(mirrored_transaction_id(MIRRORED_MESSAGE_ID)),
+            wall_clock_ms(),
+        ))
+        .unwrap();
+    assert_eq!(route.route, RcsProviderRowRoute::DetectorRecorded);
+    db.execute(
+        "DELETE FROM rcs_mapping_proofs WHERE peppy_conversation_id=?1",
+        [old.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM rcs_conversation_mappings WHERE peppy_conversation_id=?1",
+        [old.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE rcs_conversation_mappings SET invalidated_at_ms=1 WHERE peppy_conversation_id=?1",
+        [gateway.conversation.to_string()],
+    )
+    .unwrap();
+    let route = gateway
+        .client
+        .route_rcs_provider_row_result(mirrored_row(
+            Some(mirrored_transaction_id(MIRRORED_MESSAGE_ID)),
+            wall_clock_ms(),
+        ))
+        .unwrap();
+    assert_eq!(route.route, RcsProviderRowRoute::Provider);
+    assert_eq!(route.reason, Some(RcsProviderRouteReason::NotLinkOwned));
+}
+
 /// Google Messages mirrors chat messages into the phone's message store, and the provider capture
 /// stored such rows before the link owned the lane. Those earlier rows must not make the capture
 /// take the copy of a message the link has delivered.

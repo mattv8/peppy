@@ -154,6 +154,53 @@ pub struct RcsProviderRowRouteResult {
     pub reason: Option<RcsProviderRouteReason>,
 }
 
+/// Finds active and historical one-to-one proofs matching the provider's exact addresses.
+pub(crate) fn matched_one_to_one_proof_conversations(
+    conn: &Connection,
+    addresses: &[String],
+) -> Result<(BTreeSet<ConversationId>, BTreeSet<ConversationId>), Error> {
+    let mut statement = conn.prepare(
+        "SELECT m.peppy_conversation_id,p.canonical_participant,p.identity_region,p.own_identity,m.invalidated_at_ms IS NULL
+         FROM rcs_conversation_mappings m JOIN rcs_mapping_proofs p
+         ON p.peppy_conversation_id=m.peppy_conversation_id AND p.mapping_revision=m.mapping_revision
+         WHERE m.class='one_to_one'",
+    )?;
+    let proofs = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, bool>(4)?,
+        ))
+    })?;
+    let mut active = BTreeSet::new();
+    let mut invalidated = BTreeSet::new();
+    for proof in proofs {
+        let (conversation, participant, region, own, is_active) = proof?;
+        let Some(participants) = addresses
+            .iter()
+            .filter(|address| {
+                crate::conversation_match::canonical_address(address, Some(&region))
+                    != crate::conversation_match::canonical_address(&own, Some(&region))
+            })
+            .map(|address| crate::rcs_mapping::canonical_recipient(address))
+            .collect::<Option<BTreeSet<_>>>()
+        else {
+            continue;
+        };
+        if participants == BTreeSet::from([participant]) {
+            let id = conversation.parse().map_err(|_| Error::Database)?;
+            if is_active {
+                active.insert(id);
+            } else {
+                invalidated.insert(id);
+            }
+        }
+    }
+    Ok((active, invalidated))
+}
+
 fn provider_route(reason: RcsProviderRouteReason) -> RcsProviderRowRouteResult {
     RcsProviderRowRouteResult {
         route: RcsProviderRowRoute::Provider,
@@ -2138,20 +2185,6 @@ impl Client {
         // not decide this, since rows captured before the link owned the lane name the same
         // party and would make every later row look uncertain.
         let mut conversations = BTreeSet::new();
-        let mut statement = tx.prepare(
-            "SELECT m.peppy_conversation_id,p.canonical_participant,p.identity_region,p.own_identity FROM rcs_conversation_mappings m JOIN rcs_mapping_proofs p ON p.peppy_conversation_id=m.peppy_conversation_id AND p.mapping_revision=m.mapping_revision",
-        )?;
-        let proofs = statement
-            .query_map([], |record| {
-                Ok((
-                    record.get::<_, String>(0)?,
-                    record.get::<_, String>(1)?,
-                    record.get::<_, String>(2)?,
-                    record.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
         // Group rows match a receivable group whose roster equals the row's non-own addresses.
         let group_own = crate::rcs_group::own_addresses(&tx)?;
         let group_participants = row
@@ -2166,20 +2199,11 @@ impl Client {
                 &group_participants,
             )?);
         }
-        for (conversation, participant, region, own) in proofs {
-            let participants = row
-                .addresses
-                .iter()
-                .filter(|address| {
-                    // Exactly the phone's number: a number that merely ends like it is someone else.
-                    crate::conversation_match::canonical_address(address, Some(&region))
-                        != crate::conversation_match::canonical_address(&own, Some(&region))
-                })
-                .filter_map(|address| crate::rcs_mapping::canonical_recipient(address))
-                .collect::<BTreeSet<_>>();
-            if participants == BTreeSet::from([participant]) {
-                conversations.insert(conversation.parse().map_err(|_| Error::Database)?);
-            }
+        let (active, invalidated) = matched_one_to_one_proof_conversations(&tx, &row.addresses)?;
+        if !active.is_empty() {
+            conversations.extend(active);
+        } else if conversations.is_empty() {
+            conversations.extend(invalidated);
         }
         // Only a proven chat or roster may hand a row to the link. Without one, a row that names
         // a single number is still placed through the number index, so an unlinked thread is
