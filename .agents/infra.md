@@ -97,6 +97,10 @@ hosted still builds or starts.
   published public release, so an incompatible release breaks the next hosted
   build until the repinned companion merges. Do not merge the public pull
   request without a companion that passes private CI.
+- A companion merge also starts `build-publish` on push, and that run resolves
+  the newest published public release, not the pin. If public production CI
+  has not yet published the merge commit, the run fails to compile and deploys
+  nothing; the public notifier's later run builds the pinned revision.
 - If you cannot reach the private repository, state that in the public pull
   request and stop before merging. "Private" or "out of scope" never waives the
   companion.
@@ -138,6 +142,69 @@ hosted still builds or starts.
   live setup guide first; verify the exact digest, its remaining references,
   retention requirements, and recoverable archive before requesting approval
   to delete it. Preserve source offers, licenses, and unrelated tags and images.
+
+## Diagnostics ingest
+
+Diagnostic logs stay on the device unless the user presses **Send report** or
+turns on Hosted **Auto-share**. Remote sharing exists only in builds or servers
+configured with an ingest origin; without one, the UI hides both controls.
+
+- `PEPPY_DIAGNOSTICS_INGEST_URL` is the HTTPS origin of the operator's
+  collector. Desktop reads it at compile time
+  ([`build.rs`](../apps/desktop/src-tauri/build.rs),
+  [`upload.rs`](../apps/desktop/src-tauri/src/diagnostics/upload.rs); debug
+  builds also accept it at runtime). Android reads the Gradle property
+  `peppyDiagnosticsIngestUrl` or the environment variable
+  ([`build.gradle.kts`](../apps/android/app/build.gradle.kts)). iOS reads it
+  from the Info.plist value set by
+  [`build-ios-artifacts.sh`](../infra/build/build-ios-artifacts.sh). The web
+  client gets it from the server's runtime
+  [`config.rs`](../services/server/src/config.rs), which also adds the origin
+  to the web CSP. Never commit a real origin; official builds inject it.
+- Each client accepts only a DNS hostname or IPv4 host, with no path, query,
+  userinfo, IPv6 literal, or underscore. It rejects a grant whose `ingest_url`
+  differs from its configured origin, so Hosted's
+  `PEPPY_HOSTED_DIAGNOSTICS_INGEST_URL` must equal the build value exactly.
+- **Send report** posts gzipped OTLP/HTTP JSON to `/report/v1/logs` without
+  credentials. **Auto-share** posts to `/v1/logs` with a 7-day grant from
+  `POST /hosted/v1/diagnostics/grant`. The public server owns that route: it
+  authenticates the enrolled device bearer, caps the body at 1 KiB, and
+  delegates to `AccessPolicy::device_diagnostics_grant`. Community servers
+  answer 501; Hosted signs ES256 grants and publishes discovery and JWKS under
+  `/hosted/v1/diagnostics/oidc`. Hosted settings and key rotation are in
+  `peppy-platform/docker/diagnostics.md`. Clients wipe the grant and spool on
+  401 or 403.
+- The self-hosted collector is the single-LXC SigNoz stack in
+  [`infra/observability/signoz`](../infra/observability/signoz/README.md).
+  HAProxy enforces Host, body caps, CORS, and per-grant and anonymous byte
+  budgets. `otelcol-edge` verifies grants against the Hosted issuer with
+  audience `peppy-diagnostics` and drops every attribute outside the
+  allowlist. Run `validate-config.sh` after any change; keep `.env` and the
+  rendered `haproxy.cfg` outside the checkout.
+- `otelcol-edge` starts without the Hosted issuer and resolves it on first use,
+  so the anonymous report path works before Hosted serves discovery. Until
+  then every authenticated upload gets 401.
+- Published ports must accept only the edge's source address. Docker bypasses
+  the host `INPUT` chain for published ports, so filter in `DOCKER-USER`,
+  matching the original destination port with conntrack.
+- The SigNoz UI may share the ingest hostname behind an authenticating edge
+  proxy. Exempt only the four POST paths from sign-in, and route everything
+  under `/v1/` and `/report/` to HAProxy, so a path that skips sign-in can
+  never reach the UI.
+- SigNoz keeps logs for 15 days by default (a ClickHouse TTL on
+  `signoz_logs.logs_v2`). The Hosted privacy policy must state the configured
+  retention; change both together.
+- The Bitnami-based ZooKeeper image needs `ALLOW_ANONYMOUS_LOGIN` and a heap
+  (`ZOO_HEAP_SIZE`) below its `mem_limit`; its 1 GiB default gets it killed
+  during schema migration, which then fails with ZooKeeper connection loss.
+- A host search domain with a wildcard DNS record resolves unqualified names
+  such as `clickhouse` to that record. Containers inherit it, so a stopped
+  compose service can send traffic to the wildcard target. The validator
+  passes `--dns-search .`; prefer a collector host without such a search
+  domain.
+- Diagnostics changes that alter collected or shared data need the Hosted
+  privacy policy update through a
+  [platform companion pull request](#platform-companion-pull-requests).
 
 ## Public image lanes and release
 
