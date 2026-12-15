@@ -919,6 +919,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_phone_reads(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_rcs_read_markers(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_info(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_retention_preparation_pending(
@@ -948,6 +950,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_mms_acquisition_outcome(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_notification_mark_read(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_rcs_read_attempt(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_reaction_attempt(
     ): Int
@@ -1050,6 +1054,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_message_history_capture(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_mms_backfill_phase(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_rcs_read_attempt(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_snapshot(
     ): Int
@@ -1170,6 +1176,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_outbox_json_batch(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_phone_read_effects(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_rcs_read_effects(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs(
     ): Int
@@ -1600,6 +1608,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_apply_phone_reads(`ptr`: Long,`candidates`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Int
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_apply_rcs_read_markers(`ptr`: Long,`markers`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_info(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_retention_preparation_pending(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1630,6 +1640,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_notification_mark_read(`ptr`: Long,`id`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_rcs_read_attempt(`ptr`: Long,`googleConversationId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_reaction_attempt(`ptr`: Long,`requestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_send_attempt(`ptr`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1732,6 +1744,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_mms_backfill_phase(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`phase`: RustBuffer.ByValue,`bound`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_rcs_read_attempt(`ptr`: Long,`googleConversationId`: RustBuffer.ByValue,`attemptToken`: Long,`outcome`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_snapshot(`ptr`: Long,`generation`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_forget_contact_book(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1851,6 +1865,8 @@ internal object UniffiLib {
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_outbox_json_batch(`ptr`: Long,`limit`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_phone_read_effects(`ptr`: Long,`nowMs`: Long,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_rcs_read_effects(`ptr`: Long,`nowMs`: Long,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_reaction_jobs(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -2828,6 +2844,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_phone_reads() and 0xFFFF) != 10623) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_rcs_read_markers() and 0xFFFF) != 6438) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_info() and 0xFFFF) != 8718) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2871,6 +2890,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_notification_mark_read() and 0xFFFF) != 59784) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_rcs_read_attempt() and 0xFFFF) != 34488) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_reaction_attempt() and 0xFFFF) != 33331) {
@@ -3024,6 +3046,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_mms_backfill_phase() and 0xFFFF) != 44971) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_rcs_read_attempt() and 0xFFFF) != 39587) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_snapshot() and 0xFFFF) != 59524) {
@@ -3204,6 +3229,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_phone_read_effects() and 0xFFFF) != 14428) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_rcs_read_effects() and 0xFFFF) != 35628) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs() and 0xFFFF) != 20373) {
@@ -4311,6 +4339,8 @@ public interface NativeClientInterface {
     
     fun `applyPhoneReads`(`candidates`: List<NativePhoneReadCandidate>): kotlin.UInt
     
+    fun `applyRcsReadMarkers`(`markers`: List<NativeRcsReadMarker>): NativeRcsReadMarkerReport
+    
     fun `attachmentInfo`(`attachmentId`: kotlin.String): NativeAttachmentInfo
     
     fun `attachmentRetentionPreparationPending`(): kotlin.Boolean
@@ -4346,6 +4376,8 @@ public interface NativeClientInterface {
      * Consumes the one-use permit right before the OS action; never retry after `true`.
      */
     fun `beginNotificationMarkRead`(`id`: kotlin.String, `nowMs`: kotlin.Long): kotlin.Boolean
+    
+    fun `beginRcsReadAttempt`(`googleConversationId`: kotlin.String, `nowMs`: kotlin.Long): NativeRcsReadAttemptDecision
     
     fun `beginReactionAttempt`(`requestId`: kotlin.String): NativeReactionAttemptDecision
     
@@ -4506,6 +4538,8 @@ public interface NativeClientInterface {
     fun `finishMessageHistoryCapture`(`input`: kotlin.String): kotlin.String
     
     fun `finishMmsBackfillPhase`(`generation`: kotlin.String, `scope`: kotlin.String, `phase`: NativeMmsBackfillPhase, `bound`: kotlin.String, `exhausted`: kotlin.Boolean): kotlin.Boolean
+    
+    fun `finishRcsReadAttempt`(`googleConversationId`: kotlin.String, `attemptToken`: kotlin.Long, `outcome`: NativeRcsReadOutcome)
     
     /**
      * Publishes only. Host work loops must drain with `apply_pending` until
@@ -4687,6 +4721,8 @@ public interface NativeClientInterface {
     fun `pendingOutboxJsonBatch`(`limit`: kotlin.ULong): List<kotlin.String>
     
     fun `pendingPhoneReadEffects`(`nowMs`: kotlin.Long, `limit`: kotlin.UInt): List<NativePhoneReadEffect>
+    
+    fun `pendingRcsReadEffects`(`nowMs`: kotlin.Long, `limit`: kotlin.UInt): List<NativeRcsReadEffect>
     
     fun `pendingReactionJobs`(): List<NativeReactionJob>
     
@@ -5345,6 +5381,21 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
     
 
     
+    @Throws(MobileBindingsException::class)override fun `applyRcsReadMarkers`(`markers`: List<NativeRcsReadMarker>): NativeRcsReadMarkerReport {
+            return FfiConverterTypeNativeRcsReadMarkerReport.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_apply_rcs_read_markers(
+        it,
+        
+        FfiConverterSequenceTypeNativeRcsReadMarker.lower(`markers`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(MobileBindingsException::class)override fun `attachmentInfo`(`attachmentId`: kotlin.String): NativeAttachmentInfo {
             return FfiConverterTypeNativeAttachmentInfo.lift(
     callWithHandle {
@@ -5567,6 +5618,22 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
         it,
         
         FfiConverterString.lower(`id`),
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `beginRcsReadAttempt`(`googleConversationId`: kotlin.String, `nowMs`: kotlin.Long): NativeRcsReadAttemptDecision {
+            return FfiConverterTypeNativeRcsReadAttemptDecision.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_rcs_read_attempt(
+        it,
+        
+        FfiConverterString.lower(`googleConversationId`),
         FfiConverterLong.lower(`nowMs`),_status)
 }
     }
@@ -6416,6 +6483,22 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
     }
     )
     }
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `finishRcsReadAttempt`(`googleConversationId`: kotlin.String, `attemptToken`: kotlin.Long, `outcome`: NativeRcsReadOutcome)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_rcs_read_attempt(
+        it,
+        
+        FfiConverterString.lower(`googleConversationId`),
+        FfiConverterLong.lower(`attemptToken`),
+        FfiConverterTypeNativeRcsReadOutcome.lower(`outcome`),_status)
+}
+    }
+    
     
 
     
@@ -7359,6 +7442,22 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
     callWithHandle {
     uniffiRustCallWithError(MobileBindingsException) { _status ->
     UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_phone_read_effects(
+        it,
+        
+        FfiConverterLong.lower(`nowMs`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `pendingRcsReadEffects`(`nowMs`: kotlin.Long, `limit`: kotlin.UInt): List<NativeRcsReadEffect> {
+            return FfiConverterSequenceTypeNativeRcsReadEffect.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_rcs_read_effects(
         it,
         
         FfiConverterLong.lower(`nowMs`),
@@ -17705,6 +17804,120 @@ public object FfiConverterTypeNativeRcsReactionEntry: FfiConverterRustBuffer<Nat
 
 
 
+data class NativeRcsReadEffect (
+    var `googleConversationId`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeRcsReadEffect: FfiConverterRustBuffer<NativeRcsReadEffect> {
+    override fun read(buf: ByteBuffer): NativeRcsReadEffect {
+        return NativeRcsReadEffect(
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeRcsReadEffect) = (
+            FfiConverterString.allocationSize(value.`googleConversationId`)
+    )
+
+    override fun write(value: NativeRcsReadEffect, buf: ByteBuffer) {
+            FfiConverterString.write(value.`googleConversationId`, buf)
+    }
+}
+
+
+
+data class NativeRcsReadMarker (
+    var `googleConversationId`: kotlin.String
+    , 
+    var `readThroughMs`: kotlin.Long
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeRcsReadMarker: FfiConverterRustBuffer<NativeRcsReadMarker> {
+    override fun read(buf: ByteBuffer): NativeRcsReadMarker {
+        return NativeRcsReadMarker(
+            FfiConverterString.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeRcsReadMarker) = (
+            FfiConverterString.allocationSize(value.`googleConversationId`) +
+            FfiConverterLong.allocationSize(value.`readThroughMs`)
+    )
+
+    override fun write(value: NativeRcsReadMarker, buf: ByteBuffer) {
+            FfiConverterString.write(value.`googleConversationId`, buf)
+            FfiConverterLong.write(value.`readThroughMs`, buf)
+    }
+}
+
+
+
+data class NativeRcsReadMarkerReport (
+    var `marked`: kotlin.UInt
+    , 
+    var `more`: kotlin.Boolean
+    , 
+    var `accepted`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeRcsReadMarkerReport: FfiConverterRustBuffer<NativeRcsReadMarkerReport> {
+    override fun read(buf: ByteBuffer): NativeRcsReadMarkerReport {
+        return NativeRcsReadMarkerReport(
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeRcsReadMarkerReport) = (
+            FfiConverterUInt.allocationSize(value.`marked`) +
+            FfiConverterBoolean.allocationSize(value.`more`) +
+            FfiConverterBoolean.allocationSize(value.`accepted`)
+    )
+
+    override fun write(value: NativeRcsReadMarkerReport, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`marked`, buf)
+            FfiConverterBoolean.write(value.`more`, buf)
+            FfiConverterBoolean.write(value.`accepted`, buf)
+    }
+}
+
+
+
 data class NativeRcsReceiveContext (
     var `conversationId`: kotlin.String
     , 
@@ -22493,6 +22706,141 @@ public object FfiConverterTypeNativeRcsProviderRowRoute: FfiConverterRustBuffer<
 
 
 
+sealed class NativeRcsReadAttemptDecision {
+    
+    data class Permit(
+        val `googleConversationId`: kotlin.String, 
+        val `acceptedLatestIds`: List<kotlin.String>, 
+        val `attemptToken`: kotlin.Long) : NativeRcsReadAttemptDecision()
+        
+    {
+        
+
+        companion object
+    }
+    
+    object Wait : NativeRcsReadAttemptDecision()
+    
+    
+    object Dropped : NativeRcsReadAttemptDecision()
+    
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeRcsReadAttemptDecision : FfiConverterRustBuffer<NativeRcsReadAttemptDecision>{
+    override fun read(buf: ByteBuffer): NativeRcsReadAttemptDecision {
+        return when(buf.getInt()) {
+            1 -> NativeRcsReadAttemptDecision.Permit(
+                FfiConverterString.read(buf),
+                FfiConverterSequenceString.read(buf),
+                FfiConverterLong.read(buf),
+                )
+            2 -> NativeRcsReadAttemptDecision.Wait
+            3 -> NativeRcsReadAttemptDecision.Dropped
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: NativeRcsReadAttemptDecision): ULong = when(value) {
+        is NativeRcsReadAttemptDecision.Permit -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`googleConversationId`)
+                + FfiConverterSequenceString.allocationSize(value.`acceptedLatestIds`)
+                + FfiConverterLong.allocationSize(value.`attemptToken`)
+            )
+        }
+        is NativeRcsReadAttemptDecision.Wait -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is NativeRcsReadAttemptDecision.Dropped -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: NativeRcsReadAttemptDecision, buf: ByteBuffer) {
+        when(value) {
+            is NativeRcsReadAttemptDecision.Permit -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`googleConversationId`, buf)
+                FfiConverterSequenceString.write(value.`acceptedLatestIds`, buf)
+                FfiConverterLong.write(value.`attemptToken`, buf)
+                Unit
+            }
+            is NativeRcsReadAttemptDecision.Wait -> {
+                buf.putInt(2)
+                Unit
+            }
+            is NativeRcsReadAttemptDecision.Dropped -> {
+                buf.putInt(3)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+enum class NativeRcsReadOutcome {
+    
+    MARKED,
+    ALREADY_READ,
+    NOT_LATEST,
+    NOT_LATEST_FROM_ME,
+    REJECTED,
+    BUSY,
+    UNAVAILABLE,
+    OUTCOME_UNKNOWN;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeRcsReadOutcome: FfiConverterRustBuffer<NativeRcsReadOutcome> {
+    override fun read(buf: ByteBuffer) = try {
+        NativeRcsReadOutcome.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: NativeRcsReadOutcome) = 4UL
+
+    override fun write(value: NativeRcsReadOutcome, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
 
 enum class NativeRcsReceiveOwner {
     
@@ -25159,6 +25507,62 @@ public object FfiConverterSequenceTypeNativeRcsReactionEntry: FfiConverterRustBu
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeNativeRcsReactionEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativeRcsReadEffect: FfiConverterRustBuffer<List<NativeRcsReadEffect>> {
+    override fun read(buf: ByteBuffer): List<NativeRcsReadEffect> {
+        val len = buf.getInt()
+        return List<NativeRcsReadEffect>(len) {
+            FfiConverterTypeNativeRcsReadEffect.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeRcsReadEffect>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeRcsReadEffect.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeRcsReadEffect>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeRcsReadEffect.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativeRcsReadMarker: FfiConverterRustBuffer<List<NativeRcsReadMarker>> {
+    override fun read(buf: ByteBuffer): List<NativeRcsReadMarker> {
+        val len = buf.getInt()
+        return List<NativeRcsReadMarker>(len) {
+            FfiConverterTypeNativeRcsReadMarker.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeRcsReadMarker>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeRcsReadMarker.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeRcsReadMarker>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeRcsReadMarker.write(it, buf)
         }
     }
 }

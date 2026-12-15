@@ -164,6 +164,47 @@ pub struct NativePhoneReadEffect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeRcsReadEffect {
+    pub google_conversation_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum NativeRcsReadAttemptDecision {
+    Permit {
+        google_conversation_id: String,
+        accepted_latest_ids: Vec<String>,
+        attempt_token: i64,
+    },
+    Wait,
+    Dropped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NativeRcsReadOutcome {
+    Marked,
+    AlreadyRead,
+    NotLatest,
+    NotLatestFromMe,
+    Rejected,
+    Busy,
+    Unavailable,
+    OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeRcsReadMarker {
+    pub google_conversation_id: String,
+    pub read_through_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeRcsReadMarkerReport {
+    pub marked: u32,
+    pub more: bool,
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NativePhoneReadCandidate {
     pub message_id: String,
     pub transport: NativePhoneReadTransport,
@@ -2853,6 +2894,71 @@ impl NativeClient {
                     row: provider_row_ref_view(effect.row),
                 })
                 .collect()
+        })
+    }
+
+    pub fn pending_rcs_read_effects(
+        &self,
+        now_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<NativeRcsReadEffect>, MobileBindingsError> {
+        with_client(&self.client, |client| {
+            client.pending_rcs_read_effects(now_ms, limit)
+        })
+        .map(|effects| {
+            effects
+                .into_iter()
+                .map(|effect| NativeRcsReadEffect {
+                    google_conversation_id: effect.google_conversation_id,
+                })
+                .collect()
+        })
+    }
+
+    pub fn begin_rcs_read_attempt(
+        &self,
+        google_conversation_id: String,
+        now_ms: i64,
+    ) -> Result<NativeRcsReadAttemptDecision, MobileBindingsError> {
+        with_client(&self.client, |client| {
+            client.begin_rcs_read_attempt(&google_conversation_id, now_ms)
+        })
+        .map(native_rcs_read_attempt_decision)
+    }
+
+    pub fn finish_rcs_read_attempt(
+        &self,
+        google_conversation_id: String,
+        attempt_token: i64,
+        outcome: NativeRcsReadOutcome,
+    ) -> Result<(), MobileBindingsError> {
+        with_client(&self.client, |client| {
+            client.finish_rcs_read_attempt(
+                &google_conversation_id,
+                attempt_token,
+                rcs_read_outcome(outcome),
+            )
+        })
+    }
+
+    pub fn apply_rcs_read_markers(
+        &self,
+        markers: Vec<NativeRcsReadMarker>,
+    ) -> Result<NativeRcsReadMarkerReport, MobileBindingsError> {
+        let markers = markers
+            .into_iter()
+            .map(|marker| peppy_client_core::RcsReadMarker {
+                google_conversation_id: marker.google_conversation_id,
+                read_through_ms: marker.read_through_ms,
+            })
+            .collect::<Vec<_>>();
+        with_client(&self.client, |client| {
+            client.apply_rcs_read_markers(&markers)
+        })
+        .map(|report| NativeRcsReadMarkerReport {
+            marked: report.marked,
+            more: report.more,
+            accepted: report.accepted,
         })
     }
 

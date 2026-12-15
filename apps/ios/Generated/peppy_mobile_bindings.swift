@@ -705,6 +705,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     
     func applyPhoneReads(candidates: [NativePhoneReadCandidate]) throws  -> UInt32
     
+    func applyRcsReadMarkers(markers: [NativeRcsReadMarker]) throws  -> NativeRcsReadMarkerReport
+    
     func attachmentInfo(attachmentId: String) throws  -> NativeAttachmentInfo
     
     func attachmentRetentionPreparationPending() throws  -> Bool
@@ -740,6 +742,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
      * Consumes the one-use permit right before the OS action; never retry after `true`.
      */
     func beginNotificationMarkRead(id: String, nowMs: Int64) throws  -> Bool
+    
+    func beginRcsReadAttempt(googleConversationId: String, nowMs: Int64) throws  -> NativeRcsReadAttemptDecision
     
     func beginReactionAttempt(requestId: String) throws  -> NativeReactionAttemptDecision
     
@@ -900,6 +904,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     func finishMessageHistoryCapture(input: String) throws  -> String
     
     func finishMmsBackfillPhase(generation: String, scope: String, phase: NativeMmsBackfillPhase, bound: String, exhausted: Bool) throws  -> Bool
+    
+    func finishRcsReadAttempt(googleConversationId: String, attemptToken: Int64, outcome: NativeRcsReadOutcome) throws 
     
     /**
      * Publishes only. Host work loops must drain with `apply_pending` until
@@ -1081,6 +1087,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     func pendingOutboxJsonBatch(limit: UInt64) throws  -> [String]
     
     func pendingPhoneReadEffects(nowMs: Int64, limit: UInt32) throws  -> [NativePhoneReadEffect]
+    
+    func pendingRcsReadEffects(nowMs: Int64, limit: UInt32) throws  -> [NativeRcsReadEffect]
     
     func pendingReactionJobs() throws  -> [NativeReactionJob]
     
@@ -1628,6 +1636,16 @@ open func applyPhoneReads(candidates: [NativePhoneReadCandidate])throws  -> UInt
 })
 }
     
+open func applyRcsReadMarkers(markers: [NativeRcsReadMarker])throws  -> NativeRcsReadMarkerReport  {
+    return try  FfiConverterTypeNativeRcsReadMarkerReport_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_apply_rcs_read_markers(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeNativeRcsReadMarker.lower(markers),uniffiCallStatus
+    )
+})
+}
+    
 open func attachmentInfo(attachmentId: String)throws  -> NativeAttachmentInfo  {
     return try  FfiConverterTypeNativeAttachmentInfo_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
@@ -1778,6 +1796,17 @@ open func beginNotificationMarkRead(id: String, nowMs: Int64)throws  -> Bool  {
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_notification_mark_read(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(id),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
+    
+open func beginRcsReadAttempt(googleConversationId: String, nowMs: Int64)throws  -> NativeRcsReadAttemptDecision  {
+    return try  FfiConverterTypeNativeRcsReadAttemptDecision_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_rcs_read_attempt(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(googleConversationId),
         FfiConverterInt64.lower(nowMs),uniffiCallStatus
     )
 })
@@ -2370,6 +2399,17 @@ open func finishMmsBackfillPhase(generation: String, scope: String, phase: Nativ
         FfiConverterBool.lower(exhausted),uniffiCallStatus
     )
 })
+}
+    
+open func finishRcsReadAttempt(googleConversationId: String, attemptToken: Int64, outcome: NativeRcsReadOutcome)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_rcs_read_attempt(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(googleConversationId),
+        FfiConverterInt64.lower(attemptToken),
+        FfiConverterTypeNativeRcsReadOutcome_lower(outcome),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -3017,6 +3057,17 @@ open func pendingPhoneReadEffects(nowMs: Int64, limit: UInt32)throws  -> [Native
     return try  FfiConverterSequenceTypeNativePhoneReadEffect.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_phone_read_effects(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(nowMs),
+        FfiConverterUInt32.lower(limit),uniffiCallStatus
+    )
+})
+}
+    
+open func pendingRcsReadEffects(nowMs: Int64, limit: UInt32)throws  -> [NativeRcsReadEffect]  {
+    return try  FfiConverterSequenceTypeNativeRcsReadEffect.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_rcs_read_effects(
             self.uniffiCloneHandle(),
         FfiConverterInt64.lower(nowMs),
         FfiConverterUInt32.lower(limit),uniffiCallStatus
@@ -12670,6 +12721,168 @@ public func FfiConverterTypeNativeRcsReactionEntry_lift(_ buf: RustBuffer) throw
 }
 
 
+public struct NativeRcsReadEffect: Equatable, Hashable {
+    public var googleConversationId: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(googleConversationId: String) {
+        self.googleConversationId = googleConversationId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeRcsReadEffect: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRcsReadEffect: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRcsReadEffect {
+        return
+            try NativeRcsReadEffect(
+                googleConversationId: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeRcsReadEffect, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.googleConversationId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsReadEffect_lift(_ buf: RustBuffer) throws -> NativeRcsReadEffect {
+    return try FfiConverterTypeNativeRcsReadEffect.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeRcsReadEffect_lower(_ value: NativeRcsReadEffect) -> RustBuffer {
+    return FfiConverterTypeNativeRcsReadEffect.lower(value)
+}
+
+
+public struct NativeRcsReadMarker: Equatable, Hashable {
+    public var googleConversationId: String
+    public var readThroughMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(googleConversationId: String, readThroughMs: Int64) {
+        self.googleConversationId = googleConversationId
+        self.readThroughMs = readThroughMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeRcsReadMarker: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRcsReadMarker: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRcsReadMarker {
+        return
+            try NativeRcsReadMarker(
+                googleConversationId: FfiConverterString.read(from: &buf), 
+                readThroughMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeRcsReadMarker, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.googleConversationId, into: &buf)
+        FfiConverterInt64.write(value.readThroughMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsReadMarker_lift(_ buf: RustBuffer) throws -> NativeRcsReadMarker {
+    return try FfiConverterTypeNativeRcsReadMarker.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeRcsReadMarker_lower(_ value: NativeRcsReadMarker) -> RustBuffer {
+    return FfiConverterTypeNativeRcsReadMarker.lower(value)
+}
+
+
+public struct NativeRcsReadMarkerReport: Equatable, Hashable {
+    public var marked: UInt32
+    public var more: Bool
+    public var accepted: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(marked: UInt32, more: Bool, accepted: Bool) {
+        self.marked = marked
+        self.more = more
+        self.accepted = accepted
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeRcsReadMarkerReport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRcsReadMarkerReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRcsReadMarkerReport {
+        return
+            try NativeRcsReadMarkerReport(
+                marked: FfiConverterUInt32.read(from: &buf), 
+                more: FfiConverterBool.read(from: &buf), 
+                accepted: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeRcsReadMarkerReport, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.marked, into: &buf)
+        FfiConverterBool.write(value.more, into: &buf)
+        FfiConverterBool.write(value.accepted, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsReadMarkerReport_lift(_ buf: RustBuffer) throws -> NativeRcsReadMarkerReport {
+    return try FfiConverterTypeNativeRcsReadMarkerReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeRcsReadMarkerReport_lower(_ value: NativeRcsReadMarkerReport) -> RustBuffer {
+    return FfiConverterTypeNativeRcsReadMarkerReport.lower(value)
+}
+
+
 public struct NativeRcsReceiveContext: Equatable, Hashable {
     public var conversationId: String
     public var googleConversationId: String
@@ -19421,6 +19634,192 @@ public func FfiConverterTypeNativeRcsProviderRowRoute_lift(_ buf: RustBuffer) th
 
 
 
+public enum NativeRcsReadAttemptDecision: Equatable, Hashable {
+    
+    case permit(googleConversationId: String, acceptedLatestIds: [String], attemptToken: Int64
+    )
+    case wait
+    case dropped
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativeRcsReadAttemptDecision: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRcsReadAttemptDecision: FfiConverterRustBuffer {
+    typealias SwiftType = NativeRcsReadAttemptDecision
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRcsReadAttemptDecision {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .permit(googleConversationId: try FfiConverterString.read(from: &buf), acceptedLatestIds: try FfiConverterSequenceString.read(from: &buf), attemptToken: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        case 2: return .wait
+        
+        case 3: return .dropped
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeRcsReadAttemptDecision, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .permit(googleConversationId,acceptedLatestIds,attemptToken):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(googleConversationId, into: &buf)
+            FfiConverterSequenceString.write(acceptedLatestIds, into: &buf)
+            FfiConverterInt64.write(attemptToken, into: &buf)
+            
+        
+        case .wait:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .dropped:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsReadAttemptDecision_lift(_ buf: RustBuffer) throws -> NativeRcsReadAttemptDecision {
+    return try FfiConverterTypeNativeRcsReadAttemptDecision.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeRcsReadAttemptDecision_lower(_ value: NativeRcsReadAttemptDecision) -> RustBuffer {
+    return FfiConverterTypeNativeRcsReadAttemptDecision.lower(value)
+}
+
+
+
+
+public enum NativeRcsReadOutcome: Equatable, Hashable {
+    
+    case marked
+    case alreadyRead
+    case notLatest
+    case notLatestFromMe
+    case rejected
+    case busy
+    case unavailable
+    case outcomeUnknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativeRcsReadOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRcsReadOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = NativeRcsReadOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRcsReadOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .marked
+        
+        case 2: return .alreadyRead
+        
+        case 3: return .notLatest
+        
+        case 4: return .notLatestFromMe
+        
+        case 5: return .rejected
+        
+        case 6: return .busy
+        
+        case 7: return .unavailable
+        
+        case 8: return .outcomeUnknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeRcsReadOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .marked:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .alreadyRead:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .notLatest:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .notLatestFromMe:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .rejected:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .busy:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .unavailable:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .outcomeUnknown:
+            writeInt(&buf, Int32(8))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsReadOutcome_lift(_ buf: RustBuffer) throws -> NativeRcsReadOutcome {
+    return try FfiConverterTypeNativeRcsReadOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeRcsReadOutcome_lower(_ value: NativeRcsReadOutcome) -> RustBuffer {
+    return FfiConverterTypeNativeRcsReadOutcome.lower(value)
+}
+
+
+
+
 public enum NativeRcsReceiveOwner: Equatable, Hashable {
     
     case link
@@ -22382,6 +22781,56 @@ fileprivate struct FfiConverterSequenceTypeNativeRcsReactionEntry: FfiConverterR
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeNativeRcsReadEffect: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeRcsReadEffect]
+
+    public static func write(_ value: [NativeRcsReadEffect], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeRcsReadEffect.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeRcsReadEffect] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeRcsReadEffect]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeRcsReadEffect.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativeRcsReadMarker: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeRcsReadMarker]
+
+    public static func write(_ value: [NativeRcsReadMarker], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeRcsReadMarker.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeRcsReadMarker] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeRcsReadMarker]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeRcsReadMarker.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeNativeRcsReceiveContext: FfiConverterRustBuffer {
     typealias SwiftType = [NativeRcsReceiveContext]
 
@@ -23771,6 +24220,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_phone_reads() != 10623) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_rcs_read_markers() != 6438) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_info() != 8718) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23814,6 +24266,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_notification_mark_read() != 59784) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_rcs_read_attempt() != 34488) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_reaction_attempt() != 33331) {
@@ -23967,6 +24422,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_mms_backfill_phase() != 44971) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_rcs_read_attempt() != 39587) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_snapshot() != 59524) {
@@ -24147,6 +24605,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_phone_read_effects() != 14428) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_rcs_read_effects() != 35628) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs() != 20373) {

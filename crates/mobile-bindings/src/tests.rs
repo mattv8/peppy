@@ -2,6 +2,109 @@ use super::*;
 use peppy_client_core::SendRefusalReason;
 
 #[test]
+fn rcs_read_methods_fail_closed_on_a_fresh_client() {
+    let path = std::env::temp_dir().join(format!("rcs-read-mobile-{}.db", uuid::Uuid::new_v4()));
+    let vault = uuid::Uuid::new_v4();
+    let client = open_at(&path, &vault.to_string(), &uuid::Uuid::new_v4().to_string());
+    assert!(client.pending_rcs_read_effects(1, 16).unwrap().is_empty());
+    assert_eq!(
+        client.begin_rcs_read_attempt("missing".into(), 1).unwrap(),
+        NativeRcsReadAttemptDecision::Wait
+    );
+    assert_eq!(
+        client.apply_rcs_read_markers(vec![]).unwrap(),
+        NativeRcsReadMarkerReport {
+            marked: 0,
+            more: false,
+            accepted: false
+        }
+    );
+    client
+        .finish_rcs_read_attempt("missing".into(), 1, NativeRcsReadOutcome::Marked)
+        .unwrap();
+    let profile = KeyProfile::new(vault, 1).unwrap();
+    let root = peppy_crypto::derive_root_key("passphrase", &profile).unwrap();
+    let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+    with_client(&client.client, |core| {
+        core.unlock(&profile, &header, "passphrase")?;
+        let mut settings = core.gateway_settings()?;
+        settings.sms_sync_enabled = true;
+        settings.phone_read_enabled = true;
+        core.set_gateway_settings(settings)
+    })
+    .unwrap();
+    assert_eq!(
+        client.begin_rcs_read_attempt("missing".into(), 1).unwrap(),
+        NativeRcsReadAttemptDecision::Dropped
+    );
+}
+
+#[test]
+fn rcs_read_outcomes_map_every_variant() {
+    for (native, core) in [
+        (
+            NativeRcsReadOutcome::Marked,
+            peppy_client_core::RcsReadOutcome::Marked,
+        ),
+        (
+            NativeRcsReadOutcome::AlreadyRead,
+            peppy_client_core::RcsReadOutcome::AlreadyRead,
+        ),
+        (
+            NativeRcsReadOutcome::NotLatest,
+            peppy_client_core::RcsReadOutcome::NotLatest,
+        ),
+        (
+            NativeRcsReadOutcome::NotLatestFromMe,
+            peppy_client_core::RcsReadOutcome::NotLatestFromMe,
+        ),
+        (
+            NativeRcsReadOutcome::Rejected,
+            peppy_client_core::RcsReadOutcome::Rejected,
+        ),
+        (
+            NativeRcsReadOutcome::Busy,
+            peppy_client_core::RcsReadOutcome::Busy,
+        ),
+        (
+            NativeRcsReadOutcome::Unavailable,
+            peppy_client_core::RcsReadOutcome::Unavailable,
+        ),
+        (
+            NativeRcsReadOutcome::OutcomeUnknown,
+            peppy_client_core::RcsReadOutcome::OutcomeUnknown,
+        ),
+    ] {
+        assert_eq!(rcs_read_outcome(native), core);
+    }
+}
+
+#[test]
+fn rcs_read_attempt_decision_preserves_permit_fields() {
+    let core = peppy_client_core::RcsReadAttemptDecision::Permit {
+        google_conversation_id: "chat".into(),
+        accepted_latest_ids: vec!["one".into(), "two".into()],
+        attempt_token: 42,
+    };
+    assert_eq!(
+        native_rcs_read_attempt_decision(core),
+        NativeRcsReadAttemptDecision::Permit {
+            google_conversation_id: "chat".into(),
+            accepted_latest_ids: vec!["one".into(), "two".into()],
+            attempt_token: 42,
+        }
+    );
+    assert_eq!(
+        native_rcs_read_attempt_decision(peppy_client_core::RcsReadAttemptDecision::Wait),
+        NativeRcsReadAttemptDecision::Wait
+    );
+    assert_eq!(
+        native_rcs_read_attempt_decision(peppy_client_core::RcsReadAttemptDecision::Dropped),
+        NativeRcsReadAttemptDecision::Dropped
+    );
+}
+
+#[test]
 fn native_open_rejects_invalid_ids_and_key_length() {
     let valid = uuid::Uuid::new_v4().to_string();
     let config = |vault_id: String, device_id: String, database_key: Vec<u8>| NativeOpenConfig {
