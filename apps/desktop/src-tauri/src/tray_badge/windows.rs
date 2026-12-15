@@ -354,6 +354,50 @@ fn render(size: u32, badge: &TrayBadge) -> tauri::Result<Vec<u8>> {
     Ok(pixels)
 }
 
+const TASKBAR_DESIGN_SIZE: u32 = 16;
+const TASKBAR_MAX_SIZE: u32 = 1024;
+const TASKBAR_UNREAD: [u8; 4] = [187, 40, 33, 255];
+
+/// Renders an independent, straight-RGBA taskbar overlay at native icon size.
+/// Sizes below 16 pixels cannot fit the complete 99+ glyph.
+pub(super) fn render_taskbar(size: u32, badge: &TrayBadge) -> Option<Vec<u8>> {
+    if !(TASKBAR_DESIGN_SIZE..=TASKBAR_MAX_SIZE).contains(&size)
+        || !matches!(badge, TrayBadge::Unread(1..))
+    {
+        return None;
+    }
+    let label = badge.label()?;
+    let mut pill = pill_for(TASKBAR_DESIGN_SIZE, badge.tier())?;
+    pill.x = (TASKBAR_DESIGN_SIZE - pill.width) / 2;
+    let mut base = vec![0; (TASKBAR_DESIGN_SIZE * TASKBAR_DESIGN_SIZE * 4) as usize];
+    paint_pill(&mut base, TASKBAR_DESIGN_SIZE, pill, TASKBAR_UNREAD);
+    paint_digits(
+        &mut base,
+        TASKBAR_DESIGN_SIZE,
+        (pill.x + (pill.width - (label.len() as u32 * 4 - 1)) / 2, 2),
+        &label,
+        1,
+    );
+    // Center vertically without changing the shared tray drawing primitives.
+    let row_bytes = (TASKBAR_DESIGN_SIZE * 4) as usize;
+    let top = ((TASKBAR_DESIGN_SIZE - pill.height) / 2) as usize;
+    base.copy_within(0..pill.height as usize * row_bytes, top * row_bytes);
+    base[..top * row_bytes].fill(0);
+
+    let length = (size as usize).checked_mul(size as usize)?.checked_mul(4)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(length).ok()?;
+    for y in 0..size {
+        for x in 0..size {
+            let source_x = (u64::from(x) * u64::from(TASKBAR_DESIGN_SIZE) / u64::from(size)) as u32;
+            let source_y = (u64::from(y) * u64::from(TASKBAR_DESIGN_SIZE) / u64::from(size)) as u32;
+            let offset = pixel_offset(TASKBAR_DESIGN_SIZE, source_x, source_y);
+            pixels.extend_from_slice(&base[offset..offset + 4]);
+        }
+    }
+    Some(pixels)
+}
+
 #[cfg(windows)]
 fn icon_size() -> u32 {
     use windows::Win32::UI::{
@@ -388,6 +432,87 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taskbar_badge_hides_non_counts_and_small_icons() {
+        for badge in [TrayBadge::Hidden, TrayBadge::Locked, TrayBadge::Unread(0)] {
+            assert_eq!(render_taskbar(16, &badge), None);
+        }
+        assert_eq!(render_taskbar(14, &TrayBadge::Unread(100)), None);
+        assert_eq!(render_taskbar(15, &TrayBadge::Unread(100)), None);
+        assert_eq!(render_taskbar(1025, &TrayBadge::Unread(1)), None);
+        assert_eq!(
+            render_taskbar(1024, &TrayBadge::Unread(1)).unwrap().len(),
+            1024 * 1024 * 4
+        );
+    }
+
+    #[test]
+    fn taskbar_99_plus_uses_exact_digit_and_plus_bitmaps() {
+        let pixels = render_taskbar(16, &TrayBadge::Unread(100)).unwrap();
+        for (glyph, pattern) in [
+            (0, "111101111001111"),
+            (1, "111101111001111"),
+            (2, "000010111010000"),
+        ] {
+            for (index, bit) in pattern.bytes().enumerate() {
+                let x = 2 + glyph * 4 + index as u32 % 3;
+                let y = 5 + index as u32 / 3;
+                let offset = pixel_offset(16, x, y);
+                assert_eq!(pixels[offset..offset + 4] == WHITE, bit == b'1');
+            }
+        }
+    }
+
+    #[test]
+    fn taskbar_badge_renders_centered_glyphs_on_transparent_background() {
+        for size in [16, 20, 24, 32, 48, 64] {
+            for count in [1, 9, 10, 99, 100, u64::MAX] {
+                let pixels = render_taskbar(size, &TrayBadge::Unread(count)).unwrap();
+                assert_eq!(pixels.len(), (size * size * 4) as usize);
+                assert_eq!(&pixels[..4], &[0, 0, 0, 0]);
+                assert!(pixels.chunks_exact(4).any(|pixel| pixel == WHITE));
+                assert!(pixels
+                    .chunks_exact(4)
+                    .any(|pixel| pixel == [187, 40, 33, 255]));
+                assert!(pixels
+                    .chunks_exact(4)
+                    .all(|pixel| { pixel[3] != 0 || pixel == [0, 0, 0, 0] }));
+            }
+            assert_eq!(
+                render_taskbar(size, &TrayBadge::Unread(100)),
+                render_taskbar(size, &TrayBadge::Unread(u64::MAX))
+            );
+        }
+    }
+
+    #[test]
+    fn taskbar_glyphs_stay_inside_the_red_pill() {
+        for count in 1..=100 {
+            let badge = TrayBadge::Unread(count);
+            let label = badge.label().unwrap();
+            let width = match label.len() {
+                1 => 9,
+                2 => 13,
+                _ => 15,
+            };
+            let pill = Pill {
+                x: (16 - width) / 2,
+                width,
+                height: 9,
+                ring: 0,
+            };
+            let pixels = render_taskbar(16, &badge).unwrap();
+            for y in 3..12 {
+                for x in 0..16 {
+                    let offset = pixel_offset(16, x, y);
+                    if pixels[offset..offset + 4] == WHITE {
+                        assert_eq!(coverage(x, y - 3, pill), 255, "{count}: ({x}, {y})");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn badge_geometry_matches_the_fixed_tiers() {

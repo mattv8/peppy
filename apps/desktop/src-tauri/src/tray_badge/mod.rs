@@ -13,6 +13,10 @@ use peppy_client_core::{Conversation, ConversationFolder};
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(windows, test))]
+mod taskbar;
+#[cfg(windows)]
+mod taskbar_windows;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 
@@ -128,7 +132,19 @@ enum RefreshOutcome {
     Applied,
     Stale,
     Busy,
+    #[cfg(windows)]
+    TaskbarUnverified,
     Failed,
+}
+
+impl RefreshOutcome {
+    fn retryable(&self) -> bool {
+        #[cfg(windows)]
+        if matches!(self, Self::TaskbarUnverified) {
+            return true;
+        }
+        matches!(self, Self::Busy)
+    }
 }
 
 enum ReadOutcome {
@@ -151,8 +167,14 @@ pub fn install(app: &AppHandle) {
     app.manage(Runtime {
         refresh: Mutex::new(RefreshState::default()),
     });
+    #[cfg(windows)]
+    taskbar::install(app);
     let handle = app.clone();
-    app.listen(STATE_EVENT, move |_| schedule_refresh(&handle));
+    app.listen(STATE_EVENT, move |_| {
+        #[cfg(windows)]
+        taskbar::recheck_availability(&handle);
+        schedule_refresh(&handle);
+    });
     schedule_refresh(app);
 }
 
@@ -175,7 +197,13 @@ fn schedule_refresh(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
-            refresh_with_busy_retries(|| refresh(&app)).await;
+            let outcome = refresh_with_busy_retries(|| refresh(&app)).await;
+            #[cfg(windows)]
+            if matches!(outcome, RefreshOutcome::TaskbarUnverified) {
+                taskbar::request_clear(&app);
+            }
+            #[cfg(not(windows))]
+            let _ = outcome;
             let again = runtime(&app)
                 .refresh
                 .lock()
@@ -200,7 +228,7 @@ where
     let mut retries = 0;
     loop {
         let outcome = attempt().await;
-        if !matches!(outcome, RefreshOutcome::Busy) || !should_retry_busy(retries) {
+        if !outcome.retryable() || !should_retry_busy(retries) {
             return outcome;
         }
         retries += 1;
@@ -214,6 +242,9 @@ async fn refresh(app: &AppHandle) -> RefreshOutcome {
         ReadOutcome::Candidate(candidate) => candidate,
         ReadOutcome::Busy => {
             mark_dirty(app);
+            #[cfg(windows)]
+            return RefreshOutcome::TaskbarUnverified;
+            #[cfg(not(windows))]
             return RefreshOutcome::Busy;
         }
     };
@@ -227,7 +258,9 @@ async fn refresh(app: &AppHandle) -> RefreshOutcome {
     } else {
         refresh_menu_on_main(app, candidate.clone()).await
     };
-    match outcome {
+    #[cfg(windows)]
+    let taskbar_outcome = taskbar::publish(app, candidate.clone()).await;
+    let outcome = match outcome {
         RefreshOutcome::Applied => {
             if let Ok(mut refresh) = runtime(app).refresh.lock() {
                 refresh.applied = Some((candidate.badge, candidate.mark_all_read));
@@ -239,7 +272,15 @@ async fn refresh(app: &AppHandle) -> RefreshOutcome {
             mark_dirty(app);
             outcome
         }
+    };
+    #[cfg(windows)]
+    if matches!(
+        taskbar_outcome,
+        RefreshOutcome::Busy | RefreshOutcome::Stale
+    ) {
+        return RefreshOutcome::TaskbarUnverified;
     }
+    outcome
 }
 
 fn mark_dirty(app: &AppHandle) {
