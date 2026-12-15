@@ -3046,7 +3046,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Messages you read on your phone are marked read in Peppy. SMS you read in Peppy can be marked read on your phone. Best effort."
+            "value": "Messages you read on your phone are marked read in Peppy. SMS and RCS chats you read in Peppy can be marked read on your phone. RCS may send read receipts. Best effort."
           }
         }
       }
@@ -3056,7 +3056,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Phone reads sync to Peppy. Allow notification access to also mark SMS read on your phone."
+            "value": "Phone reads sync to Peppy, and RCS chats sync with Google Messages while it is linked. Allow notification access to also mark SMS read on your phone."
           }
         }
       }
@@ -3136,7 +3136,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Notification access was not allowed. Phone reads still sync to Peppy."
+            "value": "Notification access was not allowed. Phone reads still sync to Peppy, and RCS chats still sync with Google Messages while it is linked."
           }
         }
       }
@@ -3646,7 +3646,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Best effort. Messages you read in your phone's messaging app are marked read in Peppy, including after time away. SMS always counts; MMS counts when MMS sync is on. This needs SMS sync and SMS read access. Reading an SMS in Peppy can also mark it read on your phone, which needs notification access and Android 9 or later. Peppy never marks messages unread. This setting covers SMS and MMS only. It does not track RCS conversations in your messaging app. When marking SMS read on your phone, Peppy skips ambiguous or unseen conversations, and pending phone attempts expire after one day."
+            "value": "Best effort. Messages you read in your phone's messaging app are marked read in Peppy, including after time away. SMS always counts; MMS counts when MMS sync is on. This needs SMS sync and SMS read access. Reading an SMS in Peppy can also mark it read on your phone, which needs notification access and Android 9 or later. When marking SMS read on your phone, Peppy skips ambiguous or unseen conversations, and pending phone attempts expire after one day. While Google Messages is linked, RCS chats count too. A chat you read in Google Messages is marked read in Peppy, and a chat you read or mark as read in Peppy can be marked read in Google Messages. Marking a chat read in Google Messages can send a read receipt if read receipts are on there. Peppy never marks messages unread."
           }
         }
       }
@@ -5526,7 +5526,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Peppy can keep read status in step between your phone's messaging app and Peppy.\n\nFrom your phone: when you read an SMS or downloaded MMS in your messaging app, Peppy marks that one message read in Peppy and on your other devices. This only reads the message's read flag. It does not change your phone's messages, and dismissing a notification does not count as reading. It also catches up after time away, but only for messages Peppy already captured and still shows as unread. It needs SMS sync and SMS read access, and MMS needs MMS sync. Notification access is not needed. This covers SMS and MMS only. It does not track RCS messages in your messaging app.\n\nFrom Peppy: when you read an SMS in Peppy, Peppy can ask your phone's messaging app to use its own mark-read action. This is best effort, covers SMS only, and needs notification access and Android 9 or later. It updates the messaging app's read status for the whole conversation, and a message arriving at that moment, or an RCS message this setting does not track, may also be marked read. It acts only when exact message-time evidence is unambiguous; time is not a guaranteed conversation identity. Notification access can see all notifications, but this path inspects only the current default messaging app. Older reads in Peppy are not sent to your phone.\n\nRead status syncs encrypted through your configured server to your authorized devices, like your other messages. Peppy never marks messages unread."
+            "value": "Peppy can keep read status in step between your phone's messaging app and Peppy.\n\nFrom your phone: when you read an SMS or downloaded MMS in your messaging app, Peppy marks that one message read in Peppy and on your other devices. This only reads the message's read flag. It does not change your phone's messages, and dismissing a notification does not count as reading. It also catches up after time away, but only for messages Peppy already captured and still shows as unread. It needs SMS sync and SMS read access, and MMS needs MMS sync. Notification access is not needed.\n\nFrom Peppy: when you read an SMS in Peppy, Peppy can ask your phone's messaging app to use its own mark-read action. This SMS path is best effort and needs notification access and Android 9 or later. It updates the messaging app's read status for the whole conversation, and a message arriving at that moment, or an RCS message Peppy has not captured, may also be marked read, which can send a read receipt. It acts only when exact message-time evidence is unambiguous; time is not a guaranteed conversation identity. Notification access can see all notifications, but this path inspects only the current default messaging app. Older reads in Peppy are not sent to your phone.\n\nRCS chats, while Google Messages is linked: when you read an RCS chat in Google Messages, Peppy marks its messages read in Peppy and on your other devices. It also catches up for chats Google Messages already shows as read. When you read an RCS chat, or mark it as read, in Peppy on any of your devices, this phone asks Google Messages, through the link, to mark the whole chat read. It asks only when Peppy shows nothing unread in that chat and the link is connected. Chats your plugin rules mark as read are not sent. If read receipts are on in Google Messages, the other person, or the others in a group, may see that you read their messages. Peppy does not change that setting. This is best effort. Reads that wait more than a day, and reads from before this setting was on, are not sent.\n\nRead status syncs encrypted through your configured server to your authorized devices, like your other messages. Peppy never marks messages unread."
           }
         }
       }
