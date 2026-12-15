@@ -58,7 +58,7 @@ The report firewall in `otelcol-edge.yaml` never truncates. A value outside the 
 
 | File | Purpose |
 | --- | --- |
-| `docker-compose.yml` | The seven services. Memory limits total 5.5 GiB. |
+| `docker-compose.yml` | The six long-running services and two one-shot schema migrators. Long-running memory limits total 5.4 GiB. |
 | `.env.example` | Every variable with a documentation-only placeholder. Copy to `.env`. |
 | `haproxy.cfg.template` | Front door. Rendered outside the checkout to `HAPROXY_CFG_PATH` before deploy. |
 | `otelcol-edge.yaml` | Edge collector: OIDC receiver, anonymous report receiver, OTTL firewall. |
@@ -181,14 +181,22 @@ When the Docker daemon is reachable, it also runs:
 
 The suite creates and removes its own containers and network, so it leaves nothing behind.
 
+## Upgrades
+
+Keep the collector and both migrators on the versions the pinned SigNoz release ships with. Run
+the async migrator on every start, as the compose file does: a database that skipped async
+migrations can fail a later sync migration with a missing table. If that happens before the stack
+holds data worth keeping, remove the ClickHouse and ZooKeeper volumes, start again, and reapply
+the retention.
+
 ## Pinned images
 
 | Service | Image |
 | --- | --- |
 | HAProxy | `haproxy:3.2.9-alpine` |
 | Edge collector | `otel/opentelemetry-collector-contrib:0.167.0` |
-| SigNoz collector | `signoz/signoz-otel-collector:0.111.26` |
-| Schema migrator | `signoz/signoz-schema-migrator:0.111.24` |
+| SigNoz collector | `signoz/signoz-otel-collector:0.111.34` |
+| Schema migrators (sync and async) | `signoz/signoz-schema-migrator:0.111.34` |
 | Query/UI | `signoz/signoz:v0.76.2` |
 | ClickHouse | `clickhouse/clickhouse-server:24.1.2-alpine` |
 | ZooKeeper | `signoz/zookeeper:3.7.1` |

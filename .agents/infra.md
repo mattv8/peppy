@@ -195,6 +195,10 @@ configured with an ingest origin; without one, the UI hides both controls.
 - SigNoz keeps logs for 15 days by default (a ClickHouse TTL on
   `signoz_logs.logs_v2`). The Hosted privacy policy must state the configured
   retention; change both together.
+- Pin the SigNoz collector and both schema migrators to the versions the SigNoz
+  release ships with, and run the async migrator. An older migrator leaves the
+  metrics schema behind what the UI queries, and a database that skipped async
+  migrations fails a later sync migration with `UNKNOWN_TABLE`.
 - The Bitnami-based ZooKeeper image needs `ALLOW_ANONYMOUS_LOGIN` and a heap
   (`ZOO_HEAP_SIZE`) below its `mem_limit`; its 1 GiB default gets it killed
   during schema migration, which then fails with ZooKeeper connection loss.

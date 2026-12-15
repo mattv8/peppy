@@ -1,5 +1,6 @@
 # Single-LXC diagnostics stack: HAProxy -> otelcol-edge -> SigNoz collector -> ClickHouse,
-# plus the SigNoz query/UI. Memory limits total 5504 MiB (~5.4 GiB) to fit a 6 GiB LXC.
+# plus the SigNoz query/UI. Long-running memory limits total 5504 MiB (~5.4 GiB) to fit a 6 GiB
+# LXC; the two one-shot schema migrators add 128 MiB each while they run.
 #
 # Only HAProxy is published, and only on DIAGNOSTICS_BIND_IP. The SigNoz UI is bound to
 # SIGNOZ_UI_BIND_IP, which defaults to loopback: reach it through an SSH tunnel, or set the
@@ -55,7 +56,7 @@ services:
       retries: 20
 
   schema-migrator:
-    image: signoz/signoz-schema-migrator:0.111.24
+    image: signoz/signoz-schema-migrator:0.111.34
     mem_limit: 128m
     restart: "no"
     depends_on:
@@ -67,9 +68,23 @@ services:
       - --replication=true
       - --cluster-name=cluster
 
+  # Non-blocking migrations. A stack that never runs them cannot be upgraded in place.
+  schema-migrator-async:
+    image: signoz/signoz-schema-migrator:0.111.34
+    mem_limit: 128m
+    restart: "no"
+    depends_on:
+      schema-migrator:
+        condition: service_completed_successfully
+    command:
+      - async
+      - --dsn=tcp://clickhouse:9000
+      - --replication=true
+      - --cluster-name=cluster
+
   signoz-otel-collector:
     <<: *restart
-    image: signoz/signoz-otel-collector:0.111.26
+    image: signoz/signoz-otel-collector:0.111.34
     mem_limit: 512m
     command: ["--config", "/etc/otel/config.yaml"]
     depends_on:
