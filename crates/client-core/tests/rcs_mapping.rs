@@ -281,6 +281,418 @@ fn a_group_mms_in_another_thread_does_not_block_the_contacts_mapping() {
     assert_eq!(mapped_conversation(&client, THREAD_PEER), thread);
 }
 
+#[test]
+fn send_rebinds_a_polluted_carrier_mms_index_to_the_proven_thread() {
+    let gateway = send_gateway("rcs-mapping-polluted-index");
+    let clean = capture_thread_sms(
+        &gateway.client,
+        "clean",
+        "sms-clean",
+        Direction::Incoming,
+        THREAD_PEER,
+    );
+    let mms = capture_thread_mms(
+        &gateway.client,
+        "group",
+        "mms-group",
+        Direction::Incoming,
+        Some(THREAD_PEER),
+        &[THREAD_OWN, THREAD_OTHER],
+    );
+    assert_ne!(clean, mms);
+    let command = gateway.queue_text(clean, THREAD_PEER);
+    let conn = encrypted_mapping_connection(&gateway.config);
+    conn.execute(
+        "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+        rusqlite::params![THREAD_PEER, mms.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let (outcome, retired) = gateway
+        .client
+        .verify_rcs_send_mapping_with_retirement(&observation(THREAD_PEER, 1), command, 1_000)
+        .unwrap();
+    let RcsMappingOutcome::Mapped(mapping) = outcome else {
+        panic!("expected clean mapping, got {outcome:?}");
+    };
+    assert_eq!(mapping.conversation_id, clean);
+    assert!(!retired);
+    let conn = encrypted_mapping_connection(&gateway.config);
+    let indexed: String = conn
+        .query_row(
+            "SELECT conversation_id FROM addresses WHERE address=?",
+            [THREAD_PEER],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, clean.to_string());
+    let guarded: String = conn
+        .query_row(
+            "SELECT v FROM metadata WHERE k=?",
+            [format!("rcs_receive_guarded:{clean}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(guarded, "1");
+}
+
+#[test]
+fn send_does_not_rebind_an_index_with_link_mirror_authority() {
+    let gateway = send_gateway("rcs-mapping-link-index");
+    let clean = capture_thread_sms(
+        &gateway.client,
+        "clean",
+        "sms-clean",
+        Direction::Incoming,
+        THREAD_PEER,
+    );
+    let indexed = capture_thread_mms(
+        &gateway.client,
+        "group",
+        "mms-group",
+        Direction::Incoming,
+        Some(THREAD_PEER),
+        &[THREAD_OWN, THREAD_OTHER],
+    );
+    let command = gateway.queue_text(clean, THREAD_PEER);
+    let conn = encrypted_mapping_connection(&gateway.config);
+    conn.execute(
+        "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+        rusqlite::params![THREAD_PEER, indexed.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO rcs_mirror_ids(mirror_id,conversation_id,source,message_id,recorded_at_ms) VALUES('mirror',?,'link','message',1)",
+        [indexed.to_string()],
+    ).unwrap();
+    drop(conn);
+    let outcome = gateway
+        .client
+        .verify_rcs_send_mapping(&observation(THREAD_PEER, 1), command, 1_000)
+        .unwrap();
+    assert_eq!(
+        outcome,
+        RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationAmbiguous)
+    );
+}
+
+#[test]
+fn send_reconciles_proven_aliases_but_preserves_uncertain_regional_holders() {
+    for (alias, provenance, linked, should_refuse, should_rebind) in [
+        ("+1 (202) 555-0123", None, false, false, true),
+        ("+1 (202) 555-0123", None, true, true, false),
+        ("2025550123", None, false, false, false),
+        ("2025550123", Some("GB"), false, false, false),
+        ("2025550123", Some("US"), false, false, true),
+        ("2025550123", Some("US"), true, true, false),
+    ] {
+        let gateway = send_gateway("rcs-alias-plan");
+        let clean = capture_thread_sms(
+            &gateway.client,
+            "clean",
+            "sms-clean",
+            Direction::Incoming,
+            THREAD_PEER,
+        );
+        let other = capture_thread_mms(
+            &gateway.client,
+            "group",
+            "mms-group",
+            Direction::Incoming,
+            Some(THREAD_PEER),
+            &[THREAD_OWN, THREAD_OTHER],
+        );
+        let command = gateway.queue_text(clean, THREAD_PEER);
+        let conn = encrypted_mapping_connection(&gateway.config);
+        conn.execute(
+            "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+            rusqlite::params![THREAD_PEER, clean.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+            rusqlite::params![alias, other.to_string()],
+        )
+        .unwrap();
+        if let Some(provenance) = provenance {
+            conn.execute(
+                "INSERT OR REPLACE INTO metadata(k,v) VALUES(?,?)",
+                rusqlite::params![
+                    format!("conversation_counterpart_region:{other}"),
+                    provenance
+                ],
+            )
+            .unwrap();
+        } else {
+            conn.execute(
+                "DELETE FROM metadata WHERE k=?",
+                [format!("conversation_counterpart_region:{other}")],
+            )
+            .unwrap();
+        }
+        if linked {
+            conn.execute(
+                "INSERT INTO rcs_mirror_ids(mirror_id,conversation_id,source,message_id,recorded_at_ms) VALUES('mirror',?,'link','message',1)",
+                [other.to_string()],
+            ).unwrap();
+        }
+        let mut observed = observation(THREAD_PEER, 1);
+        observed.identity_region = "US".into();
+        let outcome = gateway
+            .client
+            .verify_rcs_send_mapping(&observed, command, 1_000)
+            .unwrap();
+        if should_refuse {
+            assert_eq!(
+                outcome,
+                RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationAmbiguous),
+                "{alias} {provenance:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, RcsMappingOutcome::Mapped(_)),
+                "{alias} {provenance:?}: {outcome:?}"
+            );
+        }
+        let stored: String = conn
+            .query_row(
+                "SELECT conversation_id FROM addresses WHERE address=?",
+                [alias],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            if should_rebind { clean } else { other }.to_string(),
+            "{alias} {provenance:?}"
+        );
+        if alias.starts_with('+') && should_rebind {
+            let captured = gateway
+                .client
+                .capture_incoming(IncomingSms {
+                    conversation_id: None,
+                    sender_address: alias.into(),
+                    body: "alias lookup".into(),
+                    provider_message_id: Some("alias-lookup".into()),
+                    imported: true,
+                })
+                .unwrap();
+            assert_eq!(captured.conversation_id, clean);
+        }
+    }
+}
+
+#[test]
+fn raw_send_does_not_overwrite_a_protected_international_holder() {
+    let gateway = send_gateway("rcs-raw-alias");
+    let clean = capture_in_conversation(&gateway.client, "2025550123", "raw");
+    let other = capture_thread_mms(
+        &gateway.client,
+        "group",
+        "group",
+        Direction::Incoming,
+        Some(THREAD_PEER),
+        &[THREAD_OWN, THREAD_OTHER],
+    );
+    let command = gateway.queue_text(clean, "2025550123");
+    let conn = encrypted_mapping_connection(&gateway.config);
+    conn.execute(
+        "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+        rusqlite::params![THREAD_PEER, other.to_string()],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM addresses WHERE address=?", ["2025550123"])
+        .unwrap();
+    conn.execute("INSERT INTO rcs_mirror_ids(mirror_id,conversation_id,source,message_id,recorded_at_ms) VALUES('mirror',?,'link','message',1)", [other.to_string()]).unwrap();
+    let _ = gateway
+        .client
+        .verify_rcs_send_mapping(&observation("2025550123", 1), command, 1_000)
+        .unwrap();
+    let holder: String = conn
+        .query_row(
+            "SELECT conversation_id FROM addresses WHERE address=?",
+            [THREAD_PEER],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(holder, other.to_string());
+}
+
+#[test]
+fn send_refuses_an_unlinked_index_holder_with_a_pending_merge() {
+    let gateway = send_gateway("rcs-alias-pending-merge");
+    let clean = capture_thread_sms(
+        &gateway.client,
+        "clean",
+        "clean",
+        Direction::Incoming,
+        THREAD_PEER,
+    );
+    let other = capture_thread_mms(
+        &gateway.client,
+        "group",
+        "group",
+        Direction::Incoming,
+        Some(THREAD_PEER),
+        &[THREAD_OWN, THREAD_OTHER],
+    );
+    let command = gateway.queue_text(clean, THREAD_PEER);
+    let conn = encrypted_mapping_connection(&gateway.config);
+    conn.execute(
+        "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+        rusqlite::params![THREAD_PEER, other.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_merge_jobs(source_id,target_id,cursor) VALUES(?,?,0)",
+        rusqlite::params![other.to_string(), ConversationId::new().to_string()],
+    )
+    .unwrap();
+    let outcome = gateway
+        .client
+        .verify_rcs_send_mapping(&observation(THREAD_PEER, 1), command, 1_000)
+        .unwrap();
+    assert_eq!(
+        outcome,
+        RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationAmbiguous)
+    );
+}
+
+#[test]
+fn secondary_alias_pending_merge_does_not_retire_command() {
+    let gateway = send_gateway("rcs-secondary-pending-merge");
+    let clean = capture_thread_sms(
+        &gateway.client,
+        "clean",
+        "clean",
+        Direction::Incoming,
+        THREAD_PEER,
+    );
+    let mms_polluted = capture_thread_mms(
+        &gateway.client,
+        "mms-group",
+        "mms-group",
+        Direction::Incoming,
+        Some(THREAD_PEER),
+        &[THREAD_OWN, THREAD_OTHER],
+    );
+    let merging_holder = capture_thread_sms(
+        &gateway.client,
+        "merging",
+        "merging",
+        Direction::Incoming,
+        "+1 (202) 555-0123",
+    );
+    let command = gateway.queue_text(clean, THREAD_PEER);
+    let conn = encrypted_mapping_connection(&gateway.config);
+    conn.execute(
+        "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+        rusqlite::params![THREAD_PEER, mms_polluted.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+        rusqlite::params!["+1 (202) 555-0123", merging_holder.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_merge_jobs(source_id,target_id,cursor) VALUES(?,?,0)",
+        rusqlite::params![
+            merging_holder.to_string(),
+            ConversationId::new().to_string()
+        ],
+    )
+    .unwrap();
+    let (outcome, retired) = gateway
+        .client
+        .verify_rcs_send_mapping_with_retirement(&observation(THREAD_PEER, 1), command, 1_000)
+        .unwrap();
+    assert_eq!(
+        (outcome, retired),
+        (
+            RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationAmbiguous),
+            false
+        )
+    );
+    let db_retired: bool = conn
+        .query_row(
+            "SELECT retired FROM command_ledger WHERE command_id=?",
+            [command.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!db_retired);
+}
+
+#[test]
+fn send_reconciles_and_protects_whitespace_prefixed_international_aliases() {
+    for (alias, protected, should_refuse, should_rebind) in [
+        ("  \t+1 (202) 555-0123", true, true, false),
+        ("  \t+1 (202) 555-0123", false, false, true),
+    ] {
+        let gateway = send_gateway("rcs-ws-intl-alias");
+        let clean = capture_thread_sms(
+            &gateway.client,
+            "clean",
+            "clean",
+            Direction::Incoming,
+            THREAD_PEER,
+        );
+        let holder = capture_thread_mms(
+            &gateway.client,
+            "group",
+            "group",
+            Direction::Incoming,
+            Some(THREAD_PEER),
+            &[THREAD_OWN, THREAD_OTHER],
+        );
+        let command = gateway.queue_text(clean, THREAD_PEER);
+        let conn = encrypted_mapping_connection(&gateway.config);
+        conn.execute(
+            "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+            rusqlite::params![THREAD_PEER, clean.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+            rusqlite::params![alias, holder.to_string()],
+        )
+        .unwrap();
+        if protected {
+            conn.execute(
+                "INSERT INTO rcs_mirror_ids(mirror_id,conversation_id,source,message_id,recorded_at_ms) VALUES('mirror',?,'link','message',1)",
+                [holder.to_string()],
+            )
+            .unwrap();
+        }
+        let outcome = gateway
+            .client
+            .verify_rcs_send_mapping(&observation(THREAD_PEER, 1), command, 1_000)
+            .unwrap();
+        if should_refuse {
+            assert_eq!(
+                outcome,
+                RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationAmbiguous)
+            );
+        } else {
+            assert!(
+                matches!(outcome, RcsMappingOutcome::Mapped(ref mapping) if mapping.conversation_id == clean)
+            );
+        }
+        let stored_holder: String = conn
+            .query_row(
+                "SELECT conversation_id FROM addresses WHERE address=?",
+                [alias],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored_holder,
+            if should_rebind { clean } else { holder }.to_string()
+        );
+    }
+}
+
 /// Without the SIM's recorded number, the other address of a received MMS may be a third party.
 #[test]
 fn a_received_mms_addressed_to_an_unrecorded_number_is_not_bound() {

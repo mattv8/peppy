@@ -2118,31 +2118,8 @@ impl Client {
         let (conn, ctx) = store.parts();
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let command = pending_command_message(&transaction, active_epoch, command_id)?;
-        let (outcome, non_withdrawing_conflict) =
+        let (outcome, terminal) =
             rcs_mapping::verify_and_store_for_send(&transaction, observation, &command, now_ms)?;
-        let terminal = match &outcome {
-            RcsMappingOutcome::Refused(RcsMappingRefusal::MappingConflict) => {
-                non_withdrawing_conflict
-            }
-            RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationAmbiguous) => {
-                let indexed = match command.recipients.as_slice() {
-                    [recipient] => rcs_mapping::canonical_recipient(recipient)
-                        .map(|p| rcs_mapping::indexed_conversation(&transaction, &p))
-                        .transpose()?
-                        .flatten(),
-                    _ => None,
-                };
-                match indexed {
-                    Some(indexed) => conversation_merge::threads_cannot_converge_to_command(
-                        &transaction,
-                        command.record.conversation_id,
-                        indexed,
-                    )?,
-                    None => false,
-                }
-            }
-            _ => false,
-        };
         let retired = terminal && command_is_strictly_unattempted(&transaction, command_id)?;
         if retired {
             phone_rules::settle::retire_never_attempted(&transaction, &ctx, command_id)?;
@@ -13871,6 +13848,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
     mms_identity::install_query_indexes(conn)?;
     install_snapshot_apply_index(conn)?;
     install_conversation_query_indexes(conn)?;
+    rcs_mapping::initialize_address_aliases(conn)?;
     contact_resolution::install_dirty_triggers(conn)?;
     adopt_search_backfill_counter(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
