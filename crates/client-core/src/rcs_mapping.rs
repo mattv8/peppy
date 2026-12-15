@@ -1124,7 +1124,19 @@ fn indexed_thread(
     let mut region = None;
     let mut own_addresses = crate::conversation_match::OwnAddressCache::new();
     let mut anchored = false;
-    let mut statement = conn.prepare("SELECT payload FROM messages WHERE conversation_id=?")?;
+    let has_effective_id: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='effective_conversation_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    let sql = if has_effective_id {
+        "SELECT payload FROM messages WHERE conversation_id=?1
+         UNION ALL
+         SELECT payload FROM messages WHERE effective_conversation_id=?1 AND conversation_id<>?1"
+    } else {
+        "SELECT payload FROM messages WHERE conversation_id=?1"
+    };
+    let mut statement = conn.prepare(sql)?;
     let rows = statement.query_map([conversation_id.to_string()], |row| row.get::<_, String>(0))?;
     for row in rows {
         let payload: crate::MessagePayload = crate::decode(row?.as_bytes())?;
@@ -2326,6 +2338,52 @@ mod tests {
             mapping_revision: 1,
             link_state: RcsLinkState::Linked,
         }
+    }
+
+    #[test]
+    fn indexed_thread_anchors_on_merged_child_message() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages(conversation_id TEXT NOT NULL,effective_conversation_id TEXT NOT NULL,payload TEXT NOT NULL);
+             CREATE TABLE conversation_group_members(conversation_id TEXT NOT NULL,canonical_address TEXT NOT NULL);",
+        ).unwrap();
+        let survivor = ConversationId::new();
+        let child = ConversationId::new();
+        let payload = MessagePayload {
+            reply_to: None,
+            record: MessageRecord {
+                message_id: MessageId::new(),
+                conversation_id: child,
+                source_sequence: SourceSequence(1),
+                attachments: Vec::new(),
+            },
+            source_device_id: DeviceId::new(),
+            provider_message_id: None,
+            sender_address: Some("+12025550123".into()),
+            recipients: Vec::new(),
+            subject: None,
+            body: String::new(),
+            transport: Transport::Sms,
+            direction: Direction::Incoming,
+            rcs_capture: false,
+            imported: true,
+            sent_at_ms: None,
+            ordered_at_ms: None,
+            mms_context: None,
+        };
+        conn.execute(
+            "INSERT INTO messages VALUES(?,?,?)",
+            params![
+                child.to_string(),
+                survivor.to_string(),
+                serde_json::to_string(&payload).unwrap()
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            indexed_thread(&conn, survivor, "+12025550123").unwrap(),
+            IndexedThread::OneToOne
+        ));
     }
 
     #[test]

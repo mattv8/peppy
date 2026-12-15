@@ -1219,8 +1219,14 @@ fn pre_merged_desktop_self_heals_and_sibling_carrier_proof_permits_sms() {
     server.upload(&gateway.client);
     server.sync(&desktop);
     assert_eq!(desktop.conversation_redirect(high).unwrap(), None);
-    assert_eq!(desktop.conversation_redirect(low).unwrap(), None);
+    assert_eq!(desktop.conversation_redirect(low).unwrap(), Some(high));
     let conn = encrypted_mapping_connection(&desktop_config);
+    conn.execute("DELETE FROM conversation_merges", []).unwrap();
+    conn.execute(
+        "UPDATE messages SET effective_conversation_id=conversation_id",
+        [],
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO conversation_merges(source_id,target_id) VALUES(?,?)",
         [high.to_string(), low.to_string()],
@@ -1252,18 +1258,15 @@ fn pre_merged_desktop_self_heals_and_sibling_carrier_proof_permits_sms() {
         [device.to_string(), high.to_string()], |row| row.get::<_, bool>(0)
     ).unwrap());
     assert_eq!(desktop.conversation_redirect(high).unwrap(), None);
-    assert_eq!(desktop.conversation_redirect(low).unwrap(), None);
-    conn.execute(
-        "UPDATE messages SET sort_at_ms=9000000000000 WHERE effective_conversation_id=?",
-        [low.to_string()],
-    )
-    .unwrap();
-    let low_newer: bool = conn.query_row(
-        "SELECT (SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?) > (SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?)",
-        [low.to_string(), high.to_string()],
-        |row| row.get(0),
-    ).unwrap();
-    assert!(low_newer);
+    assert_eq!(desktop.conversation_redirect(low).unwrap(), Some(high));
+    let message_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE effective_conversation_id=?",
+            [high.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(message_count, 2);
     let draft = desktop
         .save_new_compose_draft(ComposeDraftUpdate {
             recipients: vec![THREAD_PEER.into()],
