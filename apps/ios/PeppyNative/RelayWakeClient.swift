@@ -95,6 +95,7 @@ public actor RelayWakeClient {
     private let identity: RelayWakeIdentity
     private let supportsCandidates: Bool
     private let now: @Sendable () -> Date
+    private var diagnostics: DiagnosticsLog?
 
     public enum RegistrationPhase: String, Sendable {
         case idle
@@ -270,6 +271,11 @@ public actor RelayWakeClient {
         return try pending() != nil
     }
 
+    /// Opt-in numeric wake outcomes. Nothing is recorded until a recorder is attached.
+    public func setDiagnostics(_ log: DiagnosticsLog?) {
+        diagnostics = log
+    }
+
     public func isBound(to expected: RelayWakeIdentity, relayOrigin: String) -> Bool {
         identity == expected && origin.serialized == relayOrigin
     }
@@ -323,7 +329,13 @@ public actor RelayWakeClient {
     }
 
     private func publish(route: RelayWakeRoute) async throws -> Bool {
-        try await publisher.publish(routeId: route.routeId, wakeCredential: route.wakeCredential)
+        do {
+            try await publisher.publish(routeId: route.routeId, wakeCredential: route.wakeCredential)
+        } catch {
+            try? await diagnostics?.record(event: DiagnosticEvent.wakeHint.rawValue, fields: [.outcome: 2])
+            throw error
+        }
+        try? await diagnostics?.record(event: DiagnosticEvent.wakeHint.rawValue, fields: [.outcome: 1])
         // An opt-out while publish was suspended wins. Requeue this exact route so a stale PUT
         // cannot leave a replacement UUID published.
         guard try self.route()?.routeId == route.routeId else {

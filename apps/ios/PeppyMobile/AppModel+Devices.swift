@@ -112,6 +112,7 @@ import PeppyNative
     func revokeDevice(_ id: String) async {
         await run(.disconnecting) { try await $0.revokeDevice(id) }
         await refreshDevices()
+        await refreshDiagnosticsState()
     }
 
     func deleteVault() async {
@@ -119,11 +120,14 @@ import PeppyNative
         await prepareIdentityTeardown()
         await run(.disconnecting) { try await $0.deleteVault(vaultId: vault) }
         await finishIdentityTeardownIfGone()
+        await refreshDiagnosticsState()
     }
 
     func prepareIdentityTeardown() async {
         clearAttachmentStorage()
         stopForegroundReachability()
+        await diagnostics.wipeOnLifecycleEnd()
+        await refreshDiagnosticsState()
         wakeFence.preferenceChanged()
         wakeEnrollmentBinding = nil
         let retiringRelay = relay

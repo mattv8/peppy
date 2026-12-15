@@ -53,6 +53,7 @@ final class PushWakeDelegate: NSObject, UIApplicationDelegate {
             guard !Task.isCancelled else { lifecycle.finish(false); return }
             let model = Self.model
             let succeeded: Bool
+            let hint: WakeHintKind
             switch kind {
             case "challenge":
                 let value = peppy["value"] as? String ?? ""
@@ -60,17 +61,28 @@ final class PushWakeDelegate: NSObject, UIApplicationDelegate {
                 // identity/runtime first so an otherwise valid challenge is not discarded.
                 await model?.reconcileWakeRegistration()
                 succeeded = (try? await model?.relay?.confirm(challenge: value)) ?? false
+                hint = .challenge
             case "wake":
                 // Both passes are bounded by their native coordinators; cancellation propagates on expiry.
                 let synced = await model?.wakeSync() ?? false
                 let contactsDone = await model?.wakeContacts() ?? true
                 succeeded = synced || contactsDone
-            default: succeeded = false
+                hint = .wake
+            default:
+                lifecycle.finish(false)
+                return
             }
+            await model?.recordWakeHintDiagnostic(kind: hint.rawValue, outcome: succeeded ? 1 : 0)
             lifecycle.finish(succeeded)
         }
         cancellation.install(task)
     }
+}
+
+/// Integer codes for diagnostics; the wake payload's strings and values are never recorded.
+private enum WakeHintKind: Int {
+    case wake = 1
+    case challenge = 2
 }
 
 /// UIKit's completion closure is not `Sendable`; keep it behind this one-shot-safe wrapper before

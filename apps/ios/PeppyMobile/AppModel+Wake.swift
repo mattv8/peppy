@@ -144,6 +144,7 @@ import PeppyNative
             } else {
                 let publisher = try await session.capturedRelayWakeRoutePublisher()
                 selectedRelay = RelayWakeClient(origin: target.origin, transport: URLSessionTransport(), secure: KeychainSecureStore(), publisher: publisher, identity: wakeIdentity, supportsCandidates: supportsCandidates)
+                await selectedRelay.setDiagnostics(diagnostics.recorder)
                 try await selectedRelay.migrateLegacyRouteIfNeeded()
             }
             // Every enabled reconcile reactivates this identity's context, including a bound client

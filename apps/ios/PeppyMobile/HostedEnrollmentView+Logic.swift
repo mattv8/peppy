@@ -14,6 +14,8 @@ import PeppyNative
     func initialize() async {
         do {
             let client = try HostedAccountClient()
+            await client.setDiagnostics(model.diagnostics.recorder)
+            await client.setDiagnosticsController(model.diagnostics)
             self.client = client
             await refreshAccount()
         } catch {

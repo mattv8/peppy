@@ -16,6 +16,7 @@ extension NativeSession {
         syncing = true
         defer { syncing = false }
         let identity = record.identity
+        let started = Date()
         do {
             let server = try observedServer(identity)
             var retentionMeter = RequestMeter(limit: min(8, budget.maxRequests))
@@ -24,9 +25,17 @@ extension NativeSession {
             registerDeviceHintIfContactsReady()
             _ = try await retentionPass(client: client, server: server, identity: identity, meter: &retentionMeter, allowReadyAdvertisement: true)
             refreshCount()
+            await recordDiagnostic(.foregroundSync, fields: [
+                .durationMs: Self.elapsedMs(since: started),
+                .count: Int64(report.journaled + report.uploaded),
+                .outcome: 1,
+            ])
             return report
         } catch {
-            throw ClientError.wrap(error)
+            let wrapped = ClientError.wrap(error)
+            if wrapped == .unauthorized { await diagnosticsController?.wipeOnLifecycleEnd() }
+            await recordDiagnostic(.foregroundSync, fields: [.durationMs: Self.elapsedMs(since: started), .outcome: 2])
+            throw wrapped
         }
     }
 
@@ -71,7 +80,13 @@ extension NativeSession {
         syncing = true
         defer { syncing = false }
         var meter = RequestMeter(limit: 1)
-        try await observedServer(record.identity).probe(meter: &meter)
+        do {
+            try await observedServer(record.identity).probe(meter: &meter)
+        } catch let error where ClientError.wrap(error) == .unauthorized {
+            // A rejected credential while locked is terminal for diagnostics auto-share too.
+            if self.record?.identity == record.identity { await diagnosticsController?.wipeOnLifecycleEnd() }
+            throw ClientError.unauthorized
+        }
     }
 
     public func serverReachability() -> ServerReachabilityState { reachability.state }

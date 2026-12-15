@@ -66,7 +66,16 @@ struct DeviceView: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             model.observeContactChanges(phase == .active)
             model.setForegroundActive(phase == .active)
-            if phase == .background { model.scheduleContactsBackgroundWork() }
+            if phase == .background {
+                model.scheduleContactsBackgroundWork()
+                Task {
+                    await model.refreshDiagnosticsState()
+                    model.scheduleDiagnosticsBackgroundWork()
+                }
+            }
+        }
+        .onChange(of: model.diagnosticsState.autoShareEnabled) { _, _ in
+            model.scheduleDiagnosticsBackgroundWork()
         }
         .fullScreenCover(isPresented: $showingHostedEnrollment, onDismiss: {
             guard opensPhoneScannerAfterHostedDismissal else { return }
@@ -584,7 +593,11 @@ struct DeviceView: View {
         let client = hostedAccountClient ?? (try? HostedAccountClient())
         hostedAccountClient = client
         guard let client else { return }
-        Task { try? await client.renewSessionOnUserInteraction() }
+        Task {
+            await client.setDiagnostics(model.diagnostics.recorder)
+            await client.setDiagnosticsController(model.diagnostics)
+            try? await client.renewSessionOnUserInteraction()
+        }
     }
 
     @ViewBuilder private var activityAndError: some View {
