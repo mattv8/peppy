@@ -190,7 +190,10 @@ Android classes named in `AndroidManifest.xml` and WorkManager worker classes st
 - Feature switches express user intent, not permission grants. Turning a
   sensitive feature on first opens a Peppy consent bottom sheet with the full
   relevant disclosure, a Privacy Policy link and scope, and explicit agree and
-  decline actions. Keep the existing SMS/MMS/notification disclosures unchanged.
+  decline actions. Keep the existing SMS/MMS/notification disclosures unchanged,
+  except the read-status disclosure, which the owner approved on 2026-12-15 to
+  cover RCS chats while Google Messages is linked. It states that marking read
+  can send a read receipt.
   A privacy policy supplements this disclosure; it does not replace it.
 - Declining, dismissing or leaving a consent flow requests nothing and changes
   nothing. Request OS access only after agreement; enable only after the grant
