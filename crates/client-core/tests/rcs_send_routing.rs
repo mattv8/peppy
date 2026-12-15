@@ -789,3 +789,202 @@ fn accepted_snapshot_uses_resolved_conversation() {
         Some(f.rcs)
     );
 }
+
+#[test]
+fn unbootstrapped_sends_rebind_after_gateway_capture_unmerge() {
+    for send_again in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new();
+        let sender_config = config(&dir, "sender", &vault);
+        let gateway_config = config(&dir, "gateway", &vault);
+        let other_config = config(&dir, "other", &vault);
+        let sender = unlocked(&sender_config, &vault);
+        let gateway = unlocked(&gateway_config, &vault);
+        let low: ConversationId = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let high: ConversationId = "ffffffff-ffff-4fff-8fff-ffffffffffff".parse().unwrap();
+        for (id, row) in [(low, "low"), (high, "high")] {
+            gateway
+                .capture_incoming(IncomingSms {
+                    conversation_id: Some(id),
+                    sender_address: PEER.into(),
+                    ..incoming(row, row)
+                })
+                .unwrap();
+        }
+        let mut server = Server::default();
+        server.upload(&gateway);
+        server.sync(&sender);
+        while sender.converge_conversations(100).unwrap() {}
+        while gateway.converge_conversations(100).unwrap() {}
+        assert_eq!(sender.conversation_redirect(high).unwrap(), Some(low));
+        assert_eq!(gateway.conversation_redirect(high).unwrap(), Some(low));
+
+        let captured = gateway
+            .capture_incoming_mms(IncomingMms {
+                conversation_id: Some(high),
+                sender_address: PEER.into(),
+                body: "carrier mirror".into(),
+                provider_message_id: Some("mirror".into()),
+                imported: true,
+                attachment_ids: vec![],
+                recipients: vec![],
+                subject: None,
+            })
+            .unwrap();
+        let db = rusqlite::Connection::open(&gateway_config.database_path).unwrap();
+        let key: String = DB_KEY.iter().map(|byte| format!("{byte:02x}")).collect();
+        db.execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))
+            .unwrap();
+        let sender_db = rusqlite::Connection::open(&sender_config.database_path).unwrap();
+        sender_db
+            .execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))
+            .unwrap();
+        let desktop_index: String = sender_db
+            .query_row(
+                "SELECT conversation_id FROM addresses WHERE address=?",
+                [PEER],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(desktop_index, low.to_string());
+        let metadata_exists: bool = sender_db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM rcs_conversation_metadata WHERE conversation_id=?)",
+                [low.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!metadata_exists);
+        db.execute(
+            "INSERT INTO rcs_mirror_ids(mirror_id,conversation_id,source,message_id,recorded_at_ms) VALUES('mirror',?,'capture',?,1)",
+            rusqlite::params![high.to_string(), captured.message_id.to_string()],
+        ).unwrap();
+        while gateway.converge_conversations(100).unwrap() {}
+        assert_eq!(gateway.conversation_redirect(high).unwrap(), None);
+        db.execute(
+            "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+            rusqlite::params![PEER, high.to_string()],
+        )
+        .unwrap();
+        assert_eq!(gateway.rcs_mapping(low).unwrap(), None);
+        assert!(
+            sender
+                .rcs_eligibility_projection(low, gateway_config.device_id, 1_000)
+                .unwrap()
+                .is_none()
+        );
+        let queued = if send_again {
+            let original = sender
+                .queue_send(peer_sms(low, "retry"), route(&other_config))
+                .unwrap();
+            sender
+                .send_again(original.message_id, route(&gateway_config))
+                .unwrap()
+        } else {
+            let draft = sender.create_compose_draft(Some(low)).unwrap();
+            let draft = sender
+                .save_compose_draft(
+                    draft.draft_id,
+                    draft.revision,
+                    ComposeDraftUpdate {
+                        text: "hello".into(),
+                        recipients: vec![PEER.into()],
+                        attachment_ids: vec![],
+                        route: Some(route(&gateway_config)),
+                        group_name: None,
+                    },
+                )
+                .unwrap();
+            sender
+                .send_compose_draft_with_options(draft.draft_id, draft.revision, Default::default())
+                .unwrap()
+        };
+        assert_eq!(queued.conversation_id, low);
+        server.upload(&sender);
+        server.sync(&gateway);
+        let (outcome, retired) = gateway
+            .verify_rcs_send_mapping_with_retirement(&observation(), queued.command_id, 1_000)
+            .unwrap();
+        let RcsMappingOutcome::Mapped(mapping) = outcome else {
+            panic!("unexpected mapping: {outcome:?}")
+        };
+        assert!(!retired);
+        assert_eq!(mapping.conversation_id, low);
+        assert_eq!(mapping.google_conversation_id, "conversation-local");
+        assert_eq!(gateway.rcs_mapping(low).unwrap(), Some(mapping.clone()));
+        assert_eq!(
+            gateway
+                .resolve_rcs_bootstrap_conversation(PEER, "conversation-local")
+                .unwrap(),
+            RcsBootstrapResolution::Resolved {
+                conversation_id: low
+            }
+        );
+        let indexed: String = db
+            .query_row(
+                "SELECT conversation_id FROM addresses WHERE address=?",
+                [PEER],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed, low.to_string());
+        let guard: String = db
+            .query_row(
+                "SELECT v FROM metadata WHERE k=?",
+                [format!("rcs_receive_guarded:{low}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(guard, mapping.mapping_revision.to_string());
+        gateway
+            .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, 1_000, 1_000)
+            .unwrap();
+        assert!(
+            gateway
+                .pending_native_rcs_commands()
+                .unwrap()
+                .iter()
+                .any(|pending| pending.command_id == queued.command_id)
+        );
+        gateway
+            .publish_rcs_capability(
+                &RcsLinkStatusEvent {
+                    gateway_device_id: gateway_config.device_id,
+                    state: RcsCapabilityState::Linked,
+                    availability: true,
+                    health: true,
+                    phone_responsive: true,
+                    observed_at_ms: 1_000,
+                    capability_revision: 2,
+                    feature_bits: 1,
+                    linked_since_ms: Some(1_000),
+                },
+                &[RcsEligibilityProjection {
+                    conversation_id: low,
+                    gateway_device_id: gateway_config.device_id,
+                    eligibility: RcsEligibility::Eligible,
+                    feature_bits: 1,
+                    mapping_revision: 1,
+                    observed_at_ms: 1_000,
+                }],
+                1_000,
+            )
+            .unwrap();
+        server.upload(&gateway);
+        server.sync(&sender);
+        assert_eq!(
+            sender
+                .resolved_rcs_eligibility_projection(low, gateway_config.device_id, 1_000)
+                .unwrap()
+                .unwrap()
+                .eligibility,
+            RcsEligibility::Eligible
+        );
+        assert_eq!(
+            sender
+                .resolve_send_conversation_for_route(low, &[PEER.into()], &route(&gateway_config))
+                .unwrap(),
+            low
+        );
+    }
+}

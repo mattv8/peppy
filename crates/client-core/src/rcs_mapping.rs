@@ -171,8 +171,7 @@ pub(crate) fn verify_and_store(
 
 /// Verifies the bound target of one pending command. The mapping is stored on the command's own
 /// conversation, and only when its single recipient is the chat's participant. The thread's
-/// contents never decide the send; they are read once afterwards to decide whether the link may
-/// also receive into it.
+/// contents prove the destination when any proven address alias points elsewhere.
 pub(crate) fn verify_and_store_for_send(
     conn: &Connection,
     observation: &RcsMappingObservation,
@@ -200,12 +199,12 @@ fn verify_and_store_at_with_kind(
     if let Some(refusal) = advance_context(conn, observation, now_ms)? {
         return Ok((RcsMappingOutcome::Refused(refusal), false));
     }
-    let outcome = verify(conn, observation, command, now_ms)?;
+    let (outcome, plan, retirable) = verify_with_plan(conn, observation, command, now_ms)?;
     let RcsMappingOutcome::Mapped(mapping) = &outcome else {
         if refusal_withdraws_mappings(&outcome, command.is_some()) {
             invalidate_for_refusal(conn, observation, refusal_code(&outcome))?;
         }
-        return Ok((outcome, false));
+        return Ok((outcome, retirable));
     };
     // A conversation is either a 1:1 or a group mapping, never both (B2).
     if crate::rcs_group::has_group_mapping(conn, mapping.conversation_id)? {
@@ -215,6 +214,17 @@ fn verify_and_store_at_with_kind(
         ));
     }
     put(conn, mapping)?;
+    if let Some(plan) = plan {
+        for (address, holder) in plan.addresses {
+            if holder != Some(mapping.conversation_id) {
+                conn.execute(
+                    "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+                    params![address, mapping.conversation_id.to_string()],
+                )?;
+            }
+        }
+        drain_pending_international_aliases(conn)?;
+    }
     let thread_guarded = match command {
         None => true,
         Some(_) => matches!(
@@ -323,28 +333,34 @@ fn refusal_code(outcome: &RcsMappingOutcome) -> &'static str {
     }
 }
 
-fn verify(
+fn verify_with_plan(
     conn: &Connection,
     observation: &RcsMappingObservation,
     command: Option<&crate::MessagePayload>,
     now_ms: i64,
-) -> Result<RcsMappingOutcome, Error> {
+) -> Result<(RcsMappingOutcome, Option<SendAddressPlan>, bool), Error> {
     if !is_fresh(now_ms, observation.observed_at_ms) {
-        return Ok(RcsMappingOutcome::Refused(
-            RcsMappingRefusal::StaleObservation,
+        return Ok((
+            RcsMappingOutcome::Refused(RcsMappingRefusal::StaleObservation),
+            None,
+            false,
         ));
     }
     if observation.google_candidate_count != 1
         || !observation.native_evidence.lookup_complete
         || observation.native_evidence.google_candidate_count != 1
     {
-        return Ok(RcsMappingOutcome::Refused(
-            RcsMappingRefusal::GoogleConversationAmbiguous,
+        return Ok((
+            RcsMappingOutcome::Refused(RcsMappingRefusal::GoogleConversationAmbiguous),
+            None,
+            false,
         ));
     }
     if observation.link_state != RcsLinkState::Linked {
-        return Ok(RcsMappingOutcome::Refused(
-            RcsMappingRefusal::LinkUnavailable,
+        return Ok((
+            RcsMappingOutcome::Refused(RcsMappingRefusal::LinkUnavailable),
+            None,
+            false,
         ));
     }
     if observation.google_conversation_id.is_empty()
@@ -356,27 +372,33 @@ fn verify(
         || observation.selected_sim_id.is_empty()
         || observation.identity_region.is_empty()
     {
-        return Ok(RcsMappingOutcome::Refused(
-            RcsMappingRefusal::IneligibleConversation,
+        return Ok((
+            RcsMappingOutcome::Refused(RcsMappingRefusal::IneligibleConversation),
+            None,
+            false,
         ));
     }
 
     let own_identity = match canonical_e164(&observation.selected_sim_own_identity) {
         Some(identity) => identity,
         None => {
-            return Ok(RcsMappingOutcome::Refused(
-                RcsMappingRefusal::InvalidIdentity,
+            return Ok((
+                RcsMappingOutcome::Refused(RcsMappingRefusal::InvalidIdentity),
+                None,
+                false,
             ));
         }
     };
     let visible = match validated_visible_participants(observation) {
         Ok(visible) => visible,
-        Err(reason) => return Ok(RcsMappingOutcome::Refused(reason)),
+        Err(reason) => return Ok((RcsMappingOutcome::Refused(reason), None, false)),
     };
 
     if !native_observation_is_current(observation, now_ms, &own_identity) {
-        return Ok(RcsMappingOutcome::Refused(
-            RcsMappingRefusal::IneligibleConversation,
+        return Ok((
+            RcsMappingOutcome::Refused(RcsMappingRefusal::IneligibleConversation),
+            None,
+            false,
         ));
     }
 
@@ -387,8 +409,10 @@ fn verify(
             canonical_identity(&participant.identity).as_deref() != Some(own_identity.as_str())
         })
     {
-        return Ok(RcsMappingOutcome::Refused(
-            RcsMappingRefusal::SelfChatMismatch,
+        return Ok((
+            RcsMappingOutcome::Refused(RcsMappingRefusal::SelfChatMismatch),
+            None,
+            false,
         ));
     }
 
@@ -402,50 +426,72 @@ fn verify(
                 && canonical_identity(&participant.identity).as_deref()
                     == Some(own_identity.as_str())
         }) {
-            return Ok(RcsMappingOutcome::Refused(
-                RcsMappingRefusal::SelfChatUnsupported,
+            return Ok((
+                RcsMappingOutcome::Refused(RcsMappingRefusal::SelfChatUnsupported),
+                None,
+                false,
             ));
         } else {
-            return Ok(RcsMappingOutcome::Refused(
-                RcsMappingRefusal::SelfChatMismatch,
+            return Ok((
+                RcsMappingOutcome::Refused(RcsMappingRefusal::SelfChatMismatch),
+                None,
+                false,
             ));
         }
     } else if non_self.len() == 1 {
         let Some(participant) = canonical_identity(&non_self[0].identity) else {
-            return Ok(RcsMappingOutcome::Refused(
-                RcsMappingRefusal::InvalidIdentity,
+            return Ok((
+                RcsMappingOutcome::Refused(RcsMappingRefusal::InvalidIdentity),
+                None,
+                false,
             ));
         };
         if participant == own_identity {
-            return Ok(RcsMappingOutcome::Refused(
-                RcsMappingRefusal::SelfChatMismatch,
+            return Ok((
+                RcsMappingOutcome::Refused(RcsMappingRefusal::SelfChatMismatch),
+                None,
+                false,
             ));
         }
         (RcsMappingClass::OneToOne, participant)
     } else {
-        return Ok(RcsMappingOutcome::Refused(
-            RcsMappingRefusal::ParticipantAmbiguous,
+        return Ok((
+            RcsMappingOutcome::Refused(RcsMappingRefusal::ParticipantAmbiguous),
+            None,
+            false,
         ));
     };
 
     let google_conversation_id = &observation.google_conversation_id;
-    let destination = match command {
-        Some(command) => command_conversation(conn, command, &participant, google_conversation_id)?,
-        None => resolved_conversation(resolve_identity_conversation(
+    let (destination, plan, retirable) = match command {
+        Some(command) => command_conversation(
             conn,
+            command,
             &participant,
             google_conversation_id,
-        )?),
+            &observation.identity_region,
+        )?,
+        None => (
+            resolved_conversation(resolve_identity_conversation(
+                conn,
+                &participant,
+                google_conversation_id,
+            )?),
+            None,
+            false,
+        ),
     };
     let conversation_id = match destination {
         Ok(conversation_id) => conversation_id,
-        Err(refusal) => return Ok(RcsMappingOutcome::Refused(refusal)),
+        Err(refusal) => return Ok((RcsMappingOutcome::Refused(refusal), None, retirable)),
     };
     if let Some(current_revision) = highest_revision(conn, conversation_id)?
         && observation.mapping_revision <= current_revision
     {
-        return Ok(RcsMappingOutcome::Refused(
-            RcsMappingRefusal::NonMonotonicRevision,
+        return Ok((
+            RcsMappingOutcome::Refused(RcsMappingRefusal::NonMonotonicRevision),
+            None,
+            false,
         ));
     }
 
@@ -456,15 +502,19 @@ fn verify(
         own_identity,
         digest,
     };
-    Ok(RcsMappingOutcome::Mapped(RcsMapping {
-        conversation_id,
-        google_conversation_id: observation.google_conversation_id.clone(),
-        class,
-        proof_version: RCS_MAPPING_PROOF_VERSION,
-        proof,
-        mapping_revision: observation.mapping_revision,
-        verified_at_ms: observation.observed_at_ms,
-    }))
+    Ok((
+        RcsMappingOutcome::Mapped(RcsMapping {
+            conversation_id,
+            google_conversation_id: observation.google_conversation_id.clone(),
+            class,
+            proof_version: RCS_MAPPING_PROOF_VERSION,
+            proof,
+            mapping_revision: observation.mapping_revision,
+            verified_at_ms: observation.observed_at_ms,
+        }),
+        plan,
+        false,
+    ))
 }
 
 pub(crate) fn canonical_recipient(identity: &str) -> Option<String> {
@@ -528,31 +578,354 @@ fn resolved_conversation(
     }
 }
 
+type CommandConversationOutcome = (
+    Result<ConversationId, RcsMappingRefusal>,
+    Option<SendAddressPlan>,
+    bool,
+);
+
 /// The destination of a send: the command's own conversation. The command must be addressed to
-/// exactly the chat's participant, and that number's index entry must be this conversation, so
-/// a send and the receive side can never bind one chat to two threads.
+/// exactly the chat's participant. An index mismatch requires independent thread proof.
 fn command_conversation(
     conn: &Connection,
     command: &crate::MessagePayload,
     participant: &str,
     google_conversation_id: &str,
-) -> Result<Result<ConversationId, RcsMappingRefusal>, Error> {
+    region: &str,
+) -> Result<CommandConversationOutcome, Error> {
     let [recipient] = command.recipients.as_slice() else {
-        return Ok(Err(RcsMappingRefusal::RecipientMismatch));
+        return Ok((Err(RcsMappingRefusal::RecipientMismatch), None, false));
     };
     if canonical_recipient(recipient).as_deref() != Some(participant) {
-        return Ok(Err(RcsMappingRefusal::RecipientMismatch));
+        return Ok((Err(RcsMappingRefusal::RecipientMismatch), None, false));
     }
     let conversation_id = command.record.conversation_id;
-    Ok(match indexed_conversation(conn, participant)? {
-        None => Err(RcsMappingRefusal::PeppyConversationMissing),
-        Some(indexed) if indexed != conversation_id => {
-            Err(RcsMappingRefusal::PeppyConversationAmbiguous)
+    let indexed = indexed_conversation(conn, participant)?;
+    let plan = plan_send_addresses(conn, command, participant, region)?;
+    let holders = plan.holders(conversation_id);
+    if indexed == Some(conversation_id)
+        && mapped_elsewhere(conn, conversation_id, google_conversation_id)?
+    {
+        return Ok((Err(RcsMappingRefusal::MappingConflict), None, false));
+    }
+    if indexed == Some(conversation_id) && holders.is_empty() {
+        return Ok((Ok(conversation_id), Some(plan), false));
+    }
+    let mut merging = merge_pending(conn, conversation_id)?;
+    let mut link_blockers = Vec::new();
+    for &holder in &holders {
+        if merge_pending(conn, holder)? {
+            merging = true;
         }
-        Some(_) if mapped_elsewhere(conn, conversation_id, google_conversation_id)? => {
-            Err(RcsMappingRefusal::MappingConflict)
+        if has_link_authority(conn, holder)? {
+            link_blockers.push(holder);
         }
-        Some(_) => Ok(conversation_id),
+    }
+    let survivor_mismatch =
+        crate::conversation_merge::survivor(conn, conversation_id)? != conversation_id;
+    let google_other: Option<String> = conn
+        .query_row(
+            "SELECT peppy_conversation_id FROM rcs_conversation_mappings WHERE google_conversation_id=? AND peppy_conversation_id<>? AND invalidated_at_ms IS NULL LIMIT 1",
+            params![google_conversation_id, conversation_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if merging || !link_blockers.is_empty() || survivor_mismatch || google_other.is_some() {
+        let terminal = if merging {
+            false
+        } else if !link_blockers.is_empty() {
+            let mut cannot_converge = true;
+            for holder in link_blockers {
+                if !crate::conversation_merge::threads_cannot_converge_to_command(
+                    conn,
+                    conversation_id,
+                    holder,
+                )? {
+                    cannot_converge = false;
+                    break;
+                }
+            }
+            cannot_converge
+        } else if survivor_mismatch {
+            indexed
+                .map(|idx| {
+                    crate::conversation_merge::threads_cannot_converge_to_command(
+                        conn,
+                        conversation_id,
+                        idx,
+                    )
+                })
+                .transpose()?
+                .unwrap_or(false)
+        } else if let Some(other) = google_other {
+            let other = crate::parse(&other)?;
+            !merge_pending(conn, other)?
+                && crate::conversation_merge::threads_cannot_converge_to_command(
+                    conn,
+                    conversation_id,
+                    other,
+                )?
+        } else {
+            false
+        };
+        return Ok((
+            Err(RcsMappingRefusal::PeppyConversationAmbiguous),
+            None,
+            terminal,
+        ));
+    }
+    if has_other_active_mapping(conn, conversation_id, google_conversation_id)? {
+        return Ok((Err(RcsMappingRefusal::MappingConflict), None, false));
+    }
+    if crate::rcs_group::is_group_conversation(conn, conversation_id)?
+        || !matches!(
+            indexed_thread(conn, conversation_id, participant)?,
+            IndexedThread::OneToOne
+        )
+        || !crate::rcs_target::conversation_exclusively_matches_participant(
+            conn,
+            conversation_id,
+            index_key(participant),
+            Some(region),
+        )
+    {
+        let refusal = if indexed.is_some() {
+            RcsMappingRefusal::PeppyConversationAmbiguous
+        } else {
+            RcsMappingRefusal::PeppyConversationMissing
+        };
+        let terminal = refusal == RcsMappingRefusal::PeppyConversationAmbiguous
+            && indexed
+                .map(|idx| {
+                    crate::conversation_merge::threads_cannot_converge_to_command(
+                        conn,
+                        conversation_id,
+                        idx,
+                    )
+                })
+                .transpose()?
+                .unwrap_or(false);
+        return Ok((Err(refusal), None, terminal));
+    }
+    Ok((Ok(conversation_id), Some(plan), false))
+}
+
+const ADDRESS_INTL_ALIAS_SEEDED_META: &str = "address_international_aliases_v1";
+
+/// Installs the derived international-alias index and keeps it synchronized with `addresses`.
+pub(crate) fn initialize_address_aliases(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS address_international_aliases(
+           address TEXT PRIMARY KEY NOT NULL,
+           canonical_e164 TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS address_international_aliases_by_e164
+           ON address_international_aliases(canonical_e164);
+         CREATE TABLE IF NOT EXISTS address_international_pending(
+           address TEXT PRIMARY KEY NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS addresses_intl_alias_insert AFTER INSERT ON addresses
+         WHEN NEW.address LIKE '%+%'
+         BEGIN
+           INSERT OR IGNORE INTO address_international_pending(address) VALUES(NEW.address);
+         END;
+         CREATE TRIGGER IF NOT EXISTS addresses_intl_alias_update AFTER UPDATE OF address ON addresses
+         BEGIN
+           DELETE FROM address_international_aliases WHERE address=OLD.address;
+           DELETE FROM address_international_pending WHERE address=OLD.address;
+           INSERT OR IGNORE INTO address_international_pending(address)
+           SELECT NEW.address WHERE NEW.address LIKE '%+%';
+         END;
+         CREATE TRIGGER IF NOT EXISTS addresses_intl_alias_delete AFTER DELETE ON addresses
+         BEGIN
+           DELETE FROM address_international_aliases WHERE address=OLD.address;
+           DELETE FROM address_international_pending WHERE address=OLD.address;
+         END;",
+    )?;
+    if crate::get_meta(conn, ADDRESS_INTL_ALIAS_SEEDED_META)?.as_deref() != Some("1") {
+        conn.execute(
+            "INSERT OR IGNORE INTO address_international_pending(address) SELECT address FROM addresses WHERE address LIKE '%+%'",
+            [],
+        )?;
+        crate::set_meta(conn, ADDRESS_INTL_ALIAS_SEEDED_META, "1")?;
+    }
+    drain_pending_international_aliases(conn)?;
+    Ok(())
+}
+
+fn drain_pending_international_aliases(conn: &Connection) -> Result<(), Error> {
+    if !crate::conversation_match::table_exists(conn, "address_international_aliases")? {
+        return Ok(());
+    }
+    let pending: Vec<String> = conn
+        .prepare("SELECT address FROM address_international_pending")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    for address in pending {
+        match canonical_identity(&address).filter(|id| id.starts_with('+')) {
+            Some(canonical) => {
+                conn.execute(
+                    "INSERT INTO address_international_aliases(address,canonical_e164) VALUES(?1,?2)
+                     ON CONFLICT(address) DO UPDATE SET canonical_e164=excluded.canonical_e164",
+                    params![address, canonical],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM address_international_aliases WHERE address=?",
+                    [&address],
+                )?;
+            }
+        }
+        conn.execute(
+            "DELETE FROM address_international_pending WHERE address=?",
+            [&address],
+        )?;
+    }
+    Ok(())
+}
+
+fn indexed_international_aliases(
+    conn: &Connection,
+    participant: &str,
+) -> Result<Vec<String>, Error> {
+    if crate::conversation_match::table_exists(conn, "address_international_aliases")? {
+        drain_pending_international_aliases(conn)?;
+        return conn
+            .prepare("SELECT address FROM address_international_aliases WHERE canonical_e164=?")?
+            .query_map([participant], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into);
+    }
+    let mut matched = Vec::new();
+    let mut statement = conn.prepare("SELECT address FROM addresses WHERE address LIKE '%+%'")?;
+    for address in statement.query_map([], |row| row.get::<_, String>(0))? {
+        let address = address?;
+        if canonical_identity(&address).as_deref() == Some(participant) {
+            matched.push(address);
+        }
+    }
+    Ok(matched)
+}
+
+pub(crate) fn merge_pending(conn: &Connection, id: ConversationId) -> Result<bool, Error> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_merge_jobs WHERE source_id=?1 OR target_id=?1)",
+        [id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+pub(crate) fn has_link_authority(conn: &Connection, id: ConversationId) -> Result<bool, Error> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rcs_conversation_mappings WHERE peppy_conversation_id=?1)
+          OR EXISTS(SELECT 1 FROM rcs_lane_ownership WHERE conversation_id=?1)
+          OR EXISTS(SELECT 1 FROM rcs_conversation_metadata WHERE conversation_id=?1)
+          OR EXISTS(SELECT 1 FROM rcs_link_eligibility_projection WHERE conversation_id=?1 AND eligibility='eligible')
+          OR EXISTS(SELECT 1 FROM rcs_mirror_ids WHERE conversation_id=?1 AND source='link')
+          OR EXISTS(SELECT 1 FROM metadata WHERE k=('conversation_rcs_reported:'||?1))",
+        [id.to_string()], |row| row.get(0),
+    ).map_err(Into::into)
+}
+
+struct SendAddressPlan {
+    addresses: Vec<(String, Option<ConversationId>)>,
+}
+
+impl SendAddressPlan {
+    fn holders(&self, conversation_id: ConversationId) -> BTreeSet<ConversationId> {
+        self.addresses
+            .iter()
+            .filter_map(|(_, holder)| *holder)
+            .filter(|holder| *holder != conversation_id)
+            .collect()
+    }
+}
+
+fn plan_send_addresses(
+    conn: &Connection,
+    command: &crate::MessagePayload,
+    participant: &str,
+    region: &str,
+) -> Result<SendAddressPlan, Error> {
+    let conversation_id = command.record.conversation_id;
+    let recipient = &command.recipients[0];
+    let mut observed = BTreeSet::from([
+        index_key(participant).to_owned(),
+        recipient.clone(),
+        recipient.trim().to_owned(),
+    ]);
+    let mut statement = conn.prepare(
+        "SELECT payload FROM messages WHERE conversation_id=?1 OR effective_conversation_id=?1",
+    )?;
+    let rows = statement.query_map([conversation_id.to_string()], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let payload: crate::MessagePayload = crate::decode(row?.as_bytes())?;
+        observed.extend(payload.sender_address);
+        observed.extend(payload.recipients);
+    }
+    let mut candidates = observed.clone();
+    if participant.starts_with('+') {
+        candidates.extend(indexed_international_aliases(conn, participant)?);
+        if !region.is_empty()
+            && let Ok(number) = parse(None, participant)
+        {
+            candidates.insert(number.format().mode(Mode::National).to_string());
+            candidates.insert(number.national().to_string());
+        }
+    }
+    let mut examined_holders = BTreeSet::new();
+    let mut addresses = std::collections::BTreeMap::new();
+    while let Some(address) = candidates.pop_first() {
+        if addresses.contains_key(&address) {
+            continue;
+        }
+        let exact = canonical_identity(&address).as_deref() == Some(participant);
+        let national = participant.starts_with('+')
+            && !region.is_empty()
+            && !address.trim().starts_with('+')
+            && crate::conversation_match::canonical_address(&address, Some(region)) == participant;
+        if !exact && !national {
+            continue;
+        }
+        let holder: Option<String> = conn
+            .query_row(
+                "SELECT conversation_id FROM addresses WHERE address=?",
+                [&address],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let holder: Option<ConversationId> = holder.map(|id| crate::parse(&id)).transpose()?;
+        if national && holder.is_none() && !observed.contains(&address) {
+            continue;
+        }
+        if national
+            && let Some(holder) = holder
+            && holder != conversation_id
+            && crate::get_meta(conn, &format!("conversation_counterpart_region:{holder}"))?
+                .as_deref()
+                != Some(region)
+        {
+            continue;
+        }
+        if let Some(holder) = holder
+            && examined_holders.insert(holder)
+        {
+            let mut statement =
+                conn.prepare("SELECT address FROM addresses WHERE conversation_id=?")?;
+            let rows = statement.query_map([holder.to_string()], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                candidates.insert(row?);
+            }
+        }
+        addresses.insert(address, holder);
+    }
+    Ok(SendAddressPlan {
+        addresses: addresses.into_iter().collect(),
     })
 }
 

@@ -199,7 +199,7 @@ pub(crate) fn conversation_for_recipients(
     conversation_for_recipients_among(conn, recipients, &region, &rostered)
 }
 
-fn table_exists(conn: &Connection, table: &str) -> Result<bool, Error> {
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool, Error> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
         [table],

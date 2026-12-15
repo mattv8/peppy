@@ -687,6 +687,16 @@ fn address_belongs_to_conversation(
     {
         return true;
     }
+    conversation_exclusively_matches_participant(conn, conversation_id, address, region)
+}
+
+pub(crate) fn conversation_exclusively_matches_participant(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    address: &str,
+    region: Option<&str>,
+) -> bool {
+    let canonical = canonical_address(address, region);
     if crate::rcs_group::is_group_conversation(conn, conversation_id).unwrap_or(true)
         || conn
             .query_row(
