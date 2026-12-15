@@ -212,6 +212,10 @@ fn paint_label(pixels: &mut [u8], size: u32, badge: &TrayBadge, pill: Pill) {
         (2, _) => 4,
         _ => return,
     };
+    paint_digits(pixels, size, (pill.x + padding, 2), &label, k);
+}
+
+fn paint_digits(pixels: &mut [u8], size: u32, origin: (u32, u32), label: &str, scale: u32) {
     for (index, character) in label.bytes().enumerate() {
         let bitmap = if character == b'+' {
             &PLUS
@@ -221,13 +225,13 @@ fn paint_label(pixels: &mut [u8], size: u32, badge: &TrayBadge, pill: Pill) {
         paint_bitmap(
             pixels,
             size,
-            (pill.x + padding + index as u32 * 4 * k, 2),
+            (origin.0 + index as u32 * 4 * scale, origin.1),
             Glyph {
                 bits: bitmap,
                 width: 3,
                 height: 5,
             },
-            k,
+            scale,
         );
     }
 }
