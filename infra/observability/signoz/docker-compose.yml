@@ -19,6 +19,8 @@ services:
     environment:
       # ZooKeeper has no published port; only ClickHouse on the compose network reaches it.
       ALLOW_ANONYMOUS_LOGIN: "yes"
+      # JVM heap in MiB. The image defaults to 1024, which mem_limit would OOM-kill.
+      ZOO_HEAP_SIZE: "128"
       ZOO_AUTOPURGE_PURGEINTERVAL: "1"
       ZOO_4LW_COMMANDS_WHITELIST: "srvr,mntr,ruok"
     volumes:
