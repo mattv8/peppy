@@ -6,6 +6,7 @@ import { BrowserSession } from "./session.js";
 import { BrowserEnrollment, type EnrollmentView, type InstanceManagement, type VaultInviteView, type VaultRequestView, type VaultSummary } from "./enrollment.js";
 import { BrowserScheduler, type SchedulerConnection, type SchedulerStatus, type SchedulerSyncProgress } from "./scheduler.js";
 import { OriginTransport, TransportError } from "./transport.js";
+import { BrowserDiagnosticsController, BrowserDiagnosticsError, WEB_DIAGNOSTIC_EVENTS, WEB_DIAGNOSTIC_FIELDS, createIndexedDbDiagnosticsStore, type DiagnosticsGrantWireResponse } from "./diagnostics.js";
 import { IndexedDbNotificationSettings, type NotificationAdapter } from "./presentation.js";
 import { type PublicCopyTransport } from "./publication.js";
 import { RememberedUnlock } from "./remembered-unlock.js";
@@ -16,7 +17,7 @@ import { TypingController, type TypingSignal } from "./typing-controller.js";
 import type { AccountAccessResult } from "@peppy/generated/account-access";
 import type { AttachmentRetentionStatusResult } from "@peppy/generated/attachment-retention";
 import type { McpAuthorizationDecision, McpAuthorizationView, McpDeviceStatus, McpGrantView, McpScope, WebhookCreated, WebhookInput, WebhookList, WebhookSecret, WebhookTestResult, WebhookView } from "@peppy/generated/mcp";
-import { sendBrowserDraft, type BrowserPort, type HostSession, type LegacyNotificationSettings } from "./rpc-allowlist.js";
+import { sendBrowserDraft, object, requiredDeviceId, type BrowserPort, type HostSession, type LegacyNotificationSettings } from "./rpc-allowlist.js";
 
 export const OWNER_NAME = "peppy-browser-v1";
 const DRAFT_SYNC_DEBOUNCE_MS = 2_000;
@@ -104,6 +105,7 @@ export interface BrowserHostDependencies {
   legacySettings?: LegacyNotificationSettings;
   publisher?: PublicCopyTransport & { origin: string };
   notification?: NotificationAdapter;
+  diagnostics?: BrowserDiagnosticsController | (() => BrowserDiagnosticsController | undefined);
 }
 
 export class DraftSyncPrompt {
@@ -159,7 +161,7 @@ const WEB_CONFIG_TIMEOUT_MS = 5_000;
 /** Bounds only the config discovery; a lifetime abort stops boot instead of falling back. */
 export async function browserOrigins(
   lifetime: AbortSignal,
-): Promise<{ logicalOrigin: string; fetchBase: string; accountOrigin?: string }> {
+): Promise<{ logicalOrigin: string; fetchBase: string; accountOrigin?: string; diagnosticsIngestUrl?: string }> {
   const fetchBase = self.location.origin;
   const fallback = { logicalOrigin: fetchBase, fetchBase };
   const bounded = boundedSignal(lifetime, WEB_CONFIG_TIMEOUT_MS);
@@ -182,15 +184,16 @@ export async function browserOrigins(
       throw new TransportError(error instanceof SyntaxError ? "invalid" : "offline");
     }
     if (typeof config !== "object" || config === null || Array.isArray(config)) throw new TransportError("invalid");
-    const { apiOrigin, accountUrl } = config as { apiOrigin?: unknown; accountUrl?: unknown };
+    const { apiOrigin, accountUrl, diagnosticsIngestUrl: rawDiagnosticsIngestUrl } = config as { apiOrigin?: unknown; accountUrl?: unknown; diagnosticsIngestUrl?: unknown };
+    const diagnosticsIngestUrl = typeof rawDiagnosticsIngestUrl === "string" && rawDiagnosticsIngestUrl.length > 0 ? rawDiagnosticsIngestUrl : undefined;
     let parsed: URL | undefined;
     try {
       parsed = typeof apiOrigin === "string" ? new URL(apiOrigin) : undefined;
     } catch {
       throw new TransportError("invalid");
     }
-    if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password) return fallback;
-    return { logicalOrigin: parsed.origin, fetchBase, accountOrigin: httpsOrigin(accountUrl) };
+    if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password) return { ...fallback, diagnosticsIngestUrl };
+    return { logicalOrigin: parsed.origin, fetchBase, accountOrigin: httpsOrigin(accountUrl), diagnosticsIngestUrl };
   } finally {
     bounded.dispose();
   }
@@ -253,6 +256,8 @@ interface HostDependenciesState {
 }
 
 export function browserHostDependencies(locks: OwnerLockManager | undefined, terminate: () => void): BrowserHostDependencies {
+  let diagnostics: BrowserDiagnosticsController | undefined;
+  let onRevoked: (() => void) | undefined;
   const state: HostDependenciesState = {
     retentionGeneration: 0,
     polling: false,
@@ -350,7 +355,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
     state.pollPromise = run.then(status => {
       if (status.connection === "revoked") {
         state.polling = false;
-        void state.activeSession?.clearRememberedUnlock().catch(() => undefined);
+        onRevoked?.();
       }
       state.pollDelay = status.connection === "connected" ? 5_000 : Math.min(state.pollDelay * 2, 60_000);
     }).catch(() => {
@@ -363,6 +368,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
   const sendDraft = async (args: Record<string, unknown>): Promise<unknown> => {
     const session = state.activeSession;
     const sendScheduler = state.scheduler;
+    diagnostics?.record(WEB_DIAGNOSTIC_EVENTS.DRAFT);
     if (!session || !state.publicTransport || !sendScheduler) throw { code: "draft-sync-offline" };
     return sendBrowserDraft({ session, transport: state.publicTransport, synchronizeDraft: async () => { await pollNetwork(); }, args });
   };
@@ -383,7 +389,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
         return ready;
       },
       wake() { void pollNetwork()?.catch(() => undefined); },
-      draftSaved() { draftSyncPrompt.schedule(); },
+      draftSaved() { draftSyncPrompt.schedule(); diagnostics?.record(WEB_DIAGNOSTIC_EVENTS.DRAFT); },
       flushDraftSync() { draftSyncPrompt.flush(); },
       startHistorySearch(attemptId) { state.scheduler?.trackHistorySearch(attemptId); void pollNetwork()?.catch(() => undefined); },
       stopHistorySearch(attemptId) { state.scheduler?.untrackHistorySearch(attemptId); },
@@ -428,7 +434,15 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
       async enrollmentSignOut() { await state.enrollment?.signOut(); },
       async enrollmentGenerateSecret() { if (!state.enrollment) throw { code: "unavailable" }; return state.enrollment.generateSecret(); },
       async enrollmentManagement() { if (!state.enrollment) throw { code: "unavailable" }; return state.enrollment.management(); },
-      async enrollmentRevokeDevice(deviceId) { if (!state.enrollment) throw { code: "unavailable" }; return state.enrollment.revokeDevice(deviceId); },
+      async enrollmentRevokeDevice(deviceId) {
+        if (!state.enrollment) throw { code: "unavailable" };
+        return state.enrollment.revokeDevice(deviceId, async () => {
+          if (!state.activeSession || !(await diagnostics?.hasActiveOrPendingAutoShare().catch(() => true))) return;
+          let currentDeviceId: string | undefined;
+          try { currentDeviceId = requiredDeviceId(object(await state.activeSession.query("_worker_identity_metadata", {})).deviceId); } catch {}
+          if (deviceId === currentDeviceId) await diagnostics?.wipeOnLifecycleEnd().catch(() => undefined);
+        });
+      },
       async enrollmentListVaults() { if (!state.enrollment) throw { code: "unavailable" }; return state.enrollment.listVaults(); },
       async enrollmentCreateInvite() { if (!state.enrollment) throw { code: "unavailable" }; return state.enrollment.createInvite(); },
       async enrollmentListInvites() { if (!state.enrollment) throw { code: "unavailable" }; return state.enrollment.listInvites(); },
@@ -461,24 +475,43 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
     },
     async boot(signal, onFatal) {
       resetSyncProgress();
+      onRevoked = () => onFatal(new TransportError("revoked"));
       const modulePromise = loadBrowserCore();
       const core = new BrowserCore(() => modulePromise);
       const module = await modulePromise as EmscriptenCoreModule & { FS: EmscriptenFilesystem };
       const origins = await browserOrigins(signal);
+      const controller = new BrowserDiagnosticsController({
+        store: createIndexedDbDiagnosticsStore(),
+        configuredIngestUrl: origins.diagnosticsIngestUrl,
+        isHostedSession: () => origins.accountOrigin !== undefined && state.activeSession?.phase === "ready",
+        mintGrant: grantSignal => {
+          if (!state.publicTransport) throw new BrowserDiagnosticsError("diagnostics-auto-share", "Session is not ready.");
+          return state.publicTransport.json<DiagnosticsGrantWireResponse>("/hosted/v1/diagnostics/grant", { method: "POST", body: { project: "peppy" }, signal: grantSignal, includeMutationProtocolHeader: false });
+        },
+      });
+      diagnostics = controller;
       const session = await BrowserSession.boot({ origin: origins.logicalOrigin, core, filesystem: module.FS, checkpoint: new IndexedDbCheckpointStore(OWNER_NAME), rememberedUnlock: browserRememberedUnlock(origins.fetchBase), liveTeardown: () => state.typingController?.stop() ?? Promise.resolve(), onFatal });
       state.activeSession = session;
+      if (session.phase === "ready" && origins.accountOrigin !== undefined) void controller.hydrate().catch(() => undefined);
+      else if (session.phase === "ready") await controller.wipeOnLifecycleEnd().catch(() => undefined);
       state.enrollmentAbort = new AbortController();
       state.enrollment = new BrowserEnrollment(session.enrollmentCore(), session, origins.logicalOrigin, undefined, origins.fetchBase, state.enrollmentAbort.signal);
       state.publicTransport = new OriginTransport({ origin: self.location.origin, deviceToken: () => session.tokenForTransport() });
       state.typingController = new TypingController({
         core: { invoke: (command, args) => session.query(command, args) },
         clock: () => ({ wallMs: Date.now(), monoMs: Math.floor(performance.now()) }),
-        publish: signal => { for (const listener of typingListeners) listener(signal); },
+        publish: signal => { diagnostics?.record(WEB_DIAGNOSTIC_EVENTS.LIVE_TYPING); for (const listener of typingListeners) listener(signal); },
+        onDiagnostic: (event, fields) => diagnostics?.record(event, fields),
         onError: error => onFatal(error instanceof Error ? error : new Error("typing failure")),
         supervisor: callbacks => new LiveSupervisor({
           transport: state.publicTransport!,
           origin: self.location.origin,
           socket: (url, protocol) => new WebSocket(url, protocol),
+          onDiagnostic: (reason, fields) => diagnostics?.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [
+            [WEB_DIAGNOSTIC_FIELDS.REASON, reason],
+            ...(fields?.attempt === undefined ? [] : [[WEB_DIAGNOSTIC_FIELDS.ATTEMPT, fields.attempt] as const]),
+            ...(fields?.delay_ms === undefined ? [] : [[WEB_DIAGNOSTIC_FIELDS.DELAY_MS, fields.delay_ms] as const]),
+          ]),
           ...callbacks,
         }),
       });
@@ -498,8 +531,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
             if (status.connection === "revoked") {
               state.polling = false;
               state.networkActive = false;
-              void state.typingController?.stop();
-              void session.clearRememberedUnlock().catch(() => undefined);
+              onRevoked?.();
             } else {
               void state.typingController?.refreshContext().catch(error => onFatal(error instanceof Error ? error : new Error("typing failure")));
             }
@@ -524,6 +556,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
 
       return session;
     },
+    diagnostics: () => diagnostics,
     legacySettings: new IndexedDbNotificationSettings(`${OWNER_NAME}-presentation`),
     publisher: {
       origin: self.location.origin,

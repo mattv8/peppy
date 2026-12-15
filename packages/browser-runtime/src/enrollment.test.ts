@@ -2131,6 +2131,29 @@ describe("BrowserEnrollment", () => {
     expect(paths).toEqual([`/v1/instance/devices/${deviceId}/revoke`, "/v1/instance/management"]);
   });
 
+  it("runs the commit callback after revoke and before management refresh", async () => {
+    const steps: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      if (pathOf(input).endsWith("/revoke")) {
+        steps.push("revoke");
+        return new Response(null, { status: 204 });
+      }
+      steps.push("management");
+      return json({ vault_id: vaultId, devices: [], storage_bytes: 0, quota_bytes: 1, replay_retention_days: 30 });
+    });
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn(async () => ({})) }, new TestSession(), origin, fetcher);
+    await enrollment.revokeDevice(deviceId, async () => { steps.push("committed"); });
+    expect(steps).toEqual(["revoke", "committed", "management"]);
+  });
+
+  it("does not run the commit callback when revoke is unauthorized", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () => new Response(null, { status: 401 }));
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn(async () => ({})) }, new TestSession(), origin, fetcher);
+    const onCommitted = vi.fn(async () => {});
+    await expect(enrollment.revokeDevice(deviceId, onCommitted)).rejects.toEqual({ code: "http-401" });
+    expect(onCommitted).not.toHaveBeenCalled();
+  });
+
   // Regression for review exception E3.
   it("reports a refresh failure after a successful revoke", async () => {
     const fetcher = vi.fn<typeof fetch>(async input => pathOf(input).endsWith("/revoke")

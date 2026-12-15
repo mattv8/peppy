@@ -1,4 +1,5 @@
 import { CoreRejectedError } from "./core.js";
+import { WEB_DIAGNOSTIC_EVENTS, WEB_DIAGNOSTIC_FIELDS, WEB_TYPING_SEND_OUTCOMES } from "./diagnostics.js";
 import { LiveTypingEngine, type LiveCore, type TypingDisplayEvent } from "./live.js";
 import { TransportError } from "./transport.js";
 
@@ -19,6 +20,7 @@ type Options = {
   core: LiveCore;
   clock: () => { wallMs: number; monoMs: number };
   publish: (signal: TypingSignal) => void;
+  onDiagnostic?: (event: number, fields: ReadonlyArray<readonly [number, number]>) => void;
   onError: (error: unknown) => void;
   supervisor: (callbacks: {
     onReady: () => void;
@@ -59,7 +61,7 @@ export class TypingController {
         if (this.running && this.ready) this.background(this.engine.receive(frame));
       },
     });
-    this.engine = new LiveTypingEngine(options.core, this.supervisor, options.clock, event => this.publish(event));
+    this.engine = new LiveTypingEngine(options.core, this.supervisor, options.clock, event => this.publish(event), options.onDiagnostic);
   }
 
   public start(): void {
@@ -127,7 +129,10 @@ export class TypingController {
   }
 
   public async send(port: object, conversationId: string, state: "started" | "stopped"): Promise<void> {
-    if (!this.running) return;
+    if (!this.running) {
+      this.options.onDiagnostic?.(WEB_DIAGNOSTIC_EVENTS.TYPING_SEND, [[WEB_DIAGNOSTIC_FIELDS.OUTCOME, WEB_TYPING_SEND_OUTCOMES.NOT_CURRENT]]);
+      return;
+    }
     const previous = this.interests.get(port);
     if (state === "started") {
       this.interests.set(port, conversationId);
@@ -151,7 +156,10 @@ export class TypingController {
   }
 
   private async sendFrame(conversationId: string, state: "started" | "stopped"): Promise<void> {
-    if (!this.running || !this.ready || !this.enabled) return;
+    if (!this.running || !this.ready || !this.enabled) {
+      this.options.onDiagnostic?.(WEB_DIAGNOSTIC_EVENTS.TYPING_SEND, [[WEB_DIAGNOSTIC_FIELDS.OUTCOME, WEB_TYPING_SEND_OUTCOMES.NOT_CURRENT]]);
+      return;
+    }
     try {
       await this.engine.send(conversationId, state);
     } catch (error) {

@@ -132,7 +132,7 @@ impl BrowserCore {
             Some(gateway) => parse_device_id(&gateway)?,
             None => match self.resolve_typing_target(conversation_id)? {
                 Some(gateway) => gateway,
-                None => return Ok(Value::Null),
+                None => return Ok(json!({ "outcome": "no_target" })),
             },
         };
         let Some(outbound) = self
@@ -147,7 +147,7 @@ impl BrowserCore {
             )
             .map_err(live_error)?
         else {
-            return Ok(Value::Null);
+            return Ok(json!({ "outcome": "not_sealed" }));
         };
         let frame_json =
             serde_json::to_string(&outbound.signal).map_err(|_| live_error(LiveError::Crypto))?;
@@ -1113,7 +1113,28 @@ mod tests {
             }),
         );
         assert_eq!(skipped["ok"], true, "{skipped}");
-        assert!(skipped["value"].is_null());
+        assert_eq!(skipped["value"], json!({ "outcome": "no_target" }));
+    }
+
+    #[test]
+    fn seal_reports_not_sealed_when_sharing_is_disabled() {
+        let conversation = ConversationId::new();
+        let (_directory, mut core, _device, _gateway) =
+            trusted_core(vec![(conversation, RcsEligibility::Eligible)]);
+        enable(&mut core);
+        let sharing = response(
+            &mut core,
+            "_worker_typing_set_sharing",
+            json!({"sharing": false}),
+        );
+        assert_eq!(sharing["ok"], true, "{sharing}");
+        let sealed = response(
+            &mut core,
+            "_worker_typing_seal",
+            json!({"conversationId": conversation, "state": "started", "clock": wall_clock()}),
+        );
+        assert_eq!(sealed["ok"], true, "{sealed}");
+        assert_eq!(sealed["value"], json!({ "outcome": "not_sealed" }));
     }
 
     /// Detects committed changes: the SQLite connection is private to client-core, so every file

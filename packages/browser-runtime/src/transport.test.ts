@@ -62,6 +62,20 @@ describe("OriginTransport", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it("allows only the exact hosted diagnostics grant path without the mutation header", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response("{}"));
+    const transport = new OriginTransport({ origin: "https://api.example.test", deviceToken: () => token, fetch: fetcher });
+    await transport.json("/hosted/v1/diagnostics/grant", { method: "POST", body: { project: "peppy" }, includeMutationProtocolHeader: false });
+    const headers = fetcher.mock.calls[0][1]?.headers as Headers;
+    expect(headers.get("Authorization")).toBe(`Bearer ${token}`);
+    expect(headers.get("Content-Type")).toBe("application/json");
+    expect(headers.get("Peppy-Attachment-Retention-Protocol")).toBeNull();
+    for (const path of ["/hosted/v1/diagnostics/grant/extra", "/hosted/v1/diagnostics/grant?x=1", "/hosted/v1/other"]) {
+      await expect(transport.json(path, { method: "POST" })).rejects.toMatchObject({ kind: "invalid" });
+    }
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it("bounds streamed bodies independently of content length and cancels overflow", async () => {
     const response = streamedResponse([new Uint8Array(4), new Uint8Array(4)], { headers: { "content-length": "1" } }) as Response & { wasCancelled: boolean };
     const transport = new OriginTransport({ origin: "https://api.example.test", deviceToken: () => token, fetch: vi.fn<typeof fetch>().mockResolvedValue(response) });
