@@ -10,6 +10,7 @@ import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import java.util.UUID
 import dev.peppy.mobile.R
+import dev.peppy.mobile.RcsReadWake
 import dev.peppy.mobile.GatewayEnqueueCause
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.SyncTraceEvent
@@ -328,6 +329,94 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             GoogleMessagesLinkService.registerSendWake()
             dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
             assertEquals(1, sent)
+        } finally { controller.destroy() }
+    }
+
+    @Test fun `a read markers event delivered through the captured host starts exactly one marker run and no other work`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val notifications = QueueExecutor()
+        val bootstrap = QueueExecutor()
+        val typing = QueueExecutor()
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications, bootstrapExecutor = bootstrap, typingExecutor = typing,
+        )
+        LinkTestDeps.callbackExecutor = Executor(Runnable::run)
+        lateinit var host: LinkHost
+        LinkTestDeps.engine = object : LinkEngine {
+            override val available = true
+            override fun open(state: ByteArray, callback: LinkHost): LinkHandle {
+                host = callback
+                return StatusHandle(UNLINKED_STATUS)
+            }
+        }
+        LinkTestDeps.storeFactory = { EmptyStore }
+        val controller = createService()
+        val starts = mutableListOf<String>()
+        GoogleMessagesLinkService::class.java.getDeclaredField("readMarkerWork").apply { isAccessible = true }.set(
+            controller.get(),
+            RcsNativeSendWork(
+                enabled = { true }, candidates = { starts += "marker"; emptyList() },
+                execute = {}, current = { true }, executor = Executor(Runnable::run),
+            ),
+        )
+        try {
+            LinkRuntime.handle(app)
+            val changesBefore = LinkRuntime.changes.value
+            val queuesBefore = listOf(notifications.size, bootstrap.size, typing.size)
+
+            host.eventOwned("read", "markers", 0L, 0L, 0L)
+
+            assertEquals(listOf("marker"), starts)
+            assertEquals(queuesBefore, listOf(notifications.size, bootstrap.size, typing.size))
+            assertEquals(changesBefore, LinkRuntime.changes.value)
+        } finally { controller.destroy() }
+    }
+
+    @Test fun `a closed host gate clears a pending sweep so unrelated gateway passes stop waking the host`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        shadowOf(ApplicationProvider.getApplicationContext<Application>()).denyPermissions(Manifest.permission.READ_SMS)
+        val controller = createService()
+        val service = controller.get()
+        GoogleMessagesLinkService.registerSendWake()
+        GoogleMessagesLinkService.setReadSweepPendingForTest(true)
+        val runMarkers = GoogleMessagesLinkService::class.java.getDeclaredMethod("runReadMarkers").apply { isAccessible = true }
+        GoogleMessagesLinkService::class.java.getDeclaredField("readMarkerWork").apply { isAccessible = true }.set(
+            service,
+            RcsNativeSendWork(
+                enabled = { true }, candidates = { listOf(RcsNativeCommand("sweep", "", "")) },
+                execute = { runMarkers.invoke(service) }, current = { true }, executor = Executor(Runnable::run),
+            ),
+        )
+        try {
+            assertTrue(RcsReadWake.sweepPending())
+            GoogleMessagesLinkService.onReadMarkersEvent()
+            assertFalse(RcsReadWake.sweepPending())
+        } finally {
+            GoogleMessagesLinkService.setReadSweepPendingForTest(false)
+            controller.destroy()
+        }
+    }
+
+    @Test fun `read markers, connection ready, and connection recovered each request one marker run, and read markers starts no other work`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        val controller = createService()
+        val calls = mutableListOf<String>()
+        for (field in listOf("readMarkerWork", "readWork", "nativeRcsSendWork", "mediaRcsSendWork")) {
+            val work = RcsNativeSendWork(
+                enabled = { true }, candidates = { calls += field; emptyList() },
+                execute = {}, current = { true }, executor = Executor(Runnable::run),
+            )
+            GoogleMessagesLinkService::class.java.getDeclaredField(field).apply { isAccessible = true }.set(controller.get(), work)
+        }
+        try {
+            GoogleMessagesLinkService.onReadMarkersEvent()
+            assertEquals(listOf("readMarkerWork"), calls)
+            calls.clear()
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            assertEquals(1, calls.count { it == "readMarkerWork" })
+            calls.clear()
+            GoogleMessagesLinkService.onLinkEvent("conn", "recovered")
+            assertEquals(1, calls.count { it == "readMarkerWork" })
         } finally { controller.destroy() }
     }
 

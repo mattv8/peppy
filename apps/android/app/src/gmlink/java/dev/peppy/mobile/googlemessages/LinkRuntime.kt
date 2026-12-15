@@ -303,6 +303,11 @@ object LinkRuntime {
             callbackExecutor(context).execute {
                 if (!acceptsCallback(generation, ownerGeneration, ownerRevision)) return@execute
                 recordEvent(kind, safeCode, value)
+                if (kind == "read" && safeCode == "markers") {
+                    // Only the inbound read sweep: no readiness, typing, or change-signal work.
+                    GoogleMessagesLinkService.onReadMarkersEvent()
+                    return@execute
+                }
                 GoogleMessagesLinkService.onLinkEvent(kind, safeCode)
                 signalChange()
             }
