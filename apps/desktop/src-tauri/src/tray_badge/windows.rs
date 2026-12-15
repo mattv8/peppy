@@ -471,13 +471,12 @@ mod tests {
                 let pixels = render_taskbar(size, &TrayBadge::Unread(count)).unwrap();
                 assert_eq!(pixels.len(), (size * size * 4) as usize);
                 assert_eq!(&pixels[..4], &[0, 0, 0, 0]);
-                assert!(pixels.chunks_exact(4).any(|pixel| pixel == WHITE));
+                let (pixels, _) = pixels.as_chunks::<4>();
+                assert!(pixels.contains(&WHITE));
+                assert!(pixels.contains(&TASKBAR_UNREAD));
                 assert!(pixels
-                    .chunks_exact(4)
-                    .any(|pixel| pixel == [187, 40, 33, 255]));
-                assert!(pixels
-                    .chunks_exact(4)
-                    .all(|pixel| { pixel[3] != 0 || pixel == [0, 0, 0, 0] }));
+                    .iter()
+                    .all(|pixel| pixel[3] != 0 || *pixel == [0, 0, 0, 0]));
             }
             assert_eq!(
                 render_taskbar(size, &TrayBadge::Unread(100)),
