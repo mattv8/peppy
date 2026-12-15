@@ -113,7 +113,7 @@ Do not commit `.env` or the rendered `haproxy.cfg`.
 
 `SIGNOZ_UI_BIND_IP` sets the address the UI publishes on (default `127.0.0.1`). Set it to the
 LXC's address only when an authenticating reverse proxy fronts the UI and a firewall admits
-only that proxy (see Firewall). Then run `docker compose up -d` again.
+only that proxy (see Firewall). Then run `docker compose --env-file /etc/peppy-signoz/.env up -d` again.
 
 If the UI shares the ingest hostname, the proxy must exempt only the four POST paths from
 sign-in: `/report/v1/logs`, `/v1/logs`, `/v1/traces`, and `/v1/metrics`. Route everything under
@@ -127,12 +127,13 @@ not restrict `DIAGNOSTICS_HTTP_PORT` or `SIGNOZ_UI_PORT`. Restrict them in `DOCK
 published host port as the original destination, so the rule sees it before DNAT:
 
 ```sh
-iptables -I DOCKER-USER -m conntrack --ctdir ORIGINAL --ctorigdstport 8080 -j DROP
-iptables -I DOCKER-USER -s 203.0.113.10/32 -m conntrack --ctdir ORIGINAL --ctorigdstport 8080 -j ACCEPT
+iptables -I DOCKER-USER -p tcp -m conntrack --ctdir ORIGINAL --ctorigdstport 8080 -j DROP
+iptables -I DOCKER-USER -p tcp -s 203.0.113.10/32 -m conntrack --ctdir ORIGINAL --ctorigdstport 8080 -j ACCEPT
 ```
 
 Repeat for the UI port (`--ctorigdstport 3301`) when `SIGNOZ_UI_BIND_IP` is not loopback. `203.0.113.10`
-stands for the edge proxy's address. Persist the rules across reboots.
+stands for the edge proxy's address. Run the `DROP` first: each `-I` inserts at the top, so the
+`ACCEPT` must end up above it. Persist the rules across reboots.
 
 ## Retention
 
@@ -140,11 +141,12 @@ SigNoz keeps logs for 15 days by default. To change it, run both statements on t
 node. This example sets 30 days (2592000 seconds):
 
 ```sh
-docker compose exec clickhouse clickhouse-client -q "ALTER TABLE signoz_logs.logs_v2 ON CLUSTER cluster MODIFY TTL toDateTime(timestamp / 1000000000) + toIntervalSecond(2592000)"
-docker compose exec clickhouse clickhouse-client -q "ALTER TABLE signoz_logs.logs_v2_resource ON CLUSTER cluster MODIFY TTL toDateTime(seen_at_ts_bucket_start) + toIntervalSecond(2592000) + toIntervalSecond(1800)"
+docker compose --env-file /etc/peppy-signoz/.env exec clickhouse clickhouse-client -q "ALTER TABLE signoz_logs.logs_v2 ON CLUSTER cluster MODIFY TTL toDateTime(timestamp / 1000000000) + toIntervalSecond(2592000)"
+docker compose --env-file /etc/peppy-signoz/.env exec clickhouse clickhouse-client -q "ALTER TABLE signoz_logs.logs_v2_resource ON CLUSTER cluster MODIFY TTL toDateTime(seen_at_ts_bucket_start) + toIntervalSecond(2592000) + toIntervalSecond(1800)"
 ```
 
-A rebuilt stack returns to the default. Any published privacy policy must state the value in effect.
+Check the result in `system.tables` (`engine_full` of `signoz_logs.logs_v2`). A rebuilt stack returns to
+the default. Any published privacy policy must state the value in effect.
 
 ## Container and proxy logs
 
