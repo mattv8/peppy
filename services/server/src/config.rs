@@ -348,6 +348,25 @@ fn web_client_config(
     let host = get("PEPPY_WEB_CLIENT_HOST").filter(|value| !value.is_empty());
     let asset_dir = get("PEPPY_WEB_CLIENT_DIR").filter(|value| !value.is_empty());
     let account_url = get("PEPPY_WEB_CLIENT_ACCOUNT_URL").filter(|value| !value.is_empty());
+    let diagnostics_url = get("PEPPY_DIAGNOSTICS_INGEST_URL")
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            // `Url::parse` silently strips tabs and newlines, so reject them in the raw value.
+            if value
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(ConfigError::Invalid {
+                    name: "PEPPY_DIAGNOSTICS_INGEST_URL",
+                    message: "must not contain whitespace or control characters".into(),
+                });
+            }
+            value.parse::<Url>().map_err(|error| ConfigError::Invalid {
+                name: "PEPPY_DIAGNOSTICS_INGEST_URL",
+                message: error.to_string(),
+            })
+        })
+        .transpose()?;
     if root {
         if host.is_some() {
             return Err(ConfigError::Invalid {
@@ -365,10 +384,11 @@ fn web_client_config(
             name: "PEPPY_WEB_CLIENT_ROOT",
             message,
         })?;
-        return match account_url {
-            Some(account_url) => parse_account_url(config, account_url).map(Some),
-            None => Ok(Some(config)),
+        let config = match account_url {
+            Some(account_url) => parse_account_url(config, account_url)?,
+            None => config,
         };
+        return diagnostics_config(config, diagnostics_url).map(Some);
     }
     let (host, asset_dir) = match (host, asset_dir) {
         // Images may provide a harmless default asset directory. Dedicated-host
@@ -395,7 +415,146 @@ fn web_client_config(
         Some(account_url) => parse_account_url(config, account_url)?,
         None => config,
     };
-    Ok(Some(config))
+    diagnostics_config(config, diagnostics_url).map(Some)
+}
+
+fn diagnostics_config(
+    config: WebClientConfig,
+    url: Option<Url>,
+) -> Result<WebClientConfig, ConfigError> {
+    config
+        .with_diagnostics_ingest_url(url)
+        .map_err(|message| ConfigError::Invalid {
+            name: "PEPPY_DIAGNOSTICS_INGEST_URL",
+            message,
+        })
+}
+
+#[cfg(test)]
+mod diagnostics_url_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_diagnostics_urls() {
+        let config = || {
+            WebClientConfig::new(
+                "app.example.com".into(),
+                std::env::temp_dir(),
+                Url::parse("https://api.example.com").unwrap(),
+            )
+            .unwrap()
+        };
+        for value in [
+            "http://diagnostics.example.com",
+            "https://user@diagnostics.example.com",
+            "https://diagnostics.example.com/?query",
+            "https://diagnostics.example.com/#fragment",
+        ] {
+            assert!(matches!(
+                diagnostics_config(config(), Some(value.parse().unwrap())),
+                Err(ConfigError::Invalid {
+                    name: "PEPPY_DIAGNOSTICS_INGEST_URL",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_raw_whitespace_control_and_ipv6_diagnostics_urls() {
+        let origin = Url::parse("https://api.example.com").unwrap();
+        for value in [
+            "https://diagnostics\t.example.com",
+            "https://diagnostics.example.com\n",
+            " https://diagnostics.example.com",
+            "https://[2001:db8::1]",
+        ] {
+            let get = |name: &str| match name {
+                "PEPPY_WEB_CLIENT_ROOT" => Some("true".to_owned()),
+                "PEPPY_WEB_CLIENT_DIR" => Some(std::env::temp_dir().to_string_lossy().into_owned()),
+                "PEPPY_DIAGNOSTICS_INGEST_URL" => Some(value.to_owned()),
+                _ => None,
+            };
+            assert!(
+                matches!(
+                    web_client_config(&get, Some(&origin)),
+                    Err(ConfigError::Invalid {
+                        name: "PEPPY_DIAGNOSTICS_INGEST_URL",
+                        ..
+                    })
+                ),
+                "accepted {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unset_and_empty_diagnostics_urls_are_none() {
+        let origin = Url::parse("https://api.example.com").unwrap();
+        for value in [None, Some("")] {
+            let get = |name: &str| match name {
+                "PEPPY_WEB_CLIENT_ROOT" => Some("true".to_owned()),
+                "PEPPY_WEB_CLIENT_DIR" => Some(std::env::temp_dir().to_string_lossy().into_owned()),
+                "PEPPY_DIAGNOSTICS_INGEST_URL" => value.map(str::to_owned),
+                _ => None,
+            };
+            let config = web_client_config(&get, Some(&origin)).unwrap().unwrap();
+            assert!(config.diagnostics_ingest_url().is_none());
+        }
+    }
+
+    #[test]
+    fn reads_diagnostics_url_from_environment_configuration() {
+        let origin = Url::parse("https://api.example.com").unwrap();
+        let get = |name: &str| match name {
+            "PEPPY_WEB_CLIENT_ROOT" => Some("true".to_owned()),
+            "PEPPY_WEB_CLIENT_DIR" => Some(std::env::temp_dir().to_string_lossy().into_owned()),
+            "PEPPY_DIAGNOSTICS_INGEST_URL" => Some("https://diagnostics.example.com".to_owned()),
+            _ => None,
+        };
+        let config = web_client_config(&get, Some(&origin)).unwrap().unwrap();
+        assert_eq!(
+            config.diagnostics_ingest_url().unwrap().as_str(),
+            "https://diagnostics.example.com/"
+        );
+    }
+
+    #[tokio::test]
+    async fn unset_and_empty_diagnostics_urls_are_equivalent() {
+        use tower::ServiceExt;
+        let origin = Url::parse("https://api.example.com").unwrap();
+        let mut original_policy = None;
+        for value in [None, Some("")] {
+            let get = |name: &str| match name {
+                "PEPPY_WEB_CLIENT_ROOT" => Some("true".to_owned()),
+                "PEPPY_WEB_CLIENT_DIR" => Some(std::env::temp_dir().to_string_lossy().into_owned()),
+                "PEPPY_DIAGNOSTICS_INGEST_URL" => value.map(str::to_owned),
+                _ => None,
+            };
+            let config = web_client_config(&get, Some(&origin)).unwrap().unwrap();
+            assert!(config.diagnostics_ingest_url().is_none());
+            let response = crate::web_client::wrap(axum::Router::new(), config)
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/web/config.json")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let policy = response.headers()[axum::http::header::CONTENT_SECURITY_POLICY].clone();
+            if let Some(expected) = &original_policy {
+                assert_eq!(&policy, expected);
+            } else {
+                original_policy = Some(policy);
+            }
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(body.get("diagnosticsIngestUrl").is_none());
+        }
+    }
 }
 
 fn parse_account_url(

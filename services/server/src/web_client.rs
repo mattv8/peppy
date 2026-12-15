@@ -17,12 +17,282 @@ const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 const SECURITY_POLICY: &str = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; manifest-src 'self'";
 const RESERVED_PATHS: [&str; 3] = ["/hosted", "/account", "/signin"];
 
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_grant_is_forwarded_on_app_host() {
+        assert!(is_app_enrollment_path(
+            peppy_hosted_api::diagnostics::GRANT_ROUTE
+        ));
+    }
+
+    #[tokio::test]
+    async fn diagnostics_grant_reaches_api_router_on_app_host() {
+        let config = WebClientConfig::new(
+            "app.example.com".into(),
+            std::env::temp_dir(),
+            Url::parse("https://api.example.com").unwrap(),
+        )
+        .unwrap();
+        let inner = Router::new().route(
+            peppy_hosted_api::diagnostics::GRANT_ROUTE,
+            axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+        );
+        let response = wrap(inner, config)
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(peppy_hosted_api::diagnostics::GRANT_ROUTE)
+                    .header(header::HOST, "app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_grant_subpath_and_root_mode_are_not_forwarded() {
+        let origin = Url::parse("https://api.example.com").unwrap();
+        let dedicated = WebClientConfig::new(
+            "app.example.com".into(),
+            std::env::temp_dir(),
+            origin.clone(),
+        )
+        .unwrap();
+        let root = WebClientConfig::for_all_hosts(std::env::temp_dir(), origin).unwrap();
+        for (config, path) in [
+            (dedicated, "/hosted/v1/diagnostics/grant/extra"),
+            (root, peppy_hosted_api::diagnostics::GRANT_ROUTE),
+        ] {
+            let inner = Router::new().fallback(|| async { StatusCode::NO_CONTENT });
+            let response = wrap(inner, config)
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header(header::HOST, "app.example.com")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn diagnostics_ingest_rejects_invalid_host_labels_and_delimiters() {
+        let config = WebClientConfig::new(
+            "app.example.com".into(),
+            std::env::temp_dir(),
+            Url::parse("https://api.example.com").unwrap(),
+        )
+        .unwrap();
+        for host in [
+            "a;b.example",
+            "a%3Bb.example",
+            "a,b.example",
+            "a%2Cb.example",
+            "a b.example",
+            "a%20b.example",
+            ".example.com",
+            "a..example",
+            "-a.example",
+            "a-.example",
+        ] {
+            let input = format!("https://{host}");
+            let rejected = Url::parse(&input)
+                .map(|url| {
+                    config
+                        .clone()
+                        .with_diagnostics_ingest_url(Some(url))
+                        .is_err()
+                })
+                .unwrap_or(true);
+            assert!(rejected, "accepted {input}");
+        }
+        for input in ["https://diagnostics.example.com", "https://8.8.8.8"] {
+            assert!(
+                config
+                    .clone()
+                    .with_diagnostics_ingest_url(Some(Url::parse(input).unwrap()))
+                    .is_ok()
+            );
+        }
+        for input in ["https://[2001:db8::1]/", "https://[2001:4860:4860::8888]"] {
+            assert!(
+                config
+                    .clone()
+                    .with_diagnostics_ingest_url(Some(Url::parse(input).unwrap()))
+                    .is_err(),
+                "accepted {input}"
+            );
+        }
+        for host in [
+            format!("{}.example", "a".repeat(64)),
+            format!(
+                "{}.{}.{}.{}",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(63)
+            ),
+        ] {
+            assert!(
+                config
+                    .clone()
+                    .with_diagnostics_ingest_url(Some(
+                        Url::parse(&format!("https://{host}")).unwrap()
+                    ))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_ingest_rejects_control_characters_and_encoded_controls() {
+        let config = WebClientConfig::new(
+            "app.example.com".into(),
+            std::env::temp_dir(),
+            Url::parse("https://api.example.com").unwrap(),
+        )
+        .unwrap();
+        for input in [
+            "https://diagnostics.example.com/%0a",
+            "https://diagnostics.example.com/%0D",
+            "https://diagnostics.example.com/%09",
+            "https://diagnostics.example.com/\u{7f}",
+        ] {
+            let url = Url::parse(input).unwrap();
+            assert!(
+                config
+                    .clone()
+                    .with_diagnostics_ingest_url(Some(url))
+                    .is_err(),
+                "accepted {input}"
+            );
+        }
+        assert!(
+            config
+                .with_diagnostics_ingest_url(Some(
+                    Url::parse("https://diagnostics.example.com/path").unwrap()
+                ))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_config_and_security_policy() {
+        let config = WebClientConfig::new(
+            "app.example.com".into(),
+            std::env::temp_dir(),
+            Url::parse("https://api.example.com").unwrap(),
+        )
+        .unwrap();
+        let response = configuration_response(&config, false);
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY],
+            SECURITY_POLICY
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body.get("diagnosticsIngestUrl").is_none());
+        for invalid in [
+            "http://diagnostics.example.com",
+            "https://user@diagnostics.example.com",
+            "https://diagnostics.example.com/?query",
+            "https://diagnostics.example.com/#fragment",
+        ] {
+            assert!(
+                config
+                    .clone()
+                    .with_diagnostics_ingest_url(Some(Url::parse(invalid).unwrap()))
+                    .is_err()
+            );
+        }
+        let config = config
+            .with_diagnostics_ingest_url(Some(
+                Url::parse("https://diagnostics.example.com/path").unwrap(),
+            ))
+            .unwrap();
+        let response = configuration_response(&config, false);
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY],
+            SECURITY_POLICY.replace(
+                "connect-src 'self'",
+                "connect-src 'self' https://diagnostics.example.com"
+            )
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["diagnosticsIngestUrl"],
+            "https://diagnostics.example.com/path"
+        );
+    }
+
+    #[test]
+    fn encoded_and_literal_controls_are_rejected() {
+        let config = WebClientConfig::new(
+            "app.example.com".into(),
+            std::env::temp_dir(),
+            Url::parse("https://api.example.com").unwrap(),
+        )
+        .unwrap();
+        for invalid in [
+            "https://diagnostics.example.com/%0a",
+            "https://diagnostics.example.com/%7F",
+            "https://diagnostics.example.com/%C2%9F",
+            "https://diagnostics.example.com/%c2%80",
+            "https://diagnostics.example.com/%FF",
+            "https://diagnostics.example.com/\x7f",
+            "https://diagnostics.example.com/\u{009f}",
+            "https://diagnostics.example.com/%",
+            "https://diagnostics.example.com/%2",
+            "https://diagnostics.example.com/%GG",
+        ] {
+            let url = Url::parse(invalid).unwrap();
+            assert!(
+                config
+                    .clone()
+                    .with_diagnostics_ingest_url(Some(url.clone()))
+                    .is_err(),
+                "diagnostics ingest URL accepted {invalid}"
+            );
+            assert!(
+                config.clone().with_account_url(url).is_err(),
+                "account URL accepted {invalid}"
+            );
+        }
+
+        assert!(contains_percent_encoded_control(
+            "https://diagnostics.example.com/\u{009f}"
+        ));
+        assert!(contains_percent_encoded_control(
+            "https://diagnostics.example.com/%2"
+        ));
+        let literal = "https://diagnostics.example.com/\u{009f}";
+        assert!(contains_percent_encoded_control(literal));
+        let parsed = Url::parse(literal).unwrap();
+        assert!(config.with_diagnostics_ingest_url(Some(parsed)).is_err());
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WebClientConfig {
     pub host: String,
     pub asset_dir: PathBuf,
     pub api_origin: Url,
     pub account_url: Option<Url>,
+    diagnostics_ingest_url: Option<Url>,
     all_hosts: bool,
 }
 
@@ -71,6 +341,7 @@ impl WebClientConfig {
             asset_dir,
             api_origin,
             account_url: None,
+            diagnostics_ingest_url: None,
             all_hosts,
         })
     }
@@ -106,6 +377,54 @@ impl WebClientConfig {
         self.account_url = Some(account_url);
         Ok(self)
     }
+
+    /// Validates and sets the diagnostics ingest origin. External platform callers use this
+    /// builder method, so it stays public.
+    pub fn with_diagnostics_ingest_url(mut self, url: Option<Url>) -> Result<Self, String> {
+        if let Some(url) = &url
+            && (url.scheme() != "https"
+                || !valid_diagnostics_host(url.host())
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.as_str().chars().any(char::is_control)
+                || contains_percent_encoded_control(url.as_str()))
+        {
+            return Err(
+                "must be an HTTPS URL with a DNS or IPv4 host and without credentials, query, fragment, or control characters"
+                    .into(),
+            );
+        }
+        self.diagnostics_ingest_url = url;
+        Ok(self)
+    }
+
+    pub(crate) fn diagnostics_ingest_url(&self) -> Option<&Url> {
+        self.diagnostics_ingest_url.as_ref()
+    }
+}
+
+/// CSP3 `host-source` does not admit bracketed IPv6 literals, so only IPv4 and DNS names may be
+/// used as diagnostics ingest origins.
+fn valid_diagnostics_host(host: Option<url::Host<&str>>) -> bool {
+    match host {
+        Some(url::Host::Ipv4(_)) => true,
+        Some(url::Host::Ipv6(_)) | None => false,
+        Some(url::Host::Domain(domain)) => {
+            !domain.is_empty()
+                && domain.len() <= 253
+                && domain.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+        }
+    }
 }
 
 fn canonical_api_host(api_origin: &Url) -> String {
@@ -116,14 +435,36 @@ fn canonical_api_host(api_origin: &Url) -> String {
         .to_ascii_lowercase()
 }
 
+/// Reports whether percent-decoding `value` yields a control character, or cannot be decoded
+/// as UTF-8. Malformed percent sequences are treated as unsafe.
 fn contains_percent_encoded_control(value: &str) -> bool {
-    value.as_bytes().windows(3).any(|encoded| {
-        encoded[0] == b'%'
-            && std::str::from_utf8(&encoded[1..])
-                .ok()
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-                .is_some_and(|byte| byte.is_ascii_control())
-    })
+    let mut decoded = Vec::with_capacity(value.len());
+    let mut bytes = value.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' {
+            decoded.push(byte);
+            continue;
+        }
+        let (Some(high), Some(low)) = (
+            bytes.next().and_then(hex_digit_value),
+            bytes.next().and_then(hex_digit_value),
+        ) else {
+            return true;
+        };
+        let byte = high << 4 | low;
+        if byte.is_ascii_control() {
+            return true;
+        }
+        decoded.push(byte);
+    }
+    match std::str::from_utf8(&decoded) {
+        Ok(text) => text.chars().any(char::is_control),
+        Err(_) => true,
+    }
+}
+
+fn hex_digit_value(byte: u8) -> Option<u8> {
+    (byte as char).to_digit(16).map(|digit| digit as u8)
 }
 
 #[derive(Clone)]
@@ -229,7 +570,8 @@ fn is_api_path(path: &str) -> bool {
 
 /// Exact app-host paths forwarded to the API router. Each is matched by path
 /// only; the query is ignored and no prefix or sub-path is forwarded.
-const APP_ENROLLMENT_PATHS: [&str; 6] = [
+const APP_ENROLLMENT_PATHS: [&str; 7] = [
+    peppy_hosted_api::diagnostics::GRANT_ROUTE,
     "/hosted/v1/enrollment/config",
     "/hosted/v1/web/app-session",
     "/hosted/v1/web/app-session/renew",
@@ -404,7 +746,7 @@ async fn serve_asset(
             .headers_mut()
             .insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
     }
-    add_security_headers(response.headers_mut());
+    add_security_headers(response.headers_mut(), config);
     response
 }
 
@@ -499,6 +841,9 @@ fn configuration_response(config: &WebClientConfig, head_only: bool) -> Response
         if let Some(account_url) = &config.account_url {
             body["accountUrl"] = json!(account_url.as_str());
         }
+        if let Some(url) = config.diagnostics_ingest_url() {
+            body["diagnosticsIngestUrl"] = json!(url.as_str());
+        }
         Body::from(serde_json::to_vec(&body).expect("web client configuration is serializable"))
     };
     let mut response = Response::new(body);
@@ -509,15 +854,20 @@ fn configuration_response(config: &WebClientConfig, head_only: bool) -> Response
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    add_security_headers(response.headers_mut());
+    add_security_headers(response.headers_mut(), config);
     response
 }
 
-fn add_security_headers(headers: &mut HeaderMap) {
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SECURITY_POLICY),
-    );
+fn add_security_headers(headers: &mut HeaderMap, config: &WebClientConfig) {
+    let policy = match config.diagnostics_ingest_url() {
+        Some(url) => HeaderValue::from_str(&SECURITY_POLICY.replace(
+            "connect-src 'self'",
+            &format!("connect-src 'self' {}", url.origin().ascii_serialization()),
+        ))
+        .expect("validated diagnostics origin is a valid header"),
+        None => HeaderValue::from_static(SECURITY_POLICY),
+    };
+    headers.insert(header::CONTENT_SECURITY_POLICY, policy);
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

@@ -1149,6 +1149,61 @@
       ],
       "type": "string"
     },
+    "DiagnosticCategory": {
+      "description": "User-selected category for a diagnostic report.",
+      "enum": [
+        "sending",
+        "receiving",
+        "rcs_link",
+        "typing",
+        "contacts",
+        "notifications",
+        "sync_performance",
+        "other"
+      ],
+      "type": "string"
+    },
+    "DiagnosticsGrantRequest": {
+      "additionalProperties": false,
+      "description": "Request for a hosted diagnostic upload grant.",
+      "properties": {
+        "project": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DiagnosticsGrantResponse": {
+      "description": "Hosted diagnostic upload grant and ingestion configuration.",
+      "properties": {
+        "daily_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expires_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "grant_token": {
+          "type": "string"
+        },
+        "ingest_url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "grant_token",
+        "expires_at",
+        "daily_bytes",
+        "ingest_url"
+      ],
+      "type": "object"
+    },
     "EncryptedEnvelopeV2": {
       "additionalProperties": false,
       "properties": {
@@ -2442,6 +2497,15 @@
     "config": {
       "$ref": "#/$defs/WebConfigResponse"
     },
+    "diagnostics_category": {
+      "$ref": "#/$defs/DiagnosticCategory"
+    },
+    "diagnostics_grant_request": {
+      "$ref": "#/$defs/DiagnosticsGrantRequest"
+    },
+    "diagnostics_grant_response": {
+      "$ref": "#/$defs/DiagnosticsGrantResponse"
+    },
     "operation": {
       "$ref": "#/$defs/BillingOperationRequest"
     },
@@ -2580,7 +2644,10 @@
     "plugin_reviews",
     "plugin_review_challenge_request",
     "plugin_review_challenge_response",
-    "plugin_review_decision_request"
+    "plugin_review_decision_request",
+    "diagnostics_category",
+    "diagnostics_grant_request",
+    "diagnostics_grant_response"
   ],
   "title": "HostedWebContracts",
   "type": "object",
@@ -2605,6 +2672,7 @@
     "billingContext": "/hosted/v1/web/billing/context",
     "cancel": "/hosted/v1/web/billing/cancel",
     "config": "/hosted/v1/web/config",
+    "diagnosticsGrant": "/hosted/v1/diagnostics/grant",
     "invoices": "/hosted/v1/web/billing/invoices",
     "logout": "/hosted/v1/web/logout",
     "paymentAction": "/hosted/v1/web/billing/payment-action",
