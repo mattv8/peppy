@@ -404,9 +404,11 @@ This reference records non-obvious Peppy domain constraints.
   and must not halt the outbox. See
   [gateway state](../apps/android/app/src/main/java/dev/peppy/mobile/gateway/GatewayState.kt)
   and [gateway pass](../apps/android/app/src/main/java/dev/peppy/mobile/GatewayWork.kt).
-- The pass order is receive/apply, contacts, media, contact photos,
-  messaging app (blocklist, unblock requests, archive), plugin rules, upload,
-  dispatch. The contact-photo phase asks the core which tracked photos an
+- The pass order is receive/apply, notification work and read sync, contacts,
+  media, contact photos, messaging app (blocklist, unblock requests, archive),
+  plugin rules, upload, dispatch. The RCS read phase (`RCS_READS`, 28) only
+  wakes the link service's read work after the host gate passes; it never
+  fails or repeats the pass. The contact-photo phase asks the core which tracked photos an
   unsealed outbox row still references (`outbox_contact_photos`, filled at
   enqueue from the same slots `resolve_payload` seals). Never reintroduce a
   text scan of `outbox.plain` for that question; with a multi-day backlog it
