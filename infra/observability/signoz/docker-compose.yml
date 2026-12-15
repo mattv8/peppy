@@ -1,0 +1,125 @@
+# Single-LXC diagnostics stack: HAProxy -> otelcol-edge -> SigNoz collector -> ClickHouse,
+# plus the SigNoz query/UI. Memory limits total 5504 MiB (~5.4 GiB) to fit a 6 GiB LXC.
+#
+# Only HAProxy is published, and only on DIAGNOSTICS_BIND_IP. The SigNoz UI is bound to
+# loopback so it is reached through an SSH tunnel or an authenticated reverse proxy.
+#
+# HAProxy reads the rendered config at HAPROXY_CFG_PATH, rendered from haproxy.cfg.template
+# (see README.md). Keep the rendered file outside the git checkout.
+name: peppy-diagnostics
+
+x-restart: &restart
+  restart: unless-stopped
+
+services:
+  zookeeper-1:
+    <<: *restart
+    image: signoz/zookeeper:3.7.1
+    mem_limit: 256m
+    environment:
+      ZOO_AUTOPURGE_PURGEINTERVAL: "1"
+      ZOO_4LW_COMMANDS_WHITELIST: "srvr,mntr,ruok"
+    volumes:
+      - zookeeper-data:/bitnami/zookeeper
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc -w 2 127.0.0.1 2181 | grep -q imok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  clickhouse:
+    <<: *restart
+    image: clickhouse/clickhouse-server:24.1.2-alpine
+    mem_limit: 3584m
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    depends_on:
+      zookeeper-1:
+        condition: service_healthy
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse-cluster.xml:/etc/clickhouse-server/config.d/cluster.xml:ro
+      - ./clickhouse-lxc-limits.xml:/etc/clickhouse-server/config.d/lxc-limits.xml:ro
+      - ./clickhouse-users-limits.xml:/etc/clickhouse-server/users.d/lxc-limits.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  schema-migrator:
+    image: signoz/signoz-schema-migrator:0.111.24
+    mem_limit: 128m
+    restart: "no"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    command:
+      - sync
+      - --dsn=tcp://clickhouse:9000
+      - --replication=true
+      - --cluster-name=cluster
+
+  signoz-otel-collector:
+    <<: *restart
+    image: signoz/signoz-otel-collector:0.111.26
+    mem_limit: 512m
+    command: ["--config", "/etc/otel/config.yaml"]
+    depends_on:
+      schema-migrator:
+        condition: service_completed_successfully
+    volumes:
+      - ./otelcol-signoz.yaml:/etc/otel/config.yaml:ro
+    # Internal only: no published ports. otelcol-edge reaches it on the compose network.
+
+  signoz:
+    <<: *restart
+    image: signoz/signoz:v0.76.1
+    command: ["--use-logs-new-schema=true"]
+    mem_limit: 512m
+    depends_on:
+      schema-migrator:
+        condition: service_completed_successfully
+    environment:
+      STORAGE: clickhouse
+      SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN: tcp://clickhouse:9000
+      SIGNOZ_SQLSTORE_SQLITE_PATH: /var/lib/signoz/signoz.db
+      SIGNOZ_JWT_SECRET: ${SIGNOZ_JWT_SECRET:?set SIGNOZ_JWT_SECRET in .env}
+      TELEMETRY_ENABLED: "false"
+    volumes:
+      - signoz-data:/var/lib/signoz/
+    ports:
+      - "127.0.0.1:${SIGNOZ_UI_PORT:-3301}:8080"
+
+  otelcol-edge:
+    <<: *restart
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    mem_limit: 512m
+    command: ["--config", "/etc/otelcol-contrib/config.yaml"]
+    depends_on:
+      - signoz-otel-collector
+    environment:
+      DIAGNOSTICS_OIDC_ISSUER_URL: ${DIAGNOSTICS_OIDC_ISSUER_URL:?set in .env}
+      DIAGNOSTICS_OIDC_AUDIENCE: ${DIAGNOSTICS_OIDC_AUDIENCE:?set in .env}
+      DIAGNOSTICS_OIDC_JWKS_URL: ${DIAGNOSTICS_OIDC_JWKS_URL:?set in .env}
+    volumes:
+      - ./otelcol-edge.yaml:/etc/otelcol-contrib/config.yaml:ro
+    # No published ports. HAProxy reaches 4318 (authenticated) and 4319 (report).
+
+  haproxy:
+    <<: *restart
+    image: haproxy:3.2.9-alpine
+    mem_limit: 128m
+    depends_on:
+      - otelcol-edge
+    volumes:
+      - ${HAPROXY_CFG_PATH:-./haproxy.cfg}:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "${DIAGNOSTICS_BIND_IP:-127.0.0.1}:${DIAGNOSTICS_HTTP_PORT:-8080}:8080"
+
+volumes:
+  zookeeper-data:
+  clickhouse-data:
+  signoz-data:
