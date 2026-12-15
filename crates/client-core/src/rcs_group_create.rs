@@ -450,9 +450,28 @@ pub(crate) fn begin(
             crate::phone_rules::PHONE_RULE_HELD_REASON,
         ));
     }
-    // A retired command is settled. Refusing it here, as the ledger read below does, keeps the gate
-    // from writing a terminal attribution for it.
+    // A retired refusal may be reported again, but never attributed or permitted again.
     if crate::ledger_command_retired(conn, command_id)? {
+        let reason = terminal_refusal(conn, command_id)?
+            .or(rcs_group::send_reason(conn, command_id)?
+                .filter(|reason| reason.message_not_sent()));
+        if let Some(reason) = reason {
+            let row: Option<(u32, String, bool)> = conn
+                .query_row(
+                    "SELECT key_epoch,payload,historical FROM command_ledger WHERE command_id=?",
+                    [command_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((epoch, payload, historical)) = row {
+                crate::require_received_command_eligible(conn, active_epoch, epoch, historical)?;
+                let message: crate::MessagePayload = crate::decode(payload.as_bytes())?;
+                if message.record.conversation_id != conversation_id {
+                    return Err(Error::InvalidRequest("group create not permitted"));
+                }
+                return Ok(GroupCreateBegin::Refused(reason));
+            }
+        }
         return Err(Error::NotFound);
     }
     let gate = gate(conn, command_id, conversation_id)?;

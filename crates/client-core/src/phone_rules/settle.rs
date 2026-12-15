@@ -172,6 +172,15 @@ pub(crate) fn retire_never_attempted(
     ctx: &Ctx,
     command_id: CommandId,
 ) -> Result<(), Error> {
+    retire_never_attempted_command(conn, ctx, command_id, true)
+}
+
+pub(crate) fn retire_never_attempted_command(
+    conn: &Connection,
+    ctx: &Ctx,
+    command_id: CommandId,
+    emit_text_status: bool,
+) -> Result<(), Error> {
     let has_media: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM rcs_media_send_ledger WHERE command_id=?)",
         [command_id.to_string()],
@@ -184,5 +193,8 @@ pub(crate) fn retire_never_attempted(
         "UPDATE command_ledger SET retired=1 WHERE command_id=?",
         [command_id.to_string()],
     )?;
-    emit_status(conn, ctx, command_id, SendState::FailedBeforeSubmission)
+    if emit_text_status {
+        emit_status(conn, ctx, command_id, SendState::FailedBeforeSubmission)?;
+    }
+    Ok(())
 }

@@ -72,6 +72,11 @@ impl Client {
         }
 
         let recipients = current_recipients(&tx, input.conversation_id)?;
+        rcs_group::ensure_not_underpopulated_group_send(&tx, input.conversation_id, &recipients)
+            .map_err(|error| match error {
+                Error::InvalidRequest("group withdrawn") => Error::GroupMembersChanged,
+                other => other,
+            })?;
         let transport = reply_transport(&recipients, &input.body);
         if transport != input.expected_transport {
             return Err(Error::InvalidRequest("quick reply transport changed"));

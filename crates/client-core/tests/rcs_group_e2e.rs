@@ -677,6 +677,7 @@ struct Group {
     _directory: tempfile::TempDir,
     gateway_device: DeviceId,
     gateway_database: PathBuf,
+    gateway_config: ClientConfig,
     sender: Client,
     gateway: Client,
     server: Server,
@@ -712,6 +713,7 @@ impl Group {
             _directory: directory,
             gateway_device: gateway_config.device_id,
             gateway_database: gateway_config.database_path.clone(),
+            gateway_config,
             sender,
             gateway,
             server: Server::default(),
@@ -777,6 +779,255 @@ impl Group {
     fn carrier(&self, command: CommandId) -> PermitDecision {
         self.gateway.begin_send_attempt(command).unwrap()
     }
+}
+
+fn assert_terminal_refusal(group: &Group, command: CommandId, reason: SendRefusalReason) {
+    assert!(
+        !group
+            .gateway
+            .pending_commands()
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == command)
+    );
+    assert!(
+        !group
+            .gateway
+            .pending_automatic_commands()
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == command)
+    );
+    assert!(
+        !group
+            .gateway
+            .pending_native_rcs_commands()
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == command)
+    );
+    let db = gateway_connection(&group.gateway_database);
+    let count = || {
+        db.query_row("SELECT COUNT(*) FROM outbox", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = count();
+    assert_eq!(
+        group.gateway.begin_send_attempt(command).unwrap(),
+        PermitDecision::Blocked(PermitBlock::GroupRefused(reason))
+    );
+    assert_eq!(
+        group
+            .gateway
+            .begin_automatic_send_attempt(command, None, now_ms())
+            .unwrap(),
+        AutomaticPermitDecision::Blocked(PermitBlock::GroupRefused(reason))
+    );
+    assert_eq!(count(), before);
+}
+
+#[test]
+fn reopening_retires_previously_failed_group_refusals_without_emitting_status() {
+    let mut group = Group::new(true);
+    let (_, refused) = group.send(&[ALEX, SAM]);
+    let (_, informational) = group.send(&[ALEX, SAM]);
+    let (_, attempted) = group.send(&[ALEX, SAM]);
+    let (_, historical) = group.send(&[ALEX, SAM]);
+    let (_, media) = group.send(&[ALEX, SAM]);
+    let cache = group.gateway.export_native_key_cache(1).unwrap();
+    let db = gateway_connection(&group.gateway_database);
+    for (command, reason) in [
+        (refused, "\"update_required\""),
+        (informational, "\"create_not_rcs\""),
+        (attempted, "\"update_required\""),
+        (historical, "\"update_required\""),
+        (media, "\"update_required\""),
+    ] {
+        db.execute(
+            "INSERT OR REPLACE INTO metadata(k,v) VALUES(?,?)",
+            rusqlite::params![format!("rcs_group_send_reason_v1/{command}"), reason],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE send_status SET state='failed_before_submission' WHERE command_id=?",
+            [command.to_string()],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO attempts(command_id,state) VALUES(?,'failed_before_submission')",
+        [attempted.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE command_ledger SET historical=1 WHERE command_id=?",
+        [historical.to_string()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO rcs_media_send_ledger(command_id,attachment_index,attachment_id,state) VALUES(?,0,?,'pending')", rusqlite::params![media.to_string(), uuid::Uuid::new_v4().to_string()]).unwrap();
+    db.execute(
+        "DELETE FROM metadata WHERE k='command_ledger_group_refusal_retire_v1'",
+        [],
+    )
+    .unwrap();
+    let outbox: i64 = db
+        .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+        .unwrap();
+    let Group {
+        gateway,
+        gateway_config,
+        _directory,
+        ..
+    } = group;
+    let path = gateway_config.database_path.clone();
+    drop(gateway);
+    drop(db);
+    let reopened =
+        Client::open(gateway_config.clone(), DatabaseKey::new(&[7; 32]).unwrap()).unwrap();
+    reopened.import_native_key_cache(&cache).unwrap();
+    let db = gateway_connection(&path);
+    for (command, expected) in [
+        (refused, 1),
+        (informational, 0),
+        (attempted, 0),
+        (historical, 0),
+        (media, 0),
+    ] {
+        let retired: i64 = db
+            .query_row(
+                "SELECT retired FROM command_ledger WHERE command_id=?",
+                [command.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retired, expected);
+    }
+    assert!(
+        !reopened
+            .pending_commands()
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == refused)
+    );
+    assert!(
+        !reopened
+            .pending_native_rcs_commands()
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == refused)
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        outbox
+    );
+    assert_eq!(
+        reopened.begin_send_attempt(refused).unwrap(),
+        PermitDecision::Blocked(PermitBlock::GroupRefused(SendRefusalReason::UpdateRequired))
+    );
+    assert_eq!(
+        reopened
+            .begin_automatic_send_attempt(refused, None, now_ms())
+            .unwrap(),
+        AutomaticPermitDecision::Blocked(PermitBlock::GroupRefused(
+            SendRefusalReason::UpdateRequired
+        ))
+    );
+    drop(db);
+    drop(reopened);
+    let second = Client::open(gateway_config, DatabaseKey::new(&[7; 32]).unwrap()).unwrap();
+    let db = gateway_connection(&path);
+    let marker: String = db
+        .query_row(
+            "SELECT v FROM metadata WHERE k='command_ledger_group_refusal_retire_v1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(marker, "1");
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        outbox
+    );
+    drop(second);
+}
+
+#[test]
+fn group_refused_command_stays_refused_after_explicit_unlink() {
+    let mut group = Group::new(true);
+    let (_, command) = group.send(&[ALEX, SAM]);
+    let now = now_ms();
+    group.ingest(&snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]), now);
+    assert_eq!(
+        group
+            .gateway
+            .verify_rcs_group_observation(&observation(&[ALEX, SAM, LEE], now), now)
+            .unwrap(),
+        GroupProofOutcome::MembersChanged
+    );
+    let db = gateway_connection(&group.gateway_database);
+    db.execute(
+        "INSERT OR REPLACE INTO metadata(k,v) VALUES(?,?)",
+        rusqlite::params![
+            format!("rcs_group_send_reason_v1/{command}"),
+            "\"members_changed\""
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE send_status SET state='failed_before_submission' WHERE command_id=?",
+        [command.to_string()],
+    )
+    .unwrap();
+    let pre_refusal: i64 = db
+        .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        group.carrier(command),
+        PermitDecision::Blocked(PermitBlock::GroupRefused(SendRefusalReason::MembersChanged))
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM outbox", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        pre_refusal
+    );
+    assert_terminal_refusal(&group, command, SendRefusalReason::MembersChanged);
+    group
+        .gateway
+        .record_rcs_link_lifecycle(
+            RcsCapabilityState::Unlinked,
+            false,
+            false,
+            false,
+            now + 1,
+            now + 1,
+        )
+        .unwrap();
+    group
+        .gateway
+        .record_rcs_explicit_unlink_completed(now + 2, now + 2)
+        .unwrap();
+    let before: i64 = db
+        .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+        .unwrap();
+    assert_terminal_refusal(&group, command, SendRefusalReason::MembersChanged);
+    let attempts: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM attempts WHERE command_id=?",
+            [command.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let after: i64 = db
+        .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!((attempts, after), (0, before));
 }
 
 /// After a native attempt exists, carrier must never permit the same command: it reports the
@@ -932,6 +1183,7 @@ fn member_change_fences_group_send_until_refresh_then_rechecks_roster() {
         group.carrier(stale),
         PermitDecision::Blocked(PermitBlock::GroupRefused(SendRefusalReason::MembersChanged))
     ));
+    assert_terminal_refusal(&group, stale, SendRefusalReason::MembersChanged);
     let revision = group
         .gateway
         .proved_group_member_revision(conversation)
@@ -1047,7 +1299,7 @@ fn group_create_rejects_mismatched_members_even_at_current_revision() {
 }
 
 #[test]
-fn refused_then_unlinked_group_uses_original_receipt_for_late_guard() {
+fn unlinked_group_uses_original_receipt_for_late_guard() {
     for automatic in [false, true] {
         for late in [false, true] {
             let mut group = Group::new(true);
@@ -1070,17 +1322,16 @@ fn refused_then_unlinked_group_uses_original_receipt_for_late_guard() {
                 )
                 .unwrap();
             assert_eq!(durable_receipt, receipt.to_string());
-            assert_eq!(
-                group
-                    .gateway
-                    .verify_rcs_group_observation(&observation(&[ALEX, SAM, LEE], now), now)
-                    .unwrap(),
-                GroupProofOutcome::MembersChanged
-            );
             assert!(matches!(
                 group.gateway.begin_send_attempt_at(command, now).unwrap(),
-                PermitDecision::Blocked(PermitBlock::GroupRefused(_))
+                PermitDecision::Blocked(PermitBlock::CarrierOnlyProofUnavailable)
             ));
+            gateway_connection(&group.gateway_database)
+                .execute(
+                    "DELETE FROM send_status WHERE command_id=? AND state='persisted_gateway'",
+                    [command.to_string()],
+                )
+                .unwrap();
             group
                 .gateway
                 .record_rcs_link_lifecycle(
@@ -1692,6 +1943,7 @@ fn a_withdrawn_group_refuses_its_queued_text() {
         group.carrier(command),
         PermitDecision::Blocked(PermitBlock::GroupRefused(SendRefusalReason::Withdrawn))
     ));
+    assert_terminal_refusal(&group, command, SendRefusalReason::Withdrawn);
     assert_eq!(
         group.gateway.group_send_reason(command).unwrap(),
         Some(SendRefusalReason::Withdrawn)
@@ -2319,6 +2571,7 @@ fn an_unknown_create_refuses_the_message_as_create_unconfirmed_and_never_creates
             SendRefusalReason::CreateUnconfirmed
         ))
     ));
+    assert_terminal_refusal(&group, first, SendRefusalReason::CreateUnconfirmed);
     assert_eq!(
         group.gateway.group_send_reason(first).unwrap(),
         Some(SendRefusalReason::CreateUnconfirmed)

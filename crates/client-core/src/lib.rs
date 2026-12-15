@@ -2911,6 +2911,13 @@ impl Client {
         {
             let (conn, ctx) = store.parts();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if get_meta(&tx, "command_ledger_group_refusal_retire_v1")?.as_deref() != Some("1") {
+                tx.execute(
+                    "UPDATE command_ledger SET retired=1 WHERE retired=0 AND historical=0 AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.command_id=command_ledger.command_id) AND NOT EXISTS(SELECT 1 FROM rcs_media_send_ledger m WHERE m.command_id=command_ledger.command_id) AND EXISTS(SELECT 1 FROM metadata WHERE k='rcs_group_send_reason_v1/' || command_ledger.command_id AND v <> '\"create_not_rcs\"') AND EXISTS(SELECT 1 FROM send_status s WHERE s.command_id=command_ledger.command_id AND s.state='failed_before_submission')",
+                    [],
+                )?;
+                set_meta(&tx, "command_ledger_group_refusal_retire_v1", "1")?;
+            }
             let interrupted = tx.prepare("SELECT command_id,attachment_index,state FROM rcs_media_send_ledger WHERE state IN ('uploading','reference_ready','permit_issued','committed')")?
                 .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, String>(2)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -4538,8 +4545,15 @@ fn capture_in(
         None => {
             match conversation_match::resolve_carrier_counterpart(tx, &sms.sender_address, None)? {
                 Some(id) => id,
-                None => conversation_match::address_conversation(tx, &sms.sender_address)?
-                    .unwrap_or_else(ConversationId::new),
+                None => match conversation_match::address_conversation(tx, &sms.sender_address)? {
+                    Some(id)
+                        if !rcs_group::is_group_conversation(tx, id)?
+                            && !rcs_group::is_legacy_carrier_group_conversation(tx, id)? =>
+                    {
+                        id
+                    }
+                    _ => ConversationId::new(),
+                },
             }
         }
     };
@@ -5353,6 +5367,11 @@ impl Client {
             .is_some_and(|current| current.revision == expected_revision && *current == draft);
         let route = draft.route.as_ref().ok_or(Error::InvalidRequest("route"))?;
         if is_local_queue && preset_command_id.is_none() {
+            rcs_group::ensure_not_underpopulated_group_send(
+                &tx,
+                draft.conversation_id,
+                &draft.recipients,
+            )?;
             let gateway = match route {
                 GatewayRoute::Carrier {
                     gateway_device_id, ..
@@ -7246,6 +7265,11 @@ impl Client {
             _ => return Ok(PermitDecision::Blocked(PermitBlock::EpochNotActive)),
         }
         if retired {
+            if let Some(reason) =
+                rcs_group::send_reason(&tx, command_id)?.filter(|r| r.message_not_sent())
+            {
+                return Ok(PermitDecision::Blocked(PermitBlock::GroupRefused(reason)));
+            }
             return Ok(PermitDecision::Blocked(PermitBlock::NotReceived));
         }
         let (message, media_ready) = localize(&tx, decode(payload.as_bytes())?)?;
@@ -8294,6 +8318,13 @@ impl Client {
             }
         }
         if retired {
+            if let Some(reason) =
+                rcs_group::send_reason(&tx, command_id)?.filter(|r| r.message_not_sent())
+            {
+                return Ok(AutomaticPermitDecision::Blocked(PermitBlock::GroupRefused(
+                    reason,
+                )));
+            }
             return Ok(AutomaticPermitDecision::Blocked(PermitBlock::NotReceived));
         }
         let (message, media_ready) = localize(&tx, decode(payload.as_bytes())?)?;
@@ -13849,6 +13880,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
     install_snapshot_apply_index(conn)?;
     install_conversation_query_indexes(conn)?;
     rcs_mapping::initialize_address_aliases(conn)?;
+    conversation_merge::initialize_unresolved_counts(conn)?;
     contact_resolution::install_dirty_triggers(conn)?;
     adopt_search_backfill_counter(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -13913,7 +13945,9 @@ fn install_conversation_query_indexes(conn: &Connection) -> Result<(), Error> {
          CREATE INDEX IF NOT EXISTS reaction_requests_by_conversation
            ON reaction_requests(conversation_id, requester_device_id, requested_at_ms DESC);
          CREATE INDEX IF NOT EXISTS addresses_by_conversation
-           ON addresses(conversation_id);",
+           ON addresses(conversation_id);
+         CREATE INDEX IF NOT EXISTS conversation_counterpart_unresolved_conv_gen
+           ON conversation_counterpart_messages(conversation_id, unresolved, generation);",
     )?;
     Ok(())
 }
@@ -16845,31 +16879,56 @@ fn index_address(
     address: &str,
     conversation_id: ConversationId,
 ) -> Result<(), Error> {
-    if rcs_group::is_group_conversation(conn, conversation_id)? {
+    if rcs_group::is_group_conversation(conn, conversation_id)?
+        || rcs_group::is_legacy_carrier_group_conversation(conn, conversation_id)?
+    {
         return Ok(());
     }
     let region = conversation_match::identity_region(conn)?;
-    for address in [
-        address.to_owned(),
-        conversation_match::canonical_address(address, Some(&region)),
-    ] {
+    let canonical = conversation_match::canonical_address(address, Some(&region));
+    let keys: &[&str] = if canonical == address {
+        &[address]
+    } else {
+        &[address, canonical.as_str()]
+    };
+    let target = conversation_id.to_string();
+    let mut cached_holder: Option<(ConversationId, bool)> = None;
+    for &key in keys {
         let indexed: Option<String> = conn
             .query_row(
                 "SELECT conversation_id FROM addresses WHERE address=?",
-                [&address],
+                [key],
                 |row| row.get(0),
             )
             .optional()?;
-        let held_by_group = match indexed {
-            Some(indexed) => rcs_group::is_group_conversation(conn, parse(&indexed)?)?,
+        if indexed.as_deref() == Some(target.as_str()) {
+            continue;
+        }
+        let held_by_group = match indexed.as_deref() {
+            Some(indexed) => {
+                let indexed = parse(indexed)?;
+                match cached_holder {
+                    Some((prev_id, prev_held)) if prev_id == indexed => prev_held,
+                    _ => {
+                        let held = rcs_group::is_polluted_group_holder(conn, indexed)?;
+                        cached_holder = Some((indexed, held));
+                        held
+                    }
+                }
+            }
             None => false,
         };
-        let insert = if held_by_group {
-            "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)"
-        } else {
-            "INSERT OR IGNORE INTO addresses(address,conversation_id) VALUES(?,?)"
-        };
-        conn.execute(insert, params![address, conversation_id.to_string()])?;
+        if held_by_group {
+            conn.execute(
+                "INSERT OR REPLACE INTO addresses(address,conversation_id) VALUES(?,?)",
+                params![key, &target],
+            )?;
+        } else if indexed.is_none() {
+            conn.execute(
+                "INSERT OR IGNORE INTO addresses(address,conversation_id) VALUES(?,?)",
+                params![key, &target],
+            )?;
+        }
     }
     Ok(())
 }
@@ -16973,13 +17032,26 @@ fn report_group_send_reason(
     command_id: CommandId,
     reason: SendRefusalReason,
 ) -> Result<(), Error> {
-    // A host that asks again for the same refused command reports nothing new.
-    if rcs_group::send_reason(conn, command_id)? == Some(reason) {
-        return Ok(());
+    let already_recorded = rcs_group::send_reason(conn, command_id)? == Some(reason);
+    if !already_recorded {
+        rcs_group::record_send_reason(conn, command_id, reason)?;
     }
-    rcs_group::record_send_reason(conn, command_id, reason)?;
     if reason.message_not_sent() {
-        emit_status(conn, ctx, command_id, SendState::FailedBeforeSubmission)?;
+        if command_is_strictly_unattempted(conn, command_id)? {
+            let failed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM send_status WHERE command_id=? AND state='failed_before_submission')",
+                [command_id.to_string()],
+                |row| row.get(0),
+            )?;
+            phone_rules::settle::retire_never_attempted_command(
+                conn,
+                ctx,
+                command_id,
+                !(already_recorded && failed),
+            )?;
+        } else if !already_recorded {
+            emit_status(conn, ctx, command_id, SendState::FailedBeforeSubmission)?;
+        }
     }
     Ok(())
 }

@@ -606,7 +606,10 @@ pub(crate) fn resolve_carrier_counterpart(
     {
         return Ok(None);
     }
-    let owner = address_conversation(conn, &canonical)?;
+    let owner = match address_conversation(conn, &canonical)? {
+        Some(id) if crate::rcs_group::is_polluted_group_holder(conn, id)? => None,
+        owner => owner,
+    };
     for conversation in [owner, fallback].into_iter().flatten() {
         if !carrier_conversation_eligible(conn, conversation)? {
             return Ok(None);
@@ -628,7 +631,8 @@ pub(crate) fn carrier_conversation_eligible(
     )?;
     Ok(!mirrored
         && !crate::rcs_mapping::has_live_mapping(conn, conversation)?
-        && !crate::rcs_group::is_group_conversation(conn, conversation)?)
+        && !crate::rcs_group::is_group_conversation(conn, conversation)?
+        && !crate::rcs_group::is_legacy_carrier_group_conversation(conn, conversation)?)
 }
 
 #[cfg(test)]
