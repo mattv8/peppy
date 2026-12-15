@@ -355,6 +355,10 @@ async fn route_authority_inventory_is_complete_and_device_routes_reject_bad_bear
         (Method::GET, "/v1/devices/self/push-config".to_owned()),
         (Method::GET, "/v1/attachments/storage/status".to_owned()),
         (Method::GET, "/v1/account/access".to_owned()),
+        (
+            Method::POST,
+            peppy_hosted_api::diagnostics::GRANT_ROUTE.to_owned(),
+        ),
         (Method::GET, "/v1/capabilities".to_owned()),
         (Method::GET, "/v1/events".to_owned()),
         (Method::GET, "/v1/snapshot".to_owned()),
@@ -1123,6 +1127,8 @@ fn declared_route_pairs(source: &str) -> Vec<(String, String)> {
             &path[1..path.len() - 1]
         } else if path.ends_with("DEVICE_ACCOUNT_ACCESS") {
             peppy_hosted_api::account_access::routes::DEVICE_ACCOUNT_ACCESS
+        } else if path.ends_with("diagnostics::GRANT_ROUTE") {
+            peppy_hosted_api::diagnostics::GRANT_ROUTE
         } else if path.ends_with("DEVICE_ATTACHMENT_STORAGE_STATUS") {
             peppy_hosted_api::attachments::routes::DEVICE_ATTACHMENT_STORAGE_STATUS
         } else if path == "ASSET_PATH" {
