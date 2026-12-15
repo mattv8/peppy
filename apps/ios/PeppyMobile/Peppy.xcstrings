@@ -8156,7 +8156,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Logs stay on this phone until you choose Share log. They include sync timing, counters, and build information only—not message contents, contacts, identifiers, or credentials."
+            "value": "Logs are kept on this device. They hold timing, counters, and build information only, not message contents, contacts, phone numbers, or credentials."
           }
         }
       }
@@ -8257,6 +8257,436 @@
           "stringUnit": {
             "state": "translated",
             "value": "Working"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_privacy_remote": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing is sent to %1$@ unless you choose Send report or turn on Auto-share."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_verbose_locked_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On while Auto-share is on. Turn off Auto-share to turn this off."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-share diagnostics"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_hint_off": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sends diagnostics to %1$@ for 7 days to help fix problems."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_on": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_active_until": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On until %1$@"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_locked_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock Peppy to turn on Auto-share."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_consent_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share diagnostics automatically?"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_consent_body": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For 7 days, Peppy regularly sends diagnostic records to %1$@. They hold counters, timing, data sizes, and build information, with a random ID that changes each time you turn this on. They never include message contents, contacts, phone numbers, or account or vault IDs."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_consent_cost": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verbose logging stays on while Auto-share is on. This uses a little more battery and data."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_consent_stop": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can turn it off at any time. It turns off by itself after 7 days."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_enable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable auto-share"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_turned_on": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-share is on until %1$@."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_turned_off": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-share is off. Verbose logging is off."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_ended": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-share ended. Verbose logging is off."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_error_auto_share": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not change Auto-share. Try again."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_clear_confirm_body_auto_share": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This removes retained logs from this device and turns off Auto-share and Verbose logging. It cannot erase copies you already shared or sent."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_send_report_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send report to developer"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_send_report_disclosure": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sends the retained log to %1$@. It holds diagnostic records only: no messages, contacts, phone numbers, or account or vault IDs."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_send_report_empty": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No log to send yet. Turn on Verbose logging, then repeat the problem."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_send_report": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send report"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_topic": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What went wrong?"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_topic_required": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose what went wrong first."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_category_sending": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending messages"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_category_receiving": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Receiving messages"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_category_rcs_link": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Google Messages link"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_category_typing": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Typing indicators"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_category_contacts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contacts"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_category_notifications": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifications"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_category_sync_performance": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync speed or battery"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_category_other": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Something else"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_sending": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending report…"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_sent_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Report sent"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_sent_body": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Include this reference when you contact the developer."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_reference": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reference"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_copy_id": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy ID"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_copied": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copied"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_copy_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not copy. Select the reference and copy it."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_github": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open GitHub feedback"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_github_note": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GitHub issues are public. Do not include phone numbers, names, or message text."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_github_open_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GitHub could not be opened. Try again."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_done": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Done"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_error_upload": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not send the report. Check your connection and try again."
           }
         }
       }
