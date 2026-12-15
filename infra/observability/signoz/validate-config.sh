@@ -25,7 +25,7 @@ cd "$SCRIPT_DIR"
 readonly ENV_FILE=".env.example"
 readonly HAPROXY_IMAGE="haproxy:3.2.9-alpine"
 readonly OTELCOL_CONTRIB_IMAGE="otel/opentelemetry-collector-contrib:0.167.0"
-readonly SIGNOZ_COLLECTOR_IMAGE="signoz/signoz-otel-collector:0.111.26"
+readonly SIGNOZ_COLLECTOR_IMAGE="signoz/signoz-otel-collector:0.111.34"
 readonly SIGNOZ_IMAGE="signoz/signoz:v0.76.2"
 readonly NODE_IMAGE="node:22.14-bookworm"
 
@@ -210,7 +210,7 @@ check_invariants() {
 # not a config error. --dns-search . stops a host search domain from resolving the bare name.
 check_signoz_collector_config() {
     local name="signoz-validate-$$"
-    docker run -d --name "$name" --dns-search . -v "$SCRIPT_DIR:/cfg:ro" --entrypoint /signoz-collector \
+    docker run -d --name "$name" --dns-search . -v "$SCRIPT_DIR:/cfg:ro" \
         "$SIGNOZ_COLLECTOR_IMAGE" --config /cfg/otelcol-signoz.yaml >/dev/null
     sleep 15
     local logs
