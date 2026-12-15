@@ -161,10 +161,11 @@ configured with an ingest origin; without one, the UI hides both controls.
   client gets it from the server's runtime
   [`config.rs`](../services/server/src/config.rs), which also adds the origin
   to the web CSP. Never commit a real origin; official builds inject it.
-- Each client accepts only a DNS hostname or IPv4 host, with no path, query,
-  userinfo, IPv6 literal, or underscore. It rejects a grant whose `ingest_url`
-  differs from its configured origin, so Hosted's
-  `PEPPY_HOSTED_DIAGNOSTICS_INGEST_URL` must equal the build value exactly.
+- Each client accepts only a DNS hostname or IPv4 host, with no query,
+  userinfo, IPv6 literal, or underscore; an optional path prefix is kept. It
+  rejects a grant whose `ingest_url` has a different origin from its
+  configured one, so Hosted's `PEPPY_HOSTED_DIAGNOSTICS_INGEST_URL`, which is
+  origin-only, must use the same origin as the build value.
 - **Send report** posts gzipped OTLP/HTTP JSON to `/report/v1/logs` without
   credentials. **Auto-share** posts to `/v1/logs` with a 7-day grant from
   `POST /hosted/v1/diagnostics/grant`. The public server owns that route: it
