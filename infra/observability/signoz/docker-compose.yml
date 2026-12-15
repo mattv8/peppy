@@ -2,7 +2,8 @@
 # plus the SigNoz query/UI. Memory limits total 5504 MiB (~5.4 GiB) to fit a 6 GiB LXC.
 #
 # Only HAProxy is published, and only on DIAGNOSTICS_BIND_IP. The SigNoz UI is bound to
-# loopback so it is reached through an SSH tunnel or an authenticated reverse proxy.
+# SIGNOZ_UI_BIND_IP, which defaults to loopback: reach it through an SSH tunnel, or set the
+# host address only behind an authenticating reverse proxy (see README.md).
 #
 # HAProxy reads the rendered config at HAPROXY_CFG_PATH, rendered from haproxy.cfg.template
 # (see README.md). Keep the rendered file outside the git checkout.
@@ -80,7 +81,7 @@ services:
 
   signoz:
     <<: *restart
-    image: signoz/signoz:v0.76.1
+    image: signoz/signoz:v0.76.2
     command: ["--use-logs-new-schema=true"]
     mem_limit: 512m
     depends_on:
@@ -95,7 +96,7 @@ services:
     volumes:
       - signoz-data:/var/lib/signoz/
     ports:
-      - "127.0.0.1:${SIGNOZ_UI_PORT:-3301}:8080"
+      - "${SIGNOZ_UI_BIND_IP:-127.0.0.1}:${SIGNOZ_UI_PORT:-3301}:8080"
 
   otelcol-edge:
     <<: *restart

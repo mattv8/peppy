@@ -18,7 +18,7 @@ client ──HTTPS──> reverse proxy (TLS, sets X-Real-IP)
                     ▼
          signoz-otel-collector :4317/4318 (internal only)
                     ▼
-         ClickHouse + ZooKeeper ◄── SigNoz query/UI (127.0.0.1 only)
+         ClickHouse + ZooKeeper ◄── SigNoz query/UI (SIGNOZ_UI_BIND_IP, default 127.0.0.1)
 ```
 
 ## Routes
@@ -104,9 +104,52 @@ in `/etc/peppy-signoz/`. The checkout holds only the template and the examples.
    ```
 
 5. Start from this directory: `docker compose --env-file /etc/peppy-signoz/.env up -d`.
-6. Open the SigNoz UI through an SSH tunnel to `127.0.0.1:${SIGNOZ_UI_PORT}`.
+6. Open the SigNoz UI through an SSH tunnel to `127.0.0.1:${SIGNOZ_UI_PORT}`, or set
+   `SIGNOZ_UI_BIND_IP` as described below.
 
 Do not commit `.env` or the rendered `haproxy.cfg`.
+
+## UI behind an authenticating proxy
+
+`SIGNOZ_UI_BIND_IP` sets the address the UI publishes on (default `127.0.0.1`). Set it to the
+LXC's address only when an authenticating reverse proxy fronts the UI and a firewall admits
+only that proxy (see Firewall). Then run `docker compose up -d` again.
+
+If the UI shares the ingest hostname, the proxy must exempt only the four POST paths from
+sign-in: `/report/v1/logs`, `/v1/logs`, `/v1/traces`, and `/v1/metrics`. Route everything under
+`/v1/` and `/report/` to HAProxy, so a path that skips sign-in can never reach the UI. Everything
+else goes to the UI behind sign-in.
+
+## Firewall
+
+Docker writes published-port DNAT ahead of the host `INPUT` chain, so `ufw` and `INPUT` rules do
+not restrict `DIAGNOSTICS_HTTP_PORT` or `SIGNOZ_UI_PORT`. Restrict them in `DOCKER-USER`. Match the
+published host port as the original destination, so the rule sees it before DNAT:
+
+```sh
+iptables -I DOCKER-USER -m conntrack --ctdir ORIGINAL --ctorigdstport 8080 -j DROP
+iptables -I DOCKER-USER -s 203.0.113.10/32 -m conntrack --ctdir ORIGINAL --ctorigdstport 8080 -j ACCEPT
+```
+
+Repeat for the UI port (`--ctorigdstport 3301`) when `SIGNOZ_UI_BIND_IP` is not loopback. `203.0.113.10`
+stands for the edge proxy's address. Persist the rules across reboots.
+
+## Retention
+
+SigNoz keeps logs for 15 days by default. To change it, run both statements on the ClickHouse
+node. This example sets 30 days (2592000 seconds):
+
+```sh
+docker compose exec clickhouse clickhouse-client -q "ALTER TABLE signoz_logs.logs_v2 ON CLUSTER cluster MODIFY TTL toDateTime(timestamp / 1000000000) + toIntervalSecond(2592000)"
+docker compose exec clickhouse clickhouse-client -q "ALTER TABLE signoz_logs.logs_v2_resource ON CLUSTER cluster MODIFY TTL toDateTime(seen_at_ts_bucket_start) + toIntervalSecond(2592000) + toIntervalSecond(1800)"
+```
+
+A rebuilt stack returns to the default. Any published privacy policy must state the value in effect.
+
+## Container and proxy logs
+
+HAProxy's access log holds client IP addresses. Bound container logs with Docker's `json-file`
+`max-size` and `max-file` options, in `daemon.json` or per service under `logging.options`.
 
 ## Validation
 
@@ -123,7 +166,7 @@ When the Docker daemon is reachable, it also runs:
 - `haproxy -c` on the rendered config
 - `otelcol-contrib validate` on `otelcol-edge.yaml` and the shipper example
 - a start check of `otelcol-signoz.yaml`. The collector has no `validate` command, so the script starts it and treats a ClickHouse DNS failure as expected.
-- a check that `signoz/signoz:v0.76.1` reads `SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN`
+- a check that `signoz/signoz:v0.76.2` reads `SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN`
 - a runtime regression suite on a throwaway Docker network. It uses the real `otelcol-edge` and HAProxy, a stand-in collector that prints what it receives, and an echo backend behind a second HAProxy. It checks:
   - a valid `PEPPY-` report arrives with an empty body, `diagnostics.ingest_kind=report`, normalized resource attributes, and cleared scope and severity;
   - a report with a wrong prefix is dropped, and a long session token is redacted, never truncated;
@@ -144,7 +187,7 @@ The suite creates and removes its own containers and network, so it leaves nothi
 | Edge collector | `otel/opentelemetry-collector-contrib:0.167.0` |
 | SigNoz collector | `signoz/signoz-otel-collector:0.111.26` |
 | Schema migrator | `signoz/signoz-schema-migrator:0.111.24` |
-| Query/UI | `signoz/signoz:v0.76.1` |
+| Query/UI | `signoz/signoz:v0.76.2` |
 | ClickHouse | `clickhouse/clickhouse-server:24.1.2-alpine` |
 | ZooKeeper | `signoz/zookeeper:3.7.1` |
 
