@@ -29,7 +29,7 @@
   },
   "dependencies": {
     "@peppy/generated": "workspace:*",
-    "libphonenumber-js": "^1.13.17",
+    "libphonenumber-js": "^1.13.18",
     "lucide-react": "^1.86.0",
     "qrcode": "catalog:"
   }
