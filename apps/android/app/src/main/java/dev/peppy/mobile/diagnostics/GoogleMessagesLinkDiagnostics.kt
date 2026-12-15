@@ -477,6 +477,19 @@ internal object GoogleMessagesLinkDiagnosticReason {
         ("group_name" to "settle_failed") to 458L,
         ("group_name" to "capability_failed") to 459L,
         ("group_name" to "commit_not_entered") to 460L,
+        // RCS read sync (RcsReadCoordinator and RcsReadMarkerCoordinator). 461-463 stay unused.
+        ("read" to "marked") to 466L,
+        ("read" to "already_read") to 467L,
+        ("read" to "not_latest") to 468L,
+        ("read" to "not_latest_from_me") to 469L,
+        ("read" to "busy") to 470L,
+        ("read" to "unavailable") to 471L,
+        ("read" to "rejected") to 472L,
+        ("read" to "outcome_unknown") to 473L,
+        ("read" to "dropped") to 474L,
+        ("read" to "markers") to 475L,
+        ("read" to "markers_taken") to 476L,
+        ("read" to "markers_applied") to 477L,
     )
 }
 

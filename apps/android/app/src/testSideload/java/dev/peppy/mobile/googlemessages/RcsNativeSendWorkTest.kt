@@ -66,6 +66,25 @@ class RcsNativeSendWorkTest {
         assertEquals(1, lookups)
     }
 
+    @Test fun `a burst of wakes while a run is active coalesces into one further run`() {
+        val queued = ArrayDeque<Runnable>()
+        var runs = 0
+        lateinit var work: RcsNativeSendWork
+        work = RcsNativeSendWork(
+            enabled = { true },
+            candidates = { listOf(command("marker")) },
+            execute = {
+                runs += 1
+                if (runs == 1) repeat(5) { work.start() }
+            },
+            current = { true },
+            executor = Executor { queued += it },
+        )
+        work.start()
+        while (queued.isNotEmpty()) queued.removeFirst().run()
+        assertEquals(2, runs)
+    }
+
     @Test fun `disabled work does not read candidates or run native sends`() {
         var reads = 0
         var sends = 0

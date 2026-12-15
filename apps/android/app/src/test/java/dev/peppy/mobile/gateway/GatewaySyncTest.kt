@@ -3,6 +3,7 @@ package dev.peppy.mobile.gateway
 import dev.peppy.mobile.GatewayAuthException
 import dev.peppy.mobile.GatewaySync
 import dev.peppy.mobile.CarrierDispatchPass
+import dev.peppy.mobile.RcsReadWake
 import dev.peppy.mobile.RcsSendWake
 import dev.peppy.mobile.phoneRulesPass
 import dev.peppy.mobile.phoneRulesPhase
@@ -304,6 +305,27 @@ class GatewaySyncTest : GatewayTestBase() {
         } finally {
             RcsSendWake.proofBlockedListener = null
             RcsSendWake.listener = null
+        }
+    }
+
+    @Test
+    fun rcsReadPhaseWakesHostOnlyWhenWorkIsPendingAndNeverAsksForAnotherPass() {
+        val client = live()
+        val wakes = mutableListOf<Unit>()
+        RcsReadWake.listener = { wakes += Unit }
+        RcsReadWake.permitted = { true }
+        try {
+            assertNull(sync(client).run().failure)
+            assertEquals(0, wakes.size)
+            RcsReadWake.sweepPending = { true }
+            val swept = sync(client).run()
+            assertNull(swept.failure)
+            assertEquals(1, wakes.size)
+            assertFalse(swept.more)
+        } finally {
+            RcsReadWake.listener = null
+            RcsReadWake.sweepPending = { false }
+            RcsReadWake.permitted = { false }
         }
     }
 

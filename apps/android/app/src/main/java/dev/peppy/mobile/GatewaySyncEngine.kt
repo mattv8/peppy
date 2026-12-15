@@ -152,7 +152,7 @@ class GatewaySync internal constructor(
     private val nowMs = callbacks.nowMs
     private val elapsedMs = callbacks.elapsedMs
     private enum class GatewayPhase(val code: Long) {
-        RECOVERY_WITHDRAW(1), CAPABILITIES(2), COMPACTION_CAPABILITY(3), BOOTSTRAP(4), BOOTSTRAP_DRAIN(5), DRAIN_BEFORE_RECEIVE(6), RECEIVE(7), DRAIN_AFTER_RECEIVE(8), SEND_CANCELLATIONS(23), RETIRE_SWALLOWED(24), CONTACT_REPAIR(9), NOTIFICATION_RECONCILE(10), NOTIFICATION_DISMISSAL_STATUS(26), NOTIFICATION_DISMISSALS(11), NOTIFICATION_MARK_READS(25), NOTIFICATION_PHONE_READS(21), NOTIFICATION_TEST_DISMISSALS(12), CONTACTS(13), MEDIA(14), CONTACT_PHOTOS(15), UPLOAD(16), DISPATCH(17), FINAL_CONTACT_PHOTOS(18), FINAL_UPLOAD(19), MMS_CLEANUP(BackgroundDiagnostics.MMS_CLEANUP_PHASE), MESSAGING_APP(22), PHONE_RULES(BackgroundDiagnostics.PHONE_RULES_PHASE),
+        RECOVERY_WITHDRAW(1), CAPABILITIES(2), COMPACTION_CAPABILITY(3), BOOTSTRAP(4), BOOTSTRAP_DRAIN(5), DRAIN_BEFORE_RECEIVE(6), RECEIVE(7), DRAIN_AFTER_RECEIVE(8), SEND_CANCELLATIONS(23), RETIRE_SWALLOWED(24), CONTACT_REPAIR(9), NOTIFICATION_RECONCILE(10), NOTIFICATION_DISMISSAL_STATUS(26), NOTIFICATION_DISMISSALS(11), NOTIFICATION_MARK_READS(25), NOTIFICATION_PHONE_READS(21), RCS_READS(28), NOTIFICATION_TEST_DISMISSALS(12), CONTACTS(13), MEDIA(14), CONTACT_PHOTOS(15), UPLOAD(16), DISPATCH(17), FINAL_CONTACT_PHOTOS(18), FINAL_UPLOAD(19), MMS_CLEANUP(BackgroundDiagnostics.MMS_CLEANUP_PHASE), MESSAGING_APP(22), PHONE_RULES(BackgroundDiagnostics.PHONE_RULES_PHASE),
     }
     class PassResult(
         val more: Boolean,
@@ -253,6 +253,8 @@ class GatewaySync internal constructor(
                 // Mark-read follows dismissals and precedes phone reads; both are core-owned effects.
                 phase(GatewayPhase.NOTIFICATION_MARK_READS) { NotificationMirrorService.runPendingMarkReads(); false }
                 phase(GatewayPhase.NOTIFICATION_PHONE_READS) { NotificationMirrorService.runPhoneReads(); false }
+                // Wakes the host's RCS read work only; a read that cannot run never fails or repeats the pass.
+                optionalPhase(GatewayPhase.RCS_READS) { requestRcsReads(); false }
                 // Synthetic records are core-only, so retire them without listener access.
                 phase(GatewayPhase.NOTIFICATION_TEST_DISMISSALS) { NotificationTestCapture.applyDismissals(client); false }
                 // Drain newly queued retention uses (such as pending_send from received media
@@ -379,6 +381,16 @@ class GatewaySync internal constructor(
 
     private fun ensureEffectsPermitted() {
         if (!effectPermitted()) throw CancellationException("gateway pass cancelled")
+    }
+
+    /** Wakes the host read work when read sync is permitted and core lists a pending RCS read or a sweep continues. Never asks for another pass. */
+    private fun requestRcsReads() {
+        rcsReadPhaseWakes(
+            gate = RcsReadWake.permitted,
+            pending = { client.pendingRcsReadEffects(nowMs(), 1u).isNotEmpty() },
+            sweepPending = RcsReadWake.sweepPending,
+            wake = { RcsReadWake.notifyPending() },
+        )
     }
 
     private fun publish(report: JSONObject) {

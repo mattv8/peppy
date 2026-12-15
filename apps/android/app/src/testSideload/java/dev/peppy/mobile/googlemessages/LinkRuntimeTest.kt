@@ -955,6 +955,23 @@ class LinkRuntimeTest : GatewayTestBase() {
     }
 
     @Test
+    fun `a read markers event records its reason and skips the change signal`() {
+        val (host, queued) = handleWithQueuedCallbacks()
+        val before = LinkRuntime.changes.value
+        val records = mutableListOf<String>()
+
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            host.eventOwned("read", "markers", 0, 0, 0)
+            assertEquals(1, queued.size)
+            queued.runAll()
+        }
+
+        assertEquals(before, LinkRuntime.changes.value)
+        assertEquals(1, records.size)
+        assertTrue(records.single().endsWith("29=475"))
+    }
+
+    @Test
     fun `diagnostic-only predicate retains probe-miss dedup and superseded events`() {
         assertTrue(isDiagnosticOnlyLinkEvent("conversation_refresh", "probe_miss_load_failed"))
         assertTrue(isDiagnosticOnlyLinkEvent("conversation_refresh", "probe_miss_ceiling_expired"))
