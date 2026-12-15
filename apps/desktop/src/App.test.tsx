@@ -7543,6 +7543,78 @@ describe("host state display", () => {
     await waitFor(() => expect(mark).toHaveBeenCalledTimes(2));
     expect(mark).toHaveBeenLastCalledWith(["m-aurora"]);
   });
+
+  it.each([
+    { name: "retries a rejected mark after focus during flight", trigger: true, reject: true, focused: true, expected: 2 },
+    { name: "does not retry a rejected mark without a trigger", trigger: false, reject: true, focused: true, expected: 1 },
+    { name: "does not retry a successful mark after focus during flight", trigger: true, reject: false, focused: true, expected: 1 },
+    { name: "does not retry a rejected mark after focus is lost", trigger: true, reject: true, focused: false, expected: 1 },
+  ])("$name", async ({ trigger, reject, focused, expected }) => {
+    const request = deferred<void>();
+    const mark = vi.mocked(bridge.mark_seen).mockImplementationOnce(() => request.promise);
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let callback: IntersectionObserverCallback;
+    const targets: Element[] = [];
+    class Observer {
+      constructor(next: IntersectionObserverCallback) { callback = next; }
+      observe(target: Element) { targets.push(target); }
+      disconnect() {}
+    }
+    stubIntersectionObserver(Observer);
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    await waitFor(() => expect(targets.some(target => target.getAttribute("data-message-id") === "m-aurora")).toBe(true));
+    const row = targets.find(target => target.getAttribute("data-message-id") === "m-aurora")!;
+    act(() => callback([{ target: row, isIntersecting: true, intersectionRect: { width: 240, height: 48 } } as IntersectionObserverEntry], {} as IntersectionObserver));
+    await waitFor(() => expect(mark).toHaveBeenCalledTimes(1));
+    if (trigger) act(() => window.dispatchEvent(new Event("focus")));
+    focus.mockReturnValue(focused);
+    await act(async () => {
+      if (reject) request.reject({ code: "window-not-visible" });
+      else request.resolve();
+      await request.promise.catch(() => {});
+    });
+    await waitFor(() => expect(mark).toHaveBeenCalledTimes(expected));
+    if (expected === 2) {
+      expect(mark).toHaveBeenLastCalledWith(["m-aurora"]);
+      act(() => window.dispatchEvent(new Event("focus")));
+      expect(mark).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it.each([
+    { name: "marks a visible photo with zero-area metadata", count: 1, visible: true },
+    { name: "marks both messages in a visible photo carousel", count: 2, visible: true },
+    { name: "does not mark a clipped photo with visible metadata", count: 1, visible: false },
+  ])("$name", async ({ count, visible }) => {
+    host.conversations[0].messages = Array.from({ length: count }, (_, index) => ({
+      id: `photo-${index}`, revision: "1", sender: "other" as const, senderAddress: "+18015551234", body: "", timestamp: `${1788434460000 + index * 1000}`, transport: "mms" as const,
+      attachments: [{ id: `image-${index}`, name: `${index}.jpg`, mediaType: "image/jpeg", byteSize: 1, state: "ready" as const }],
+    }));
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const mark = vi.mocked(bridge.mark_seen);
+    let callback: IntersectionObserverCallback;
+    const targets = new Set<Element>();
+    class Observer {
+      constructor(next: IntersectionObserverCallback) { callback = next; }
+      observe(target: Element) { targets.add(target); }
+      disconnect() {}
+    }
+    stubIntersectionObserver(Observer);
+    render(<App />);
+    await waitFor(() => expect(document.querySelector('[data-message-row="photo-0"]')).toBeInTheDocument());
+    const row = document.querySelector('[data-message-row="photo-0"]')!;
+    const bubble = row.closest("[data-media-group]")!.querySelector("[data-media-message-content]")!;
+    if (count === 2) expect(row.closest("[data-media-group]")!.querySelector('[data-message-row="photo-1"]')).toBeInTheDocument();
+    await waitFor(() => expect(targets.size).toBeGreaterThan(0));
+    const entries = [
+      { target: row, isIntersecting: !visible, intersectionRect: { width: visible ? 0 : 240, height: visible ? 0 : 48 } },
+      { target: bubble, isIntersecting: visible, intersectionRect: { width: visible ? 240 : 0, height: visible ? 48 : 0 } },
+    ].filter(entry => targets.has(entry.target)) as IntersectionObserverEntry[];
+    act(() => callback(entries, {} as IntersectionObserver));
+    if (visible) await waitFor(() => expect(mark).toHaveBeenCalledWith(Array.from({ length: count }, (_, index) => `photo-${index}`)));
+    else expect(mark).not.toHaveBeenCalled();
+  });
 });
 
 describe("desktop presentation controls", () => {
