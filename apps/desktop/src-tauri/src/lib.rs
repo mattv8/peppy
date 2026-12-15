@@ -422,6 +422,8 @@ pub struct AppState {
     /// Serializes credential import and post-dialog credential export against configuration changes.
     import_lock: tokio::sync::Mutex<()>,
     notifier: Notifier,
+    #[cfg(windows)]
+    taskbar_authority_changed: std::sync::OnceLock<Notifier>,
     pub(crate) mark_all_read_in_flight: tray_mark_all_read::InFlight,
     pub(crate) launch_progress: Arc<launch_progress::LaunchTracker>,
     notifications: Arc<NotificationSettings>,
@@ -956,6 +958,8 @@ impl AppState {
             enrollment: Mutex::new(enrollment::Controller::default()),
             import_lock: tokio::sync::Mutex::new(()),
             notifier,
+            #[cfg(windows)]
+            taskbar_authority_changed: std::sync::OnceLock::new(),
             mark_all_read_in_flight: tray_mark_all_read::InFlight::default(),
             launch_progress: Arc::new(launch_progress::LaunchTracker::default()),
             notifications,
@@ -1001,6 +1005,13 @@ impl AppState {
 
     pub(crate) fn notify_state(&self) {
         (self.notifier)();
+    }
+
+    #[cfg(windows)]
+    fn notify_taskbar_authority_changed(&self) {
+        if let Some(notify) = self.taskbar_authority_changed.get() {
+            notify();
+        }
     }
 
     fn load_config_locked(&self) -> BridgeResult<HostConfig> {
@@ -1062,11 +1073,13 @@ impl AppState {
         &self,
         update: impl FnOnce(&mut HostConfig),
     ) -> BridgeResult<HostConfig> {
-        let _guard = self
+        let guard = self
             .config_lock
             .lock()
             .map_err(|_| BridgeError::host_state())?;
         let mut config = self.load_config_locked()?;
+        #[cfg(windows)]
+        let previous_binding = config.active_binding().cloned();
         update(&mut config);
         save_config(&self.config_path, &config)?;
         let mut cache = self
@@ -1080,6 +1093,12 @@ impl AppState {
                 stamp,
                 config: config.clone(),
             });
+        drop(cache);
+        drop(guard);
+        #[cfg(windows)]
+        if config.active_binding() != previous_binding.as_ref() {
+            self.notify_taskbar_authority_changed();
+        }
         Ok(config)
     }
 
@@ -1268,6 +1287,10 @@ impl AppState {
             }
             current.take()
         };
+        #[cfg(windows)]
+        if session.is_some() {
+            self.notify_taskbar_authority_changed();
+        }
         self.revoke_media_capabilities();
         if let Some(session) = session {
             if !sync::drain(&session, self.session_drain_timeout).await {
@@ -1350,6 +1373,8 @@ impl AppState {
                 current.take()
             };
             if let Some(old) = old {
+                #[cfg(windows)]
+                self.notify_taskbar_authority_changed();
                 // Revoke before draining: a timeout below must not leave the old session's
                 // plaintext reachable through media tokens.
                 self.revoke_media_capabilities();
@@ -1386,6 +1411,8 @@ impl AppState {
             current.take()
         };
         if let Some(retiring) = retiring {
+            #[cfg(windows)]
+            self.notify_taskbar_authority_changed();
             self.notification_activation.retire();
             self.revoke_media_capabilities();
             if !sync::drain(&retiring, self.session_drain_timeout).await {
@@ -4021,6 +4048,8 @@ pub fn run() {
             TRAY_ACTIVE.store(installed, Ordering::Relaxed);
             if installed {
                 tray_badge::apply_initial_locked(app.handle());
+            }
+            if installed || cfg!(windows) {
                 tray_badge::install(app.handle());
             }
             start_app_lock_check(app.handle().clone());
