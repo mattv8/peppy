@@ -10,6 +10,18 @@ struct SettingsView: View {
     @State private var deletingVault = false
     @State private var showingVaultDelete = false
 
+    private var diagnosticsSummaryText: String {
+        let state = model.diagnosticsState
+        if state.autoShareEnabled {
+            guard let expiry = state.autoShareExpiryText else {
+                return String(localized: "peppy.diagnostics_auto_share_on", table: "Peppy")
+            }
+            return String(format: String(localized: "peppy.diagnostics_auto_share_active_until", table: "Peppy"), expiry)
+        }
+        if state.enabled { return String(localized: "peppy.diagnostics_recording", table: "Peppy") }
+        return String(localized: "peppy.settings_off", table: "Peppy")
+    }
+
     var body: some View {
         Form {
                 if model.status.identity?.origin != "https://peppy.pro" {
@@ -43,6 +55,20 @@ struct SettingsView: View {
                         .accessibilityIdentifier("attachment-storage-settings-section")
                     }
                 }
+                Section {
+                    NavigationLink {
+                        DiagnosticsSettingsView(model: model)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("peppy.diagnostics_title", tableName: "Peppy")
+                            Text(diagnosticsSummaryText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("diagnostics-settings-link")
+                }
+                .accessibilityIdentifier("diagnostics-settings-section")
                 Section("About") {
                     LabeledContent("App version", value: "0.1")
                     if let origin = model.status.identity?.origin { LabeledContent("Server", value: origin) }

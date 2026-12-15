@@ -12,6 +12,7 @@
 	<array>
 		<string>dev.peppy.mobile.contacts-refresh</string>
 		<string>dev.peppy.mobile.contacts-processing</string>
+		<string>dev.peppy.mobile.diagnostics-refresh</string>
 	</array>
 	<key>NSContactsUsageDescription</key>
 	<string>Peppy syncs contacts you choose to share with your Peppy server.</string>
@@ -23,6 +24,8 @@
 	<string>$(PEPPY_GOOGLE_NATIVE_SERVER_CLIENT_ID)</string>
 	<key>PEPPY_GOOGLE_REVERSED_CLIENT_ID</key>
 	<string>$(PEPPY_GOOGLE_REVERSED_CLIENT_ID)</string>
+	<key>PEPPY_DIAGNOSTICS_INGEST_URL</key>
+	<string>$(PEPPY_DIAGNOSTICS_INGEST_URL)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

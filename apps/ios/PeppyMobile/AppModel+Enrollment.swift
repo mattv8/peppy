@@ -19,12 +19,14 @@ import PeppyNative
         await prepareIdentityTeardown()
         await run(.disconnecting) { try await $0.disconnect() }
         await finishIdentityTeardownIfGone()
+        await refreshDiagnosticsState()
     }
 
     func disconnectLocalOnly() async {
         await prepareIdentityTeardown()
         await run(.disconnecting) { try await $0.disconnectLocalOnly() }
         await finishIdentityTeardownIfGone()
+        await refreshDiagnosticsState()
         if status.identity == nil {
             lastError = "Signed out locally only. This device credential may remain active on the server until it can be revoked."
         }

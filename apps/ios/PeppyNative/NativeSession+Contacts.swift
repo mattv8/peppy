@@ -20,6 +20,25 @@ extension NativeSession {
         budget: SyncBudget = SyncBudget(),
         isCancelled: @escaping @Sendable () -> Bool
     ) async throws -> ContactsSyncReport {
+        let started = Date()
+        do {
+            let report = try await runContactsPass(reason: reason, provider: provider, preferences: preferences, budget: budget, isCancelled: isCancelled)
+            await recordDiagnostic(.contactPass, fields: [.durationMs: Self.elapsedMs(since: started), .outcome: 1])
+            return report
+        } catch {
+            if ClientError.wrap(error) == .unauthorized { await diagnosticsController?.wipeOnLifecycleEnd() }
+            await recordDiagnostic(.contactPass, fields: [.durationMs: Self.elapsedMs(since: started), .outcome: 2])
+            throw error
+        }
+    }
+
+    private func runContactsPass(
+        reason: ContactsPassReason,
+        provider: any ContactsProvider,
+        preferences: any ContactsPreferencesStore,
+        budget: SyncBudget,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async throws -> ContactsSyncReport {
         let contactsEnabled = preferences.load().enabled
         if client == nil {
             if contactsEnabled { _ = try open() } else { _ = try? open() }
@@ -218,6 +237,29 @@ extension NativeSession {
                 reachability.record(state, binding: binding, generation: generation)
             }, attachmentRetention: attachmentRetentionHTTP
         )
+    }
+
+    public func setDiagnosticsController(_ controller: DiagnosticsController?) {
+        self.diagnosticsController = controller
+    }
+
+    /// The enrolled origin and device bearer that the Hosted auto-share grant needs. Nil when not enrolled.
+    public func activeDiagnosticsEnrolledContext() -> DiagnosticsEnrolledContext? {
+        guard let identity = record?.identity ?? (try? store.activeIdentity()),
+              let bearer = try? store.token(identity),
+              !bearer.isEmpty
+        else { return nil }
+        return DiagnosticsEnrolledContext(origin: identity.origin, deviceBearer: bearer)
+    }
+
+    /// Numeric, opt-in events only: no identifiers, URLs or user data.
+    func recordDiagnostic(_ event: DiagnosticEvent, fields: [DiagnosticField: Int64]) async {
+        guard let recorder = diagnosticsController?.recorder else { return }
+        try? await recorder.record(event: event.rawValue, fields: fields)
+    }
+
+    static func elapsedMs(since started: Date) -> Int64 {
+        Int64(Date().timeIntervalSince(started) * 1000)
     }
 
     /// Releases the client. Nothing on disk or in the Keychain changes.

@@ -54,11 +54,20 @@ extension NativeSession {
     public func refreshEnrollment() async throws -> SessionStatus {
         return try await changeEnrollment {
             guard let identity = try self.store.activeIdentity() else { throw ClientError.notEnrolled }
-            let verified = try await EnrollmentVerifier(transport: self.transport).verify(
-                origin: try ServerOrigin(canonical: identity.origin, allowLoopbackHTTP: self.allowLoopbackHTTP),
-                token: try self.store.token(identity),
-                identity: identity
-            )
+            let verified: EnrollmentRecord
+            do {
+                verified = try await EnrollmentVerifier(transport: self.transport).verify(
+                    origin: try ServerOrigin(canonical: identity.origin, allowLoopbackHTTP: self.allowLoopbackHTTP),
+                    token: try self.store.token(identity),
+                    identity: identity
+                )
+            } catch {
+                // A rejected credential ends the diagnostics grant even when the active pointer cannot be checked or cleared.
+                if ClientError.wrap(error) == .unauthorized, (try? self.store.activeIdentity()).map({ $0 == identity }) ?? true {
+                    await self.diagnosticsController?.wipeOnLifecycleEnd()
+                }
+                throw error
+            }
             guard try self.store.activeIdentity() == identity else { throw ClientError.identityMismatch }
             try self.store.saveRecord(verified)
             return try self.adopt(verified)
@@ -657,6 +666,7 @@ extension NativeSession {
             try? self.retireRelayWakeContexts()
             self.close()
             try self.store.deactivate()
+            await self.diagnosticsController?.wipeOnLifecycleEnd()
             return self.status
         }
     }
@@ -671,6 +681,7 @@ extension NativeSession {
             try? self.retireRelayWakeContexts()
             self.close()
             try self.store.deactivate()
+            await self.diagnosticsController?.wipeOnLifecycleEnd()
             return self.status
         }
     }
@@ -733,7 +744,15 @@ extension NativeSession {
             }
             if deviceId == record.identity.deviceId {
                 guard self.record?.identity == record.identity, try self.store.activeIdentity() == record.identity else { throw ClientError.identityMismatch }
-                self.close(); try self.store.deactivate()
+                self.close()
+                do {
+                    try self.store.deactivate()
+                } catch {
+                    // The server confirmed the revocation, so diagnostics are wiped even when the local pointer cannot be removed.
+                    await self.diagnosticsController?.wipeOnLifecycleEnd()
+                    throw error
+                }
+                await self.diagnosticsController?.wipeOnLifecycleEnd()
             }
             return self.status
         }
@@ -769,6 +788,7 @@ extension NativeSession {
             }
             self.close()
             try self.store.deactivate()
+            await self.diagnosticsController?.wipeOnLifecycleEnd()
             if let cleanupError { throw cleanupError }
             return self.status
         }

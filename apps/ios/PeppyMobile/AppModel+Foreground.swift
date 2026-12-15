@@ -99,6 +99,12 @@ import PeppyNative
         foregroundActive = active
         guard active else { stopForegroundReachability(); return }
         startForegroundReachabilityIfNeeded()
+        // Opportunistic, bounded spool upload on each foreground entry; no background retry loop.
+        let diagnostics = self.diagnostics
+        Task { [weak self] in
+            await diagnostics.flushSpoolIfDue()
+            await self?.refreshDiagnosticsState()
+        }
     }
 
     private func startForegroundReachabilityIfNeeded() {

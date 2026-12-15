@@ -24,6 +24,8 @@ public actor HostedAccountClient {
     private var provisioning = false
     private var renewalTask: Task<Void, Error>?
     private var lastFailedRenewal: Date?
+    private var diagnostics: DiagnosticsLog?
+    private var diagnosticsController: DiagnosticsController?
 
     /// The hosted account origin. Billing and account links use it, and it is trusted for account notices.
     public static let productionOrigin = "https://peppy.pro"
@@ -33,6 +35,16 @@ public actor HostedAccountClient {
         self.origin = try ServerOrigin(canonical: origin, allowLoopbackHTTP: false)
         sessionKey = "hosted-account-session:\(self.origin.serialized)"
         checkpointKey = HostedProvisioningStorage.checkpointAccount(origin: self.origin.serialized)
+    }
+
+    /// Opt-in numeric auth outcomes. Nothing is recorded until a recorder is attached.
+    public func setDiagnostics(_ log: DiagnosticsLog?) {
+        diagnostics = log
+    }
+
+    /// Wipes diagnostics grants and spooled logs when the hosted session ends.
+    public func setDiagnosticsController(_ controller: DiagnosticsController?) {
+        diagnosticsController = controller
     }
 
     public func availableProviders() async throws -> [String] {
@@ -99,6 +111,7 @@ public actor HostedAccountClient {
             try secureStore.delete(sessionKey)
             return stored
         }
+        await diagnosticsController?.wipeOnLifecycleEnd()
         if let stored { _ = try? await request("DELETE", "/hosted/v1/auth/session", bearer: stored.bearer) }
     }
 
@@ -324,6 +337,9 @@ public actor HostedAccountClient {
         try Task.checkCancellation()
         var headers = ["Accept": "application/json"]; if let bearer { headers["Authorization"] = "Bearer \(bearer)" }; if body != nil { headers["Content-Type"] = "application/json" }
         let result = try await transport.send(HTTPRequest(method: method, url: origin.url(path), headers: headers, body: body.map { Data($0.utf8) }, maxResponseBytes: 64 * 1024))
+        if path.hasPrefix("/hosted/v1/auth"), !(200..<300).contains(result.status) {
+            try? await diagnostics?.record(event: DiagnosticEvent.hostedAuth.rawValue, fields: [.status: Int64(result.status), .outcome: 2])
+        }
         try Task.checkCancellation()
         guard origin.contains(result.url) else { throw ClientError.originMismatch }; return result
     }

@@ -294,6 +294,7 @@ public actor NativeSession {
     var vaultRequestProducer: NativeEnrollmentRequestProducer?
     var vaultRequestOrigin: String?
     var instanceSession: (origin: String, token: String, vaultID: String)?
+    var diagnosticsController: DiagnosticsController?
 
     public init(
         secureStore: any SecureStore,
