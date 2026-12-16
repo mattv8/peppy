@@ -1,5 +1,6 @@
 package dev.peppy.mobile.diagnostics
 
+import dev.peppy.mobile.BuildConfig
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
@@ -380,7 +381,8 @@ class GoogleMessagesLinkDiagnosticsTest {
             recordGoogleMessagesLinkEvent("direct_send", "prepare_failed", Long.MAX_VALUE)
             recordGoogleMessagesLinkEvent("private-recipient", "private-error", Long.MIN_VALUE)
         }
-        assertEquals(listOf("reason=96", "reason=0"), ShadowLog.getLogsForTag("PeppyRcsDiagnostics").map { it.msg })
+        val expected = if (BuildConfig.DEBUG) listOf("reason=96", "reason=0") else emptyList()
+        assertEquals(expected, ShadowLog.getLogsForTag("PeppyRcsDiagnostics").map { it.msg })
     }
 
     @Test fun disabledDiagnosticsNeverMirrorToLogcat() {
@@ -440,7 +442,8 @@ class GoogleMessagesLinkDiagnosticsTest {
             recordGoogleMessagesLinkCount("sweep_refusal", "token_invalid", 4L)
             recordGoogleMessagesLinkCount("private-kind", "private-code", 5L)
         }
-        assertEquals(listOf("reason=399 count=4", "reason=0 count=5"), ShadowLog.getLogsForTag("PeppyRcsDiagnostics").map { it.msg })
+        val expected = if (BuildConfig.DEBUG) listOf("reason=399 count=4", "reason=0 count=5") else emptyList()
+        assertEquals(expected, ShadowLog.getLogsForTag("PeppyRcsDiagnostics").map { it.msg })
     }
 
     @Test fun disabledCountDoesNotReadClockSinkOrLogcat() {
