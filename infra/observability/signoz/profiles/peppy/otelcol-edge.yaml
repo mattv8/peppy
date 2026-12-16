@@ -1,10 +1,15 @@
-# Server-log overlay for otelcol-edge. Loaded as a second --config after otelcol-edge.yaml, so it
-# merges into the base map: it adds receivers, processors, exporters and pipelines and does not
-# change the base components. Use only with docker-compose.server-logs.yml; it cannot run alone.
+# Peppy tenant profile for otelcol-edge. Loaded as a third --config, after otelcol-edge.yaml and
+# otelcol-private-ingest.yaml, so it merges into the base map and adds this tenant's pipelines and
+# exporters. Use only with docker-compose.private-ingest.yml and profiles/peppy/docker-compose.yml.
 #
-# Two internal OTLP/HTTP receivers, one per client identity. HAProxy's private listener routes
-# each verified client certificate CN to its own receiver (haproxy-server.cfg.template), so the
-# replica identity comes from the receiver, never from the client. Nothing is published.
+# Each pipeline starts with the shared identity steps (resource/private_ingest_identity,
+# filter/private_ingest_identity), then keeps only ingest.tenant "peppy". Identity comes from the
+# HAProxy-set headers, never from the client: every client value is deleted before the copy.
+#
+# Logs (server-logs contract, one identity per hosted replica):
+#   host.name must be replica-a or replica-b. Its value is copied to peppy.replica, and
+#   diagnostics.ingest_kind=hosted-server is stamped. Both are upserted, so a client value is
+#   always overwritten. host.name and ingest.tenant are removed by the sanitizer.
 #
 # Accepted record (the only shape that reaches SigNoz):
 #   resource: service.name (hosted | relay | hosted-mcp), service.version (40 lowercase hex),
@@ -15,31 +20,41 @@
 # Every other record is rejected by filter/server_logs (error_mode propagate: a processor error
 # fails the batch, it never passes a record through). Extra resource keys are stripped.
 #
-# Isolation: the replica pipelines use their own batch processor and their own exporter with
-# their own byte-bounded queue. They never share the queue of the base otlp/signoz exporter,
+# Metrics: the host-metrics sanitizer and allowlist from otelcol-private-ingest.yaml, then batching.
+#
+# Isolation: the peppy pipelines use their own batch processors and their own exporters with
+# their own byte-bounded queues. They never share a queue with the base otlp/signoz exporter,
 # which serves the continuous and report pipelines.
 
-extensions:
-  bearertokenauth/server_logs:
-    token: ${env:SERVER_LOGS_HOP_TOKEN}
-
-receivers:
-  otlp/server_logs_replica_a:
-    protocols:
-      http:
-        endpoint: 0.0.0.0:4331
-        auth:
-          authenticator: bearertokenauth/server_logs
-        max_request_body_size: 524288
-  otlp/server_logs_replica_b:
-    protocols:
-      http:
-        endpoint: 0.0.0.0:4332
-        auth:
-          authenticator: bearertokenauth/server_logs
-        max_request_body_size: 524288
-
 processors:
+  # Tenant gate, shared by the logs and metrics pipelines.
+  filter/peppy_tenant:
+    error_mode: propagate
+    logs:
+      log_record:
+        - 'resource.attributes["ingest.tenant"] != "peppy"'
+    metrics:
+      metric:
+        - 'resource.attributes["ingest.tenant"] != "peppy"'
+
+  # Logs only: the replica identity must be one of the two hosted replicas.
+  filter/peppy_replica_host:
+    error_mode: propagate
+    logs:
+      log_record:
+        - 'resource.attributes["host.name"] == nil or not IsString(resource.attributes["host.name"]) or not IsMatch(resource.attributes["host.name"], "^replica-(a|b)$")'
+
+  # Copies the identity into peppy.replica and stamps the ingest kind. Both are upserted, so a
+  # client value is overwritten and cannot survive.
+  resource/peppy_replica:
+    attributes:
+      - key: peppy.replica
+        from_attribute: host.name
+        action: upsert
+      - key: diagnostics.ingest_kind
+        value: hosted-server
+        action: upsert
+
   # Step 1: reject records outside the contract. Each condition drops the record when true.
   filter/server_logs:
     error_mode: propagate
@@ -72,15 +87,15 @@ processors:
         - 'UnixNano(time) < UnixNano(Now()) - 900000000000'
         - 'UnixNano(time) > UnixNano(Now()) + 60000000000'
 
-  # Step 2, shared by both replicas: keep only the contract fields and reset everything else.
-  # Resource stamping is separate (resource/server_logs_replica_*), so this step is identical
+  # Step 2, the sanitizer: keep only the contract fields and reset everything else.
+  # Resource stamping is separate (resource/peppy_replica), so this step is identical
   # for every identity.
   transform/server_logs_sanitize:
     error_mode: propagate
     log_statements:
       - context: resource
         statements:
-          - keep_keys(resource.attributes, ["service.name", "service.version", "deployment.environment", "peppy.slot"])
+          - keep_keys(resource.attributes, ["service.name", "service.version", "deployment.environment", "peppy.slot", "peppy.replica", "diagnostics.ingest_kind"])
       - context: log
         statements:
           - keep_keys(attributes, ["event.name"])
@@ -96,42 +111,23 @@ processors:
           - set(instrumentation_scope.name, "peppy.server_logs")
           - set(instrumentation_scope.version, "0")
 
-  # Step 3: identity stamping, one processor per client identity.
-  resource/server_logs_replica_a:
-    attributes:
-      - key: peppy.replica
-        value: replica-a
-        action: upsert
-      - key: diagnostics.ingest_kind
-        value: hosted-server
-        action: upsert
-
-  resource/server_logs_replica_b:
-    attributes:
-      - key: peppy.replica
-        value: replica-b
-        action: upsert
-      - key: diagnostics.ingest_kind
-        value: hosted-server
-        action: upsert
 
   # Batches of at most 64 records. Small batches keep each export request well below the
   # collector's per-request limits.
-  batch/server_logs_replica_a:
+  batch/peppy_logs:
     send_batch_size: 64
     send_batch_max_size: 64
     timeout: 2s
 
-  batch/server_logs_replica_b:
-    send_batch_size: 64
-    send_batch_max_size: 64
-    timeout: 2s
+  batch/peppy_metrics:
+    send_batch_size: 1000
+    timeout: 5s
 
 exporters:
   # Dedicated exporters: own byte-bounded queue, own bounded retry window, two consumers. They
   # are not the base otlp/signoz exporter, so a backlog here cannot delay or evict continuous
   # or report data.
-  otlp/server_logs_signoz_replica_a:
+  otlp/private_peppy_logs:
     endpoint: signoz-otel-collector:4317
     tls:
       insecure: true
@@ -148,8 +144,10 @@ exporters:
       queue_size: 2097152
       num_consumers: 2
 
-  otlp/server_logs_signoz_replica_b:
-    endpoint: signoz-otel-collector:4317
+  # Metrics go to the private metrics receiver (4327), which is the only path that copies resource
+  # attributes into labels (the Hosts view). Logs keep the default 4317 receiver.
+  otlp/private_peppy_metrics:
+    endpoint: signoz-otel-collector:4327
     tls:
       insecure: true
     compression: gzip
@@ -162,18 +160,16 @@ exporters:
     sending_queue:
       enabled: true
       sizer: bytes
-      queue_size: 2097152
+      queue_size: 4194304
       num_consumers: 2
 
 service:
-  # Lists replace rather than merge. Keep the base public extensions enabled.
-  extensions: [health_check, oidc, bearertokenauth/server_logs]
   pipelines:
-    logs/server_logs_replica_a:
-      receivers: [otlp/server_logs_replica_a]
-      processors: [memory_limiter, filter/server_logs, transform/server_logs_sanitize, resource/server_logs_replica_a, batch/server_logs_replica_a]
-      exporters: [otlp/server_logs_signoz_replica_a]
-    logs/server_logs_replica_b:
-      receivers: [otlp/server_logs_replica_b]
-      processors: [memory_limiter, filter/server_logs, transform/server_logs_sanitize, resource/server_logs_replica_b, batch/server_logs_replica_b]
-      exporters: [otlp/server_logs_signoz_replica_b]
+    logs/peppy:
+      receivers: [otlp/private_logs]
+      processors: [memory_limiter, resource/private_ingest_identity, filter/private_ingest_identity, filter/peppy_tenant, filter/peppy_replica_host, resource/peppy_replica, filter/server_logs, transform/server_logs_sanitize, batch/peppy_logs]
+      exporters: [otlp/private_peppy_logs]
+    metrics/peppy:
+      receivers: [otlp/private_metrics]
+      processors: [memory_limiter, resource/private_ingest_identity, filter/private_ingest_identity, filter/peppy_tenant, transform/host_metrics_sanitize, filter/host_metrics_allowlist, batch/peppy_metrics]
+      exporters: [otlp/private_peppy_metrics]

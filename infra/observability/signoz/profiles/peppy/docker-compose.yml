@@ -1,0 +1,6 @@
+# Tenant-specific pipelines are merged after the generic private ingest configuration.
+services:
+  otelcol-edge:
+    command: ["--config", "/etc/otelcol-contrib/config.yaml", "--config", "/etc/otelcol-contrib/private-ingest.yaml", "--config", "/etc/otelcol-contrib/profiles/peppy.yaml"]
+    volumes:
+      - ./profiles/peppy/otelcol-edge.yaml:/etc/otelcol-contrib/profiles/peppy.yaml:ro

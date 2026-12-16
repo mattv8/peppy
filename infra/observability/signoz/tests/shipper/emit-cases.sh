@@ -1,5 +1,5 @@
 #!/bin/sh
-# Synthetic journal fixtures for otelcol-shipper.example.yaml. Every line is fabricated, uses
+# Synthetic journal fixtures for profiles/peppy/otelcol-journald-shipper.example.yaml. Every line is fabricated, uses
 # RFC 2606 / documentation values only, and is sent through the Docker journald driver.
 # Usage (Linux host or VM with Docker and systemd-journal access): sh emit-cases.sh
 set -eu
