@@ -1,0 +1,23 @@
+[Unit]
+Description=Peppy server log shipper
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+User=peppy-otelcol
+SupplementaryGroups=systemd-journal
+StateDirectory=peppy-otelcol
+EnvironmentFile=/etc/otelcol-ingest/agent.env
+Environment=GOMEMLIMIT=80MiB
+ExecStart=/usr/local/bin/otelcol-contrib --config /etc/otelcol-ingest/otelcol-journald-shipper.yaml
+Restart=on-failure
+RestartSec=5
+MemoryMax=96M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/etc/otelcol-ingest
+
+[Install]
+WantedBy=multi-user.target

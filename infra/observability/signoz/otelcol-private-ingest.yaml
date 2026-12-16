@@ -1,0 +1,106 @@
+# Generic private mTLS ingest for logs and metrics. Loaded as a second --config after
+# otelcol-edge.yaml, so it merges into the base map: it adds an extension, two internal OTLP/HTTP
+# receivers and shared processors. It defines no pipelines and no exporters. Each tenant adds its
+# own profile file (for example profiles/peppy/otelcol-edge.yaml) with its pipelines, and
+# references the shared processors below. Use only with docker-compose.private-ingest.yml.
+#
+# Tenant pattern for profile files:
+#   1. Start every pipeline with memory_limiter, resource/private_ingest_identity,
+#      filter/private_ingest_identity, then a filter that keeps only that tenant's ingest.tenant.
+#   2. Use the tenant's own batch processor and its own exporter with its own bounded queue.
+#   3. Never read identity from a request body or from a client-set attribute: host.name and
+#      ingest.tenant come only from the HAProxy-set headers copied by resource/private_ingest_identity.
+#
+# HAProxy's private listener (haproxy-private-ingest.cfg) verifies the client certificate and sets
+#   X-Ingest-Identity: <client CN>        -> resource attribute host.name
+#   X-Ingest-Tenant:   <mapped tenant>    -> resource attribute ingest.tenant
+# and replaces Authorization with the hop token checked by bearertokenauth/private_ingest.
+# Pipelines that use these receivers must include the processors below; a record with no
+# identity is dropped by filter/private_ingest_identity.
+extensions:
+  bearertokenauth/private_ingest:
+    token: ${env:PRIVATE_INGEST_HOP_TOKEN}
+
+receivers:
+  otlp/private_logs:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4331
+        max_request_body_size: 524288
+        include_metadata: true
+        auth:
+          authenticator: bearertokenauth/private_ingest
+  otlp/private_metrics:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4332
+        max_request_body_size: 2097152
+        include_metadata: true
+        auth:
+          authenticator: bearertokenauth/private_ingest
+
+processors:
+  # Step 1 of every private pipeline, before any batching. Client-supplied identity is deleted
+  # first, then copied from the HAProxy-set headers. A missing header therefore leaves no value.
+  resource/private_ingest_identity:
+    attributes:
+      - key: host.name
+        action: delete
+      - key: ingest.tenant
+        action: delete
+      - key: host.name
+        from_context: metadata.x-ingest-identity
+        action: insert
+      - key: ingest.tenant
+        from_context: metadata.x-ingest-tenant
+        action: insert
+
+  # Drops any record whose identity is missing, empty, or outside the identifier format.
+  filter/private_ingest_identity:
+    error_mode: propagate
+    logs:
+      log_record:
+        - 'resource.attributes["host.name"] == nil or not IsString(resource.attributes["host.name"]) or not IsMatch(resource.attributes["host.name"], "^[a-z0-9-]{1,63}$")'
+        - 'resource.attributes["ingest.tenant"] == nil or not IsString(resource.attributes["ingest.tenant"]) or not IsMatch(resource.attributes["ingest.tenant"], "^[a-z0-9-]{1,63}$")'
+    metrics:
+      metric:
+        - 'resource.attributes["host.name"] == nil or not IsString(resource.attributes["host.name"]) or not IsMatch(resource.attributes["host.name"], "^[a-z0-9-]{1,63}$")'
+        - 'resource.attributes["ingest.tenant"] == nil or not IsString(resource.attributes["ingest.tenant"]) or not IsMatch(resource.attributes["ingest.tenant"], "^[a-z0-9-]{1,63}$")'
+
+  # Metrics step 1: mark every datapoint that carries a datapoint key or a resource key outside
+  # its allowlist. Nothing is stripped: the marked datapoint is dropped by filter/host_metrics_allowlist.
+  # The cache holds a copy, so the deletes below never change the datapoint or the resource.
+  transform/host_metrics_sanitize:
+    error_mode: propagate
+    metric_statements:
+      # Descriptions are free text and never reach SigNoz from this path.
+      - context: metric
+        statements:
+          - set(description, "")
+      - context: datapoint
+        statements:
+          - set(cache["extra_keys"], attributes)
+          - delete_matching_keys(cache["extra_keys"], "^(state|device|direction|mountpoint|mode|type|protocol|status|interface|operation|core|device_major|device_minor|container\\.state\\.health\\.state|container\\.state\\.status)$")
+          - set(attributes["private_ingest.rejected"], "true") where Len(cache["extra_keys"]) > 0
+          - set(cache["extra_resource"], resource.attributes)
+          - delete_matching_keys(cache["extra_resource"], "^(host\\.name|os\\.type|ingest\\.tenant|container\\.id|container\\.name|container\\.image\\.name|container\\.runtime|container\\.hostname)$")
+          - set(attributes["private_ingest.rejected"], "true") where Len(cache["extra_resource"]) > 0
+
+  # Metrics step 2: explicit metric-name allowlist (hostmetrics 0.167.0 and docker_stats 0.167.0),
+  # metric type limited to Sum and Gauge (the only types the Hosts view and docker_stats use), and a
+  # short unit from a fixed character set. Then drop marked datapoints and resources whose os.type
+  # is not a known value.
+  filter/host_metrics_allowlist:
+    error_mode: propagate
+    metrics:
+      metric:
+        - 'type != METRIC_DATA_TYPE_SUM and type != METRIC_DATA_TYPE_GAUGE'
+        - 'not IsMatch(unit, "^[A-Za-z0-9{}/%._-]{0,24}$")'
+        - 'not IsMatch(name, "^(system\\.cpu\\.time|system\\.cpu\\.load_average\\.(1m|5m|15m)|system\\.memory\\.usage|system\\.memory\\.utilization|system\\.filesystem\\.usage|system\\.filesystem\\.utilization|system\\.filesystem\\.inodes\\.usage|system\\.disk\\.io|system\\.disk\\.io_time|system\\.disk\\.operations|system\\.disk\\.operation_time|system\\.disk\\.merged|system\\.disk\\.pending_operations|system\\.disk\\.weighted_io_time|system\\.network\\.io|system\\.network\\.packets|system\\.network\\.errors|system\\.network\\.dropped|system\\.network\\.connections|system\\.paging\\.usage|system\\.paging\\.operations|system\\.paging\\.faults|system\\.processes\\.count|system\\.processes\\.created|container\\.cpu\\.usage\\.(total|kernelmode|usermode)|container\\.cpu\\.utilization|container\\.memory\\.(usage\\.total|usage\\.limit|file|percent)|container\\.network\\.io\\.usage\\.(rx_bytes|tx_bytes|rx_dropped|tx_dropped)|container\\.blockio\\.io_service_bytes_recursive)$")'
+      datapoint:
+        - 'attributes["private_ingest.rejected"] != nil'
+        - 'resource.attributes["os.type"] != nil and (not IsString(resource.attributes["os.type"]) or not IsMatch(resource.attributes["os.type"], "^(linux|windows|darwin)$"))'
+
+service:
+  # Lists replace rather than merge. Keep the base public extensions enabled.
+  extensions: [health_check, oidc, bearertokenauth/private_ingest]

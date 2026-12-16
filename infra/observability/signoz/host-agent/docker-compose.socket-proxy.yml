@@ -1,0 +1,29 @@
+# Set both numeric GIDs: the dedicated otelcol-docker group and the group
+# owning /var/run/docker.sock. Pre-create /run/otelcol-docker on the host.
+#
+# Security: the proxy admits only the calls docker_stats makes (see docker-socket-proxy.cfg).
+# Container inspect output still includes environment variables and mounts, so any member of the
+# otelcol-docker group can read every container's environment, which holds production secrets.
+# That group must contain only the metrics service account. Verify with
+# `getent group otelcol-docker` before starting the proxy.
+services:
+  docker-socket-proxy:
+    image: haproxy:3.2.9-alpine
+    user: "0:0"
+    group_add:
+      - "${DOCKER_SOCKET_GID:?Set the Docker socket's numeric group ID}"
+    environment:
+      OTELCOL_DOCKER_GID: "${OTELCOL_DOCKER_GID:?Set the otelcol-docker numeric group ID}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /run/otelcol-docker:/run/otelcol-docker
+      - ./docker-socket-proxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    network_mode: none
+    read_only: true
+    restart: unless-stopped
+    mem_limit: 32m
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"

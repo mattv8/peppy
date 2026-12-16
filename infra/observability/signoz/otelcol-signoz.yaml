@@ -7,6 +7,13 @@ receivers:
         endpoint: 0.0.0.0:4317
       http:
         endpoint: 0.0.0.0:4318
+  # Private metrics only (see profiles/peppy/otelcol-edge.yaml and otelcol-private-ingest.yaml).
+  # Resource attributes become labels (host_name, os_type) only on this path. The public
+  # metrics path never reaches this port, and the port is not published outside the Docker network.
+  otlp/private_metrics:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4327
 
 processors:
   batch:
@@ -20,6 +27,11 @@ exporters:
   clickhousemetricswrite:
     endpoint: tcp://clickhouse:9000/signoz_metrics
     timeout: 45s
+  clickhousemetricswrite/private_metrics:
+    endpoint: tcp://clickhouse:9000/signoz_metrics
+    timeout: 45s
+    # Hosts view labels: resource attributes host.name and os.type become host_name and os_type.
+    resource_to_telemetry_conversion: {enabled: true}
   clickhouselogsexporter:
     dsn: tcp://clickhouse:9000/signoz_logs
     timeout: 10s
@@ -40,6 +52,10 @@ service:
       receivers: [otlp]
       processors: [batch]
       exporters: [clickhousemetricswrite]
+    metrics/private:
+      receivers: [otlp/private_metrics]
+      processors: [batch]
+      exporters: [clickhousemetricswrite/private_metrics]
     logs:
       receivers: [otlp]
       processors: [batch]

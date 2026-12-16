@@ -1,6 +1,8 @@
 # Example: host-side collector that ships the operational logs of the hosted-server
 # services (hosted, relay, hosted-mcp) from the Docker journald driver to the private
 # diagnostics listener over mutual TLS.
+# Install as /etc/otelcol-ingest/otelcol-journald-shipper.yaml; configure
+# /etc/otelcol-ingest/agent.env and keep client certificates under /etc/otelcol-ingest.
 #
 # Run one independently managed collector per host, using the pinned native
 # otelcol-contrib 0.167.0 binary. The journald receiver invokes a native journalctl, so
@@ -12,17 +14,17 @@
 # from the json-file logs or the Docker socket.
 #
 # Required environment (no defaults; never commit the values):
-#   PEPPY_OTLP_ENDPOINT   origin of the private listener, for example https://logs.example.com:4320
-#   PEPPY_OTLP_CA_FILE    CA that signed the listener certificate
-#   PEPPY_OTLP_CERT_FILE  this host's client certificate (its CN is the replica identity)
-#   PEPPY_OTLP_KEY_FILE   private key for PEPPY_OTLP_CERT_FILE
-#   PEPPY_OTLP_STATE_DIR  writable directory for the journal cursor (for example /var/lib/peppy-otelcol)
+#   OTLP_INGEST_ENDPOINT   origin of the private listener, for example https://logs.example.com:4320
+#   OTLP_INGEST_CA_FILE    CA that signed the listener certificate
+#   OTLP_INGEST_CERT_FILE  this host's client certificate (its CN is the replica identity)
+#   OTLP_INGEST_KEY_FILE   private key for OTLP_INGEST_CERT_FILE
+#   OTLP_INGEST_STATE_DIR  writable directory for the journal cursor (for example /var/lib/peppy-otelcol)
 #
 # Only the fixed attributes below leave the host. Everything else in the journal record is
 # discarded before batching, and records that are not an exact known event are dropped.
 extensions:
   file_storage/journal:
-    directory: ${env:PEPPY_OTLP_STATE_DIR}
+    directory: ${env:OTLP_INGEST_STATE_DIR}
     create_directory: true
     timeout: 1s
 
@@ -118,12 +120,12 @@ processors:
 
 exporters:
   otlp_http/hosted-server:
-    endpoint: ${env:PEPPY_OTLP_ENDPOINT}
+    endpoint: ${env:OTLP_INGEST_ENDPOINT}
     compression: gzip
     tls:
-      ca_file: ${env:PEPPY_OTLP_CA_FILE}
-      cert_file: ${env:PEPPY_OTLP_CERT_FILE}
-      key_file: ${env:PEPPY_OTLP_KEY_FILE}
+      ca_file: ${env:OTLP_INGEST_CA_FILE}
+      cert_file: ${env:OTLP_INGEST_CERT_FILE}
+      key_file: ${env:OTLP_INGEST_KEY_FILE}
     timeout: 10s
     retry_on_failure:
       enabled: true
