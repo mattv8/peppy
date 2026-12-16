@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useCallback, useMemo, type ReactNode } from "react";
 import { type BillingManageableIn, type BillingProvider, type NotificationQuickReplySettings } from "@peppy/desktop-ui/bridge-contracts";
-import { Lock, LockOpen, type NavigationPosition, type PopoutMode, type AttachmentLayout, detectPlatform, TonePicker } from "@peppy/desktop-ui";
+import { ExternalLink, Lock, LockOpen, type NavigationPosition, type PopoutMode, type AttachmentLayout, detectPlatform, TonePicker } from "@peppy/desktop-ui";
 import { bridge, type DesktopSnapshot, type AppFilter, type NotificationCheck, type NotificationPreferences, type NotificationPersistence, type NotificationPersistenceSettings, type DesktopBridge, type AppLockStatus } from "../bridge/bridge";
 import { NotificationSettings } from "../notifications/NotificationSettings";
 import { DevicesSettings } from "./DevicesSettings";
@@ -705,7 +705,7 @@ export function SettingsView({
         {(browserHost || (purchaseOptions?.website && billingSummary && billingSummary.provider !== "apple" && billingSummary.provider !== "google_play")) && <p>{peppyCopy.account_billing_intro_website}</p>}
         {!browserHost && purchaseOptions?.appStore && billingSummary && (billingSummary.provider === "none" || billingSummary.provider === "apple") && <p>{peppyCopy.account_billing_intro_app_store}</p>}
         {billingSummary?.provider === "google_play" && billingSummary.manageableIn === "google_play" && <p id="account-billing-intro-google-play">{peppyCopy.account_billing_intro_google_play}</p>}
-        {browserHost && accountUrl && <a id="settings-account-portal-link" className="secondary-button" href={accountUrl} target="_blank" rel="noopener noreferrer">{peppyCopy.account_portal_cta}<span className="visually-hidden"> (opens in a new tab)</span></a>}
+        {browserHost && accountUrl && <a id="settings-account-portal-link" className="link-button" href={accountUrl} target="_blank" rel="noopener noreferrer"><ExternalLink size={13} aria-hidden />{peppyCopy.account_portal_cta}<span className="visually-hidden"> (opens in a new tab)</span></a>}
         {browserHost ? <>
           <AttachmentStorageSettingsHost sessionScopeId={sessionScopeId} manageStorageUrl={accountUrl} />
           {hostedDeployment && <FeedbackSettings browserHost accountUrl={accountUrl} bridge={bridge} />}
