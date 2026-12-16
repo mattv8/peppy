@@ -1,0 +1,84 @@
+# Private server-log listener, loaded as a second HAProxy configuration file next to
+# haproxy.cfg.template (docker-compose.server-logs.yml passes both with -f). It is not part of
+# the public front door: its only published port is SERVER_LOGS_BIND_IP:SERVER_LOGS_PORT, and
+# every request must present a client certificate from the dedicated client CA.
+#
+# Routing is by the exact client certificate common name (CN):
+#   CN replica-a -> edge receiver :4331 (stamps peppy.replica=replica-a)
+#   CN replica-b -> edge receiver :4332 (stamps peppy.replica=replica-b)
+# Any other verified certificate, and any request that does not match, gets 403.
+# HAProxy reads the internal hop credential from its environment at startup.
+#
+# Accepted requests: POST /v1/logs only, Content-Length required (no chunked uploads), at most
+# 256 KiB transmitted, gzip or identity encoding, protobuf or JSON content type. Each client
+# identity is limited to 60 requests per minute, and at most 16 requests are in flight at once.
+# Each backend queues at most 8 requests per edge receiver; beyond that HAProxy answers 503.
+
+# Per-identity request rate. The key is the client CN, which is already limited to two values.
+resolvers server_logs_dns
+    nameserver docker 127.0.0.11:53
+    hold valid 5s
+    hold nx 2s
+
+backend server_logs_identity_tbl
+    stick-table type string len 64 size 16 expire 10m store http_req_rate(60s)
+
+frontend server_logs_in
+    no log
+    # Only the server certificate and the client CA are needed here. TLS 1.2 is the floor.
+    bind 0.0.0.0:4320 ssl crt /usr/local/etc/haproxy/tls/server.pem ca-file /usr/local/etc/haproxy/tls/clients.pem verify required ssl-min-ver TLSv1.2 alpn http/1.1
+    maxconn 16
+
+    acl is_post method POST
+    acl is_logs_path url -m str /v1/logs
+    acl replica_a_cn ssl_c_s_dn(cn) -m str replica-a
+    acl replica_b_cn ssl_c_s_dn(cn) -m str replica-b
+
+    # Fail closed: a verified certificate with any other CN gets no route at all.
+    http-request return status 403 content-type text/plain string "forbidden\n" unless replica_a_cn or replica_b_cn
+    http-request return status 404 content-type text/plain string "not found\n" unless is_logs_path
+    http-request return status 405 content-type text/plain string "method not allowed\n" unless is_post
+
+    # Framing: exactly one Content-Length, no Transfer-Encoding, plain decimal digits. A value of
+    # seven or more digits is already above the cap, so it is refused before integer conversion.
+    acl has_single_content_length req.hdr_cnt(content-length) eq 1
+    acl has_transfer_encoding req.hdr(transfer-encoding) -m found
+    acl huge_content_length req.fhdr(content-length) -m reg ^0*[1-9][0-9]{6,}$
+    acl valid_content_length req.fhdr(content-length) -m reg ^[0-9]+$
+    http-request return status 411 content-type text/plain string "length required\n" if !has_single_content_length
+    http-request return status 411 content-type text/plain string "length required\n" if has_transfer_encoding
+    http-request return status 413 content-type text/plain string "payload too large\n" if huge_content_length
+    http-request return status 413 content-type text/plain string "payload too large\n" if { req.hdr_val(content-length) gt 262144 }
+    http-request return status 411 content-type text/plain string "length required\n" if !valid_content_length
+
+    # Encoding and content type: gzip or identity; protobuf or JSON OTLP only.
+    acl has_content_encoding req.hdr_cnt(content-encoding) gt 0
+    acl gzip_encoding req.hdr(content-encoding) -m str gzip
+    acl otlp_content_type req.hdr(content-type) -m reg ^application/(x-protobuf|json)(;.*)?$
+    http-request return status 415 content-type text/plain string "unsupported media type\n" if has_content_encoding !gzip_encoding
+    http-request return status 415 content-type text/plain string "unsupported media type\n" if !otlp_content_type
+
+    # Per-identity rate limit, counted per admitted client CN.
+    http-request track-sc0 ssl_c_s_dn(cn) table server_logs_identity_tbl
+    http-request return status 429 content-type text/plain string "rate limited\n" if { sc0_http_req_rate gt 60 }
+
+    use_backend edge_server_logs_replica_a if replica_a_cn
+    use_backend edge_server_logs_replica_b if replica_b_cn
+    default_backend server_logs_deny
+
+backend edge_server_logs_replica_a
+    timeout connect 1s
+    retries 1
+    http-request set-header Authorization "Bearer ${SERVER_LOGS_HOP_TOKEN}"
+    http-request del-header Cookie
+    server edge_server_logs_replica_a otelcol-edge:4331 check maxconn 8 maxqueue 8 resolvers server_logs_dns init-addr last,libc,none
+
+backend edge_server_logs_replica_b
+    timeout connect 1s
+    retries 1
+    http-request set-header Authorization "Bearer ${SERVER_LOGS_HOP_TOKEN}"
+    http-request del-header Cookie
+    server edge_server_logs_replica_b otelcol-edge:4332 check maxconn 8 maxqueue 8 resolvers server_logs_dns init-addr last,libc,none
+
+backend server_logs_deny
+    http-request return status 403 content-type text/plain string "forbidden\n"
