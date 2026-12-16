@@ -123,7 +123,7 @@ processors:
           - delete_key(attributes, "peppy._type_ok")
 
   # Public authenticated metrics: reserved host and container names never reach SigNoz from this
-  # path. The private metrics path (otelcol-private-ingest.yaml, port 4327) is the only one that
+  # path. The private metrics path (an operator ingest overlay, port 4327) is the only one that
   # produces Hosts-view labels, so a continuous client must not be able to forge them.
   # Datapoint keys are matched with String(Keys(attributes)), which renders each key quoted.
   # The SigNoz writer turns every non-alphanumeric character into "_", so the reserved names and

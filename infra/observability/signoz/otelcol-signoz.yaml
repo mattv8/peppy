@@ -7,7 +7,7 @@ receivers:
         endpoint: 0.0.0.0:4317
       http:
         endpoint: 0.0.0.0:4318
-  # Private metrics only (see profiles/peppy/otelcol-edge.yaml and otelcol-private-ingest.yaml).
+  # Private metrics only, sent by an operator's private ingest overlay.
   # Resource attributes become labels (host_name, os_type) only on this path. The public
   # metrics path never reaches this port, and the port is not published outside the Docker network.
   otlp/private_metrics:

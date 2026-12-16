@@ -212,44 +212,8 @@ configured with an ingest origin; without one, the UI hides both controls.
   compose service can send traffic to the wildcard target. The validator
   passes `--dns-search .`; prefer a collector host without such a search
   domain.
-- The optional [private ingest](../infra/observability/signoz/README.md#private-mtls-ingest)
-  accepts logs and metrics separately from public diagnostics. HAProxy authenticates
-  client certificate CNs against the operator's `identities.map`, maps each to a
-  tenant profile, and strips and sets `X-Ingest-*` headers. The internal
-  `PRIVATE_INGEST_HOP_TOKEN` is shared only by HAProxy and the edge, never by
-  shippers. Restrict the published port in `DOCKER-USER`; never expose it on the
-  public front door.
-- Peppy server logs are one tenant profile, with certificate CNs `replica-a` and
-  `replica-b`. The edge stamps the replica and keeps the unchanged stored fields
-  and exact event contract in the [README](../infra/observability/signoz/README.md#peppy-profile).
-- The shipper selects Hosted services started with `--log-driver journald`
-  and an exact `peppy:<service>:<revision>:<slot>` tag. API and relay use the
-  Hosted release SHA; the singleton MCP worker uses the public source revision.
-  The log shipper reads only the native journal, not Docker or json-file logs.
-- The host agent ships `system.*` and `container.*` metrics; it reaches Docker
-  only through the GET-only socket proxy, which also denies HEAD, `..`, `%`,
-  and upgrade requests. Any member of the `otelcol-docker` group can read every
-  container's inspect output, including environment and mounts, so treat each
-  member as a production-secret reader. The group must contain only the metrics
-  service account; before starting the unit, check both supplementary (`getent group`) and primary-GID
-  membership against the socket's actual GID, and record the operator's acceptance of that secret-read access.
-- Private host metrics take the `:4327` path: `clickhousemetricswrite/private_metrics`
-  in `otelcol-signoz.yaml` is the only exporter with `resource_to_telemetry_conversion`,
-  which turns `host.name` and `os.type` into the labels the Hosts view needs
-  (`host_name`, `os_type`). Keep that exporter in the private pipeline, or the
-  Hosts view is empty. The default exporter has no conversion. Public authenticated
-  metrics cannot use `system.*` or `container.*` names or host identity datapoint
-  keys; the edge drops them.
-- Central server logs expire after 30 days: the
-  [`ensure-log-retention.sh`](../infra/observability/signoz/ensure-log-retention.sh)
-  hook sets the log TTL. The `signoz_metrics` TTL was observed at 2592000 s on the
-  operator LXC, the SigNoz default, but the hook does not enforce it; changing it
-  is a separate manual step. Expiry is logical.
-  The journald drop-in caps host journals at 2 GiB and 14 days; backups and UI
-  exports have separate retention. Adding fields or tenants carrying Hosted data,
-  or changing retention, needs the Hosted privacy policy update through a
-  [platform companion pull request](#platform-companion-pull-requests). The
-  companion for this change is `peppy-platform` branch `feat/journald-release-logging`.
+Hosted's private server-log and host-metric ingest is operated from separate, private infrastructure; any change to what it collects still needs the Hosted privacy policy update through a platform companion PR.
+
 - Diagnostics changes that alter collected or shared data need the Hosted
   privacy policy update through a
   [platform companion pull request](#platform-companion-pull-requests).
