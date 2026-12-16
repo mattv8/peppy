@@ -23,6 +23,8 @@
 #mcp-agent-setup-link-error { margin: 0; color: var(--peppy-error-text); }
 #mcp-agent-setup-link-error code { overflow-wrap: anywhere; user-select: all; }
 @media (max-width: 520px) { #mcp-agent-setup-tabs { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; scroll-snap-type: x proximity; } #mcp-agent-setup-tabs button { flex: none; scroll-snap-align: start; } }
-@media (max-width: 400px) { #mcp-connect-endpoint { flex-wrap: wrap; } #mcp-connect-endpoint code { flex: 1 1 100%; } }
+#settings-server { container-type: inline-size; container-name: settings-server; }
+@container settings-server (min-width: 560px) { #mcp-connect { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); column-gap: 12px; align-items: stretch; } #mcp-connect-label { grid-column: 1 / -1; } #mcp-connect-endpoint { grid-column: 1; grid-row: 2; } #mcp-connect-agents { grid-column: 2; grid-row: 2; } #mcp-connect-copy-status { grid-column: 1 / -1; grid-row: 3; } }
+@container settings-server (max-width: 420px) { #mcp-connect-endpoint { flex-wrap: wrap; } #mcp-connect-endpoint code { flex: 1 1 100%; } }
 @media (pointer: coarse) { #mcp-connect-agents > [data-mcp-connect-agent-trigger], #mcp-connect-agent-icons button, #mcp-agent-setup-tabs button { min-height: 44px; } #mcp-connect-agent-icons button { min-width: 44px; } #mcp-agent-setup-tabs button { padding-inline: 10px; } }
 @media (forced-colors: active) { #mcp-connect-endpoint, #mcp-connect-agents, #mcp-agent-setup-tabs button { border-color: CanvasText; background: Canvas; color: CanvasText; } #mcp-agent-setup-tabs button[aria-pressed="true"] { border-color: Highlight; background: Highlight; color: HighlightText; } #mcp-connect-agent-icons button:hover, #mcp-connect-endpoint .info-button:hover { outline: 1px solid Highlight; } #mcp-connect-copy-status[data-copy-state="failed"] { border: 1px solid CanvasText; color: CanvasText; padding: 2px 4px; } }
