@@ -2512,6 +2512,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "peppy-apm"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rand 0.10.3",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "peppy-browser-bindings"
 version = "0.1.0"
 dependencies = [
@@ -2736,6 +2747,7 @@ dependencies = [
  "image",
  "libc",
  "libsodium-rs",
+ "peppy-apm",
  "peppy-client-core",
  "peppy-crypto",
  "peppy-desktop-api",
@@ -2900,6 +2912,7 @@ dependencies = [
  "ipnet",
  "jsonwebtoken",
  "pem",
+ "peppy-apm",
  "rand 0.10.3",
  "reqwest",
  "serde",
@@ -2931,6 +2944,7 @@ dependencies = [
  "ipnet",
  "libc",
  "libsodium-rs",
+ "peppy-apm",
  "peppy-client-core",
  "peppy-crypto",
  "peppy-domain",
