@@ -162,7 +162,10 @@ impl WorkerHttp {
         let internal = control
             .merge(calls)
             .layer(middleware::from_fn_with_state(self.clone(), guard_internal));
-        public.merge(internal).with_state(self)
+        public
+            .merge(internal)
+            .layer(middleware::from_fn(peppy_apm::http))
+            .with_state(self)
     }
 }
 

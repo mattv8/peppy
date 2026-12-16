@@ -654,7 +654,13 @@ impl RegistryStartup {
 }
 
 async fn run_sync(runtime: &Runtime, vault_id: Uuid) -> bool {
-    match runtime.sync_once_report().await {
+    match peppy_apm::root(
+        peppy_apm::Operation::McpSync,
+        runtime.sync_once_report(),
+        peppy_apm::Outcome::from_result,
+    )
+    .await
+    {
         Ok(report) => {
             if report.replay_backlog {
                 runtime.request_sync();

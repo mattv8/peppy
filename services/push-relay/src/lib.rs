@@ -654,6 +654,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/routes/{id}/wake", post(wake))
         .route("/v1/routes/{id}/revoke", post(revoke))
         .layer(DefaultBodyLimit::max(8 * 1024))
+        .layer(axum::middleware::from_fn(peppy_apm::http))
         .with_state(state)
 }
 #[derive(Debug, Serialize)]
@@ -765,11 +766,15 @@ async fn register(
     let insert = sqlx::query("INSERT INTO relay_registrations(id,provider,token,challenge_digest,expires_at) VALUES($1,$2,$3,$4,now()+interval '10 minutes')")
         .bind(id).bind(provider_name(request.provider)).bind(&request.device_token).bind(digest(&challenge)).execute(&state.pool).await;
     insert.map_err(db)?;
-    if state
-        .provider
-        .send_challenge(request.provider, &request.device_token, &challenge)
-        .await
-        .is_err()
+    if peppy_apm::child(
+        peppy_apm::Operation::ProviderCall,
+        state
+            .provider
+            .send_challenge(request.provider, &request.device_token, &challenge),
+        peppy_apm::Outcome::from_result,
+    )
+    .await
+    .is_err()
     {
         let _ = sqlx::query("DELETE FROM relay_registrations WHERE id=$1 AND confirmed_at IS NULL")
             .bind(id)
@@ -908,6 +913,25 @@ async fn wake(
     headers: HeaderMap,
     Json(request): Json<WakeRequest>,
 ) -> ApiResult<serde_json::Value> {
+    peppy_apm::child(
+        peppy_apm::Operation::Handler,
+        wake_inner(id, state, peer, headers, request),
+        |result: &ApiResult<serde_json::Value>| match result {
+            Ok(_) => peppy_apm::Outcome::Ok,
+            Err((status, _)) if status.is_server_error() => peppy_apm::Outcome::Error,
+            Err(_) => peppy_apm::Outcome::Rejected,
+        },
+    )
+    .await
+}
+
+async fn wake_inner(
+    id: Uuid,
+    state: AppState,
+    peer: SocketAddr,
+    headers: HeaderMap,
+    request: WakeRequest,
+) -> ApiResult<serde_json::Value> {
     valid_secret(&request.wake_credential, "invalid_wake_credential")?;
     valid_nonempty(
         &request.idempotency_id,
@@ -928,7 +952,37 @@ async fn wake(
     if !state.provider.configured() {
         return Err(unconfigured());
     }
-    let mut tx = state.pool.begin().await.map_err(db)?;
+    peppy_apm::child(
+        peppy_apm::Operation::DbTransaction,
+        accept_wake(&state, id, request),
+        |result| match result {
+            Ok(_) => peppy_apm::Outcome::Ok,
+            Err((status, _)) if status.is_server_error() => peppy_apm::Outcome::Error,
+            Err(_) => peppy_apm::Outcome::Rejected,
+        },
+    )
+    .await
+}
+
+async fn accept_wake(
+    state: &AppState,
+    id: Uuid,
+    request: WakeRequest,
+) -> ApiResult<serde_json::Value> {
+    let connection = peppy_apm::child(
+        peppy_apm::Operation::DbAcquire,
+        state.pool.acquire(),
+        peppy_apm::Outcome::from_result,
+    )
+    .await
+    .map_err(db)?;
+    let mut tx = peppy_apm::child(
+        peppy_apm::Operation::DbBegin,
+        sqlx::Transaction::begin(connection, None),
+        peppy_apm::Outcome::from_result,
+    )
+    .await
+    .map_err(db)?;
     let row = sqlx::query_as::<_, (String, Vec<u8>)>("SELECT provider,wake_digest FROM relay_routes WHERE id=$1 AND revoked_at IS NULL FOR UPDATE")
         .bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
     let Some((route_provider, stored)) = row else {
@@ -986,10 +1040,62 @@ pub async fn deliver_one(state: &AppState) -> Result<bool, sqlx::Error> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    peppy_apm::root(
+        peppy_apm::Operation::WakeDelivery,
+        deliver_claimed(
+            state,
+            route_id,
+            provider_name,
+            token,
+            nonce,
+            idempotency_id,
+            attempts,
+        ),
+        |result| {
+            result
+                .as_ref()
+                .copied()
+                .unwrap_or(peppy_apm::Outcome::Error)
+        },
+    )
+    .await
+    // A claimed attempt counts as work even when the provider refused it.
+    .map(|_| true)
+}
+
+async fn deliver_claimed(
+    state: &AppState,
+    route_id: Uuid,
+    provider_name: String,
+    token: String,
+    nonce: String,
+    idempotency_id: String,
+    attempts: i32,
+) -> Result<peppy_apm::Outcome, sqlx::Error> {
     let outcome = match Provider::parse(&provider_name) {
-        Some(provider) => state.provider.send_wake(provider, &token, &nonce).await,
+        Some(provider) => {
+            let send = async {
+                peppy_apm::child(
+                    peppy_apm::Operation::ProviderCall,
+                    state.provider.send_wake(provider, &token, &nonce),
+                    peppy_apm::Outcome::from_result,
+                )
+                .await
+            };
+            if attempts > 0 {
+                peppy_apm::child(
+                    peppy_apm::Operation::WakeRetry,
+                    send,
+                    peppy_apm::Outcome::from_result,
+                )
+                .await
+            } else {
+                send.await
+            }
+        }
         None => Err(ProviderError::InvalidToken),
     };
+    let delivery = peppy_apm::Outcome::from_result(&outcome);
     let mut tx = state.pool.begin().await?;
     match outcome {
         Ok(()) => {
@@ -1060,7 +1166,7 @@ pub async fn deliver_one(state: &AppState) -> Result<bool, sqlx::Error> {
         }
     }
     tx.commit().await?;
-    Ok(true)
+    Ok(delivery)
 }
 
 /// Deletes a bounded batch of expired registrations that never produced a route.

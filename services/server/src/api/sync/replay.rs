@@ -59,14 +59,21 @@ pub(super) async fn fetch_budgeted(
         PageSource::TransportLog => "event_log",
         PageSource::ImmutableRecords => "encrypted_records",
     };
-    let rows = sqlx::query(&format!("SELECT cursor,body FROM (SELECT cursor,body,row_number() OVER w AS position,sum(octet_length(body)) OVER w AS running FROM (SELECT cursor,envelope::text AS body FROM {table} WHERE vault_id=$1 AND cursor>$2 AND cursor<=$3 ORDER BY cursor LIMIT $4) page WINDOW w AS (ORDER BY cursor)) sized WHERE position=1 OR running<=$5 ORDER BY cursor"))
-        .bind(vault)
-        .bind(after)
-        .bind(upper)
-        .bind(limit)
-        .bind(PAGE_BYTE_BUDGET)
-        .fetch_all(&mut **tx)
-        .await?;
+    let query = format!(
+        "SELECT cursor,body FROM (SELECT cursor,body,row_number() OVER w AS position,sum(octet_length(body)) OVER w AS running FROM (SELECT cursor,envelope::text AS body FROM {table} WHERE vault_id=$1 AND cursor>$2 AND cursor<=$3 ORDER BY cursor LIMIT $4) page WINDOW w AS (ORDER BY cursor)) sized WHERE position=1 OR running<=$5 ORDER BY cursor"
+    );
+    let rows = peppy_apm::child(
+        peppy_apm::Operation::DbQuery,
+        sqlx::query(&query)
+            .bind(vault)
+            .bind(after)
+            .bind(upper)
+            .bind(limit)
+            .bind(PAGE_BYTE_BUDGET)
+            .fetch_all(&mut **tx),
+        peppy_apm::Outcome::from_result,
+    )
+    .await?;
     rows.into_iter()
         .map(|row| {
             let body: String = row.get("body");
@@ -102,6 +109,24 @@ pub(in crate::api) enum ReplayPage {
 /// snapshot of the vault watermarks and transport log. Pruning moves the floor
 /// and deletes rows atomically, so a page never silently skips a pruned cursor.
 pub(in crate::api) async fn replay_page(
+    db: &PgPool,
+    vault: Uuid,
+    after: i64,
+    limit: i64,
+) -> Result<ReplayPage, sqlx::Error> {
+    peppy_apm::child(
+        peppy_apm::Operation::Sync,
+        peppy_apm::child(
+            peppy_apm::Operation::DbTransaction,
+            replay_page_inner(db, vault, after, limit),
+            peppy_apm::Outcome::from_result,
+        ),
+        peppy_apm::Outcome::from_result,
+    )
+    .await
+}
+
+async fn replay_page_inner(
     db: &PgPool,
     vault: Uuid,
     after: i64,

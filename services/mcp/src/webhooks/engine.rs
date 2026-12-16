@@ -636,15 +636,24 @@ impl WebhookEngine {
                 drop(permit);
                 continue;
             }
-            let result = self
-                .send(
+            let result = peppy_apm::root(
+                peppy_apm::Operation::McpWebhook,
+                self.send(
                     &due.url,
                     &due.secret,
                     due.delivery_id.clone(),
                     due.body,
                     &due.source_origin,
-                )
-                .await;
+                ),
+                |result| {
+                    if result.ok {
+                        peppy_apm::Outcome::Ok
+                    } else {
+                        peppy_apm::Outcome::Error
+                    }
+                },
+            )
+            .await;
             drop(permit);
             self.record_attempt(vault, &state, &due.delivery_id, result)
                 .await?;

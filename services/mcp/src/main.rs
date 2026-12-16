@@ -57,6 +57,7 @@ fn log_service_started(json: bool) {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    peppy_apm::init(peppy_apm::Service::HostedMcp);
     let json = json_log_format(std::env::var("PEPPY_LOG_FORMAT").ok().as_deref());
     if json {
         tracing_subscriber::fmt()
