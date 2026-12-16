@@ -406,13 +406,15 @@
 
 .hosted-account-row-copy > p,
 #hosted-account-delete-title { margin: 0; }
-#hosted-account-label { color: var(--peppy-text-strong); font-size: 13px; }
+#hosted-account-label { color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; }
+#hosted-account-retry { justify-self: start; }
 #hosted-account-sign-out-scope,
 #hosted-account-delete p { color: var(--peppy-text-secondary); font-size: 12px; }
-#hosted-account-delete { padding: 16px 0 0; margin-top: 8px; border: 0; border-top: 1px solid var(--peppy-border); border-radius: 0; }
+#hosted-account-delete { padding: 12px; margin-top: 8px; border: 1px solid color-mix(in srgb, var(--peppy-error) 55%, var(--peppy-border)); border-radius: var(--peppy-radius-sm, 4px); }
 #hosted-account-delete-title { color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; line-height: 1.4; }
-#settings-feedback { display: grid; gap: 4px; justify-items: start; padding: 16px 0 0; margin-top: 8px; border: 0; border-top: 1px solid var(--peppy-border); border-radius: 0; }
+#settings-feedback { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 16px 0 0; margin-top: 8px; border: 0; border-top: 1px solid var(--peppy-border); border-radius: 0; }
 #settings-feedback > p { margin: 0; }
+#settings-feedback-error { flex-basis: 100%; }
 #settings-feedback-title { margin: 0; color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; line-height: 1.4; }
 #hosted-account-sign-out,
 #hosted-account-delete-cancel,
@@ -428,6 +430,7 @@
 
 #settings-updates [data-update-actions] {
   display: flex;
+  justify-self: start;
   gap: 8px;
   flex-wrap: wrap;
 }
@@ -502,7 +505,7 @@
 #settings-account-billing #attachment-storage-addon-options .secondary-button { flex: 0 0 auto; width: auto; height: auto; min-height: 28px; padding: 4px 10px; font-size: 13px; line-height: 1.4; white-space: normal; }
 #settings-account-billing #attachment-storage-addon-manage,
 #settings-account-billing #attachment-storage-addon-retry { justify-self: start; }
-#settings-account-billing #attachment-storage-addon-options { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--peppy-border); }
+#settings-account-billing #attachment-storage-addon-options { display: grid; gap: 0; max-width: 520px; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--peppy-border); }
 #settings-account-billing #attachment-storage-addon-options > li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-height: 44px; padding: 6px 0; border: 0; border-radius: 0; background: transparent; }
 #settings-account-billing #attachment-storage-addon-options > li + li { border-top: 1px solid var(--peppy-border); }
 #settings-account-billing #attachment-storage-addon-options > li > :last-child:not(:first-child) { margin-left: auto; }
@@ -515,9 +518,23 @@
 #settings-account-billing #attachment-storage-addon-status:empty,
 #settings-account-billing #attachment-storage-addon-error:empty { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
 
+@container account-billing (min-width: 560px) {
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "heading heading" "stale stale" "meter actions" "allowance actions" "policy actions"; column-gap: 16px; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > * { grid-column: 1 / -1; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-heading-row { grid-area: heading; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-stale-usage { grid-area: stale; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-meter { grid-area: meter; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-allowance { grid-area: allowance; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-policy-state { grid-area: policy; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-actions { grid-area: actions; align-self: center; justify-self: end; text-align: end; }
+}
+
 @container account-billing (max-width: 440px) {
   #settings-account-billing #billing-elsewhere-notice { grid-template-columns: minmax(0, 1fr); }
   #settings-account-billing #billing-elsewhere-manage { grid-column: 1; grid-row: auto; justify-self: start; margin-top: 8px; margin-left: 0; }
+  #settings-account-billing #attachment-storage-actions { justify-self: start; text-align: start; }
+  #settings-account-billing :is(#settings-feedback, #hosted-account-sign-out-row, #hosted-account-delete) { justify-content: flex-start; }
+  #settings-account-billing :is(#settings-feedback, #hosted-account-sign-out-row, #hosted-account-delete) > .hosted-account-row-copy { flex-basis: 100%; }
 }
 
 #account-delete-body,
@@ -547,7 +564,7 @@
 
 @media (forced-colors: active) {
   #attachment-storage.settings-card { border-top-color: CanvasText; }
-  #hosted-account-delete { border-top-color: CanvasText; }
+  #hosted-account-delete { border-color: CanvasText; }
   #settings-feedback { border-top-color: CanvasText; }
   #settings-account-billing #attachment-storage > #billing-elsewhere-notice,
   #settings-account-billing #attachment-storage-google-play-notice,

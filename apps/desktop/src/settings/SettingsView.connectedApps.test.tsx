@@ -87,6 +87,14 @@ async function renderSettings(requestedSection?: RequestedSettingsSection, overr
   };
 }
 
+it("renders the browser account portal as a link button", async () => {
+  const { container } = await renderSettings(undefined, {
+    sync: { browserHost: true },
+    account: { accountUrl: "https://peppy.pro/account" },
+  });
+  expect(container.querySelector("#settings-account-portal-link")?.classList.contains("link-button")).toBe(true);
+});
+
 beforeEach(() => {
   distribution.value = "direct";
   vi.useFakeTimers();
