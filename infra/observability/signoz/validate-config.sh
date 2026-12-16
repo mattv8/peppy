@@ -17,6 +17,10 @@
 #     HAProxy, a stand-in SigNoz collector that prints what it receives, and an echo
 #     backend behind a second HAProxy that shows what is forwarded. It checks the report
 #     firewall, CORS, client IP handling, header stripping, and byte budgets.
+#   - the private server-log listener (docker-compose.server-logs.yml): the real merged
+#     HAProxy and otelcol-edge configurations, synthetic per-run mTLS certificates, approved
+#     and forbidden OTLP records, outage recovery, and the per-identity rate limit (tests/server-logs)
+#   - the ensure-log-retention tests (tests/retention)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,15 +32,18 @@ readonly OTELCOL_CONTRIB_IMAGE="otel/opentelemetry-collector-contrib:0.167.0"
 readonly SIGNOZ_COLLECTOR_IMAGE="signoz/signoz-otel-collector:0.111.34"
 readonly SIGNOZ_IMAGE="signoz/signoz:v0.76.2"
 readonly NODE_IMAGE="node:22.14-bookworm"
+readonly SERVER_LOGS_DIR="$SCRIPT_DIR/tests/server-logs"
+readonly SERVER_LOGS_URL="https://haproxy:4320/v1/logs"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/signoz-validate.XXXXXX")"
 RUNTIME_PREFIX="signoz-validate-$$"
 cleanup() {
     local name
-    for name in sink edge echo client haproxy haproxy-probe untrusted; do
+    for name in sink edge echo client haproxy haproxy-probe untrusted \
+        sl-sink sl-edge sl-client sl-haproxy sl-check; do
         docker rm -f "$RUNTIME_PREFIX-$name" >/dev/null 2>&1 || true
     done
-    docker network rm "$RUNTIME_PREFIX-net" "$RUNTIME_PREFIX-net2" >/dev/null 2>&1 || true
+    docker network rm "$RUNTIME_PREFIX-net" "$RUNTIME_PREFIX-net2" "$RUNTIME_PREFIX-slnet" >/dev/null 2>&1 || true
     rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -202,6 +209,66 @@ check_invariants() {
     assert_absent "$edge" 'truncate_all'
     assert_absent "$edge" '"diagnostics.ingest_kind", "authenticated"'
     info "security invariants hold"
+}
+
+# The private server-log listener: its routes, limits, and accepted record shape.
+check_server_logs_invariants() {
+    local listener="$SCRIPT_DIR/haproxy-server.cfg.template"
+    local overlay="$SCRIPT_DIR/otelcol-server-logs.yaml"
+    local compose="$SCRIPT_DIR/docker-compose.server-logs.yml"
+    local event
+
+    assert_contains "$listener" 'bind 0.0.0.0:4320 ssl crt /usr/local/etc/haproxy/tls/server.pem ca-file /usr/local/etc/haproxy/tls/clients.pem verify required'
+    assert_contains "$listener" 'ssl_c_s_dn(cn) -m str replica-a'
+    assert_contains "$listener" 'ssl_c_s_dn(cn) -m str replica-b'
+    assert_contains "$listener" 'use_backend edge_server_logs_replica_a if replica_a_cn'
+    assert_contains "$listener" 'use_backend edge_server_logs_replica_b if replica_b_cn'
+    assert_contains "$listener" 'server edge_server_logs_replica_a otelcol-edge:4331'
+    assert_contains "$listener" 'server edge_server_logs_replica_b otelcol-edge:4332'
+    assert_contains "$listener" 'http-request return status 403 content-type text/plain string "forbidden\n" unless replica_a_cn or replica_b_cn'
+    assert_contains "$listener" 'http-request return status 404 content-type text/plain string "not found\n" unless is_logs_path'
+    assert_contains "$listener" 'gt 262144'
+    assert_contains "$listener" 'sc0_http_req_rate gt 60'
+    assert_contains "$listener" 'maxconn 16'
+    assert_contains "$listener" 'ssl-min-ver TLSv1.2'
+    assert_absent "$listener" 'bind 0.0.0.0:4320 ssl crt /usr/local/etc/haproxy/tls/server.pem ca-file /usr/local/etc/haproxy/tls/clients.pem verify optional'
+    assert_absent "$listener" 'otelcol-edge:4318'
+    assert_absent "$listener" 'otelcol-edge:4319'
+
+    assert_contains "$overlay" 'endpoint: 0.0.0.0:4331'
+    assert_contains "$overlay" 'endpoint: 0.0.0.0:4332'
+    assert_contains "$overlay" 'value: replica-a'
+    assert_contains "$overlay" 'value: replica-b'
+    assert_contains "$overlay" 'value: hosted-server'
+    assert_contains "$overlay" 'action: upsert'
+    assert_contains "$overlay" 'transform/server_logs_sanitize, resource/server_logs_replica_a'
+    assert_contains "$overlay" 'transform/server_logs_sanitize, resource/server_logs_replica_b'
+    assert_contains "$overlay" 'Len(attributes) != 1'
+    assert_contains "$overlay" 'UnixNano(time) < UnixNano(Now()) - 900000000000'
+    assert_contains "$overlay" 'UnixNano(time) > UnixNano(Now()) + 60000000000'
+    assert_contains "$overlay" 'keep_keys(resource.attributes'
+    assert_contains "$overlay" 'set(body, "")'
+    assert_contains "$overlay" 'set(instrumentation_scope.name, "peppy.server_logs")'
+    for event in service.started wake.delivery_failed database.failed mcp.sync_failed mcp.webhook_failed server.wake_failed hosted.scheduler_failed; do
+        assert_contains "$overlay" "$event"
+    done
+    assert_absent "$overlay" 'flatten('
+    assert_absent "$overlay" 'ingest_kind", "report"'
+    assert_absent "$overlay" 'ingest_kind", "authenticated"'
+    # The merged service must still load the public OIDC extension.
+    assert_absent "$overlay" 'authenticator: oidc'
+
+    # shellcheck disable=SC2016 # the needle is literal compose text, not an expansion
+    assert_contains "$compose" '"${SERVER_LOGS_BIND_IP:-127.0.0.1}:${SERVER_LOGS_PORT:-4320}:4320"'
+    assert_contains "$compose" '"/usr/local/etc/haproxy/haproxy.cfg", "-f", "/usr/local/etc/haproxy/server-logs.cfg"'
+    assert_contains "$compose" '--config", "/etc/otelcol-contrib/server-logs.yaml"'
+    # The hop token is required, never defaulted, and reaches both HAProxy and the edge.
+    assert_contains "$compose" 'SERVER_LOGS_HOP_TOKEN:?'
+    assert_contains "$listener" 'SERVER_LOGS_HOP_TOKEN'
+    assert_contains "$overlay" 'SERVER_LOGS_HOP_TOKEN'
+    assert_absent "$compose" 'mem_limit:'
+    assert_contains "$SCRIPT_DIR/.env.example" 'SERVER_LOGS_BIND_IP=127.0.0.1'
+    info "server-log listener invariants hold"
 }
 
 # signoz-collector has no validate subcommand: it starts immediately and exits on a
@@ -549,6 +616,8 @@ payload = {"resourceLogs": [{
     "resource": {"attributes": [
         attr("service.namespace", sv("peppy")),
         attr("service.name", sv("client")),
+        attr("diagnostics.ingest_kind", sv("hosted-server")),
+        attr("peppy.replica", sv("replica-a")),
         attr("deployment.environment", sv("production")),
         attr("client.platform", sv("desktop")),
         attr("service.version", sv("1.2.3")),
@@ -950,11 +1019,259 @@ PY
         --data-binary @/tmp/body.bin "$probe_base/v1/logs"
 }
 
+# --- Private server-log listener suite -----------------------------------------------
+# The real merged configurations: haproxy.cfg (rendered) plus haproxy-server.cfg.template, and
+# otelcol-edge.yaml plus otelcol-server-logs.yaml. Certificates and payloads are generated per run
+# (tests/server-logs/fixtures.py); the edge forwards to a stand-in SigNoz collector that prints what
+# it stores. Every container and the network carry this run's prefix.
+
+sl_container() { runtime_name "sl-$1"; }
+
+# HTTP status of one request to the private listener. The first argument is the client identity
+# ("none" presents no certificate); the URL is the last argument. A failed handshake prints 000.
+sl_status() {
+    local identity="$1" client
+    shift
+    client="$(sl_container client)"
+    if [[ "$identity" == none ]]; then
+        docker exec "$client" curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
+            --cacert /tmp/sl-kit/server-ca.pem "$@" 2>/dev/null || true
+    else
+        docker exec "$client" curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
+            --cacert /tmp/sl-kit/server-ca.pem --cert "/tmp/sl-kit/$identity.pem" \
+            --key "/tmp/sl-kit/$identity.key" "$@" 2>/dev/null || true
+    fi
+}
+
+# POSTs a payload file from the client container to the approved route with an explicit
+# Content-Type. Extra curl arguments come before the URL and must not repeat that header.
+sl_post_as() {
+    local identity="$1" content_type="$2" file="$3"
+    shift 3
+    sl_status "$identity" -X POST -H "Content-Type: $content_type" \
+        --data-binary "@/tmp/sl-payload/$file" "$@" "$SERVER_LOGS_URL"
+}
+
+# JSON is the approved content type for every other request.
+sl_post() {
+    local identity="$1" file="$2"
+    shift 2
+    sl_post_as "$identity" application/json "$file" "$@"
+}
+
+# Asserts the status of one request to the private listener, sent with a named identity.
+expect_sl_post() {
+    local desc="$1" want="$2" identity="$3" file="$4"
+    shift 4
+    local got
+    got="$(sl_post "$identity" "$file" "$@")"
+    [[ "$got" == "$want" ]] || fail "$desc: expected HTTP $want, got $got"
+    info "$desc -> $want"
+}
+
+expect_sl_status() {
+    local desc="$1" want="$2"
+    shift 2
+    local got
+    got="$(sl_status "$@")"
+    [[ "$got" == "$want" ]] || fail "$desc: expected HTTP $want, got $got"
+    info "$desc -> $want"
+}
+
+sl_health() {
+    docker exec "$(sl_container client)" curl -s --max-time 5 -o /dev/null -w '%{http_code}' \
+        http://otelcol-edge:13133/ 2>/dev/null || true
+}
+
+sl_sink_logs() { docker logs "$(sl_container sink)" 2>&1 || true; }
+
+# Builds the synthetic fixtures and checks the merged HAProxy configuration with haproxy -c.
+prepare_server_logs_fixtures() {
+    SL_DIR="$WORK_DIR/server-logs"
+    python3 "$SERVER_LOGS_DIR/fixtures.py" certs "$SL_DIR" \
+        || fail "could not generate the synthetic listener certificates"
+    python3 "$SERVER_LOGS_DIR/fixtures.py" payloads "$SL_DIR/payload" \
+        || fail "could not generate the synthetic OTLP payloads"
+}
+
+check_server_logs_haproxy_config() {
+    local check
+    check="$(sl_container check)"
+    docker create --name "$check" --add-host otelcol-edge:127.0.0.1 -e SERVER_LOGS_HOP_TOKEN \
+        --entrypoint haproxy "$HAPROXY_IMAGE" -c \
+        -f /usr/local/etc/haproxy/haproxy.cfg -f /usr/local/etc/haproxy/server-logs.cfg >/dev/null
+    docker cp "$WORK_DIR/haproxy.cfg" "$check:/usr/local/etc/haproxy/haproxy.cfg"
+    docker cp "$SCRIPT_DIR/haproxy-server.cfg.template" "$check:/usr/local/etc/haproxy/server-logs.cfg"
+    docker cp "$SL_DIR/haproxy-tls" "$check:/usr/local/etc/haproxy/tls"
+    docker start -a "$check" >/dev/null 2>&1 \
+        || { docker logs "$check" 2>&1 | tail -5 >&2; fail "haproxy -c rejected the merged listener configuration"; }
+    docker rm -f "$check" >/dev/null 2>&1 || true
+    info "merged HAProxy configuration passes haproxy -c"
+}
+
+run_server_logs_suite() {
+    local net sink edge haproxy client i
+    net="$RUNTIME_PREFIX-slnet"
+    sink="$(sl_container sink)"
+    edge="$(sl_container edge)"
+    haproxy="$(sl_container haproxy)"
+    client="$(sl_container client)"
+
+    write_runtime_files
+    prepare_server_logs_fixtures
+    info "synthetic listener certificates generated"
+    check_server_logs_haproxy_config
+
+    docker network create "$net" >/dev/null
+
+    docker create --name "$sink" --network "$net" --network-alias signoz-otel-collector \
+        "$OTELCOL_CONTRIB_IMAGE" --config /etc/otelcol-contrib/sink.yaml >/dev/null
+    copy_and_start "$sink" "$WORK_DIR/sink.yaml" /etc/otelcol-contrib/sink.yaml
+
+    docker create --name "$edge" --network "$net" --network-alias otelcol-edge --env-file "$ENV_FILE" \
+        -e SERVER_LOGS_HOP_TOKEN "$OTELCOL_CONTRIB_IMAGE" \
+        --config /etc/otelcol-contrib/config.yaml --config /etc/otelcol-contrib/server-logs.yaml >/dev/null
+    docker cp "$SCRIPT_DIR/otelcol-edge.yaml" "$edge:/etc/otelcol-contrib/config.yaml"
+    docker cp "$SCRIPT_DIR/otelcol-server-logs.yaml" "$edge:/etc/otelcol-contrib/server-logs.yaml"
+    docker start "$edge" >/dev/null
+
+    docker create --name "$haproxy" --network "$net" --network-alias haproxy -e SERVER_LOGS_HOP_TOKEN \
+        "$HAPROXY_IMAGE" \
+        -f /usr/local/etc/haproxy/haproxy.cfg -f /usr/local/etc/haproxy/server-logs.cfg >/dev/null
+    docker cp "$WORK_DIR/haproxy.cfg" "$haproxy:/usr/local/etc/haproxy/haproxy.cfg"
+    docker cp "$SCRIPT_DIR/haproxy-server.cfg.template" "$haproxy:/usr/local/etc/haproxy/server-logs.cfg"
+    docker cp "$SL_DIR/haproxy-tls" "$haproxy:/usr/local/etc/haproxy/tls"
+    docker start "$haproxy" >/dev/null
+
+    docker run -d --name "$client" --network "$net" "$NODE_IMAGE" sleep 3600 >/dev/null
+    docker exec "$client" mkdir -p /tmp/sl-kit /tmp/sl-payload
+    docker cp "$SL_DIR/client-kit/." "$client:/tmp/sl-kit/"
+    docker cp "$SL_DIR/payload/." "$client:/tmp/sl-payload/"
+
+    wait_for_status "otelcol-edge health" 200 sl_health
+    wait_for_status "private listener with replica-a" 200 sl_post replica-a empty.json
+
+    # --- Client identities: only the two approved CNs are routed -----------------
+    expect_sl_post "approved replica-b certificate" 200 replica-b empty.json
+    expect_sl_post "wrong CN from the trusted CA (replica-c) refused" 403 replica-c empty.json
+    expect_sl_post "lookalike CN (replica-a.example) refused: match is exact" 403 lookalike empty.json
+    expect_sl_post "approved CN from an untrusted CA refused at the handshake" 000 rogue-a empty.json
+    expect_sl_post "no client certificate refused at the handshake" 000 none empty.json
+
+    # --- Direct edge receivers: a peer on the network without the hop token is refused ----
+    # The receivers are internal; HAProxy must present the token. A direct POST without it must
+    # return an authentication error on both ports, not a transport failure.
+    local port code
+    for port in 4331 4332; do
+        code="$(docker exec "$(sl_container client)" curl -s --max-time 5 -o /dev/null -w '%{http_code}' \
+            -H 'Content-Type: application/json' --data-binary @/tmp/sl-payload/batch.json \
+            "http://otelcol-edge:$port/v1/logs" 2>/dev/null || true)"
+        [[ "$code" == 401 || "$code" == 403 ]] || fail "expected authentication refusal on port $port, got $code"
+        info "direct OTLP POST without the hop token refused on port $port -> ${code:-none}"
+    done
+
+    # --- Methods, paths, framing, and content type --------------------------------
+    expect_sl_status "GET on the logs path refused" 405 replica-a -X GET "$SERVER_LOGS_URL"
+    expect_sl_status "public report path not routed privately" 404 replica-a -X POST \
+        -H 'Content-Type: application/json' --data-binary @/tmp/sl-payload/empty.json \
+        https://haproxy:4320/report/v1/logs
+    expect_sl_status "unknown logs sub-path refused" 404 replica-a -X POST \
+        -H 'Content-Type: application/json' --data-binary @/tmp/sl-payload/empty.json \
+        https://haproxy:4320/v1/logs/extra
+    expect_sl_status "logs path with a CANARY query string refused" 404 replica-a -X POST \
+        -H 'Content-Type: application/json' --data-binary @/tmp/sl-payload/empty.json \
+        'https://haproxy:4320/v1/logs?CANARY-query-string'
+    local text_status
+    text_status="$(sl_post_as replica-a text/plain empty.json)"
+    [[ "$text_status" == 415 ]] || fail "text/plain body: expected HTTP 415, got $text_status"
+    info "text/plain body refused -> 415"
+    expect_sl_post "unsupported Content-Encoding refused" 415 replica-a empty.json \
+        -H 'Content-Encoding: br'
+    expect_sl_post "chunked upload refused (Content-Length required)" 411 replica-a empty.json \
+        -H 'Transfer-Encoding: chunked'
+    expect_sl_post "body above 256 KiB refused" 413 replica-a oversize.bin
+
+    # --- Accepted batches: plain, gzip, and credential canaries stripped at the edge -
+    expect_sl_post "approved batch from replica-a" 200 replica-a batch.json
+    expect_sl_post "approved batch from replica-b, with credential canaries that must be stripped" 200 \
+        replica-b batch.json -H 'Authorization: Bearer CANARY-auth-header' -H 'Cookie: CANARY-cookie-header'
+    expect_sl_post "gzip batch from replica-b" 200 replica-b gzip.bin -H 'Content-Encoding: gzip'
+
+    # --- Edge metrics, scraped before any restart (counters reset on restart) ---------
+    # The collector's metrics listen on loopback inside the edge, so the scrape shares its network
+    # namespace. The container is removed by --rm.
+    docker run --rm --network "container:$edge" "$NODE_IMAGE" \
+        curl -s --max-time 10 http://127.0.0.1:8888/metrics > "$WORK_DIR/sl-metrics.txt" \
+        || fail "could not scrape the edge metrics on loopback"
+    python3 "$SERVER_LOGS_DIR/verify.py" metrics "$WORK_DIR/sl-metrics.txt" \
+        || fail "edge metrics failed the drop-counter or canary check"
+
+    # --- Outage and recovery: the edge stops, HAProxy refuses, the edge returns -----
+    docker stop "$edge" >/dev/null
+    # HAProxy may spend its connect timeout on the stopped backend before it marks the server down,
+    # so a 000 (no answer within the client's limit) is retried. The wait is bounded.
+    local down_code="" attempt
+    for attempt in $(seq 1 15); do
+        down_code="$(sl_post replica-a empty.json)"
+        [[ "$down_code" == 503 ]] && break
+        sleep 2
+    done
+    [[ "$down_code" == 503 ]] || fail "edge stopped: expected HTTP 503 within the bounded wait, got ${down_code:-none}"
+    info "edge stopped: listener refuses with 503 (after $attempt attempt(s))"
+    docker start "$edge" >/dev/null
+    # Each receiver has an independent HAProxy health check.
+    wait_for_status "replica-a after the edge restarts" 200 sl_post replica-a empty.json
+    wait_for_status "replica-b after the edge restarts" 200 sl_post replica-b empty.json
+    expect_sl_post "post-restart batch from replica-a" 200 replica-a post.json
+
+    # --- Per-identity rate limit: replica-a is limited, replica-b is not ------------
+    local first429="" code
+    for i in $(seq 1 80); do
+        code="$(sl_post replica-a empty.json)"
+        if [[ "$code" == 429 ]]; then
+            first429=$i
+            break
+        fi
+        [[ "$code" == 200 ]] || fail "replica-a request $i: expected 200 or 429, got $code"
+    done
+    [[ -n "$first429" ]] || fail "replica-a was not rate limited within 80 requests"
+    expect_sl_post "replica-b still admitted after replica-a is rate limited" 200 replica-b empty.json
+    local public_status
+    public_status="$(docker exec "$client" curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+        -H "Host: $DIAGNOSTICS_HOST" -H 'Content-Type: application/json' \
+        --data-binary '{"resourceLogs":[]}' http://haproxy:8080/report/v1/logs)"
+    [[ "$public_status" == 200 ]] || fail "public report route returned $public_status under private rate limiting"
+    info "replica-a rate limited (first 429 at request $first429 of this loop)"
+
+    # --- Delivered records: exactly the approved set, nothing else ------------------
+    for i in $(seq 1 60); do
+        sl_sink_logs > "$WORK_DIR/sl-sink.log"
+        python3 "$SERVER_LOGS_DIR/verify.py" sink "$WORK_DIR/sl-sink.log" "$SL_DIR/payload/expect.json" \
+            >"$WORK_DIR/sl-verify.out" 2>&1 && break
+        sleep 1
+    done
+    cat "$WORK_DIR/sl-verify.out"
+    grep -q '^approved records verified' "$WORK_DIR/sl-verify.out" \
+        || fail "delivered server-log records do not match the approved set"
+
+    # --- Storage surfaces: no canary in container logs, sink, or the scraped metrics --
+    for name in edge haproxy sink; do
+        docker logs "$(sl_container "$name")" > "$WORK_DIR/sl-logs-$name.txt" 2>&1 || true
+    done
+    python3 "$SERVER_LOGS_DIR/verify.py" canaries "$WORK_DIR/sl-logs-edge.txt" \
+        "$WORK_DIR/sl-logs-haproxy.txt" "$WORK_DIR/sl-logs-sink.txt" "$WORK_DIR/sl-metrics.txt" \
+        || fail "forbidden canary text reached a storage surface"
+
+    info "server-log listener suite passed"
+}
+
 run_docker_checks() {
     info "running Docker-backed validators"
 
     docker compose --env-file "$ENV_FILE" -f docker-compose.yml config --quiet \
         || fail "docker compose config failed"
+    docker compose --env-file "$ENV_FILE" -f docker-compose.yml -f docker-compose.server-logs.yml config --quiet \
+        || fail "docker compose config failed with the server-log overlay"
 
     # The rendered config is piped in on stdin: the temp directory is not
     # reliably shared with the Docker Desktop VM, so no bind mount is used here.
@@ -967,7 +1284,14 @@ run_docker_checks() {
         validate --config=/cfg/otelcol-edge.yaml \
         || fail "otelcol-edge.yaml failed collector validation"
 
-    docker run --rm --env-file "$ENV_FILE" -e DIAGNOSTICS_GRANT_TOKEN=validate-only \
+    docker run --rm -e SERVER_LOGS_HOP_TOKEN --env-file "$ENV_FILE" \
+        -v "$SCRIPT_DIR:/cfg:ro" "$OTELCOL_CONTRIB_IMAGE" \
+        validate --config=/cfg/otelcol-edge.yaml --config=/cfg/otelcol-server-logs.yaml \
+        || fail "merged otelcol-edge and server-log overlay failed collector validation with the hop token"
+
+    docker run --rm -e PEPPY_OTLP_ENDPOINT=https://logs.example.com:4320 \
+        -e PEPPY_OTLP_CA_FILE=/tmp/ca.pem -e PEPPY_OTLP_CERT_FILE=/tmp/client.pem \
+        -e PEPPY_OTLP_KEY_FILE=/tmp/client.key -e PEPPY_OTLP_STATE_DIR=/tmp/peppy-otelcol \
         -v "$SCRIPT_DIR:/cfg:ro" "$OTELCOL_CONTRIB_IMAGE" \
         validate --config=/cfg/otelcol-shipper.example.yaml \
         || fail "otelcol-shipper.example.yaml failed collector validation"
@@ -976,6 +1300,7 @@ run_docker_checks() {
     check_signoz_query_dsn
     run_runtime_suite
     info "runtime regression suite passed"
+    run_server_logs_suite
 
     info "Docker-backed validators passed"
 }
@@ -984,12 +1309,19 @@ main() {
     [[ -f "$ENV_FILE" ]] || fail "missing $ENV_FILE"
 
     load_env
+    # Synthetic, per-run hop token for the private listener (required by docker-compose.server-logs.yml).
+    # Exported so compose config, the merged checks, and the runtime containers all see one value.
+    SERVER_LOGS_HOP_TOKEN="$(openssl rand -hex 24)"
+    export SERVER_LOGS_HOP_TOKEN
     render_haproxy
     info "haproxy.cfg.template renders"
 
     check_xml
     check_no_private_leaks
     check_invariants
+    check_server_logs_invariants
+    bash "$SCRIPT_DIR/tests/retention/run-tests.sh" || fail "ensure-log-retention tests failed"
+    info "ensure-log-retention tests pass"
 
     if docker info >/dev/null 2>&1; then
         run_docker_checks
