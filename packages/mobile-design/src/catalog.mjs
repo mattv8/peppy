@@ -856,6 +856,7 @@ export const catalog = Object.freeze({
   diagnostics_send_report_empty: "No log to send yet. Turn on Verbose logging, then repeat the problem.",
   diagnostics_send_report: "Send report",
   diagnostics_report_topic: "What went wrong?",
+  diagnostics_report_topic_placeholder: "Choose a topic",
   diagnostics_report_topic_required: "Choose what went wrong first.",
   diagnostics_category_sending: "Sending messages",
   diagnostics_category_receiving: "Receiving messages",

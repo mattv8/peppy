@@ -8481,6 +8481,16 @@
         }
       }
     },
+    "peppy.diagnostics_report_topic_placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a topic"
+          }
+        }
+      }
+    },
     "peppy.diagnostics_report_topic_required": {
       "localizations": {
         "en": {
