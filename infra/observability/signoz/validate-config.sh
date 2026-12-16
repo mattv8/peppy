@@ -229,6 +229,10 @@ check_server_logs_invariants() {
     assert_contains "$listener" 'http-request return status 404 content-type text/plain string "not found\n" unless is_logs_path'
     assert_contains "$listener" 'gt 262144'
     assert_contains "$listener" 'sc0_http_req_rate gt 60'
+    assert_contains "$listener" 'acl is_traces_path url -m str /v1/traces'
+    assert_contains "$listener" 'acl is_metrics_path url -m str /v1/metrics'
+    assert_contains "$listener" 'sc1_http_req_rate gt 90'
+    assert_contains "$listener" 'sc2_http_req_rate gt 30'
     assert_contains "$listener" 'maxconn 16'
     assert_contains "$listener" 'ssl-min-ver TLSv1.2'
     assert_absent "$listener" 'bind 0.0.0.0:4320 ssl crt /usr/local/etc/haproxy/tls/server.pem ca-file /usr/local/etc/haproxy/tls/clients.pem verify optional'
@@ -1172,6 +1176,11 @@ run_server_logs_suite() {
 
     # --- Methods, paths, framing, and content type --------------------------------
     expect_sl_status "GET on the logs path refused" 405 replica-a -X GET "$SERVER_LOGS_URL"
+    for signal in traces metrics; do
+        expect_sl_status "logs-only listener refuses $signal" 404 replica-a -X POST \
+            -H 'Content-Type: application/json' --data-binary @/tmp/sl-payload/empty.json \
+            "https://haproxy:4320/v1/$signal"
+    done
     expect_sl_status "public report path not routed privately" 404 replica-a -X POST \
         -H 'Content-Type: application/json' --data-binary @/tmp/sl-payload/empty.json \
         https://haproxy:4320/report/v1/logs
@@ -1272,6 +1281,8 @@ run_docker_checks() {
         || fail "docker compose config failed"
     docker compose --env-file "$ENV_FILE" -f docker-compose.yml -f docker-compose.server-logs.yml config --quiet \
         || fail "docker compose config failed with the server-log overlay"
+    docker compose --env-file "$ENV_FILE" -f docker-compose.yml -f docker-compose.server-logs.yml \
+        -f docker-compose.server-apm.yml config --quiet || fail "server APM overlay does not compose"
 
     # The rendered config is piped in on stdin: the temp directory is not
     # reliably shared with the Docker Desktop VM, so no bind mount is used here.
@@ -1301,6 +1312,7 @@ run_docker_checks() {
     run_runtime_suite
     info "runtime regression suite passed"
     run_server_logs_suite
+    bash "$SCRIPT_DIR/tests/apm/run-tests.sh" || fail "private APM regression suite failed"
 
     info "Docker-backed validators passed"
 }
@@ -1320,6 +1332,8 @@ main() {
     check_no_private_leaks
     check_invariants
     check_server_logs_invariants
+    python3 "$SCRIPT_DIR/tests/apm/test_fixtures.py" || fail "APM fixture tests failed"
+    python3 "$SCRIPT_DIR/dashboards/test_dashboard.py" || fail "APM dashboard checks failed"
     bash "$SCRIPT_DIR/tests/retention/run-tests.sh" || fail "ensure-log-retention tests failed"
     info "ensure-log-retention tests pass"
 

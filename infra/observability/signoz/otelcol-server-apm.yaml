@@ -1,0 +1,157 @@
+# Private APM overlay. Load after otelcol-edge.yaml and otelcol-server-logs.yaml.
+# HAProxy maps the authenticated mTLS identity to these private receivers and
+# replaces Authorization with SERVER_LOGS_HOP_TOKEN. Never publish these ports.
+# Each signal and replica has its own batch and byte-bounded exporter queue.
+
+receivers:
+  otlp/apm_traces_replica_a:
+    protocols:
+      http: &apm_receiver
+        endpoint: 0.0.0.0:4351
+        max_request_body_size: 524288
+        auth:
+          authenticator: bearertokenauth/server_logs
+  otlp/apm_traces_replica_b:
+    protocols:
+      http:
+        <<: *apm_receiver
+        endpoint: 0.0.0.0:4352
+  otlp/apm_metrics_replica_a:
+    protocols:
+      http:
+        <<: *apm_receiver
+        endpoint: 0.0.0.0:4361
+  otlp/apm_metrics_replica_b:
+    protocols:
+      http:
+        <<: *apm_receiver
+        endpoint: 0.0.0.0:4362
+
+processors:
+  # Drop rather than repair records outside the typed wire contract.
+  filter/apm_traces:
+    error_mode: propagate
+    traces:
+      span:
+        - 'Len(resource.attributes) != 4'
+        - 'not IsString(resource.attributes["service.name"]) or not IsMatch(resource.attributes["service.name"], "^(hosted|relay|hosted-mcp)$")'
+        - 'not IsString(resource.attributes["service.version"]) or not IsMatch(resource.attributes["service.version"], "^[0-9a-f]{40}$")'
+        - 'resource.attributes["deployment.environment"] != "production"'
+        - 'not IsString(resource.attributes["peppy.slot"]) or not IsMatch(resource.attributes["peppy.slot"], "^(blue|green|singleton)$")'
+        - 'resource.attributes["service.name"] == "hosted-mcp" and resource.attributes["peppy.slot"] != "singleton"'
+        - 'resource.attributes["service.name"] != "hosted-mcp" and resource.attributes["peppy.slot"] == "singleton"'
+        - 'resource.schema_url != "" or instrumentation_scope.schema_url != ""'
+        - 'instrumentation_scope.name != "peppy-apm" or instrumentation_scope.version != "" or Len(instrumentation_scope.attributes) != 0'
+        - 'not IsMatch(name, "^(http_api|http_sync|http_wake|handler|db_acquire|db_begin|db_query|db_transaction|sync|wake_delivery|wake_retry|mcp_sync|mcp_webhook|provider_call|ws_message)$")'
+        - 'Len(attributes) != 1 or not IsString(attributes["outcome"]) or not IsMatch(attributes["outcome"], "^(ok|error|rejected)$")'
+        - 'Len(events) != 0 or Len(links) != 0 or trace_state != "" or status.message != ""'
+        - 'attributes["outcome"] == "error" and status.code != STATUS_CODE_ERROR'
+        - 'attributes["outcome"] != "error" and status.code != STATUS_CODE_UNSET'
+        - 'IsMatch(name, "^http_") and kind != SPAN_KIND_SERVER'
+        - 'not IsMatch(name, "^http_") and kind != SPAN_KIND_INTERNAL and kind != SPAN_KIND_CLIENT'
+
+  filter/apm_metrics:
+    error_mode: propagate
+    metrics:
+      datapoint:
+        - 'Len(resource.attributes) != 4'
+        - 'not IsString(resource.attributes["service.name"]) or not IsMatch(resource.attributes["service.name"], "^(hosted|relay|hosted-mcp)$")'
+        - 'not IsString(resource.attributes["service.version"]) or not IsMatch(resource.attributes["service.version"], "^[0-9a-f]{40}$")'
+        - 'resource.attributes["deployment.environment"] != "production"'
+        - 'not IsString(resource.attributes["peppy.slot"]) or not IsMatch(resource.attributes["peppy.slot"], "^(blue|green|singleton)$")'
+        - 'resource.attributes["service.name"] == "hosted-mcp" and resource.attributes["peppy.slot"] != "singleton"'
+        - 'resource.attributes["service.name"] != "hosted-mcp" and resource.attributes["peppy.slot"] == "singleton"'
+        - 'resource.schema_url != "" or instrumentation_scope.schema_url != ""'
+        - 'instrumentation_scope.name != "peppy-apm" or instrumentation_scope.version != "" or Len(instrumentation_scope.attributes) != 0'
+        - 'not IsMatch(metric.name, "^(peppy_operations_total|peppy_duration_seconds|peppy_connections|peppy_release_info|peppy_telemetry_total|peppy_queue_depth)$")'
+        - 'metric.description != "" or Len(metric.metadata) != 0'
+        - 'metric.name == "peppy_duration_seconds" and (metric.type != METRIC_DATA_TYPE_HISTOGRAM or metric.unit != "s" or metric.aggregation_temporality != AGGREGATION_TEMPORALITY_CUMULATIVE)'
+        - 'metric.name == "peppy_duration_seconds" and (Len(explicit_bounds) != 8 or Index(explicit_bounds, 0.005) != 0 or Index(explicit_bounds, 0.01) != 1 or Index(explicit_bounds, 0.025) != 2 or Index(explicit_bounds, 0.05) != 3 or Index(explicit_bounds, 0.1) != 4 or Index(explicit_bounds, 0.25) != 5 or Index(explicit_bounds, 1.0) != 6 or Index(explicit_bounds, 5.0) != 7)'
+        - 'metric.name != "peppy_duration_seconds" and metric.unit != "1"'
+        - 'IsMatch(metric.name, "^(peppy_operations_total|peppy_telemetry_total)$") and (metric.type != METRIC_DATA_TYPE_SUM or metric.aggregation_temporality != AGGREGATION_TEMPORALITY_CUMULATIVE or metric.is_monotonic != true)'
+        - 'IsMatch(metric.name, "^(peppy_connections|peppy_release_info|peppy_queue_depth)$") and metric.type != METRIC_DATA_TYPE_GAUGE'
+        # The sender uses OTLP integer values. The collector exposes the inactive
+        # oneof getter as zero; rejecting nonzero doubles also rejects NaN/Inf.
+        - 'metric.name != "peppy_duration_seconds" and (value_int < 0 or value_double != 0.0)'
+        - 'metric.name == "peppy_release_info" and value_int != 1'
+        - 'metric.name == "peppy_duration_seconds" and (not (sum >= 0.0) or not (sum <= 1.7976931348623157e308) or Len(bucket_counts) != 9)'
+        - 'Len(exemplars) != 0'
+        - 'metric.name == "peppy_operations_total" and (Len(attributes) != 2 or not IsString(attributes["outcome"]) or not IsMatch(attributes["outcome"], "^(ok|error|rejected)$"))'
+        - 'IsMatch(metric.name, "^(peppy_operations_total|peppy_duration_seconds)$") and (not IsString(attributes["operation"]) or not IsMatch(attributes["operation"], "^(http_api|http_sync|http_wake|http_other|http_sensitive|http_upgrade|handler|db_acquire|db_begin|db_query|db_transaction|sync|wake_delivery|wake_retry|mcp_sync|mcp_webhook|provider_call|ws_message)$"))'
+        - 'metric.name == "peppy_duration_seconds" and Len(attributes) != 1'
+        - 'IsMatch(metric.name, "^(peppy_connections|peppy_queue_depth)$") and Len(attributes) != 0'
+        - 'metric.name == "peppy_release_info" and (Len(attributes) != 1 or not IsString(attributes["revision"]) or attributes["revision"] != resource.attributes["service.version"])'
+        - 'metric.name == "peppy_telemetry_total" and (Len(attributes) != 1 or not IsString(attributes["reason"]) or not IsMatch(attributes["reason"], "^(sampled_out|queue_full|export_error|rate_limited)$"))'
+
+  # Validate the revision before removing it from metric resources. Release
+  # identity is retained only as the bounded revision label on release_info.
+  transform/apm_metrics_resource:
+    error_mode: propagate
+    metric_statements:
+      - context: resource
+        statements:
+          - delete_key(resource.attributes, "service.version")
+      # The pinned ClickHouse metrics writer indexes datapoint labels only.
+      - context: datapoint
+        statements:
+          - set(attributes["apm_source"], resource.attributes["diagnostics.ingest_kind"])
+          - set(attributes["service"], resource.attributes["service.name"])
+          - set(attributes["slot"], resource.attributes["peppy.slot"])
+          - set(attributes["replica"], resource.attributes["peppy.replica"])
+
+  resource/apm_replica_a:
+    attributes:
+      - {key: peppy.replica, value: replica-a, action: upsert}
+      - {key: diagnostics.ingest_kind, value: hosted-apm, action: upsert}
+  resource/apm_replica_b:
+    attributes:
+      - {key: peppy.replica, value: replica-b, action: upsert}
+      - {key: diagnostics.ingest_kind, value: hosted-apm, action: upsert}
+
+  batch/apm_traces_replica_a: &apm_batch
+    send_batch_size: 32
+    send_batch_max_size: 32
+    timeout: 2s
+  batch/apm_traces_replica_b: *apm_batch
+  batch/apm_metrics_replica_a: *apm_batch
+  batch/apm_metrics_replica_b: *apm_batch
+
+exporters:
+  otlp/apm_traces_replica_a: &apm_exporter
+    endpoint: signoz-otel-collector:4317
+    tls:
+      insecure: true
+    compression: gzip
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 10s
+      max_elapsed_time: 60s
+    sending_queue:
+      enabled: true
+      sizer: bytes
+      queue_size: 524288
+      num_consumers: 1
+  otlp/apm_traces_replica_b: *apm_exporter
+  otlp/apm_metrics_replica_a: *apm_exporter
+  otlp/apm_metrics_replica_b: *apm_exporter
+
+service:
+  pipelines:
+    traces/apm_replica_a:
+      receivers: [otlp/apm_traces_replica_a]
+      processors: [memory_limiter, filter/apm_traces, resource/apm_replica_a, batch/apm_traces_replica_a]
+      exporters: [otlp/apm_traces_replica_a]
+    traces/apm_replica_b:
+      receivers: [otlp/apm_traces_replica_b]
+      processors: [memory_limiter, filter/apm_traces, resource/apm_replica_b, batch/apm_traces_replica_b]
+      exporters: [otlp/apm_traces_replica_b]
+    metrics/apm_replica_a:
+      receivers: [otlp/apm_metrics_replica_a]
+      processors: [memory_limiter, filter/apm_metrics, resource/apm_replica_a, transform/apm_metrics_resource, batch/apm_metrics_replica_a]
+      exporters: [otlp/apm_metrics_replica_a]
+    metrics/apm_replica_b:
+      receivers: [otlp/apm_metrics_replica_b]
+      processors: [memory_limiter, filter/apm_metrics, resource/apm_replica_b, transform/apm_metrics_resource, batch/apm_metrics_replica_b]
+      exporters: [otlp/apm_metrics_replica_b]

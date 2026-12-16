@@ -1,0 +1,4 @@
+# SigNoz's embedded PromQL reader has its own DSN, independent of the query service.
+scrape_configs: []
+remote_read:
+  - url: tcp://clickhouse:9000/signoz_metrics

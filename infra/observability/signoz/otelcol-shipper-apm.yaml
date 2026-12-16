@@ -1,0 +1,130 @@
+# Optional overlay for otelcol-shipper.example.yaml. Load both files, in that order.
+# The three listeners are private to the host and use distinct service credentials.
+# They forward only traces and metrics over the existing mutually authenticated
+# private listener. This overlay does not alter the existing journal pipeline.
+extensions:
+  bearertokenauth/apm_hosted:
+    token: ${env:PEPPY_APM_HOSTED_TOKEN}
+  bearertokenauth/apm_relay:
+    token: ${env:PEPPY_APM_RELAY_TOKEN}
+  bearertokenauth/apm_mcp:
+    token: ${env:PEPPY_APM_MCP_TOKEN}
+
+receivers:
+  otlp/apm_hosted:
+    protocols:
+      http:
+        endpoint: ${env:PEPPY_APM_BIND_IP:-127.0.0.1}:4341
+        max_request_body_size: 524288
+        auth:
+          authenticator: bearertokenauth/apm_hosted
+  otlp/apm_relay:
+    protocols:
+      http:
+        endpoint: ${env:PEPPY_APM_BIND_IP:-127.0.0.1}:4342
+        max_request_body_size: 524288
+        auth:
+          authenticator: bearertokenauth/apm_relay
+  otlp/apm_mcp:
+    protocols:
+      http:
+        endpoint: ${env:PEPPY_APM_BIND_IP:-127.0.0.1}:4343
+        max_request_body_size: 524288
+        auth:
+          authenticator: bearertokenauth/apm_mcp
+
+processors:
+  filter/apm_hosted:
+    error_mode: propagate
+    traces:
+      span:
+        - 'resource.attributes["service.name"] != "hosted"'
+    metrics:
+      datapoint:
+        - 'resource.attributes["service.name"] != "hosted"'
+  filter/apm_relay:
+    error_mode: propagate
+    traces:
+      span:
+        - 'resource.attributes["service.name"] != "relay"'
+    metrics:
+      datapoint:
+        - 'resource.attributes["service.name"] != "relay"'
+  filter/apm_mcp:
+    error_mode: propagate
+    traces:
+      span:
+        - 'resource.attributes["service.name"] != "hosted-mcp"'
+    metrics:
+      datapoint:
+        - 'resource.attributes["service.name"] != "hosted-mcp"'
+  batch/apm_traces:
+    send_batch_size: 32
+    send_batch_max_size: 32
+    timeout: 2s
+  batch/apm_metrics:
+    send_batch_size: 32
+    send_batch_max_size: 32
+    timeout: 2s
+
+exporters:
+  otlp_http/apm_traces:
+    endpoint: ${env:PEPPY_OTLP_ENDPOINT}
+    compression: gzip
+    tls:
+      ca_file: ${env:PEPPY_OTLP_CA_FILE}
+      cert_file: ${env:PEPPY_OTLP_CERT_FILE}
+      key_file: ${env:PEPPY_OTLP_KEY_FILE}
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 60s
+    sending_queue:
+      enabled: true
+      sizer: bytes
+      queue_size: 524288
+      num_consumers: 1
+  otlp_http/apm_metrics:
+    endpoint: ${env:PEPPY_OTLP_ENDPOINT}
+    compression: gzip
+    tls:
+      ca_file: ${env:PEPPY_OTLP_CA_FILE}
+      cert_file: ${env:PEPPY_OTLP_CERT_FILE}
+      key_file: ${env:PEPPY_OTLP_KEY_FILE}
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 60s
+    sending_queue:
+      enabled: true
+      sizer: bytes
+      queue_size: 524288
+      num_consumers: 1
+
+service:
+  extensions: [file_storage/journal, bearertokenauth/apm_hosted, bearertokenauth/apm_relay, bearertokenauth/apm_mcp]
+  pipelines:
+    traces/apm_hosted:
+      receivers: [otlp/apm_hosted]
+      processors: [memory_limiter, filter/apm_hosted, batch/apm_traces]
+      exporters: [otlp_http/apm_traces]
+    traces/apm_relay:
+      receivers: [otlp/apm_relay]
+      processors: [memory_limiter, filter/apm_relay, batch/apm_traces]
+      exporters: [otlp_http/apm_traces]
+    traces/apm_mcp:
+      receivers: [otlp/apm_mcp]
+      processors: [memory_limiter, filter/apm_mcp, batch/apm_traces]
+      exporters: [otlp_http/apm_traces]
+    metrics/apm_hosted:
+      receivers: [otlp/apm_hosted]
+      processors: [memory_limiter, filter/apm_hosted, batch/apm_metrics]
+      exporters: [otlp_http/apm_metrics]
+    metrics/apm_relay:
+      receivers: [otlp/apm_relay]
+      processors: [memory_limiter, filter/apm_relay, batch/apm_metrics]
+      exporters: [otlp_http/apm_metrics]
+    metrics/apm_mcp:
+      receivers: [otlp/apm_mcp]
+      processors: [memory_limiter, filter/apm_mcp, batch/apm_metrics]
+      exporters: [otlp_http/apm_metrics]

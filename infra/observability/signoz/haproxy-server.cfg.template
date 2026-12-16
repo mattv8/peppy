@@ -9,9 +9,9 @@
 # Any other verified certificate, and any request that does not match, gets 403.
 # HAProxy reads the internal hop credential from its environment at startup.
 #
-# Accepted requests: POST /v1/logs only, Content-Length required (no chunked uploads), at most
-# 256 KiB transmitted, gzip or identity encoding, protobuf or JSON content type. Each client
-# identity is limited to 60 requests per minute, and at most 16 requests are in flight at once.
+# Accepted requests: POST /v1/logs (plus /v1/traces and /v1/metrics with the APM overlay).
+# Content-Length required (no chunked uploads), at most 256 KiB transmitted, gzip or identity
+# encoding, protobuf or JSON. Rate budgets are independent per identity and signal.
 # Each backend queues at most 8 requests per edge receiver; beyond that HAProxy answers 503.
 
 # Per-identity request rate. The key is the client CN, which is already limited to two values.
@@ -22,6 +22,14 @@ resolvers server_logs_dns
 
 backend server_logs_identity_tbl
     stick-table type string len 64 size 16 expire 10m store http_req_rate(60s)
+
+.if defined(APM_EDGE_HOST)
+backend server_traces_identity_tbl
+    stick-table type string len 64 size 16 expire 10m store http_req_rate(60s)
+
+backend server_metrics_identity_tbl
+    stick-table type string len 64 size 16 expire 10m store http_req_rate(60s)
+.endif
 
 frontend server_logs_in
     no log
@@ -36,7 +44,13 @@ frontend server_logs_in
 
     # Fail closed: a verified certificate with any other CN gets no route at all.
     http-request return status 403 content-type text/plain string "forbidden\n" unless replica_a_cn or replica_b_cn
+.if defined(APM_EDGE_HOST)
+    acl is_traces_path url -m str /v1/traces
+    acl is_metrics_path url -m str /v1/metrics
+    http-request return status 404 content-type text/plain string "not found\n" unless is_logs_path or is_traces_path or is_metrics_path
+.else
     http-request return status 404 content-type text/plain string "not found\n" unless is_logs_path
+.endif
     http-request return status 405 content-type text/plain string "method not allowed\n" unless is_post
 
     # Framing: exactly one Content-Length, no Transfer-Encoding, plain decimal digits. A value of
@@ -59,11 +73,21 @@ frontend server_logs_in
     http-request return status 415 content-type text/plain string "unsupported media type\n" if !otlp_content_type
 
     # Per-identity rate limit, counted per admitted client CN.
-    http-request track-sc0 ssl_c_s_dn(cn) table server_logs_identity_tbl
-    http-request return status 429 content-type text/plain string "rate limited\n" if { sc0_http_req_rate gt 60 }
+    http-request track-sc0 ssl_c_s_dn(cn) table server_logs_identity_tbl if is_logs_path
+    http-request return status 429 content-type text/plain string "rate limited\n" if is_logs_path { sc0_http_req_rate gt 60 }
+.if defined(APM_EDGE_HOST)
+    http-request track-sc1 ssl_c_s_dn(cn) table server_traces_identity_tbl if is_traces_path
+    http-request track-sc2 ssl_c_s_dn(cn) table server_metrics_identity_tbl if is_metrics_path
+    http-request return status 429 content-type text/plain string "rate limited\n" if is_traces_path { sc1_http_req_rate gt 90 }
+    http-request return status 429 content-type text/plain string "rate limited\n" if is_metrics_path { sc2_http_req_rate gt 30 }
 
-    use_backend edge_server_logs_replica_a if replica_a_cn
-    use_backend edge_server_logs_replica_b if replica_b_cn
+    use_backend edge_server_traces_a if replica_a_cn is_traces_path
+    use_backend edge_server_traces_b if replica_b_cn is_traces_path
+    use_backend edge_server_metrics_a if replica_a_cn is_metrics_path
+    use_backend edge_server_metrics_b if replica_b_cn is_metrics_path
+.endif
+    use_backend edge_server_logs_replica_a if replica_a_cn is_logs_path
+    use_backend edge_server_logs_replica_b if replica_b_cn is_logs_path
     default_backend server_logs_deny
 
 backend edge_server_logs_replica_a
@@ -82,3 +106,33 @@ backend edge_server_logs_replica_b
 
 backend server_logs_deny
     http-request return status 403 content-type text/plain string "forbidden\n"
+
+.if defined(APM_EDGE_HOST)
+backend edge_server_traces_a
+    timeout connect 1s
+    retries 1
+    http-request set-header Authorization "Bearer ${SERVER_LOGS_HOP_TOKEN}"
+    http-request del-header Cookie
+    server traces_a "${APM_EDGE_HOST}:4351" check maxconn 2 maxqueue 2 resolvers server_logs_dns init-addr last,libc,none
+
+backend edge_server_traces_b
+    timeout connect 1s
+    retries 1
+    http-request set-header Authorization "Bearer ${SERVER_LOGS_HOP_TOKEN}"
+    http-request del-header Cookie
+    server traces_b "${APM_EDGE_HOST}:4352" check maxconn 2 maxqueue 2 resolvers server_logs_dns init-addr last,libc,none
+
+backend edge_server_metrics_a
+    timeout connect 1s
+    retries 1
+    http-request set-header Authorization "Bearer ${SERVER_LOGS_HOP_TOKEN}"
+    http-request del-header Cookie
+    server metrics_a "${APM_EDGE_HOST}:4361" check maxconn 2 maxqueue 2 resolvers server_logs_dns init-addr last,libc,none
+
+backend edge_server_metrics_b
+    timeout connect 1s
+    retries 1
+    http-request set-header Authorization "Bearer ${SERVER_LOGS_HOP_TOKEN}"
+    http-request del-header Cookie
+    server metrics_b "${APM_EDGE_HOST}:4362" check maxconn 2 maxqueue 2 resolvers server_logs_dns init-addr last,libc,none
+.endif

@@ -356,6 +356,13 @@ WantedBy=multi-user.target
 `SupplementaryGroups=systemd-journal` lets the unprivileged user read the journal. `/etc/peppy-otelcol/shipper.env`
 holds the five variables above; it is not part of the checkout.
 
+## Optional Rust APM
+
+The [APM runbook](server-apm.md) adds sampled timing waterfalls and
+independent operation metrics to the private listener. It requires both
+server-log configurations above. Loading only those configurations still
+accepts logs alone. [Dashboard and queries](dashboards/README.md).
+
 ## Safe deploy and cutover
 
 Run these in order. Stop at any failed check.

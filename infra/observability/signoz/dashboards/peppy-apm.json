@@ -1,0 +1,1626 @@
+{
+  "title": "Peppy services · performance",
+  "description": "All-operation metrics from the private hosted APM pipeline.",
+  "tags": [
+    "peppy",
+    "apm"
+  ],
+  "version": "v4",
+  "variables": {
+    "service": {
+      "id": "service",
+      "name": "service",
+      "order": 0,
+      "description": "Service",
+      "type": "QUERY",
+      "sort": "ASC",
+      "multiSelect": true,
+      "showALLOption": true,
+      "allSelected": true,
+      "selectedValue": [
+        "hosted",
+        "relay",
+        "hosted-mcp"
+      ],
+      "queryValue": "SELECT DISTINCT JSONExtractString(labels, 'service') AS service FROM signoz_metrics.distributed_time_series_v4_1day WHERE metric_name = 'peppy_release_info' AND JSONExtractString(labels, 'apm_source') = 'hosted-apm' AND service != ''",
+      "customValue": "",
+      "textboxValue": ""
+    },
+    "slot": {
+      "id": "slot",
+      "name": "slot",
+      "order": 1,
+      "description": "Slot",
+      "type": "QUERY",
+      "sort": "ASC",
+      "multiSelect": true,
+      "showALLOption": true,
+      "allSelected": true,
+      "selectedValue": [
+        "blue",
+        "green",
+        "singleton"
+      ],
+      "queryValue": "SELECT DISTINCT JSONExtractString(labels, 'slot') AS slot FROM signoz_metrics.distributed_time_series_v4_1day WHERE metric_name = 'peppy_release_info' AND JSONExtractString(labels, 'apm_source') = 'hosted-apm' AND slot != ''",
+      "customValue": "",
+      "textboxValue": ""
+    },
+    "replica": {
+      "id": "replica",
+      "name": "replica",
+      "order": 2,
+      "description": "Replica",
+      "type": "QUERY",
+      "sort": "ASC",
+      "multiSelect": true,
+      "showALLOption": true,
+      "allSelected": true,
+      "selectedValue": [
+        "replica-a",
+        "replica-b"
+      ],
+      "queryValue": "SELECT DISTINCT JSONExtractString(labels, 'replica') AS replica FROM signoz_metrics.distributed_time_series_v4_1day WHERE metric_name = 'peppy_release_info' AND JSONExtractString(labels, 'apm_source') = 'hosted-apm' AND replica != ''",
+      "customValue": "",
+      "textboxValue": ""
+    }
+  },
+  "widgets": [
+    {
+      "id": "overview-section",
+      "panelTypes": "row",
+      "title": "Overview",
+      "description": ""
+    },
+    {
+      "id": "overview-request-rate",
+      "title": "HTTP operation rate",
+      "description": "HTTP operations per second.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "cps",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "overview-request-rate-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "overview-error-ratio",
+      "title": "HTTP error ratio",
+      "description": "Errors divided by all HTTP outcomes; rejected operations are not errors.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "percentunit",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "overview-error-ratio-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "(sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*\",outcome=\"error\"}[2m])) or (0 * sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*\"}[2m])))) / sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "overview-p95",
+      "title": "HTTP p95",
+      "description": "Traces sample about 1% of eligible operations, with slow (at least 1 second) or failed operations prioritized subject to caps; use metrics for counts. The highest finite histogram bound is 5 seconds, so quantiles at that bound may represent longer operations.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "s",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "overview-p95-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "histogram_quantile(0.95, sum by (le) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_api|http_sync\"}[2m])))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "overview-connections",
+      "title": "Connections",
+      "description": "Current connections across selected services.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "short",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "overview-connections-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum(peppy_connections{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\"})",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "overview-rate-by-outcome",
+      "title": "HTTP rate by outcome",
+      "description": "HTTP operations per second by outcome.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "cps",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "overview-rate-by-outcome-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum by (outcome) (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "overview-latency",
+      "title": "Operation latency",
+      "description": "Traces sample about 1% of eligible operations, with slow (at least 1 second) or failed operations prioritized subject to caps; use metrics for counts. The highest finite histogram bound is 5 seconds, so quantiles at that bound may represent longer operations.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "s",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "overview-latency-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "histogram_quantile(0.50, sum by (le,operation) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*|handler|ws_message|sync\"}[2m])))",
+            "legend": "p50 {{operation}}",
+            "disabled": false
+          },
+          {
+            "name": "B",
+            "query": "histogram_quantile(0.95, sum by (le,operation) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*|handler|ws_message|sync\"}[2m])))",
+            "legend": "p95 {{operation}}",
+            "disabled": false
+          },
+          {
+            "name": "C",
+            "query": "histogram_quantile(0.99, sum by (le,operation) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*|handler|ws_message|sync\"}[2m])))",
+            "legend": "p99 {{operation}}",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "db-section",
+      "panelTypes": "row",
+      "title": "Database",
+      "description": ""
+    },
+    {
+      "id": "db-acquire-p95",
+      "title": "Connection wait p95",
+      "description": "Time waiting for a database connection; rising while query time is flat may indicate pool pressure. Traces sample about 1% of eligible operations, with slow (at least 1 second) or failed operations prioritized subject to caps; use metrics for counts. The highest finite histogram bound is 5 seconds, so quantiles at that bound may represent longer operations.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "s",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "db-acquire-p95-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "histogram_quantile(0.95, sum by (le) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"db_acquire\"}[2m])))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "db-query-p95",
+      "title": "Query p95",
+      "description": "Traces sample about 1% of eligible operations, with slow (at least 1 second) or failed operations prioritized subject to caps; use metrics for counts. The highest finite histogram bound is 5 seconds, so quantiles at that bound may represent longer operations.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "s",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "db-query-p95-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "histogram_quantile(0.95, sum by (le) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"db_query\"}[2m])))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "db-error-ratio",
+      "title": "Database error ratio",
+      "description": "Database errors divided by all database outcomes.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "percentunit",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "db-error-ratio-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "(sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"db_acquire|db_begin|db_query|db_transaction\",outcome=\"error\"}[2m])) or (0 * sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"db_acquire|db_begin|db_query|db_transaction\"}[2m])))) / sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"db_acquire|db_begin|db_query|db_transaction\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "db-latency",
+      "title": "Database p95 by operation",
+      "description": "Traces sample about 1% of eligible operations, with slow (at least 1 second) or failed operations prioritized subject to caps; use metrics for counts. The highest finite histogram bound is 5 seconds, so quantiles at that bound may represent longer operations.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "s",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "db-latency-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "histogram_quantile(0.95, sum by (le,operation) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"db_acquire|db_begin|db_query|db_transaction\"}[2m])))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "db-outcomes",
+      "title": "Database outcomes",
+      "description": "Database operation rate by outcome.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "cps",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "db-outcomes-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum by (operation,outcome) (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"db_acquire|db_begin|db_query|db_transaction\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery-section",
+      "panelTypes": "row",
+      "title": "Delivery and retries",
+      "description": ""
+    },
+    {
+      "id": "delivery-success-ratio",
+      "title": "Delivery success ratio",
+      "description": "Push is not configured for Peppy Hosted; empty relay panels are expected there.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "percentunit",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "delivery-success-ratio-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "(sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"wake_delivery\",outcome=\"ok\"}[2m])) or (0 * sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"wake_delivery\"}[2m])))) / sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"wake_delivery\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery-retry-rate",
+      "title": "Retry rate",
+      "description": "Push is not configured for Peppy Hosted; empty relay panels are expected there.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "cps",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "delivery-retry-rate-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"wake_retry\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery-provider-p95",
+      "title": "Provider p95 by service",
+      "description": "Push is not configured for Peppy Hosted; empty relay panels are expected there. Traces sample about 1% of eligible operations, with slow (at least 1 second) or failed operations prioritized subject to caps; use metrics for counts. The highest finite histogram bound is 5 seconds, so quantiles at that bound may represent longer operations.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "s",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "delivery-provider-p95-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "histogram_quantile(0.95, sum by (le,service) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"provider_call\"}[2m])))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery-outcomes",
+      "title": "Delivery outcomes",
+      "description": "Push is not configured for Peppy Hosted; empty relay panels are expected there.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "cps",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "delivery-outcomes-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum by (outcome) (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"wake_delivery\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "delivery-retries",
+      "title": "Retries by outcome",
+      "description": "Push is not configured for Peppy Hosted; empty relay panels are expected there.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "cps",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "delivery-retries-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum by (outcome) (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"wake_retry\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "mcp-section",
+      "panelTypes": "row",
+      "title": "MCP",
+      "description": " MCP panels select hosted-mcp independently of the service control."
+    },
+    {
+      "id": "mcp-sync-p95",
+      "title": "MCP sync p95",
+      "description": "Traces sample about 1% of eligible operations, with slow (at least 1 second) or failed operations prioritized subject to caps; use metrics for counts. The highest finite histogram bound is 5 seconds, so quantiles at that bound may represent longer operations. MCP panels select hosted-mcp independently of the service control.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "s",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "mcp-sync-p95-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "histogram_quantile(0.95, sum by (le) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=\"hosted-mcp\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"mcp_sync\"}[2m])))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "mcp-webhook-error-ratio",
+      "title": "MCP webhook error ratio",
+      "description": "Webhook errors divided by all webhook outcomes. MCP panels select hosted-mcp independently of the service control.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "percentunit",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "mcp-webhook-error-ratio-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "(sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=\"hosted-mcp\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"mcp_webhook\",outcome=\"error\"}[2m])) or (0 * sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=\"hosted-mcp\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"mcp_webhook\"}[2m])))) / sum (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=\"hosted-mcp\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=\"mcp_webhook\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "mcp-reporting",
+      "title": "MCP reporting",
+      "description": "Number of reporting MCP instances; no data means none is currently reporting. MCP panels select hosted-mcp independently of the service control.",
+      "panelTypes": "value",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "short",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "mcp-reporting-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "count(peppy_release_info{apm_source=\"hosted-apm\",service=\"hosted-mcp\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\"})",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "mcp-outcomes",
+      "title": "MCP outcomes",
+      "description": "MCP operation rates by outcome. MCP panels select hosted-mcp independently of the service control.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "cps",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "mcp-outcomes-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum by (operation,outcome) (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=\"hosted-mcp\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"mcp_sync|mcp_webhook|provider_call\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "mcp-latency",
+      "title": "MCP p95 by operation",
+      "description": "Traces sample about 1% of eligible operations, with slow (at least 1 second) or failed operations prioritized subject to caps; use metrics for counts. The highest finite histogram bound is 5 seconds, so quantiles at that bound may represent longer operations. MCP panels select hosted-mcp independently of the service control.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "s",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "mcp-latency-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "histogram_quantile(0.95, sum by (le,operation) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=\"hosted-mcp\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"mcp_sync|mcp_webhook|provider_call\"}[2m])))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "release-section",
+      "panelTypes": "row",
+      "title": "Slots and releases",
+      "description": ""
+    },
+    {
+      "id": "release-revisions",
+      "title": "Reporting releases",
+      "description": "Reporting revisions by service, slot and replica.",
+      "panelTypes": "table",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "short",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "release-revisions-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "max by (service,slot,replica,revision) (peppy_release_info{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\"})",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "release-traffic",
+      "title": "HTTP traffic by slot",
+      "description": "HTTP operations per second by service and slot.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "cps",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "release-traffic-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum by (service,slot) (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "release-latency",
+      "title": "HTTP p95 by slot",
+      "description": "Traces sample about 1% of eligible operations, with slow (at least 1 second) or failed operations prioritized subject to caps; use metrics for counts. The highest finite histogram bound is 5 seconds, so quantiles at that bound may represent longer operations.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "s",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "release-latency-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "histogram_quantile(0.95, sum by (le,service,slot) (rate(peppy_duration_seconds_bucket{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*\"}[2m])))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "release-errors",
+      "title": "HTTP error ratio by slot",
+      "description": "HTTP errors divided by all HTTP outcomes by service and slot; rejected operations are not errors.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "percentunit",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "release-errors-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "(sum by (service,slot) (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*\",outcome=\"error\"}[2m])) or (0 * sum by (service,slot) (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*\"}[2m])))) / sum by (service,slot) (rate(peppy_operations_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",operation=~\"http_.*\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "telemetry-section",
+      "panelTypes": "row",
+      "title": "Telemetry health",
+      "description": ""
+    },
+    {
+      "id": "telemetry-reporting",
+      "title": "Seconds since last report",
+      "description": "Seconds since the most recent release sample per service, slot and replica; no row can mean APM settings are missing or invalid.",
+      "panelTypes": "table",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "s",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "telemetry-reporting-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "time() - max by (service,slot,replica) (timestamp(peppy_release_info{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\"}))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "telemetry-drops",
+      "title": "Telemetry drops",
+      "description": "Nonzero drops can make the other panels undercount.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "cps",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "telemetry-drops-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum by (service,reason) (rate(peppy_telemetry_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",reason!=\"sampled_out\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "telemetry-sampled-out",
+      "title": "Sampled out",
+      "description": "Sampling out traces is expected and does not reduce operation metrics.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "cps",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "telemetry-sampled-out-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "sum by (service) (rate(peppy_telemetry_total{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\",reason=\"sampled_out\"}[2m]))",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "telemetry-queue-depth",
+      "title": "Queue depth",
+      "description": "Maximum telemetry queue depth by service.",
+      "panelTypes": "graph",
+      "isStacked": false,
+      "opacity": "1",
+      "nullZeroValues": "",
+      "timePreferance": "GLOBAL_TIME",
+      "yAxisUnit": "short",
+      "softMin": null,
+      "softMax": null,
+      "thresholds": [],
+      "selectedLogFields": null,
+      "selectedTracesFields": null,
+      "query": {
+        "id": "telemetry-queue-depth-query",
+        "queryType": "promql",
+        "promql": [
+          {
+            "name": "A",
+            "query": "max by (service) (peppy_queue_depth{apm_source=\"hosted-apm\",service=~\"{{.service}}\",slot=~\"{{.slot}}\",replica=~\"{{.replica}}\"})",
+            "legend": "",
+            "disabled": false
+          }
+        ],
+        "builder": {
+          "queryData": [],
+          "queryFormulas": []
+        },
+        "clickhouse_sql": [
+          {
+            "name": "A",
+            "query": "",
+            "legend": "",
+            "disabled": false
+          }
+        ]
+      }
+    }
+  ],
+  "layout": [
+    {
+      "i": "overview-section",
+      "x": 0,
+      "y": 0,
+      "w": 12,
+      "h": 1
+    },
+    {
+      "i": "overview-request-rate",
+      "x": 0,
+      "y": 1,
+      "w": 3,
+      "h": 3
+    },
+    {
+      "i": "overview-error-ratio",
+      "x": 3,
+      "y": 1,
+      "w": 3,
+      "h": 3
+    },
+    {
+      "i": "overview-p95",
+      "x": 6,
+      "y": 1,
+      "w": 3,
+      "h": 3
+    },
+    {
+      "i": "overview-connections",
+      "x": 9,
+      "y": 1,
+      "w": 3,
+      "h": 3
+    },
+    {
+      "i": "overview-rate-by-outcome",
+      "x": 0,
+      "y": 4,
+      "w": 6,
+      "h": 5
+    },
+    {
+      "i": "overview-latency",
+      "x": 6,
+      "y": 4,
+      "w": 6,
+      "h": 5
+    },
+    {
+      "i": "db-section",
+      "x": 0,
+      "y": 9,
+      "w": 12,
+      "h": 1
+    },
+    {
+      "i": "delivery-section",
+      "x": 0,
+      "y": 10,
+      "w": 12,
+      "h": 1
+    },
+    {
+      "i": "mcp-section",
+      "x": 0,
+      "y": 11,
+      "w": 12,
+      "h": 1
+    },
+    {
+      "i": "release-section",
+      "x": 0,
+      "y": 12,
+      "w": 12,
+      "h": 1
+    },
+    {
+      "i": "telemetry-section",
+      "x": 0,
+      "y": 13,
+      "w": 12,
+      "h": 1
+    },
+    {
+      "i": "telemetry-reporting",
+      "x": 0,
+      "y": 14,
+      "w": 12,
+      "h": 5
+    },
+    {
+      "i": "telemetry-drops",
+      "x": 0,
+      "y": 19,
+      "w": 6,
+      "h": 5
+    },
+    {
+      "i": "telemetry-sampled-out",
+      "x": 6,
+      "y": 19,
+      "w": 6,
+      "h": 5
+    },
+    {
+      "i": "telemetry-queue-depth",
+      "x": 0,
+      "y": 24,
+      "w": 6,
+      "h": 5
+    }
+  ],
+  "panelMap": {
+    "overview-section": {
+      "widgets": [
+        {
+          "i": "overview-request-rate",
+          "x": 0,
+          "y": 1,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "overview-error-ratio",
+          "x": 3,
+          "y": 1,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "overview-p95",
+          "x": 6,
+          "y": 1,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "overview-connections",
+          "x": 9,
+          "y": 1,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "overview-rate-by-outcome",
+          "x": 0,
+          "y": 4,
+          "w": 6,
+          "h": 5
+        },
+        {
+          "i": "overview-latency",
+          "x": 6,
+          "y": 4,
+          "w": 6,
+          "h": 5
+        }
+      ],
+      "collapsed": false
+    },
+    "db-section": {
+      "widgets": [
+        {
+          "i": "db-acquire-p95",
+          "x": 0,
+          "y": 10,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "db-query-p95",
+          "x": 3,
+          "y": 10,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "db-error-ratio",
+          "x": 6,
+          "y": 10,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "db-latency",
+          "x": 0,
+          "y": 13,
+          "w": 6,
+          "h": 5
+        },
+        {
+          "i": "db-outcomes",
+          "x": 6,
+          "y": 13,
+          "w": 6,
+          "h": 5
+        }
+      ],
+      "collapsed": true
+    },
+    "delivery-section": {
+      "widgets": [
+        {
+          "i": "delivery-success-ratio",
+          "x": 0,
+          "y": 11,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "delivery-retry-rate",
+          "x": 3,
+          "y": 11,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "delivery-provider-p95",
+          "x": 6,
+          "y": 11,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "delivery-outcomes",
+          "x": 0,
+          "y": 14,
+          "w": 6,
+          "h": 5
+        },
+        {
+          "i": "delivery-retries",
+          "x": 6,
+          "y": 14,
+          "w": 6,
+          "h": 5
+        }
+      ],
+      "collapsed": true
+    },
+    "mcp-section": {
+      "widgets": [
+        {
+          "i": "mcp-sync-p95",
+          "x": 0,
+          "y": 12,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "mcp-webhook-error-ratio",
+          "x": 3,
+          "y": 12,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "mcp-reporting",
+          "x": 6,
+          "y": 12,
+          "w": 3,
+          "h": 3
+        },
+        {
+          "i": "mcp-outcomes",
+          "x": 0,
+          "y": 15,
+          "w": 6,
+          "h": 5
+        },
+        {
+          "i": "mcp-latency",
+          "x": 6,
+          "y": 15,
+          "w": 6,
+          "h": 5
+        }
+      ],
+      "collapsed": true
+    },
+    "release-section": {
+      "widgets": [
+        {
+          "i": "release-revisions",
+          "x": 0,
+          "y": 13,
+          "w": 12,
+          "h": 5
+        },
+        {
+          "i": "release-traffic",
+          "x": 0,
+          "y": 18,
+          "w": 6,
+          "h": 5
+        },
+        {
+          "i": "release-latency",
+          "x": 6,
+          "y": 18,
+          "w": 6,
+          "h": 5
+        },
+        {
+          "i": "release-errors",
+          "x": 0,
+          "y": 23,
+          "w": 6,
+          "h": 5
+        }
+      ],
+      "collapsed": true
+    },
+    "telemetry-section": {
+      "widgets": [
+        {
+          "i": "telemetry-reporting",
+          "x": 0,
+          "y": 14,
+          "w": 12,
+          "h": 5
+        },
+        {
+          "i": "telemetry-drops",
+          "x": 0,
+          "y": 19,
+          "w": 6,
+          "h": 5
+        },
+        {
+          "i": "telemetry-sampled-out",
+          "x": 6,
+          "y": 19,
+          "w": 6,
+          "h": 5
+        },
+        {
+          "i": "telemetry-queue-depth",
+          "x": 0,
+          "y": 24,
+          "w": 6,
+          "h": 5
+        }
+      ],
+      "collapsed": false
+    }
+  }
+}
