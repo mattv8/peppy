@@ -39,11 +39,13 @@ export function FeedbackSettings({ browserHost, accountUrl, bridge }: { browserH
   if (browserHost && !browserUrl) return null;
 
   return <div id="settings-feedback" data-settings-subsection="feedback">
-    <h3 id="settings-feedback-title">{peppyCopy.settings_feedback_title}</h3>
+    <div className="hosted-account-row-copy">
+      <h3 id="settings-feedback-title">{peppyCopy.settings_feedback_title}</h3>
+      <p id="settings-feedback-note" className="settings-note">{peppyCopy.settings_feedback_note}</p>
+    </div>
     {browserHost
       ? <a id="settings-feedback-link" className="link-button" href={browserUrl} target="_blank" rel="noopener noreferrer" aria-describedby="settings-feedback-note"><ExternalLink size={13} aria-hidden />{peppyCopy.settings_feedback_cta}<span className="visually-hidden"> (opens in a new tab)</span></a>
       : <button id="settings-feedback-link" type="button" className="link-button" aria-describedby="settings-feedback-note" disabled={opening} aria-busy={opening || undefined} onClick={() => void open()}><ExternalLink size={13} aria-hidden />{peppyCopy.settings_feedback_cta}<span className="visually-hidden"> (opens in your browser)</span></button>}
-    <p id="settings-feedback-note" className="settings-note">{peppyCopy.settings_feedback_note}</p>
     {openError && <p id="settings-feedback-error" className="settings-error" role="alert">{peppyCopy.settings_feedback_open_failed}</p>}
   </div>;
 }

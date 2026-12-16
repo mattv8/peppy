@@ -95,6 +95,64 @@ The link calls two libgm RPCs, `AddParticipantToRCSGroup` and `RemoveParticipant
 
 What is not established: the real RPCs' status codes, timing, and the roster snapshot they leave behind. No member change has been made on a real account. As of 2026-12-08 nothing in this change has run on a phone or emulator, or against Google. Coverage is the core ledger tests, Go `go test` with fake RPCs (`group_members_test.go`), and Robolectric tests of the Android coordinator.
 
+## Read status
+
+Read status syncs in both directions for RCS chats while the link is linked. It uses the existing **Sync read status with phone** setting, which also needs SMS sync. The owner approved the `MarkRead` libgm call on 2026-12-15: one supported RCS conversation per call, and only after a fresh unread and latest-message check. The call is in `allowedLibgmCalls` (`gmlink/source_test.go`), `gmlink/read.go` is its only call site, and a source test enforces that. The method exists in the pinned libgm, so `upstream-safety.patch` does not change.
+
+Outbound (Peppy to Google Messages): a user read of an incoming RCS message, or a user mark as read, queues a row in `rcs_read_effects` for its chat, tied to the Google chat, its Peppy lane conversation and the lane's ownership generation. A rule mark never queues one. The host calls `MarkConversationRead` with the Google IDs of the chat's newest message, and each attempt reserves the row with its own token. Opening the database finds reservations still held from an interrupted attempt and drops those reads. The codes are:
+
+- `marked`: the `MarkRead` call returned success. The row is removed.
+- `already_read`: Google already reports the chat as read. No call is made, and the row is removed.
+- `not_latest`: the newest message in Google is not among the IDs Peppy sent, for example a newer capture-first copy, which never supplies an ID. No call is made, and the row is removed.
+- `not_latest_from_me`: the newest message is a reply from this phone whose ID is not recorded yet. No call is made. The row stays and the attempt counts.
+- `busy`: another link operation held the link, so no call was dispatched. The row stays, the attempt is returned, and the row moves behind other pending chats.
+- `unavailable`: the link is not running, not current, or no longer owns the lane. The row stays, the attempt is returned, and the row moves behind other pending chats.
+- `rejected`: the request, or the chat it names, is not an eligible RCS chat, or the ID does not match. The row is removed.
+- `outcome_unknown`: the call was entered and then failed, or its reply could not be read, so `MarkRead` may have been sent. The row is removed and the read is never sent again; only a newer user read queues a new one.
+
+Inbound (Google Messages to Peppy): the link records a chat that Google reports as read, RCS, active, with a latest message ID and no unread messages. When its latest time is newer than the last one reported or pending, the link emits `read/markers`. Each link event (`read/markers`, `conn/ready`, `conn/recovered`) makes the host run one core apply, even when the link has no markers, for at most five pages. The host reads a page of pending markers, which carries the link's owner generation, applies it in Rust core (`apply_rcs_read_markers`), and then confirms the accepted markers with that generation. The link answers a confirmation with a stale generation `unavailable` and moves nothing; a confirmation without a generation is `rejected`. Core keeps, per Google chat, the Peppy lane conversation, the ownership generation and one read-through watermark. A watermark is clean, queued or parked. A newer marker that arrives while the chat's lane is unusable parks that chat, even if it had been fully swept, and the sweep resumes once the lane is usable again. One apply call rechecks at most 20 parked chats, examines at most 100 queued chats and marks at most 100 messages. `more` is true only when the message budget was hit or another queued chat is waiting. A parked chat (temporarily unowned, or held elsewhere) resumes at the same watermark on a later link event. A marker for a chat with no usable lane is kept as an unclaimed entry (at most 256; the oldest is evicted). A parked entry, claimed or unclaimed, that is 24 hours old or more is deleted before any use: by a recheck, by ingest-time adoption, or by storing a new marker. Clean and queued entries do not expire. It is applied when the chat is claimed, to the messages that are ingested or swept later, and an unclaimed entry never keeps the sweep alive. A watermark whose lane or generation is obsolete is deleted. A gateway pass only continues a sweep that the previous run capped. A message that arrives later under an existing watermark is marked seen when it is stored.
+
+Gates shared by both directions, checked before any core call: the toggle is on, SMS sync is on, `READ_SMS` is granted, and the link is current and running. Notification access and Android 9 are not required for RCS.
+
+Outbound-only fences, checked per attempt: the chat's lane is owned by the link at the current ownership generation; Peppy shows nothing unseen in that chat; the chat's read position allows it (a newer message already seen in Peppy drops an older queued read). Go then makes its own fresh check before any call: the chat must still be unread in Google (otherwise `already_read`), and its newest message must be among the IDs Peppy recorded for the request (otherwise `not_latest` or `not_latest_from_me`).
+
+Never done: no retry. A `busy` or `unavailable` attempt waits for a later trigger, and an unknown or interrupted attempt is not sent again; a batch stops on the first `busy`, `unavailable` or `outcome_unknown`. No polling, timers, alarms or wakelocks. A rule mark never triggers an outbound read. Turning the toggle on does not send reads made earlier (no outbound backfill). After the toggle is turned off and on, catch-up for already-read chats waits for the next link run.
+
+Local tables: `rcs_read::initialize` creates `rcs_read_effects` and `rcs_read_watermarks`, with their small indexes, at open on every device, the same way as the mirror initializer described below. The schema version stays 70. The four read indexes on `messages` and `rcs_message_identities` are created only while Sync read status with phone is on: at open if it is already on, or when it is saved on. On a database with 200,000 messages and 200,000 identities, that build took about 1.2 s on a development Mac. It is a one-time cost on the gateway phone, and it has not been measured on a phone. Turning the toggle off clears both tables. A terminal link transition (signed out, needs relink, or unlinked) clears them too, in the same transaction as the mapping invalidation; a non-terminal change does not. A database trigger, `rcs_read_retire_on_disable`, does the same for an older build's opt-out, so that build clears them too. The trigger references `gateway_settings.phone_read_enabled`, so a migration that drops or renames that column must drop the trigger first; SQLite refuses the change otherwise. Each row records the key epoch it was written under. Opening the database drops rows whose epoch differs from the active one, and drops every row while a restore guard is set. In this build, epoch activation, snapshot begin and restore also clear both tables.
+
+Diagnostics are content-free and use kind `read`. Gateway phase 28 is `RCS_READS`, named in the export header as `gateway_phases=28:rcs_reads`, and its enqueue cause is `32:rcs_read` in `gateway_enqueue_causes`. The phase checks the same shared gate before any core call, and without an active link service the gate is closed, so it makes no core call and no wake.
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 466 | `marked` | The `MarkRead` call returned success. |
+| 467 | `already_read` | Google reported the chat as read before any call; no call was made. |
+| 468 | `not_latest` | The newest message in Google is not among the IDs Peppy sent; no call was made. |
+| 469 | `not_latest_from_me` | The newest message in Google is this phone's own reply with no recorded ID yet; no call was made. |
+| 470 | `busy` | Another link operation held the link, so no call was dispatched. |
+| 471 | `unavailable` | The link could not start the read: it was not running, not current, or no longer owned the lane. Also recorded when an inbound marker page was not `ok`, and when an inbound marker run failed in the host. |
+| 472 | `rejected` | Go rejected the request or chat: not an eligible RCS chat, or the ID does not match. Also recorded for a malformed inbound marker page; that page applies no markers. |
+| 473 | `outcome_unknown` | The call was entered and then failed, or its reply could not be read, so `MarkRead` may have been sent. The read is not sent again. |
+| 474 | `dropped` | Core dropped a queued read at begin: it was missing, expired, over the attempt limit, or its lane is no longer link-owned. |
+| 475 | `markers` | The link emitted `read/markers`, so read markers are pending. |
+| 476 | `markers_taken` | A marker run read a non-empty page of pending markers from the link. |
+| 477 | `markers_applied` | A marker run's core apply marked at least one message. The marks may come from a stored watermark, not from that run's Go page. |
+
+Known gaps and what has not been seen:
+
+- Device behaviour is not verified. Read receipts, whether reactions, system notices or SMS fallbacks change `LatestMessageID`, and whether Google accepts the ID in `MarkRead` as a whole-chat mark have not been seen on a phone. The `not_latest` and `not_latest_from_me` counts are the first measure of the second point.
+- Google's `MarkRead` waits for the phone, so a slow phone gives `outcome_unknown` although the mark probably landed. That attempt is terminal: the read is not sent again until the user reads a newer message in the chat.
+- The first run after update catches up: unseen RCS messages in chats Google reports as read are marked seen, at most 100 per apply call and five apply calls per link event.
+- Inbound assumes the conversation's last-message time equals its newest message's time, and that `Unread == false` is authoritative.
+- A message Peppy sends may turn Google's `Unread` off, which marks older unseen RCS messages of that chat seen in Peppy.
+- A chat left unread in Google by something Peppy never records is not cleared in Peppy.
+- Capture-first copies (a provider copy stored before the link recorded the message's identity) stay on the existing MMS read path. They never supply an ID to an outbound permit, and a newer one makes the Go side answer `not_latest`. They create no RCS read effect and receive no inbound mark.
+- A live remote read counts as a rule mark (no read receipt is queued) when its producer has a link-status projection or a published phone-rules capability. Any other producer counts as a user read. This is a documented heuristic: core has no complete registry of gateway phones.
+- RCS-only users (SMS sync off) cannot enable the toggle.
+- Existing users with the toggle on start sending read receipts after the update.
+- An older build that begins a snapshot does not clear the read tables. This build clears them only at open, when the key epoch changed or a restore guard is set.
+- An older build that unlinks and then relinks after a rollback, within 24 hours, does not clear the read tables, so retained state can survive that relink.
+- The 256-entry cap on unclaimed markers can evict a retained marker before its chat is claimed; that chat then gets no inbound catch-up from it.
+
 ## Replies
 
 A native RCS reply sends the Google ID of the message it quotes. Core resolves it when the send is admitted: the target's identity row must exist in the permit's Google conversation, with one row and no conflicted mirror entry. The commit JSON then carries `reply_to_google_message_id`, and Go sets the send's `Reply`. An unresolved target omits the key and records diagnostic 340 (metadata `rcs_native_reply_diagnostic_v1/<conversation>`). The send is never refused for it. Legacy and reaction tickets never carry a reply.
@@ -384,7 +442,7 @@ On the phone, diagnostics are off unless enabled in **Settings → Advanced → 
 - Router and claim tests use the wall clock: a claim sets its proof time to now minus 15 minutes, and rows inside the 120-second guard band are never skipped. Fixed timestamps such as `1_000` route as pre-proof.
 - To land a mirrored MMS acquisition in an existing conversation in a core test, record the SIM's own number (`set_mms_own_address`) and tie the provider thread to the conversation first, for example with an SMS acquisition that carries the same `provider_thread_id`. Otherwise the acquisition opens a new conversation and cross-source matching never applies.
 - A gateway test fixture holds an attachment only after `install_downloaded_attachment`; until then the media send path does not materialize the command.
-- A local table that needs no data migration can be created by an initializer called at open, without a schema version bump (`rcs_mirror::initialize`, like `mms_backfill::initialize`).
+- A local table that needs no data migration can be created by an initializer called at open, without a schema version bump (`rcs_mirror::initialize`, like `mms_backfill::initialize`). `rcs_read::initialize` does the same for the read-status tables in [read status](#read-status).
 
 ## Observed on 2026-12-03 on one Pixel 7 running 0.59.0 (Play)
 

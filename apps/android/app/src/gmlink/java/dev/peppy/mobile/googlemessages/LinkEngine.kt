@@ -27,6 +27,9 @@ interface LinkHandle {
     fun status(): String
     /** The current Go Link owner generation; zero means that no run is active. */
     fun ownerGeneration(): Long = 0
+    fun markConversationRead(requestJson: String): String = "{\"code\":\"unavailable\"}"
+    fun pendingConversationReadMarkers(): String = "{\"code\":\"unavailable\"}"
+    fun confirmConversationReadMarkers(requestJson: String): String = "{\"code\":\"unavailable\"}"
     fun setTyping(request: LinkTypingRequest): String = "typing_unavailable"
     fun acceptsOutput(generation: Long, revision: Long): Boolean = true
     fun acceptsStreamOutput(generation: Long, revision: Long, streamEpoch: Long): Boolean =

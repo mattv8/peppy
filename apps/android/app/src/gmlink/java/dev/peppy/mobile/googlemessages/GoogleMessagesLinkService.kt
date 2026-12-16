@@ -20,6 +20,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.peppy.mobile.MainActivity
+import dev.peppy.mobile.RcsReadWake
 import dev.peppy.mobile.RcsSendWake
 import dev.peppy.mobile.RemoteMessagingRuntime
 import dev.peppy.mobile.R
@@ -30,6 +31,7 @@ import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkCount
 import dev.peppy.mobile.gateway.NativeGateway
+import dev.peppy.mobile.rcsReadSyncPermitted
 import dev.peppy.mobile.telephony.SimRoutes
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
@@ -103,6 +105,10 @@ class GoogleMessagesLinkService : Service() {
     private lateinit var mediaRcsSendWork: RcsNativeSendWork
     private lateinit var mediaRcsReceiveWork: RcsNativeSendWork
     private lateinit var reactionWork: RcsNativeSendWork
+    private lateinit var readWork: RcsNativeSendWork
+    private lateinit var readMarkerWork: RcsNativeSendWork
+    /** Set by a link trigger and consumed by the next marker run; a gateway wake leaves it clear. */
+    private val readLinkWake = AtomicBoolean(false)
     private lateinit var groupMemberChangeWork: RcsNativeSendWork
     private lateinit var groupNameChangeWork: RcsNativeSendWork
     private lateinit var mediaFiles: RcsMediaPrivateFiles
@@ -272,6 +278,28 @@ class GoogleMessagesLinkService : Service() {
             current = { isCurrent(lifecycleGeneration) },
             executor = NATIVE_RCS_SEND_EXECUTOR,
         )
+        readWork = RcsNativeSendWork(
+            enabled = ::nativeRcsEnabled,
+            // The host gate runs before core is asked, because listing pending read effects retires expired rows.
+            candidates = {
+                rcsReadPassCandidates(
+                    permitted = { rcsReadSyncPermitted(applicationContext) },
+                    pending = { NativeGateway.open(applicationContext)?.pendingRcsReadEffects(deps.currentTimeMillis(), 1u).orEmpty() },
+                    token = READ_PASS,
+                )
+            },
+            execute = { runReadPass() },
+            current = { isCurrent(lifecycleGeneration) },
+            executor = NATIVE_RCS_SEND_EXECUTOR,
+        )
+        // One queued marker run per service; RcsNativeSendWork coalesces wakes that arrive while a run is active.
+        readMarkerWork = RcsNativeSendWork(
+            enabled = ::nativeRcsEnabled,
+            candidates = { listOf(READ_MARKER_PASS) },
+            execute = { runReadMarkers() },
+            current = { isCurrent(lifecycleGeneration) },
+            executor = NATIVE_RCS_SEND_EXECUTOR,
+        )
         groupMemberChangeWork = RcsNativeSendWork(
             enabled = ::nativeRcsEnabled,
             candidates = {
@@ -325,6 +353,7 @@ class GoogleMessagesLinkService : Service() {
         }
         mediaRcsSendWork.start()
         mediaRcsReceiveWork.start()
+        readWork.start()
         return START_NOT_STICKY
     }
 
@@ -339,6 +368,8 @@ class GoogleMessagesLinkService : Service() {
         groupBlockedSendRetry.stop()
         nativeRcsSendWork.stop()
         reactionWork.stop()
+        readWork.stop()
+        readMarkerWork.stop()
         groupMemberChangeWork.stop()
         groupNameChangeWork.stop()
         mediaRcsSendWork.stop()
@@ -628,6 +659,7 @@ class GoogleMessagesLinkService : Service() {
             groupNameChangeWork.start()
             mediaRcsSendWork.start()
             mediaRcsReceiveWork.start()
+            readWork.start()
             val now = deps.currentTimeMillis()
             val lastBootstrap = lastBootstrapAtMs
             if ((lastBootstrap == null || now - lastBootstrap >= FULL_BOOTSTRAP_INTERVAL_MS) && bootstrap.run() != RcsBootstrapResult.STOPPED) {
@@ -922,6 +954,7 @@ class GoogleMessagesLinkService : Service() {
                 reactionWork.start()
                 groupMemberChangeWork.start()
                 groupNameChangeWork.start()
+                readWork.start()
             }
             synchronized(receiveSweepLock) {
                 if (runningReceiveSweep === request) runningReceiveSweep = null
@@ -1288,6 +1321,42 @@ class GoogleMessagesLinkService : Service() {
         RcsReactionCoordinator(RcsReactionGoAdapter(lease), RcsReactionCoreAdapter(applicationContext)).drain()
     }
 
+    /** One serialized pass over pending RCS read effects, off the main thread. */
+    private fun runReadPass() {
+        val lease = LinkRuntime.handleLease(this) ?: return
+        RcsReadCoordinator(RcsReadGoAdapter(lease), RcsReadCoreAdapter(NativeGateway.open(applicationContext)), { rcsReadSyncPermitted(applicationContext) }).drain()
+    }
+
+    /**
+     * One inbound marker sweep on the send executor. The lease is captured once per run, and the queue fences a torn-down
+     * service before this runs; the coordinator rechecks the lease before each apply and confirm.
+     */
+    private fun runReadMarkers() {
+        val linkEvent = readLinkWake.getAndSet(false)
+        if (!isCurrent(lifecycleGeneration) || !rcsReadSyncPermitted(applicationContext)) {
+            // A torn-down service or a closed gate clears the flag, so unrelated gateway passes stop waking it.
+            readSweepPending = false
+            return
+        }
+        val lease = LinkRuntime.handleLease(this)
+        RcsReadMarkerCoordinator(
+            go = RcsReadMarkerGoAdapter(lease),
+            core = RcsReadMarkerCoreAdapter(NativeGateway.open(applicationContext)),
+            permitted = { rcsReadSyncPermitted(applicationContext) },
+            current = { isCurrent(lifecycleGeneration) && lease != null && LinkRuntime.ownsObservationLease(lease) },
+            enqueueGatewayPass = { GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.RCS_READ) },
+            initialSweepPending = readSweepPending,
+            publishSweep = { readSweepPending = it },
+            triggeredByLinkEvent = linkEvent,
+        ).run()
+    }
+
+    /** A link trigger marks its wake, so the run it leads to can give core one sweep step even with no Go page. */
+    private fun requestReadMarkersFromLink() {
+        readLinkWake.set(true)
+        readMarkerWork.start()
+    }
+
     private fun publishStatusNow(status: LinkStatus, generation: Long) {
         synchronized(activeLock) {
             if (!isCurrent(generation) || foregroundUpdatesFenced) return
@@ -1390,6 +1459,8 @@ class GoogleMessagesLinkService : Service() {
         private val groupMemberReadinessPolicy = FenceReadinessPolicy()
         @Volatile private var groupMemberFirstDrainRan = false
         private val groupNameUploadLatch = GroupNameUploadLatch()
+        /** Memory only: a sweep that core or Go still has work for. Read by [RcsReadWake.sweepPending]. */
+        @Volatile private var readSweepPending = false
         internal fun resetReactionSupportForTest() = synchronized(activeLock) { lastPublishedReactionSupport = null }
         /** Test seam: a fresh process has published nothing, so the group-member cache is unknown. */
         internal fun resetGroupMemberSupportForTest() = synchronized(activeLock) { lastPublishedGroupMemberChangeSupport = null }
@@ -1439,6 +1510,7 @@ class GoogleMessagesLinkService : Service() {
                     if (publishesEligibility && !lifecycleRecorded) recordGoogleMessagesLinkEvent("readiness", "lifecycle_refused", 0L)
                     if (connectionReady) {
                         service.backoff.reset()
+                        service.requestReadMarkersFromLink()
                     }
                     service.requestLiveTypingUpdate()
                     if (publishesEligibility && lifecycleRecorded) {
@@ -1450,7 +1522,25 @@ class GoogleMessagesLinkService : Service() {
                 }.onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
             }
         }
+        /** A `read/markers` event starts only the inbound sweep. It skips the readiness, typing and change-signal work of [onLinkEvent]. */
+        internal fun onReadMarkersEvent() {
+            runCatching { active?.requestReadMarkersFromLink() }
+                .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
+        }
+        /** Test seam: sets the memory-only sweep flag that [RcsReadWake.sweepPending] reports. */
+        internal fun setReadSweepPendingForTest(value: Boolean) {
+            readSweepPending = value
+        }
         internal fun registerSendWake() {
+            RcsReadWake.listener = {
+                runCatching {
+                    active?.readWork?.start()
+                    if (RcsReadWake.sweepPending()) active?.readMarkerWork?.start()
+                }
+                    .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
+            }
+            RcsReadWake.sweepPending = { readSweepPending }
+            RcsReadWake.permitted = { active?.let { rcsReadSyncPermitted(it.applicationContext) } ?: false }
             RcsSendWake.proofBlockedListener = { ids ->
                 runCatching { active?.groupCarrierRouteBudget?.proofBlocked(ids) }
                     .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
@@ -1498,6 +1588,8 @@ class GoogleMessagesLinkService : Service() {
         private val REACTION_PASS = RcsNativeCommand("reactions", "", "")
         private val GROUP_MEMBER_PASS = RcsNativeCommand("group_members", "", "")
         private val GROUP_NAME_PASS = RcsNativeCommand("group_names", "", "")
+        private val READ_PASS = RcsNativeCommand("rcs_reads", "", "")
+        private val READ_MARKER_PASS = RcsNativeCommand("read_markers", "", "")
         private val NATIVE_RCS_SEND_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-rcs-send")
         private val BLOCKED_SEND_RETRY_SCHEDULER = idleTimeoutScheduledExecutor("peppy-rcs-retry")
         /** Never run Go media I/O on a gmlink callback thread. Shared with future receive transfers. */

@@ -256,6 +256,9 @@ class DiagnosticsLogTest {
         assertTrue(header.contains("http_routes=$routes"))
         val causes = GatewayEnqueueCause.entries.joinToString(",") { "${it.code}:${it.name.lowercase()}" }
         assertTrue(header.contains("gateway_enqueue_causes=$causes"))
+        assertTrue(header.contains("32:rcs_read"))
+        assertTrue(header.contains("gateway_phases=28:rcs_reads"))
+        assertTrue(header.contains("read(466:marked,467:already_read,468:not_latest,469:not_latest_from_me,470:busy,471:unavailable,472:rejected,473:outcome_unknown,474:dropped,475:markers,476:markers_taken,477:markers_applied)"))
         assertTrue(header.contains("28:rcs_group_member_capability,29:rcs_group_member_result"))
         val memberChangeCodes = (419..442).zip(listOf(
             "pending_failed", "begin_failed", "refused", "owner_not_current", "prepare_failed", "prepare_busy",

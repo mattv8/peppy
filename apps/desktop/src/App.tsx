@@ -243,6 +243,11 @@ const SENT_AGAIN_REVEAL_TIMEOUT_MS = 3000;
 const SCROLL_ATTENTION_MS = 1_000;
 const EMPTY_REACTION_IDS: ReadonlySet<string> = new Set();
 
+/** The element whose visibility marks a row read: a media row's bubble, because its metadata line can be clipped or empty while the photo is visible; otherwise the row. */
+function messageReadTarget(row: HTMLElement): Element {
+  return row.closest("[data-media-group]")?.querySelector("[data-media-message-content]") ?? row;
+}
+
 function shallowEqualNumberRecords(
   left: Record<string, number> | undefined,
   right: Record<string, number> | undefined,
@@ -1627,6 +1632,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const nearBottom = useRef(true);
   const seenMessageIds = useRef(new Set<string>());
   const pendingSeenMessageIds = useRef(new Set<string>());
+  const seenRequestedWhilePendingIds = useRef(new Set<string>());
 
   const selectedRef = useRef(selected);
   const activeViewRef = useRef(activeView);
@@ -3482,12 +3488,23 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     if (!canReadMessages()) return;
     const seen = seenMessageIds.current;
     const pending = pendingSeenMessageIds.current;
-    const ids = [...new Set(candidateIds)].filter(id => !seen.has(id) && !pending.has(id));
+    const requested = seenRequestedWhilePendingIds.current;
+    const ids = [...new Set(candidateIds)].filter(id => {
+      if (seen.has(id)) return false;
+      if (pending.has(id)) { requested.add(id); return false; }
+      return true;
+    });
     if (!ids.length) return;
     ids.forEach(id => pending.add(id));
     void bridge.mark_seen(ids).then(() => {
       if (reactionReadContext.current.key === reactionScopeKey) ids.forEach(id => seen.add(id));
-    }).catch(() => {}).finally(() => ids.forEach(id => pending.delete(id)));
+      ids.forEach(id => requested.delete(id));
+      ids.forEach(id => pending.delete(id));
+    }).catch(() => {
+      ids.forEach(id => pending.delete(id));
+      const retry = ids.filter(id => requested.delete(id));
+      if (retry.length) markReadMessages(retry);
+    });
   };
   const recordSeenReactions = (ids: readonly string[]) => {
     if (!canReadMessages()) return;
@@ -3811,6 +3828,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   useEffect(() => {
     seenMessageIds.current = new Set<string>();
     pendingSeenMessageIds.current = new Set<string>();
+    seenRequestedWhilePendingIds.current = new Set<string>();
     badgeReadIds.current = new Set<string>();
     pendingSeenReactionsRef.current = undefined;
     setPendingSeenReactions(undefined);
@@ -3836,20 +3854,25 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     };
     // Preserve the last measured visibility across native state refreshes so a rejected hidden-window mark can retry.
     markVisible();
+    const targetRows = new Map<Element, HTMLElement[]>();
+    messageRows.current.forEach((row) => {
+      if (row.hasAttribute("data-reaction-marker")) return;
+      const target = messageReadTarget(row);
+      const rows = targetRows.get(target) ?? [];
+      rows.push(row);
+      targetRows.set(target, rows);
+    });
     const observer =
       typeof IntersectionObserver === "undefined" || !reactionReadEnabled
         ? undefined
          : new IntersectionObserver((entries) => {
             if (!observing) return;
-            entries.forEach((entry) =>
-              entry.target.setAttribute(
-                "data-visible",
-                String(!entry.target.hasAttribute("data-reaction-marker") && entry.isIntersecting && entry.intersectionRect?.width > 0 && entry.intersectionRect?.height > 0),
-              ),
-            );
+            entries.forEach((entry) => targetRows.get(entry.target)?.forEach((row) =>
+              row.setAttribute("data-visible", String(entry.isIntersecting && entry.intersectionRect?.width > 0 && entry.intersectionRect?.height > 0)),
+            ));
             markVisible();
           }, { root: listNode, rootMargin: `0px 0px -${overlayMargin}px 0px` });
-    messageRows.current.forEach((row) => { if (!row.hasAttribute("data-reaction-marker")) observer?.observe(row); });
+    for (const target of targetRows.keys()) observer?.observe(target);
     window.addEventListener("focus", markVisible);
     document.addEventListener("visibilitychange", markVisible);
     return () => {

@@ -3,6 +3,7 @@ package dev.peppy.mobile.diagnostics
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -45,6 +46,17 @@ class GoogleMessagesLinkDiagnosticsTest {
             "outcome_unknown", "attempt_failed", "record_failed", "settle_failed", "capability_failed", "commit_not_entered",
         ).map { "group_name" to it }
         assertEquals((443L..460L).toList(), pairs.map { GoogleMessagesLinkDiagnosticReason.codes[it] })
+    }
+
+    @Test fun `rcs read diagnostic codes are pinned and leave 461 to 463 unused`() {
+        val pairs = listOf(
+            "marked", "already_read", "not_latest", "not_latest_from_me", "busy", "unavailable",
+            "rejected", "outcome_unknown", "dropped", "markers", "markers_taken", "markers_applied",
+        ).map { "read" to it }
+        assertEquals((466L..477L).toList(), pairs.map { GoogleMessagesLinkDiagnosticReason.codes[it] })
+        assertFalse(GoogleMessagesLinkDiagnosticReason.codes.values.any { it in 461L..463L })
+        val values = GoogleMessagesLinkDiagnosticReason.codes.values
+        assertEquals(values.size, values.toSet().size)
     }
 
     @Test fun `group carrier route diagnostic codes are appended`() {

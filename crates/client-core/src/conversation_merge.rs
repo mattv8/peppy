@@ -2879,6 +2879,8 @@ mod tests {
             "rcs_link_eligibility_projection",
             "rcs_lane_ownership",
             "rcs_message_identities",
+            "rcs_read_effects",
+            "rcs_read_watermarks",
             "rcs_provider_detectors",
             "rcs_conversation_metadata",
             "conversation_group_meta",

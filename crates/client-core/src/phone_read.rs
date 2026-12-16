@@ -408,13 +408,7 @@ impl Client {
             return Ok(false);
         }
         let store = self.lock()?;
-        rows.iter().try_fold(true, |all_seen, row| {
-            if !all_seen {
-                return Ok(false);
-            }
-            let seen = row_seen(&store.conn, row)?;
-            Ok(seen)
-        })
+        rows_seen_tx(&store.conn, rows)
     }
 
     pub fn consume_phone_read_effects(
@@ -509,17 +503,27 @@ pub(crate) fn enqueue_phone_read_effect_tx(
     tx: &rusqlite::Transaction<'_>,
     message_id: MessageId,
     now_ms: i64,
+    ctx: &crate::Ctx<'_>,
+    origin: crate::rcs_read::ReadOrigin,
 ) -> Result<(), Error> {
     if restore_guarded(tx)? || !phone_read_enabled(tx)? {
         return Ok(());
     }
-    insert_phone_read_effect(tx, message_id, now_ms)
+    insert_phone_read_effect(tx, message_id, now_ms)?;
+    if origin == crate::rcs_read::ReadOrigin::User
+        && capture_read_ingest_eligible(tx, ctx, PhoneReadTransport::Sms)?
+    {
+        crate::rcs_read::enqueue_effect(tx, message_id, now_ms)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn enqueue_phone_read_effect(
     conn: &Connection,
     message_id: MessageId,
     now_ms: i64,
+    ctx: &crate::Ctx<'_>,
+    origin: crate::rcs_read::ReadOrigin,
 ) -> Result<(), Error> {
     if restore_guarded(conn)? {
         return Ok(());
@@ -529,6 +533,11 @@ pub(crate) fn enqueue_phone_read_effect(
         return Ok(());
     }
     insert_phone_read_effect(conn, message_id, now_ms)?;
+    if origin == crate::rcs_read::ReadOrigin::User
+        && capture_read_ingest_eligible(conn, ctx, PhoneReadTransport::Sms)?
+    {
+        crate::rcs_read::enqueue_effect(conn, message_id, now_ms)?;
+    }
     Ok(())
 }
 
@@ -538,6 +547,7 @@ pub(crate) fn retire_all_phone_read_effects(tx: &rusqlite::Transaction<'_>) -> R
         [],
     )?;
     tx.execute("DELETE FROM phone_read_effects", [])?;
+    crate::rcs_read::clear_read_state(tx)?;
     Ok(())
 }
 
@@ -713,13 +723,35 @@ fn retire_effects(tx: &rusqlite::Transaction<'_>, message_ids: &[MessageId]) -> 
 }
 
 fn rows_seen_tx(tx: &Connection, rows: &[ProviderRowRef]) -> Result<bool, Error> {
+    let mut conversations = HashSet::new();
     for row in rows {
-        let seen = row_seen(tx, row)?;
-        if !seen {
+        let Some(conversation) = seen_row_conversation(tx, row)? else {
+            return Ok(false);
+        };
+        if conversations.insert(conversation.clone()) && has_unseen_link_rcs(tx, &conversation)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn has_unseen_link_rcs(conn: &Connection, conversation: &str) -> Result<bool, Error> {
+    conn.query_row(&unseen_link_rcs_sql(), [conversation], |result| {
+        result.get(0)
+    })
+    .map_err(Into::into)
+}
+
+pub(crate) fn unseen_link_rcs_sql() -> String {
+    format!(
+        "SELECT EXISTS(
+           SELECT 1 FROM messages unread
+           JOIN ({}) lane ON lane.conversation_id=unread.conversation_id
+           WHERE unread.effective_conversation_id=? AND unread.seen=0
+             AND json_extract(unread.payload,'$.direction')='incoming'
+             AND json_extract(unread.payload,'$.transport')='rcs')",
+        crate::rcs_receive::LINK_OWNED_LANES
+    )
 }
 
 const EFFECT_ACQUISITION_PREDICATE: &str = "a.direction='incoming' AND a.state='complete' AND json_extract(a.input,'$.imported')=0 AND json_extract(a.input,'$.sent_at_ms')>0 AND json_extract(a.input,'$.source.provider_thread_id') IS NOT NULL";
@@ -737,11 +769,15 @@ fn insert_phone_read_effect(
 }
 
 fn row_seen(conn: &Connection, row: &ProviderRowRef) -> Result<bool, Error> {
+    Ok(seen_row_conversation(conn, row)?.is_some())
+}
+
+fn seen_row_conversation(conn: &Connection, row: &ProviderRowRef) -> Result<Option<String>, Error> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sms_acquisitions a JOIN messages m ON m.id=a.message_id WHERE a.source_generation=? AND a.subscription_id=? AND a.provider_message_id=? AND a.source_row_fingerprint=? AND a.direction='incoming' AND a.state='complete' AND json_extract(a.input,'$.imported')=0 AND json_extract(a.input,'$.sent_at_ms')=? AND COALESCE(json_extract(a.input,'$.source.provider_thread_id'),'')=? AND m.seen=1)",
+        "SELECT m.effective_conversation_id FROM sms_acquisitions a JOIN messages m ON m.id=a.message_id WHERE a.source_generation=? AND a.subscription_id=? AND a.provider_message_id=? AND a.source_row_fingerprint=? AND a.direction='incoming' AND a.state='complete' AND json_extract(a.input,'$.imported')=0 AND json_extract(a.input,'$.sent_at_ms')=? AND COALESCE(json_extract(a.input,'$.source.provider_thread_id'),'')=? AND m.seen=1",
         params![row.source_generation, row.subscription_id, row.provider_message_id, row.source_row_fingerprint, row.provider_date_ms, row.provider_thread_id],
         |result| result.get(0),
-    ).map_err(Into::into)
+    ).optional().map_err(Into::into)
 }
 
 #[derive(PartialEq, Eq)]

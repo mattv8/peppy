@@ -186,6 +186,7 @@ fn version_39_upgrade_adds_phone_read_defaults_and_reinstalls_history_backpressu
              DROP INDEX contact_photo_registrations_unacknowledged;
              DROP TABLE phone_read_effects;
              DROP TABLE phone_read_effect_terminals;
+             DROP TRIGGER rcs_read_retire_on_disable;
              ALTER TABLE gateway_settings DROP COLUMN phone_read_enabled;
              UPDATE schema_meta SET version=39;",
         )

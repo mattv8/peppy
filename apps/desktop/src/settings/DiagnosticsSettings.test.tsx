@@ -53,6 +53,25 @@ afterEach(() => {
 });
 
 describe("DiagnosticsSettings", () => {
+  it("puts remote privacy details in the help dialog and orders the overview", async () => {
+    await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1 }));
+    expect(document.getElementById("diagnostics-privacy-remote")).toBeNull();
+    const controls = document.getElementById("diagnostics-controls")!;
+    const localLog = document.getElementById("diagnostics-local-log")!;
+    const report = document.getElementById("diagnostics-report")!;
+    expect(controls.compareDocumentPosition(localLog) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(localLog.compareDocumentPosition(report) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "About diagnostics" }));
+    expect(screen.getByRole("dialog").querySelector("#diagnostics-privacy-remote")).toHaveTextContent("logs.example.test");
+  });
+
+  it.each([[89, "normal"], [90, "near-full"], [100, "full"]] as const)(
+    "shows capacity %i as %s", async (retainedBytes, level) => {
+      await renderLoaded(bridgeWith({ retainedBytes, limitBytes: 100 }));
+      expect(document.getElementById("diagnostics-size-bar")).toHaveAttribute("data-capacity", level);
+    },
+  );
+
   it("requires both remote diagnostics methods before enabling the section", () => {
     const bridge = bridgeWith();
     expect(hasDiagnosticsBridge({ ...bridge, send_diagnostics_report: undefined } as never)).toBe(false);
@@ -101,9 +120,12 @@ describe("DiagnosticsSettings", () => {
     empty.unmount();
     const bridge = bridgeWith({ canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 1 });
     await renderLoaded(bridge);
+    expect(screen.getByRole("option", { name: "Choose a topic" })).toHaveValue("");
+    expect(document.getElementById("diagnostics-report-topic")).toHaveValue("");
     fireEvent.click(screen.getByRole("button", { name: peppyCopy.diagnostics_send_report }));
     expect(document.getElementById("diagnostics-report-topic")).toHaveFocus();
     expect(document.getElementById("diagnostics-report-topic")).toHaveAttribute("aria-invalid", "true");
+    expect(document.getElementById("diagnostics-report-topic-error")).toHaveTextContent(peppyCopy.diagnostics_report_topic_required);
     expect(bridge.send_diagnostics_report).not.toHaveBeenCalled();
   });
 

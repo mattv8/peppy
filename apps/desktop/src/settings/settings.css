@@ -242,6 +242,17 @@
   gap: 8px;
 }
 
+#notification-settings #notification-muted-apps,
+#notification-settings #notification-app-filter-list,
+#notification-settings .notification-app-phone-group > ul {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+  column-gap: 16px;
+}
+
+#notification-settings #notification-app-filter-list:has(> .notification-app-phone-group) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 #notification-settings #notification-muted-app-list > h4,
 #notification-settings .notification-app-phone-group > h4 {
   margin: 0;
@@ -278,6 +289,7 @@
 #notification-settings .notif-app-filter-row {
   display: flex;
   width: 100%;
+  min-width: 0;
   min-height: 28px;
   align-items: center;
   gap: 8px;
@@ -310,6 +322,7 @@
 
 #notification-settings #notification-app-filter-input {
   width: 100%;
+  max-width: 320px;
   box-sizing: border-box;
 }
 
@@ -406,13 +419,15 @@
 
 .hosted-account-row-copy > p,
 #hosted-account-delete-title { margin: 0; }
-#hosted-account-label { color: var(--peppy-text-strong); font-size: 13px; }
+#hosted-account-label { color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; }
+#hosted-account-retry { justify-self: start; }
 #hosted-account-sign-out-scope,
 #hosted-account-delete p { color: var(--peppy-text-secondary); font-size: 12px; }
-#hosted-account-delete { padding: 16px 0 0; margin-top: 8px; border: 0; border-top: 1px solid var(--peppy-border); border-radius: 0; }
+#hosted-account-delete { padding: 12px; margin-top: 8px; border: 1px solid color-mix(in srgb, var(--peppy-error) 55%, var(--peppy-border)); border-radius: var(--peppy-radius-sm, 4px); }
 #hosted-account-delete-title { color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; line-height: 1.4; }
-#settings-feedback { display: grid; gap: 4px; justify-items: start; padding: 16px 0 0; margin-top: 8px; border: 0; border-top: 1px solid var(--peppy-border); border-radius: 0; }
+#settings-feedback { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 16px 0 0; margin-top: 8px; border: 0; border-top: 1px solid var(--peppy-border); border-radius: 0; }
 #settings-feedback > p { margin: 0; }
+#settings-feedback-error { flex-basis: 100%; }
 #settings-feedback-title { margin: 0; color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; line-height: 1.4; }
 #hosted-account-sign-out,
 #hosted-account-delete-cancel,
@@ -428,6 +443,7 @@
 
 #settings-updates [data-update-actions] {
   display: flex;
+  justify-self: start;
   gap: 8px;
   flex-wrap: wrap;
 }
@@ -502,7 +518,7 @@
 #settings-account-billing #attachment-storage-addon-options .secondary-button { flex: 0 0 auto; width: auto; height: auto; min-height: 28px; padding: 4px 10px; font-size: 13px; line-height: 1.4; white-space: normal; }
 #settings-account-billing #attachment-storage-addon-manage,
 #settings-account-billing #attachment-storage-addon-retry { justify-self: start; }
-#settings-account-billing #attachment-storage-addon-options { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--peppy-border); }
+#settings-account-billing #attachment-storage-addon-options { display: grid; gap: 0; max-width: 520px; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--peppy-border); }
 #settings-account-billing #attachment-storage-addon-options > li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-height: 44px; padding: 6px 0; border: 0; border-radius: 0; background: transparent; }
 #settings-account-billing #attachment-storage-addon-options > li + li { border-top: 1px solid var(--peppy-border); }
 #settings-account-billing #attachment-storage-addon-options > li > :last-child:not(:first-child) { margin-left: auto; }
@@ -515,9 +531,23 @@
 #settings-account-billing #attachment-storage-addon-status:empty,
 #settings-account-billing #attachment-storage-addon-error:empty { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
 
+@container account-billing (min-width: 560px) {
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "heading heading" "stale stale" "meter actions" "allowance actions" "policy actions"; column-gap: 16px; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > * { grid-column: 1 / -1; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-heading-row { grid-area: heading; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-stale-usage { grid-area: stale; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-meter { grid-area: meter; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-allowance { grid-area: allowance; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-policy-state { grid-area: policy; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-actions { grid-area: actions; align-self: center; justify-self: end; text-align: end; }
+}
+
 @container account-billing (max-width: 440px) {
   #settings-account-billing #billing-elsewhere-notice { grid-template-columns: minmax(0, 1fr); }
   #settings-account-billing #billing-elsewhere-manage { grid-column: 1; grid-row: auto; justify-self: start; margin-top: 8px; margin-left: 0; }
+  #settings-account-billing #attachment-storage-actions { justify-self: start; text-align: start; }
+  #settings-account-billing :is(#settings-feedback, #hosted-account-sign-out-row, #hosted-account-delete) { justify-content: flex-start; }
+  #settings-account-billing :is(#settings-feedback, #hosted-account-sign-out-row, #hosted-account-delete) > .hosted-account-row-copy { flex-basis: 100%; }
 }
 
 #account-delete-body,
@@ -547,7 +577,7 @@
 
 @media (forced-colors: active) {
   #attachment-storage.settings-card { border-top-color: CanvasText; }
-  #hosted-account-delete { border-top-color: CanvasText; }
+  #hosted-account-delete { border-color: CanvasText; }
   #settings-feedback { border-top-color: CanvasText; }
   #settings-account-billing #attachment-storage > #billing-elsewhere-notice,
   #settings-account-billing #attachment-storage-google-play-notice,
@@ -563,14 +593,18 @@
 
 #settings-diagnostics { container-type: inline-size; container-name: diagnostics; }
 #settings-diagnostics > h2 { display: flex; align-items: center; gap: 4px; margin: 0; }
-#settings-diagnostics #diagnostics-enabled-group { display: grid; gap: 4px; }
-#settings-diagnostics dl#diagnostics-status { display: grid; gap: 0; margin: 0; }
-#settings-diagnostics dl#diagnostics-status > div { display: grid; grid-template-columns: minmax(8rem, 12rem) minmax(0, 1fr); gap: 0 16px; align-items: start; }
-#settings-diagnostics dl#diagnostics-status > div + div { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--peppy-border); }
+#settings-diagnostics #diagnostics-overview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px 24px; align-items: start; }
+#settings-diagnostics #diagnostics-controls, #settings-diagnostics #diagnostics-local-log { display: grid; gap: 8px; }
+#settings-diagnostics #diagnostics-enabled-group, #settings-diagnostics #diagnostics-auto-share-group { display: grid; gap: 4px; }
+#settings-diagnostics dl#diagnostics-status { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; margin: 0; }
+#settings-diagnostics dl#diagnostics-status > div { display: grid; gap: 2px; align-content: start; }
+#settings-diagnostics #diagnostics-size-row { grid-column: 1 / -1; }
 #settings-diagnostics dl#diagnostics-status dt { margin: 0; color: var(--peppy-text-secondary); font-size: 12px; line-height: 1.4; }
 #settings-diagnostics dl#diagnostics-status dd { margin: 0; color: var(--peppy-text-primary); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 #settings-diagnostics #diagnostics-size-bar { height: 8px; margin-top: 4px; overflow: hidden; border: 1px solid var(--peppy-border-strong); border-radius: var(--peppy-radius-pill); background: var(--peppy-surface-active); }
 #settings-diagnostics #diagnostics-size-bar > span { display: block; height: 100%; background: var(--peppy-accent); transition: width var(--peppy-duration-base) var(--peppy-ease-out); }
+#settings-diagnostics #diagnostics-size-bar[data-capacity="near-full"] > span { background: var(--peppy-warning-text); }
+#settings-diagnostics #diagnostics-size-bar[data-capacity="full"] > span { background: var(--peppy-error); }
 #settings-diagnostics #diagnostics-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-self: start; }
 #settings-diagnostics #diagnostics-actions button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
 #settings-diagnostics #diagnostics-actions button[aria-disabled="true"]:hover:not(:disabled) { background: transparent; }
@@ -579,7 +613,7 @@
 #settings-diagnostics #diagnostics-report { display: grid; gap: 8px; border-top: 1px solid var(--peppy-border); padding-top: 16px; }
 #settings-diagnostics #diagnostics-report h3, #settings-diagnostics #diagnostics-report h4 { margin: 0; }
 #settings-diagnostics #diagnostics-report-form { display: flex; align-items: end; gap: 8px; }
-#settings-diagnostics #diagnostics-report-topic-field { flex: 1; min-width: 0; }
+#settings-diagnostics #diagnostics-report-topic-field { flex: 0 1 18rem; min-width: 0; }
 #settings-diagnostics #diagnostics-report-result { display: grid; gap: 8px; }
 #settings-diagnostics #diagnostics-report-reference-list { margin: 0; }
 #settings-diagnostics #diagnostics-report-reference { margin: 0; font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; user-select: all; color: var(--peppy-text-primary); }
@@ -589,10 +623,17 @@
 #settings-diagnostics .settings-switch > input[aria-disabled="true"] + span { opacity: 0.55; }
 #settings-diagnostics #diagnostics-report button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 
+@container diagnostics (min-width: 560px) {
+  #settings-diagnostics #diagnostics-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@container diagnostics (max-width: 559px) {
+  #settings-diagnostics #diagnostics-local-log { border-top: 1px solid var(--peppy-border); padding-top: 12px; }
+}
+
 @container diagnostics (max-width: 420px) {
   #settings-diagnostics #diagnostics-report-form { flex-wrap: wrap; }
   #settings-diagnostics #diagnostics-report-topic-field { flex-basis: 100%; }
-  #settings-diagnostics dl#diagnostics-status > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -601,9 +642,10 @@
 
 @media (forced-colors: active) {
   #settings-diagnostics #diagnostics-size-bar { border-color: CanvasText; background: Canvas; }
-  #settings-diagnostics #diagnostics-size-bar > span { background: Highlight; }
+  #settings-diagnostics #diagnostics-size-bar > span,
+  #settings-diagnostics #diagnostics-size-bar[data-capacity] > span { background: Highlight; }
   #settings-diagnostics #diagnostics-report-reference { color: CanvasText; }
-  #settings-diagnostics dl#diagnostics-status > div + div { border-top-color: CanvasText; }
+  #settings-diagnostics #diagnostics-local-log, #settings-diagnostics #diagnostics-report { border-top-color: CanvasText; }
   #settings-diagnostics #diagnostics-actions button[aria-disabled="true"],
   #settings-diagnostics #diagnostics-report button[aria-disabled="true"] { opacity: 1; color: GrayText; border-color: GrayText; }
   #settings-diagnostics .settings-switch > input[aria-disabled="true"] + span { opacity: 1; }
