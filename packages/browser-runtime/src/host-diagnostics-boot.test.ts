@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BrowserWorkerHost, browserHostDependencies, type HostSession } from "./host.js";
-import { BrowserDiagnosticsController } from "./diagnostics.js";
+import { BrowserDiagnosticsController, createIndexedDbDiagnosticsStore } from "./diagnostics.js";
 import { BrowserScheduler } from "./scheduler.js";
 import type { CoreResult } from "./core.js";
 import { FakeLocks } from "./test-support/locks.js";
@@ -68,9 +68,15 @@ async function bootHost(phase: "locked" | "ready") {
   return { session, attached, host };
 }
 
-async function diagnosticsDatabaseNames(): Promise<string[]> {
-  const databases = await indexedDB.databases();
-  return databases.map(database => database.name ?? "").filter(name => name.startsWith("peppy-diagnostics"));
+// Recording is always on, so a booted host may persist structured lines, but never a grant or consent.
+async function expectOnlySessionAnchorsPersisted(): Promise<void> {
+  const record = await createIndexedDbDiagnosticsStore().read();
+  if (record === null) return;
+  expect(record.enabled).toBe(false);
+  expect(record.grant).toBeNull();
+  // Every persisted line is a structured diagnostics record; no free-form content is stored.
+  const lines = [record.previous, record.current].join("").split("\n").filter(line => line.length > 0);
+  expect(lines.every(line => /^event=[0-9]+ session=[0-9]+ timestamp_ms=[0-9]+ trace=[0-9]+( [0-9]+=-?[0-9]+)*$/.test(line))).toBe(true);
 }
 
 // A clean attach posts ready and no error reply; any startup fallback would post id -1 and stop the port.
@@ -84,16 +90,16 @@ function expectCleanAttach(attached: ReturnType<typeof port>, session: ReadySess
 describe("diagnostics boot footprint", () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-  it.each(["locked", "ready"] as const)("boots a %s non-Hosted session cleanly, runs the lifecycle wipe, and creates no diagnostics database", async phase => {
+  it.each(["locked", "ready"] as const)("boots a %s non-Hosted session cleanly, runs the lifecycle wipe, and persists only structured lines and no consent on stop", async phase => {
     const wipe = vi.spyOn(BrowserDiagnosticsController.prototype, "wipeOnLifecycleEnd");
     const { session, attached, host } = await bootHost(phase);
     expectCleanAttach(attached, session, phase);
     expect(wipe).toHaveBeenCalledTimes(1);
     await host.stop();
-    expect(await diagnosticsDatabaseNames()).toEqual([]);
+    await expectOnlySessionAnchorsPersisted();
   });
 
-  it.each(["locked", "ready"] as const)("boots a %s session without indexedDB.databases cleanly, runs the lifecycle wipe, and creates no diagnostics database", async phase => {
+  it.each(["locked", "ready"] as const)("boots a %s session without indexedDB.databases cleanly, runs the lifecycle wipe, and persists only structured lines and no consent on stop", async phase => {
     const wipe = vi.spyOn(BrowserDiagnosticsController.prototype, "wipeOnLifecycleEnd");
     Object.defineProperty(indexedDB, "databases", { value: undefined, configurable: true });
     let booted: Awaited<ReturnType<typeof bootHost>>;
@@ -105,6 +111,6 @@ describe("diagnostics boot footprint", () => {
     expectCleanAttach(booted.attached, booted.session, phase);
     expect(wipe).toHaveBeenCalledTimes(1);
     await booted.host.stop();
-    expect(await diagnosticsDatabaseNames()).toEqual([]);
+    await expectOnlySessionAnchorsPersisted();
   });
 });

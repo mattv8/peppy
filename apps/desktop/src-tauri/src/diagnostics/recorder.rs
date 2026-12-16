@@ -1,4 +1,4 @@
-//! Bounded, opt-in recorder behind `diagnostics`. Records are queued by `accept` and written by one
+//! Bounded local recorder behind `diagnostics`. Records are queued by `accept` and written by one
 //! background thread into `current.log` and `previous.log`, mirroring Android's `DiagnosticsLog`.
 //! Callers never touch files; only the writer (or `process_pending` in tests) does.
 //!
@@ -69,6 +69,7 @@ impl Drop for StagedExport {
 struct Entry {
     generation: u64,
     line: String,
+    share_generation: Option<u64>,
 }
 
 enum Item {
@@ -105,6 +106,8 @@ struct Queue {
     records: usize,
     generation: u64,
     storage_error: bool,
+    share_generation: u64,
+    share_active: bool,
     /// Staged snapshots that have not been persisted or discarded, by path.
     staged: Vec<PathBuf>,
 }
@@ -119,6 +122,7 @@ struct Shared {
     worker: AtomicBool,
     header: String,
     storage: Mutex<Storage>,
+    retained_time_range: Mutex<Option<(i64, i64)>>,
     spool: AutoShareSpool,
 }
 
@@ -140,6 +144,7 @@ impl DiagnosticsLog {
             worker: AtomicBool::new(false),
             header,
             storage: Mutex::new(Storage::new(directory.clone())),
+            retained_time_range: Mutex::new(None),
             spool: AutoShareSpool::default(),
         };
         Self {
@@ -172,6 +177,12 @@ impl DiagnosticsLog {
     }
 
     pub fn set_auto_share_active(&self, active: bool) {
+        // Serialize consent transitions with admission and spool publication.
+        let mut queue = lock(&self.shared.queue);
+        if queue.share_active != active {
+            queue.share_generation = queue.share_generation.wrapping_add(1);
+            queue.share_active = active;
+        }
         self.shared.spool.set_active(active);
     }
 
@@ -226,9 +237,12 @@ impl DiagnosticsLog {
             return;
         }
         let generation = queue.generation;
-        queue
-            .items
-            .push_back(Item::Record(Entry { generation, line }));
+        let share_generation = queue.share_active.then_some(queue.share_generation);
+        queue.items.push_back(Item::Record(Entry {
+            generation,
+            line,
+            share_generation,
+        }));
         queue.records += 1;
         drop(queue);
         self.shared.wake.notify_one();
@@ -260,9 +274,12 @@ impl DiagnosticsLog {
         if !admit() {
             return;
         }
-        queue
-            .items
-            .push_back(Item::Record(Entry { generation, line }));
+        let share_generation = queue.share_active.then_some(queue.share_generation);
+        queue.items.push_back(Item::Record(Entry {
+            generation,
+            line,
+            share_generation,
+        }));
         queue.records += 1;
         drop(queue);
         self.shared.wake.notify_one();
@@ -276,6 +293,10 @@ impl DiagnosticsLog {
             dropped: self.shared.dropped.load(Ordering::Acquire),
             storage_error,
         }
+    }
+
+    pub(crate) fn retained_time_range_ms(&self) -> Option<(i64, i64)> {
+        *lock(&self.shared.retained_time_range)
     }
 
     /// Writes a new snapshot after every record accepted before this call and returns the handle
@@ -509,14 +530,14 @@ impl Shared {
 
     /// Keeps the entries that are still current and enabled, and counts the rest as dropped. Runs
     /// under the storage lock, so no disable or clear can interleave with the check and the append.
-    fn admit(&self, entries: Vec<Entry>) -> Vec<String> {
+    fn admit(&self, entries: Vec<Entry>) -> Vec<Entry> {
         let generation = lock(&self.queue).generation;
         let enabled = self.enabled.load(Ordering::Acquire);
         entries
             .into_iter()
             .filter_map(|entry| {
                 if entry.generation == generation && enabled {
-                    Some(entry.line)
+                    Some(entry)
                 } else {
                     self.count_dropped();
                     None
@@ -530,6 +551,7 @@ impl Shared {
     fn publish(&self, storage: &Storage) {
         self.retained
             .store(storage.retained_bytes(), Ordering::Release);
+        *lock(&self.retained_time_range) = storage.retained_time_range();
     }
 
     /// Only the writer thread (or `process_pending`) runs this, so storage work stays ordered with
@@ -538,11 +560,22 @@ impl Shared {
         let mut storage = lock(&self.storage);
         match work {
             Work::Records(entries) => {
-                let lines = self.admit(entries);
+                let entries = self.admit(entries);
+                let lines: Vec<String> = entries.iter().map(|entry| entry.line.clone()).collect();
                 match storage.append_records(&lines) {
                     Ok(()) if lines.is_empty() => {}
                     Ok(()) => {
-                        self.spool.append_accepted(&lines);
+                        let queue = lock(&self.queue);
+                        let shared: Vec<String> = entries
+                            .into_iter()
+                            .filter(|entry| {
+                                entry.share_generation == Some(queue.share_generation)
+                                    && queue.share_active
+                            })
+                            .map(|entry| entry.line)
+                            .collect();
+                        self.spool.append_accepted(&shared);
+                        drop(queue);
                         self.set_storage_error(false);
                     }
                     Err(_) => {
@@ -675,6 +708,10 @@ struct Storage {
     repaired: bool,
     /// Orphaned snapshots from an earlier run are removed once, before this run stages any.
     swept: bool,
+    // None = empty file; Some(None) = retained records with uncertain times.
+    current_range: Option<Option<(i64, i64)>>,
+    previous_range: Option<Option<(i64, i64)>>,
+    anchor: Option<(u64, i64)>,
 }
 
 impl Storage {
@@ -685,11 +722,55 @@ impl Storage {
             previous_len: 0,
             repaired: false,
             swept: false,
+            current_range: None,
+            previous_range: None,
+            anchor: None,
         }
     }
 
     fn retained_bytes(&self) -> u64 {
         self.current_len + self.previous_len
+    }
+
+    fn retained_time_range(&self) -> Option<(i64, i64)> {
+        match (self.previous_range, self.current_range) {
+            (Some(None), _) | (_, Some(None)) => None,
+            (Some(Some(a)), Some(Some(b))) => Some((a.0.min(b.0), a.1.max(b.1))),
+            (Some(Some(range)), None) | (None, Some(Some(range))) => Some(range),
+            (None, None) => None,
+        }
+    }
+
+    fn record_time(&mut self, line: &str) {
+        let session = session_of(line);
+        let elapsed = line
+            .split(' ')
+            .find_map(|field| field.strip_prefix("timestamp_ms=")?.parse::<i64>().ok());
+        if line.starts_with("event=38 ") {
+            self.anchor = session.zip(elapsed).and_then(|(session, elapsed)| {
+                let wall = line
+                    .split(' ')
+                    .find_map(|field| field.strip_prefix("75=")?.parse::<i64>().ok())?;
+                (wall > 0)
+                    .then(|| wall.checked_sub(elapsed))
+                    .flatten()
+                    .map(|base| (session, base))
+            });
+        }
+        let time = session.zip(elapsed).and_then(|(session, elapsed)| {
+            let (anchor_session, base) = self.anchor?;
+            (session == anchor_session && elapsed >= 0)
+                .then(|| base.checked_add(elapsed))
+                .flatten()
+                .filter(|time| *time > 0)
+        });
+        self.current_range = Some(match (self.current_range, time) {
+            (None, Some(time)) => Some((time, time)),
+            (Some(Some((oldest, newest))), Some(time)) => {
+                Some((oldest.min(time), newest.max(time)))
+            }
+            _ => None,
+        });
     }
 
     fn current_path(&self) -> PathBuf {
@@ -709,6 +790,8 @@ impl Storage {
     fn recover(&mut self) {
         self.repaired = false;
         self.refresh_lengths();
+        self.previous_range = (self.previous_len > 0).then_some(None);
+        self.current_range = (self.current_len > 0).then_some(None);
     }
 
     /// Runs once per process, on the first storage call (the writer's startup pass, even with
@@ -726,6 +809,8 @@ impl Storage {
         if self.directory.is_dir() {
             self.previous_len = repair_file(&self.previous_path())?;
             self.current_len = repair_file(&self.current_path())?;
+            self.previous_range = (self.previous_len > 0).then_some(None);
+            self.current_range = (self.current_len > 0).then_some(None);
         }
         self.repaired = true;
         Ok(())
@@ -754,6 +839,7 @@ impl Storage {
                 writer.write_all(b"\n")?;
             }
             self.current_len += size;
+            self.record_time(line);
         }
         if let Some(mut writer) = output {
             writer.flush()?;
@@ -768,6 +854,7 @@ impl Storage {
         }
         self.previous_len = self.current_len;
         self.current_len = 0;
+        self.previous_range = self.current_range.take();
         Ok(())
     }
 
@@ -848,6 +935,8 @@ impl Storage {
         }
         self.repaired = true;
         self.refresh_lengths();
+        self.previous_range = (self.previous_len > 0).then_some(None);
+        self.current_range = (self.current_len > 0).then_some(None);
         failure.map_or(Ok(()), Err)
     }
 }
@@ -1083,6 +1172,71 @@ fn bounded_prefix(value: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod spool_tests {
     use super::*;
+
+    #[test]
+    fn queued_records_do_not_cross_consent_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = DiagnosticsLog::new(directory.path().to_path_buf(), "header".into());
+        log.set_enabled(true);
+        log.accept("event=29 session=1 timestamp_ms=1 trace=0".into());
+        log.accept_generation(
+            "event=29 session=1 timestamp_ms=4 trace=0".into(),
+            log.generation(),
+            || true,
+        );
+        log.set_auto_share_active(true);
+        log.accept("event=29 session=1 timestamp_ms=2 trace=0".into());
+        log.set_auto_share_active(false);
+        log.set_auto_share_active(true);
+        log.accept("event=29 session=1 timestamp_ms=3 trace=0".into());
+        log.process_pending();
+        assert_eq!(
+            log.peek_spool_batch(),
+            vec!["event=29 session=1 timestamp_ms=3 trace=0"]
+        );
+    }
+
+    #[test]
+    fn retained_range_tracks_anchors_rotation_and_clear() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = DiagnosticsLog::new(directory.path().to_path_buf(), "header".into());
+        log.set_enabled(true);
+        log.accept("event=38 session=7 timestamp_ms=100 trace=0 75=1000".into());
+        log.accept("event=29 session=7 timestamp_ms=200 trace=0".into());
+        log.process_pending();
+        assert_eq!(log.retained_time_range_ms(), Some((1000, 1100)));
+        log.clear().unwrap();
+        assert_eq!(log.retained_time_range_ms(), None);
+        log.accept("event=29 session=7 timestamp_ms=300 trace=0".into());
+        log.process_pending();
+        assert_eq!(log.retained_time_range_ms(), Some((1200, 1200)));
+    }
+
+    #[test]
+    fn rotation_discards_old_range_and_restart_omits_unknown_range() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut storage = Storage::new(directory.path().to_path_buf());
+        storage
+            .append_records(&["event=38 session=7 timestamp_ms=100 trace=0 75=1000".into()])
+            .unwrap();
+        let padding = " 4=1".repeat(100);
+        let first = format!("event=29 session=7 timestamp_ms=200 trace=0{padding}");
+        let second = format!("event=29 session=7 timestamp_ms=300 trace=0{padding}");
+        while storage.previous_len == 0 {
+            storage
+                .append_records(std::slice::from_ref(&first))
+                .unwrap();
+        }
+        while storage.previous_range == Some(Some((1000, 1100))) {
+            storage
+                .append_records(std::slice::from_ref(&second))
+                .unwrap();
+        }
+        assert_eq!(storage.retained_time_range(), Some((1100, 1200)));
+        let mut restarted = Storage::new(directory.path().to_path_buf());
+        restarted.ensure_repaired().unwrap();
+        assert_eq!(restarted.retained_time_range(), None);
+    }
 
     #[test]
     fn only_admitted_records_are_spooled_and_clear_removes_them() {

@@ -5,7 +5,7 @@ import { App } from "./App";
 import { bridge, fixtureBridge, resetFixtureDiagnosticsForTests } from "./bridge/bridge";
 import { hasDiagnosticsBridge } from "./settings/useDiagnostics";
 
-const DIAGNOSTICS_METHODS = ["get_diagnostics_state", "set_diagnostics_enabled", "export_diagnostics_log", "clear_diagnostics_log", "send_diagnostics_report", "set_diagnostics_auto_share"] as const;
+const DIAGNOSTICS_METHODS = ["get_diagnostics_state", "export_diagnostics_log", "clear_diagnostics_log", "send_diagnostics_report", "set_diagnostics_auto_share"] as const;
 
 async function openSettings() {
   render(<App />);
@@ -43,7 +43,7 @@ describe("Diagnostics settings in the app", () => {
     }
   });
 
-  it("recognises the bridge only when all four methods exist", () => {
+  it("recognises the bridge only when all five methods exist", () => {
     expect(hasDiagnosticsBridge(fixtureBridge)).toBe(true);
     for (const method of DIAGNOSTICS_METHODS) {
       expect(hasDiagnosticsBridge({ ...fixtureBridge, [method]: undefined })).toBe(false);

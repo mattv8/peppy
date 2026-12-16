@@ -81,7 +81,7 @@ describe("diagnostics RPC", () => {
 
   it("records a sanitized checkpoint fault through the host", async () => {
     const { controller } = controllerWith();
-    await controller.setEnabled(true);
+    await controller.hydrate();
     const session = new ReadySession();
     const query = session.query.bind(session);
     session.query = async command => {
@@ -98,7 +98,7 @@ describe("diagnostics RPC", () => {
 
   it("records unrecoverable core faults", async () => {
     const { controller } = controllerWith();
-    await controller.setEnabled(true);
+    await controller.hydrate();
     const { host } = await hostWith({ controller });
     await (host as unknown as { fatal(error: Error): Promise<void> }).fatal(new BrowserCoreError("core-error"));
     expect(await controller.exportLog()).toMatch(/^event=36 .* 29=4$/m);
@@ -219,12 +219,6 @@ describe("diagnostics RPC", () => {
     }));
     vi.spyOn(BrowserScheduler.prototype, "poll").mockResolvedValue({ connection: "offline" });
     const dependencies = browserHostDependencies(new FakeLocks("peppy-browser-v1"), () => {});
-    const boot = dependencies.boot;
-    dependencies.boot = async (...args) => {
-      const result = await boot(...args);
-      await (dependencies.diagnostics as () => BrowserDiagnosticsController)().setEnabled(true);
-      return result;
-    };
     const host = new BrowserWorkerHost(dependencies);
     await host.attach(port());
     await vi.waitFor(() => expect(Socket.current).toBeDefined());
@@ -243,12 +237,18 @@ describe("diagnostics RPC", () => {
     await host.stop();
   });
 
-  it("serves state, Verbose toggling, export, and clear through the ready host", async () => {
+  it("rejects the obsolete recording setter from an older renderer", async () => {
+    const { controller } = controllerWith();
+    const { host, attached } = await hostWith({ controller });
+    expect(await call(attached, 1, "set_diagnostics_enabled", { enabled: false })).toMatchObject({ ok: false });
+    await host.stop();
+  });
+
+  it("serves state, export, and clear through the ready host", async () => {
     const { controller } = controllerWith();
     const { host, attached } = await hostWith({ controller });
 
-    expect(await call(attached, 1, "get_diagnostics_state")).toMatchObject({ ok: true, value: { enabled: false, canSendReport: true, ingestHost: "ingest.example.test" } });
-    expect(await call(attached, 2, "set_diagnostics_enabled", { enabled: true })).toMatchObject({ ok: true, value: { enabled: true, retainedBytes: expect.any(Number) } });
+    expect(await call(attached, 1, "get_diagnostics_state")).toMatchObject({ ok: true, value: { canSendReport: true, ingestHost: "ingest.example.test" } });
     const exported = await call(attached, 3, "export_diagnostics_log");
     expect(exported).toMatchObject({ ok: true, value: { content: expect.stringMatching(/^schema=1 platform=web /) } });
     expect(await call(attached, 4, "clear_diagnostics_log")).toMatchObject({ ok: true, value: { retainedBytes: 0 } });
@@ -258,16 +258,13 @@ describe("diagnostics RPC", () => {
   it("rejects malformed diagnostics arguments before touching the controller", async () => {
     const { controller } = controllerWith();
     const sendReport = vi.spyOn(controller, "sendReport");
-    const setEnabled = vi.spyOn(controller, "setEnabled");
     const { host, attached } = await hostWith({ controller });
 
-    expect(await call(attached, 1, "set_diagnostics_enabled", { enabled: "true" })).toMatchObject({ ok: false, error: { code: "invalid-request" } });
     expect(await call(attached, 2, "get_diagnostics_state", { extra: true })).toMatchObject({ ok: false, error: { code: "invalid-request" } });
     expect(await call(attached, 3, "send_diagnostics_report", { category: "free text" })).toMatchObject({ ok: false, error: { code: "invalid-request" } });
     expect(await call(attached, 4, "send_diagnostics_report", { category: "sending", extra: 1 })).toMatchObject({ ok: false, error: { code: "invalid-request" } });
     expect(await call(attached, 5, "set_diagnostics_auto_share", { enabled: 1 })).toMatchObject({ ok: false, error: { code: "invalid-request" } });
     expect(sendReport).not.toHaveBeenCalled();
-    expect(setEnabled).not.toHaveBeenCalled();
     await host.stop();
   });
 
@@ -285,7 +282,7 @@ describe("diagnostics RPC", () => {
 
   it("passes diagnostics error codes through to the renderer unscrubbed", async () => {
     const { controller } = controllerWith({ fetchImpl: vi.fn(async () => new Response(null, { status: 503 })) as unknown as typeof fetch });
-    await controller.setEnabled(true);
+    await controller.hydrate();
     const { host, attached } = await hostWith({ controller });
 
     expect(BROWSER_ERROR_CODES.has("diagnostics-storage")).toBe(true);
@@ -302,21 +299,31 @@ describe("diagnostics RPC", () => {
     const { host } = await hostWith({ controller });
 
     await host.stop();
-    expect(await controller.getState()).toMatchObject({ enabled: true, autoShareEnabled: true });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: true });
   });
 });
 
 describe("diagnostics lifecycle wipes", () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
+  it.each(["enrollment_revoke_device", "revoke_device"])("wipes retained diagnostics on %s without Auto-share", async (command) => {
+    const { controller } = controllerWith();
+    const wipe = vi.fn(async () => {});
+    Object.assign(controller, { wipeOnDeviceRemoval: wipe });
+    const { host, attached } = await hostWith({ controller, network: { revokeDevice: async () => undefined, enrollmentRevokeDevice: async () => ({ vault_id: "", devices: [], storage_bytes: 0, quota_bytes: 0, replay_retention_days: 0, isAdmin: false, username: "" }) } });
+    expect(await call(attached, 1, command, { deviceId: "00000000-0000-0000-0000-000000000001" })).toMatchObject({ ok: true });
+    expect(wipe).toHaveBeenCalledOnce();
+    await host.stop();
+  });
+
   it("wipes Auto-share immediately only when revoking the current device", async () => {
     const { controller } = controllerWith({ isHostedSession: () => true, mintGrant: async () => ({ grant_token: "grant", expires_at: GRANT_NOW / 1000 + 3600, daily_bytes: 1, ingest_url: INGEST }) });
     await controller.setAutoShare(true);
     const { host, attached } = await hostWith({ controller, network: { revokeDevice: async () => undefined } });
     expect(await call(attached, 1, "revoke_device", { deviceId: "00000000-0000-0000-0000-000000000002" })).toMatchObject({ ok: true });
-    expect(await controller.getState()).toMatchObject({ enabled: true, autoShareEnabled: true });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: true });
     expect(await call(attached, 2, "revoke_device", { deviceId: "00000000-0000-0000-0000-000000000001" })).toMatchObject({ ok: true });
-    expect(await controller.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
     await host.stop();
   });
 
@@ -325,7 +332,7 @@ describe("diagnostics lifecycle wipes", () => {
     await controller.setAutoShare(true);
     const { host, attached } = await hostWith({ controller, network: { enrollmentRevokeDevice: async () => ({ vault_id: "", devices: [], storage_bytes: 0, quota_bytes: 0, replay_retention_days: 0, isAdmin: false, username: "" }) } });
     expect(await call(attached, 1, "enrollment_revoke_device", { deviceId: "00000000-0000-0000-0000-000000000001" })).toMatchObject({ ok: true });
-    expect(await controller.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
     await host.stop();
   });
 
@@ -334,7 +341,7 @@ describe("diagnostics lifecycle wipes", () => {
     await controller.setAutoShare(true);
     const { host, attached } = await hostWith({ controller, network: { enrollmentRevokeDevice: async () => { throw { code }; } } });
     expect(await call(attached, 1, "enrollment_revoke_device", { deviceId: "00000000-0000-0000-0000-000000000001" })).toMatchObject({ ok: false });
-    expect(await controller.getState()).toMatchObject({ enabled, autoShareEnabled: enabled });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: enabled });
     await host.stop();
   });
 
@@ -442,26 +449,29 @@ describe("diagnostics lifecycle wipes", () => {
   it.each(["lock_sync", "enrollment_sign_out"])("%s wipes Auto-share", async (command) => {
     const { controller } = controllerWith({ isHostedSession: () => true, mintGrant: async (): Promise<DiagnosticsGrantWireResponse> => ({ grant_token: "grant", expires_at: GRANT_NOW / 1000 + 3600, daily_bytes: 1, ingest_url: INGEST }) });
     await controller.setAutoShare(true);
+    controller.record(WEB_DIAGNOSTIC_EVENTS.DATABASE_FAULT, [[WEB_DIAGNOSTIC_FIELDS.REASON, 4]]);
+    const retainedBefore = (await controller.getState()).retainedBytes;
     const wipe = vi.spyOn(controller, "wipeOnLifecycleEnd");
     const { host, attached } = await hostWith({ controller, network: { enrollmentSignOut: async () => undefined } });
 
     await call(attached, 1, command);
 
     expect(wipe).toHaveBeenCalledTimes(1);
-    expect(await controller.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect((await controller.getState()).retainedBytes).toBe(retainedBefore);
     await host.stop();
   });
 
   it("revoked stop wipes Auto-share", async () => {
     const { controller } = controllerWith({ isHostedSession: () => true, mintGrant: async (): Promise<DiagnosticsGrantWireResponse> => ({ grant_token: "grant", expires_at: GRANT_NOW / 1000 + 3600, daily_bytes: 1, ingest_url: INGEST }) });
     await controller.setAutoShare(true);
-    const wipe = vi.spyOn(controller, "wipeOnLifecycleEnd");
+    const wipe = vi.spyOn(controller, "wipeOnDeviceRemoval");
     const { host } = await hostWith({ controller });
 
     await host.stop("revoked");
 
     expect(wipe).toHaveBeenCalledTimes(1);
-    expect(await controller.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
   });
 
   it("tears down a revoked session even when diagnostics storage fails", async () => {
@@ -472,7 +482,7 @@ describe("diagnostics lifecycle wipes", () => {
       write: async record => { if (failing) throw new Error("private"); await backing.write(record); },
       deleteAll: async () => { if (failing) throw new Error("private"); await backing.deleteAll(); },
     } });
-    await controller.setEnabled(true);
+    await controller.hydrate();
     const session = new ReadySession();
     const originalQuery = session.query.bind(session);
     session.query = async command => {
@@ -491,7 +501,7 @@ describe("diagnostics lifecycle wipes", () => {
     let finishShutdown!: () => void;
     const shutdown = new Promise<void>(resolve => { finishShutdown = resolve; });
     session.shutdown = async () => { await shutdown; session.phase = "closed"; };
-    const wipe = vi.spyOn(controller, "wipeOnLifecycleEnd");
+    const wipe = vi.spyOn(controller, "wipeOnDeviceRemoval");
     const { host } = await hostWith({ session, controller });
     const stopped = host.stop("revoked");
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -527,8 +537,8 @@ describe("diagnostics lifecycle wipes", () => {
       write: async record => { if (failing) throw new Error("private"); await backing.write(record); },
       deleteAll: async () => { if (failing) throw new Error("private"); await backing.deleteAll(); },
     } });
-    await controller.setEnabled(true);
-    const wipe = vi.spyOn(controller, "wipeOnLifecycleEnd");
+    await controller.hydrate();
+    const wipe = vi.spyOn(controller, "wipeOnDeviceRemoval");
     const dependencies = browserHostDependencies(new FakeLocks("peppy-browser-v1"), () => {});
     dependencies.diagnostics = controller;
     const host = new BrowserWorkerHost(dependencies);

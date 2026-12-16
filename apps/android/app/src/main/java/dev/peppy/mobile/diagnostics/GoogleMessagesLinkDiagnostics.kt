@@ -1,6 +1,7 @@
 package dev.peppy.mobile.diagnostics
 
 import android.util.Log
+import dev.peppy.mobile.BuildConfig
 
 /** Append-only reason numbers shared by Go callbacks and native link events. */
 internal object GoogleMessagesLinkDiagnosticReason {
@@ -500,7 +501,8 @@ internal fun recordGoogleMessagesLinkEvent(kind: String, code: String, value: Lo
     // Exact pair lookup rejects unknown and malformed strings without recording either input.
     val reason = GoogleMessagesLinkDiagnosticReason.codes[kind to code] ?: GoogleMessagesLinkDiagnosticReason.UNKNOWN
     SyncDiagnostics.record(SyncTraceEvent.GM_LINK, SyncTraceField.REASON to reason)
-    // The same runtime opt-in gates ADB visibility; mirror no content or identifiers.
+    // Local recording must not enable a second, system-wide log in release builds.
+    if (!BuildConfig.DEBUG) return
     try {
         Log.i("PeppyRcsDiagnostics", "reason=$reason")
     } catch (_: Exception) {
@@ -513,7 +515,7 @@ internal fun recordGoogleMessagesLinkCount(kind: String, code: String, count: Lo
     if (!SyncDiagnostics.enabled) return
     val reason = GoogleMessagesLinkDiagnosticReason.codes[kind to code] ?: GoogleMessagesLinkDiagnosticReason.UNKNOWN
     SyncDiagnostics.record(SyncTraceEvent.GM_LINK, SyncTraceField.REASON to reason, SyncTraceField.COUNT to count)
-    // Mirror only the fixed numeric reason and count, never the pair text.
+    if (!BuildConfig.DEBUG) return
     try {
         Log.i("PeppyRcsDiagnostics", "reason=$reason count=$count")
     } catch (_: Exception) {

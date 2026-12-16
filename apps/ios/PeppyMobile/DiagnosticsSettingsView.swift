@@ -8,13 +8,37 @@ extension DiagnosticsStateSnapshot {
     /// Auto-share expiry in the user's locale (abbreviated date, short time); nil when the timestamp is missing.
     var autoShareExpiryText: String? {
         guard let autoShareExpiresAtMs else { return nil }
-        let date = Date(timeIntervalSince1970: TimeInterval(autoShareExpiresAtMs) / 1000)
-        return date.formatted(date: .abbreviated, time: .shortened)
+        return Self.localizedTimestamp(autoShareExpiresAtMs)
+    }
+
+    /// Retained size against the 4 MiB cap, for the Settings summary and the local log row.
+    var retainedSizeText: String {
+        let size = ByteCountFormatter.string(fromByteCount: Int64(retainedBytes), countStyle: .file)
+        return String(format: String(localized: "peppy.diagnostics_retained_of_limit", table: "Peppy"), size)
+    }
+
+    /// The actual retained span, shown only when both ends are accurately anchored; nil otherwise.
+    var retainedCoverageText: String? {
+        guard let oldestEventAtMs, let newestEventAtMs else { return nil }
+        return String(
+            format: String(localized: "peppy.diagnostics_log_coverage", table: "Peppy"),
+            Self.localizedTimestamp(oldestEventAtMs),
+            Self.localizedTimestamp(newestEventAtMs)
+        )
+    }
+
+    private static func localizedTimestamp(_ epochMs: Int64) -> String {
+        Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000).formatted(date: .abbreviated, time: .shortened)
     }
 }
 
 private enum DiagnosticsBusy: Equatable {
-    case verbose, autoShare, export, clear
+    case autoShare, export, clear
+}
+
+/// Opened from the report result and the always-available feedback action. Reports add the reference through the outcome URL.
+private enum DiagnosticsFeedbackLink {
+    static let bare = URL(string: "https://peppy.pro/feedback")!
 }
 
 @MainActor private func announce(_ text: String) {
@@ -32,13 +56,16 @@ private enum DiagnosticsBusy: Equatable {
     #endif
 }
 
-/// Pushed from Settings: local verbose logging, the 7-day Hosted auto-share, the one-click developer report and
-/// the local export or clear actions. Remote controls render only from the controller's state flags.
+/// Pushed from Settings: the one-click report and feedback, the 7-day Hosted auto-share, and the local log actions.
+/// Remote controls render only from the controller's state flags.
 struct DiagnosticsSettingsView: View {
     let model: AppModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
     @State private var busy: DiagnosticsBusy?
     @State private var errorText: String?
+    @State private var feedbackErrorText: String?
+    @State private var showingAbout = false
     @State private var showingConsent = false
     @State private var showingClearConfirmation = false
     @State private var showingReport = false
@@ -53,54 +80,7 @@ struct DiagnosticsSettingsView: View {
         let state = model.diagnosticsState
         Form {
             Section {
-                Toggle(isOn: verboseBinding) {
-                    Text("peppy.diagnostics_verbose_sync_logging", tableName: "Peppy")
-                }
-                .disabled(busy != nil || state.autoShareEnabled)
-                .accessibilityHint(verboseLockedHint(state))
-                .accessibilityIdentifier("diagnostics-verbose-toggle")
-                if state.canAutoShare, remoteHost(state) != nil {
-                    Toggle(isOn: autoShareBinding) {
-                        Text("peppy.diagnostics_auto_share", tableName: "Peppy")
-                    }
-                    .disabled(busy != nil)
-                    .accessibilityHint(Text(autoShareStatusText(state)))
-                    .accessibilityIdentifier("diagnostics-auto-share-toggle")
-                    Text(autoShareStatusText(state))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("diagnostics-auto-share-status")
-                }
-                LabeledContent {
-                    Text(retainedDescription(state))
-                } label: {
-                    Text("peppy.diagnostics_retained_size", tableName: "Peppy")
-                }
-                .accessibilityIdentifier("diagnostics-retained-size")
-                LabeledContent {
-                    Text("\(state.droppedEvents)").monospacedDigit()
-                } label: {
-                    Text("peppy.diagnostics_dropped_events", tableName: "Peppy")
-                }
-                .accessibilityIdentifier("diagnostics-dropped-events")
-            } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("peppy.diagnostics_privacy", tableName: "Peppy")
-                        .accessibilityIdentifier("diagnostics-privacy-text")
-                    if state.canSendReport, let host = remoteHost(state) {
-                        Text(String(format: String(localized: "peppy.diagnostics_privacy_remote", table: "Peppy"), host))
-                            .accessibilityIdentifier("diagnostics-privacy-remote-text")
-                    }
-                    if state.autoShareEnabled {
-                        Text("peppy.diagnostics_verbose_locked_hint", tableName: "Peppy")
-                            .accessibilityIdentifier("diagnostics-verbose-locked-hint")
-                    }
-                }
-            }
-            .accessibilityIdentifier("diagnostics-logging-section")
-
-            if state.canSendReport, let host = remoteHost(state) {
-                Section {
+                if state.canSendReport, let host = remoteHost(state) {
                     Text(String(format: String(localized: "peppy.diagnostics_send_report_disclosure", table: "Peppy"), host))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -112,18 +92,68 @@ struct DiagnosticsSettingsView: View {
                     }
                     .disabled(state.retainedBytes == 0 || busy != nil)
                     .accessibilityIdentifier("diagnostics-report-button")
-                } header: {
-                    Text("peppy.diagnostics_send_report_title", tableName: "Peppy")
-                } footer: {
-                    if state.retainedBytes == 0 {
-                        Text("peppy.diagnostics_send_report_empty", tableName: "Peppy")
-                            .accessibilityIdentifier("diagnostics-report-empty-hint")
-                    }
                 }
-                .accessibilityIdentifier("diagnostics-report-section")
+                Button {
+                    openFeedback(DiagnosticsFeedbackLink.bare)
+                } label: {
+                    Text("peppy.diagnostics_feedback_without_logs", tableName: "Peppy")
+                }
+                .disabled(busy != nil)
+                .accessibilityIdentifier("diagnostics-feedback-button")
+                Text("peppy.diagnostics_feedback_eligibility", tableName: "Peppy")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                if let feedbackErrorText {
+                    Text(feedbackErrorText)
+                        .font(.footnote)
+                        .foregroundStyle(colors.ErrorText)
+                        .accessibilityIdentifier("diagnostics-feedback-error")
+                }
+            } header: {
+                Text("peppy.diagnostics_report_problem", tableName: "Peppy")
+            } footer: {
+                if state.canSendReport, state.retainedBytes == 0 {
+                    Text("peppy.diagnostics_send_report_empty", tableName: "Peppy")
+                        .accessibilityIdentifier("diagnostics-report-empty-hint")
+                }
+            }
+            .accessibilityIdentifier("diagnostics-report-section")
+
+            if state.canAutoShare, remoteHost(state) != nil {
+                Section {
+                    Toggle(isOn: autoShareBinding) {
+                        Text("peppy.diagnostics_auto_share", tableName: "Peppy")
+                    }
+                    .disabled(busy != nil)
+                    .accessibilityHint(Text(autoShareStatusText(state)))
+                    .accessibilityIdentifier("diagnostics-auto-share-toggle")
+                    Text(autoShareStatusText(state))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("diagnostics-auto-share-status")
+                }
+                .accessibilityIdentifier("diagnostics-auto-share-section")
             }
 
             Section {
+                LabeledContent {
+                    Text(state.retainedSizeText)
+                } label: {
+                    Text("peppy.diagnostics_retained_size", tableName: "Peppy")
+                }
+                .accessibilityIdentifier("diagnostics-retained-size")
+                if let coverage = state.retainedCoverageText {
+                    Text(coverage)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("diagnostics-log-coverage")
+                }
+                LabeledContent {
+                    Text("\(state.droppedEvents)").monospacedDigit()
+                } label: {
+                    Text("peppy.diagnostics_dropped_events", tableName: "Peppy")
+                }
+                .accessibilityIdentifier("diagnostics-dropped-events")
                 Button {
                     Task { await prepareExport() }
                 } label: {
@@ -151,11 +181,27 @@ struct DiagnosticsSettingsView: View {
                         .foregroundStyle(colors.ErrorText)
                         .accessibilityIdentifier("diagnostics-error")
                 }
+            } header: {
+                Text("peppy.diagnostics_local_log", tableName: "Peppy")
             }
             .accessibilityIdentifier("diagnostics-local-section")
         }
         .formStyle(.grouped)
         .navigationTitle(Text("peppy.diagnostics_title", tableName: "Peppy"))
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showingAbout = true
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .accessibilityLabel(Text("peppy.diagnostics_about", tableName: "Peppy"))
+                .accessibilityIdentifier("diagnostics-about-button")
+            }
+        }
+        .sheet(isPresented: $showingAbout) {
+            aboutSheet(model.diagnosticsState)
+        }
         .accessibilityIdentifier("diagnostics-settings-page")
         .task { await model.refreshDiagnosticsState() }
         .confirmationDialog(
@@ -204,13 +250,6 @@ struct DiagnosticsSettingsView: View {
 
     // MARK: - Bindings and actions
 
-    private var verboseBinding: Binding<Bool> {
-        Binding(
-            get: { model.diagnosticsState.enabled },
-            set: { value in Task { await setVerbose(value) } }
-        )
-    }
-
     /// Turning on only opens the consent sheet; the switch stays off until the user confirms.
     private var autoShareBinding: Binding<Bool> {
         Binding(
@@ -236,12 +275,6 @@ struct DiagnosticsSettingsView: View {
         } catch {
             errorText = failureText
             announce(failureText)
-        }
-    }
-
-    private func setVerbose(_ value: Bool) async {
-        await run(.verbose, failureText: String(localized: "peppy.diagnostics_error_storage", table: "Peppy")) {
-            try await model.setDiagnosticsEnabled(value)
         }
     }
 
@@ -291,11 +324,6 @@ struct DiagnosticsSettingsView: View {
         return host
     }
 
-    /// Empty when auto-share is off: VoiceOver reads no hint for an empty string.
-    private func verboseLockedHint(_ state: DiagnosticsStateSnapshot) -> Text {
-        state.autoShareEnabled ? Text("peppy.diagnostics_verbose_locked_hint", tableName: "Peppy") : Text(verbatim: "")
-    }
-
     private func autoShareStatusText(_ state: DiagnosticsStateSnapshot) -> String {
         if state.autoShareEnabled {
             guard let expiry = state.autoShareExpiryText else {
@@ -306,9 +334,68 @@ struct DiagnosticsSettingsView: View {
         return String(format: String(localized: "peppy.diagnostics_auto_share_hint_off", table: "Peppy"), state.ingestHost ?? "")
     }
 
-    private func retainedDescription(_ state: DiagnosticsStateSnapshot) -> String {
-        let size = ByteCountFormatter.string(fromByteCount: Int64(state.retainedBytes), countStyle: .file)
-        return String(format: String(localized: "peppy.diagnostics_retained_of_limit", table: "Peppy"), size)
+    /// Opens feedback in the browser; a refused open is shown inline and announced.
+    private func openFeedback(_ url: URL) {
+        feedbackErrorText = nil
+        openURL(url) { accepted in
+            guard !accepted else { return }
+            let text = String(localized: "peppy.diagnostics_report_feedback_open_failed", table: "Peppy")
+            feedbackErrorText = text
+            announce(text)
+        }
+    }
+
+    // MARK: - About sheet
+
+    private func sharingDescription(_ state: DiagnosticsStateSnapshot) -> String {
+        guard state.canSendReport, remoteHost(state) != nil else {
+            return String(localized: "peppy.diagnostics_no_upload", table: "Peppy")
+        }
+        guard state.autoShareEnabled else {
+            return String(localized: "peppy.diagnostics_sharing_off", table: "Peppy")
+        }
+        guard let expiry = state.autoShareExpiryText else {
+            return String(localized: "peppy.diagnostics_sharing_on", table: "Peppy")
+        }
+        return String(format: String(localized: "peppy.diagnostics_sharing_until", table: "Peppy"), expiry)
+    }
+
+    /// The (i) dialog: local recording and sharing explanation with the current status. Read-only.
+    private func aboutSheet(_ state: DiagnosticsStateSnapshot) -> some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text("peppy.diagnostics_privacy", tableName: "Peppy")
+                        .accessibilityIdentifier("diagnostics-about-privacy")
+                    if state.canSendReport, let host = remoteHost(state) {
+                        Text(String(format: String(localized: "peppy.diagnostics_privacy_remote", table: "Peppy"), host))
+                            .accessibilityIdentifier("diagnostics-about-remote")
+                    }
+                    Text(sharingDescription(state))
+                        .accessibilityIdentifier("diagnostics-about-status")
+                }
+                Section {
+                    Text("peppy.diagnostics_about_report", tableName: "Peppy")
+                        .accessibilityIdentifier("diagnostics-about-report")
+                    Text("peppy.diagnostics_about_log", tableName: "Peppy")
+                        .accessibilityIdentifier("diagnostics-about-log")
+                }
+            }
+            .navigationTitle(Text("peppy.diagnostics_about", tableName: "Peppy"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        showingAbout = false
+                    } label: {
+                        Text("peppy.diagnostics_report_done", tableName: "Peppy")
+                    }
+                    .accessibilityIdentifier("diagnostics-about-done")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .accessibilityIdentifier("diagnostics-about-sheet")
     }
 
     // MARK: - Consent sheet
@@ -398,6 +485,7 @@ private struct DiagnosticsReportSheet: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
     @State private var category: DiagnosticReportCategory?
     @State private var showsTopicError = false
     @State private var sending = false
@@ -405,6 +493,7 @@ private struct DiagnosticsReportSheet: View {
     @State private var outcome: DiagnosticsReportOutcome?
     @State private var copied = false
     @State private var copyFailed = false
+    @State private var feedbackFailed = false
     @State private var copyResetTask: Task<Void, Never>?
     @AccessibilityFocusState private var focusedField: ReportFocusField?
 
@@ -547,14 +636,22 @@ private struct DiagnosticsReportSheet: View {
                     .foregroundStyle(colors.ErrorText)
                     .accessibilityIdentifier("diagnostics-report-copy-error")
             }
-            Link(destination: DiagnosticsIssueLink.url(reportId: result.reportId)) {
-                Text("peppy.diagnostics_report_github", tableName: "Peppy")
+            Button {
+                openReportFeedback(result.feedbackURL)
+            } label: {
+                Text("peppy.diagnostics_report_feedback", tableName: "Peppy")
             }
-            .accessibilityIdentifier("diagnostics-report-github")
-            Text("peppy.diagnostics_report_github_note", tableName: "Peppy")
+            .accessibilityIdentifier("diagnostics-report-feedback")
+            Text("peppy.diagnostics_report_feedback_note", tableName: "Peppy")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-                .accessibilityIdentifier("diagnostics-report-github-note")
+                .accessibilityIdentifier("diagnostics-report-feedback-note")
+            if feedbackFailed {
+                Text("peppy.diagnostics_report_feedback_open_failed", tableName: "Peppy")
+                    .font(.footnote)
+                    .foregroundStyle(colors.ErrorText)
+                    .accessibilityIdentifier("diagnostics-report-feedback-error")
+            }
             Button {
                 dismiss()
             } label: {
@@ -585,6 +682,16 @@ private struct DiagnosticsReportSheet: View {
             let text = reportFailureText(error)
             errorText = text
             announce(text)
+        }
+    }
+
+    /// Opens feedback with the report reference from the outcome URL; a refused open is shown inline and announced.
+    private func openReportFeedback(_ url: URL) {
+        feedbackFailed = false
+        openURL(url) { accepted in
+            guard !accepted else { return }
+            feedbackFailed = true
+            announce(String(localized: "peppy.diagnostics_report_feedback_open_failed", table: "Peppy"))
         }
     }
 
@@ -629,32 +736,6 @@ private struct DiagnosticsReportSheet: View {
     }
 }
 
-/// GitHub feedback prefilled with the report reference only. Issues are public, so nothing else is added.
-private enum DiagnosticsIssueLink {
-    static let platform = "iOS"
-    /// Nil when the bundle has no version, so the link omits the query item rather than inventing one.
-    static let appVersion: String? = {
-        let value = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.flatMap { $0.isEmpty ? nil : $0 }
-    }()
-    private static let issuesURL = "https://github.com/mattv8/peppy/issues/new"
-
-    static func url(reportId: String) -> URL {
-        var components = URLComponents(string: issuesURL) ?? URLComponents()
-        var queryItems = [
-            URLQueryItem(name: "template", value: "beta-feedback.yml"),
-            URLQueryItem(name: "platform", value: platform),
-        ]
-        if let appVersion {
-            queryItems.append(URLQueryItem(name: "app-version", value: appVersion))
-        }
-        queryItems.append(URLQueryItem(name: "what-happened", value: "Diagnostic reference: \(reportId)\n\n"))
-        components.queryItems = queryItems
-        return components.url ?? URL(string: "https://github.com/mattv8/peppy")!
-    }
-}
-
 #if canImport(UIKit)
 /// System share sheet for the exported diagnostic log file.
 private struct DiagnosticsActivityView: UIViewControllerRepresentable {
@@ -674,9 +755,9 @@ private struct DiagnosticsActivityView: UIViewControllerRepresentable {
 
 #if DEBUG
 private let diagnosticsPreviewState = DiagnosticsStateSnapshot(
-    enabled: true, retainedBytes: 262_144, limitBytes: 4 * 1024 * 1024, droppedEvents: 0, storageError: false,
+    retainedBytes: 262_144, limitBytes: 4 * 1024 * 1024, droppedEvents: 0, storageError: false,
     canSendReport: true, ingestHost: "logs.example.test", canAutoShare: true, autoShareEnabled: true,
-    autoShareExpiresAtMs: nil
+    autoShareExpiresAtMs: nil, oldestEventAtMs: 1_781_600_000_000, newestEventAtMs: 1_781_650_000_000
 )
 
 #Preview("Diagnostics") {
@@ -710,14 +791,18 @@ private let diagnosticsPreviewState = DiagnosticsStateSnapshot(
 #Preview("Report Sent") {
     DiagnosticsReportSheet(
         model: .diagnosticsPreview(diagnosticsPreviewState), initialShowsTopicError: false,
-        initialOutcome: DiagnosticsReportOutcome(reportId: "PEPPY-12345678", receivedEvents: 1)
+        initialOutcome: DiagnosticsReportOutcome(
+            reportId: "PEPPY-23456789", receivedEvents: 1
+        )
     )
 }
 
 #Preview("Report Sent Accessibility") {
     DiagnosticsReportSheet(
         model: .diagnosticsPreview(diagnosticsPreviewState), initialShowsTopicError: false,
-        initialOutcome: DiagnosticsReportOutcome(reportId: "PEPPY-12345678", receivedEvents: 1)
+        initialOutcome: DiagnosticsReportOutcome(
+            reportId: "PEPPY-23456789", receivedEvents: 1
+        )
     )
     .dynamicTypeSize(.accessibility5)
 }

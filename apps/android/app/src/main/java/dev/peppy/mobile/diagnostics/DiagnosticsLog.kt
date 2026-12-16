@@ -37,7 +37,7 @@ internal class DiagnosticsLog(
     private val spool: DiagnosticsUploadSpool? = null,
     private val onState: (Long, Long, DiagnosticsError?) -> Unit,
 ) {
-    private data class Record(val generation: Long, val sequence: Long, val text: String)
+    private data class Record(val generation: Long, val sequence: Long, val text: String, val spoolEpoch: Long)
 
     /** One recording generation: the rollup its counts belong to, and whether its session record and window start are written. */
     private class Lifecycle(val rollup: DiagnosticsRollup?) {
@@ -74,11 +74,19 @@ internal class DiagnosticsLog(
     private val retentions = listOf(detail, summary)
     private val retainedBytes: Long get() = retentions.sumOf { it.bytes }
     private var repaired = false
+    /** Owner thread: the session anchors seen so far, by session token, from session_start lines with a wall clock. */
+    private val anchors = HashMap<String, SessionAnchor>()
+    /** False until the retained files are scanned, and after a failure that leaves their sizes or spans unmeasured. */
+    private var spansKnown = false
+    /** Cached for [retainedTimeRangeMs]: written on the owner thread, read from any thread. */
+    @Volatile private var retainedRange: Pair<Long, Long>? = null
 
     /** One retained class: a current and a previous file, each rotated at [maxFileBytes]. */
     private inner class Retention(private val currentName: String, private val previousName: String, val maxFileBytes: Long) {
         var currentSize = 0L
         var previousSize = 0L
+        var currentSpan = TimeSpan()
+        var previousSpan = TimeSpan()
         val bytes: Long get() = currentSize + previousSize
         val current: File get() = File(directory, currentName)
         val previous: File get() = File(directory, previousName)
@@ -130,6 +138,12 @@ internal class DiagnosticsLog(
         }
     }
 
+    /**
+     * The wall-clock span of the retained records, from cached anchored times. Null when it is unknown: no retained
+     * records, or any retained record whose session has no trusted anchor in the retained files or this process.
+     */
+    fun retainedTimeRangeMs(): Pair<Long, Long>? = retainedRange
+
     fun record(line: String) {
         val recordGeneration = generation.get()
         if (!enabled.get() || clearing.get()) return
@@ -138,7 +152,7 @@ internal class DiagnosticsLog(
             dropped.incrementAndGet()
             return
         }
-        val record = Record(recordGeneration, sequences.incrementAndGet(), line)
+        val record = Record(recordGeneration, sequences.incrementAndGet(), line, spoolEpochNow())
         if (!enabled.get() || generation.get() != recordGeneration || clearing.get() || !records.offer(record)) {
             dropped.incrementAndGet()
             return
@@ -198,7 +212,7 @@ internal class DiagnosticsLog(
         }
     }
 
-    suspend fun clear() {
+    suspend fun clear(): Boolean {
         clearing.set(true)
         // No lifecycle while the reset is in flight: owner tasks still queued from before must not start recording
         // into files that are about to be deleted. The fresh lifecycle is published on the owner, after the deletes.
@@ -208,17 +222,23 @@ internal class DiagnosticsLog(
             next
         }
         records.clear()
-        try {
+        return try {
             onOwner {
                 var failed = false
                 failed = deleteContents(directory) || failed
                 failed = deleteContents(shareDirectory) || failed
                 failed = runCatching { spool?.clear() }.isFailure || failed
-                retentions.forEach(Retention::measure)
-                repaired = true
+                refreshRetainedSizes()
+                repaired = !failed
+                if (!failed) {
+                    anchors.clear()
+                    retentions.forEach { it.currentSpan = TimeSpan(); it.previousSpan = TimeSpan() }
+                    spansKnown = true
+                }
                 publishReset(reset)
                 beginRecordingOnOwner()
                 publish(if (failed) DiagnosticsError.CLEAR else null)
+                !failed
             }
         } finally {
             clearing.set(false)
@@ -263,14 +283,14 @@ internal class DiagnosticsLog(
     }
 
     private fun drainThrough(activeGeneration: Long, barrier: Long, limit: Int = QUEUE_CAPACITY) {
-        val batch = ArrayList<String>(BATCH_SIZE)
+        val batch = ArrayList<SpoolEntry>(BATCH_SIZE)
         var drained = 0
         while (drained < limit) {
             if ((records.peek() ?: break).sequence > barrier) break
             val record = records.poll() ?: continue
             drained += 1
             if (record.sequence <= barrier && record.generation == activeGeneration && generation.get() == activeGeneration && enabled.get() && !clearing.get()) {
-                batch += record.text
+                batch += SpoolEntry(record.text, record.spoolEpoch)
                 if (batch.size == BATCH_SIZE) {
                     appendBatch(batch)
                     batch.clear()
@@ -281,13 +301,13 @@ internal class DiagnosticsLog(
         if (drained > 0) publish(null)
     }
 
-    private fun appendBatch(batch: List<String>) {
-        val (summaryLines, detailLines) = batch.partition { isSummaryRecord(it) }
+    private fun appendBatch(batch: List<SpoolEntry>) {
+        val (summaryLines, detailLines) = batch.partition { isSummaryRecord(it.line) }
         appendLines(detail, detailLines)
         appendLines(summary, summaryLines)
     }
 
-    private fun appendLines(retention: Retention, lines: List<String>) {
+    private fun appendLines(retention: Retention, lines: List<SpoolEntry>) {
         if (lines.isEmpty()) return
         if (!directory.exists() && !directory.mkdirs()) throw IllegalStateException("diagnostics directory unavailable")
         val appender = Appender(retention)
@@ -301,20 +321,20 @@ internal class DiagnosticsLog(
     /** Owns the open stream for one retained class during a single append; a summary file always opens with a session record. */
     private inner class Appender(private val retention: Retention) {
         private var output: BufferedOutputStream? = null
-        private val spooled = ArrayList<String>()
+        private val spooled = ArrayList<SpoolEntry>()
 
-        fun add(line: String) {
-            val bytes = line.toByteArray(StandardCharsets.UTF_8)
+        fun add(entry: SpoolEntry) {
+            val bytes = entry.line.toByteArray(StandardCharsets.UTF_8)
             if (retention.currentSize + bytes.size + NEWLINE_BYTES > retention.maxFileBytes) {
                 close()
                 rotate(retention)
             }
             // A summary file always opens with a session record. Rows whose session token has no session record in the
             // file (after a repair dropped a damaged one) stay in place and are simply unattributed.
-            if (retention === summary && retention.currentSize == 0L && !isSessionStart(line)) {
-                writeLine(sessionStart.line())
+            if (retention === summary && retention.currentSize == 0L && !isSessionStart(entry.line)) {
+                writeLine(SpoolEntry(sessionStart.line(), spoolEpochNow()))
             }
-            writeLine(line)
+            writeLine(entry)
         }
 
         fun close() {
@@ -322,7 +342,7 @@ internal class DiagnosticsLog(
             output = null
             if (spooled.isNotEmpty()) {
                 try {
-                    spool?.appendBatch(spooled)
+                    spool?.appendEntries(spooled)
                 } catch (_: Exception) {
                     // Best effort, as in writeLine: local retention is unaffected.
                 } finally {
@@ -331,13 +351,16 @@ internal class DiagnosticsLog(
             }
         }
 
-        private fun writeLine(line: String) {
-            val bytes = line.toByteArray(StandardCharsets.UTF_8)
+        private fun writeLine(entry: SpoolEntry) {
+            val bytes = entry.line.toByteArray(StandardCharsets.UTF_8)
             val stream = output ?: BufferedOutputStream(FileOutputStream(retention.current, true)).also { output = it }
             stream.write(bytes)
             stream.write(NEWLINE)
             retention.currentSize += bytes.size + NEWLINE_BYTES
-            spooled.add(line)
+            observeAnchor(entry.line)
+            retention.currentSpan.include(wallClockOf(entry.line))
+            // Rollup windows can contain activity from before consent or an earlier grant.
+            if (!entry.line.startsWith("event=32 ") && !entry.line.startsWith("event=33 ")) spooled.add(entry)
         }
     }
 
@@ -354,7 +377,7 @@ internal class DiagnosticsLog(
             synchronized(lifecycleLock) {
                 if (lifecycle !== owed || owed.started || !enabled.get()) return
                 repairRetainedFiles()
-                appendLines(summary, listOf(line))
+                appendLines(summary, listOf(SpoolEntry(line, spoolEpochNow())))
                 owed.started = true
                 owed.rollup?.startOnOwner(admitted.get(), dropped.get())
             }
@@ -380,7 +403,7 @@ internal class DiagnosticsLog(
             if (lines.isEmpty()) return
             try {
                 repairRetainedFiles()
-                appendLines(summary, lines)
+                appendLines(summary, lines.map { SpoolEntry(it, spoolEpochNow()) })
                 publish(null)
             } catch (_: Exception) {
                 handleStorageFailure()
@@ -402,10 +425,54 @@ internal class DiagnosticsLog(
         repaired = true
         if (!directory.isDirectory) {
             retentions.forEach(Retention::reset)
-            return
+        } else {
+            retentions.forEach(Retention::repair)
         }
-        retentions.forEach(Retention::repair)
+        rescanSpans()
     }
+
+    /** Owner thread: rebuilds the anchors and each retained file's time span from the repaired files. Once per repair, never per poll. */
+    private fun rescanSpans() {
+        anchors.clear()
+        val files = retentions.map { Triple(it, linesOf(it.previous), linesOf(it.current)) }
+        files.forEach { (_, previous, current) -> (previous + current).forEach(::observeAnchor) }
+        files.forEach { (retention, previous, current) ->
+            retention.previousSpan = spanOf(previous)
+            retention.currentSpan = spanOf(current)
+        }
+        spansKnown = true
+        retainedRange = retainedSpan()
+    }
+
+    private fun linesOf(file: File): List<String> =
+        if (file.isFile) file.readLines(StandardCharsets.UTF_8).filter { RECORD_PATTERN.matches(it) } else emptyList()
+
+    private fun spanOf(lines: List<String>): TimeSpan = TimeSpan().also { span -> lines.forEach { span.include(wallClockOf(it)) } }
+
+    /** Owner thread: remembers the session's anchor when [line] is its session_start with a wall clock and elapsed time. */
+    private fun observeAnchor(line: String) {
+        if (!isSessionStart(line)) return
+        val wallClock = sessionWallClock(line) ?: return
+        val elapsed = elapsedOf(line) ?: return
+        anchors[sessionToken(line)] = SessionAnchor(wallClock, elapsed)
+    }
+
+    /** The wall-clock estimate of [line] from its session's anchor, or null when that session has no anchor. */
+    private fun wallClockOf(line: String): Long? {
+        val anchor = anchors[sessionToken(line)] ?: return null
+        val elapsed = elapsedOf(line) ?: return null
+        return anchor.wallClockMs + (elapsed - anchor.elapsedMs)
+    }
+
+    private fun retainedSpan(): Pair<Long, Long>? {
+        if (!spansKnown) return null
+        return retentions
+            .fold(TimeSpan()) { span, retention -> span.merged(retention.previousSpan).merged(retention.currentSpan) }
+            .range()
+    }
+
+    /** The spool epoch a record written now belongs to. Records admitted without a spool carry 0. */
+    private fun spoolEpochNow(): Long = spool?.epoch() ?: 0L
 
     private fun repairFile(file: File, maxFileBytes: Long): Long {
         if (!file.isFile) return 0
@@ -465,6 +532,8 @@ internal class DiagnosticsLog(
         }
         retention.previousSize = retention.currentSize
         retention.currentSize = 0
+        retention.previousSpan = retention.currentSpan
+        retention.currentSpan = TimeSpan()
     }
 
     private fun createSnapshot(): Uri? {
@@ -512,10 +581,15 @@ internal class DiagnosticsLog(
     private fun deleteContents(folder: File): Boolean {
         if (!folder.exists()) return false
         val files = folder.listFiles() ?: return true
-        return files.any { !it.delete() }
+        var failed = false
+        files.forEach { if (!it.delete()) failed = true }
+        return failed
     }
 
-    private fun publish(error: DiagnosticsError?) = onState(retainedBytes, dropped.get(), error)
+    private fun publish(error: DiagnosticsError?) {
+        retainedRange = retainedSpan()
+        onState(retainedBytes, dropped.get(), error)
+    }
     /** The static header plus the live typing cause table; the table is omitted if the binding is unavailable. */
     private fun headerLine(): String = HEADER + liveTypingCauseTable()
 
@@ -533,7 +607,10 @@ internal class DiagnosticsLog(
         refreshRetainedSizes()
         publish(DiagnosticsError.STORAGE)
     }
-    private fun refreshRetainedSizes() = retentions.forEach(Retention::measure)
+    private fun refreshRetainedSizes() {
+        spansKnown = false
+        retentions.forEach(Retention::measure)
+    }
     private fun write(output: BufferedOutputStream, bytes: ByteArray, remaining: Long): Int {
         val count = minOf(bytes.size.toLong(), remaining).toInt()
         output.write(bytes, 0, count)
@@ -560,6 +637,37 @@ internal class DiagnosticsLog(
     private suspend fun <T> onOwner(block: () -> T): T = suspendCancellableCoroutine { continuation ->
         if (!submitOwner { runCatching(block).onSuccess(continuation::resume).onFailure(continuation::resumeWithException) }) {
             continuation.resumeWithException(RejectedExecutionException("diagnostics writer unavailable"))
+        }
+    }
+
+    /** Wall-clock bounds of one file's records. A record whose session has no anchor makes the span unknown. */
+    private class TimeSpan {
+        private var oldestMs: Long? = null
+        private var newestMs: Long? = null
+        private var unknown = false
+
+        fun include(wallClockMs: Long?) {
+            if (wallClockMs == null) {
+                unknown = true
+                return
+            }
+            oldestMs = minOf(oldestMs ?: wallClockMs, wallClockMs)
+            newestMs = maxOf(newestMs ?: wallClockMs, wallClockMs)
+        }
+
+        fun merged(other: TimeSpan): TimeSpan {
+            val combined = TimeSpan()
+            combined.oldestMs = listOfNotNull(oldestMs, other.oldestMs).minOrNull()
+            combined.newestMs = listOfNotNull(newestMs, other.newestMs).maxOrNull()
+            combined.unknown = unknown || other.unknown
+            return combined
+        }
+
+        /** The bounds, or null when nothing is held or any held record is unanchored. */
+        fun range(): Pair<Long, Long>? {
+            val oldest = oldestMs ?: return null
+            val newest = newestMs ?: return null
+            return if (unknown) null else oldest to newest
         }
     }
 

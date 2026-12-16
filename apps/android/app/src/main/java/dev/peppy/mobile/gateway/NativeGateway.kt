@@ -465,7 +465,7 @@ object NativeGateway {
             // publication revalidates this generation before it can publish.
             relayArchiveHook?.invoke()
             RelayWakeRuntime.archiveEnrollment(context)
-            DiagnosticsController.wipeAutoShareIfInitialized()
+            DiagnosticsController.wipeOnDeviceRemoval()
             return synchronized(lock) {
                 if (retirement !== retirementToken || generation != retirementToken.generation + 1 || client != null) return@synchronized false
                 val prefs = prefs(context)

@@ -136,6 +136,7 @@ internal class DiagnosticsRollup(
 
     /** Owner thread only: the snapshot the next window's deltas are taken against. */
     private var previous: Snapshot? = null
+    private var lastThreadSampleMs = ROLLUP_UNSET
 
     /** Any thread: counts one record. Called from [SyncDiagnostics.record] before the sink, so dropped records still count. */
     fun count(event: SyncTraceEvent, fields: Array<out Pair<SyncTraceField, Long>>) {
@@ -163,6 +164,7 @@ internal class DiagnosticsRollup(
         val now = clock()
         drainCounterLines(now)
         previous = takeSnapshot(accepted, dropped, threads = readThreads() ?: previous?.threads)
+        lastThreadSampleMs = now
         windowStartMs = now
     }
 
@@ -179,7 +181,11 @@ internal class DiagnosticsRollup(
 
     private fun sampleOnOwner(now: Long, accepted: Long, dropped: Long): List<String> {
         val before = previous ?: return emptyList()
-        val threads = readThreads()
+        // Export may flush repeatedly; scanning every thread is limited independently of rollup flushes.
+        val threads = if (now - lastThreadSampleMs >= ROLLUP_WINDOW_MS) {
+            lastThreadSampleMs = now
+            readThreads()
+        } else null
         val after = takeSnapshot(accepted, dropped, threads = threads ?: before.threads)
         val lines = mutableListOf(sampleLine(before, after, windowMs = now - windowStartMs, now = now))
         if (threads != null && before.threads != null) lines += threadGroupLines(before.threads, threads, now)

@@ -7,8 +7,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use uuid::Uuid;
 
-pub const FEEDBACK_URL: &str =
-    "https://github.com/mattv8/peppy/issues/new?template=beta-feedback.yml";
+pub const FEEDBACK_URL: &str = "https://peppy.pro/feedback";
 pub const PLAY_OPT_IN_URL: &str = "https://play.google.com/apps/testing/dev.peppy.mobile";
 pub const PLAY_INSTALL_URL: &str = "https://play.google.com/store/apps/details?id=dev.peppy.mobile";
 pub const DEFAULT_SEAT_LIMIT: u32 = 15;

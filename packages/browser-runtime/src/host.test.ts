@@ -3657,7 +3657,8 @@ describe("browser host RPC", () => {
     await eventually(() => enrollmentRevokeDevice.mock.calls.length === 1);
     expect(enrollmentManagement).toHaveBeenCalledOnce();
     expect(enrollmentRevokeDevice).toHaveBeenCalledWith("00000000-0000-0000-0000-000000000002");
-    expect(session.calls.filter(call => call.command !== "search_local")).toEqual([]);
+    // Revoking a device reads the session's own identity to decide whether the wipe applies; that read is not a mutation.
+    expect(session.calls.filter(call => call.command !== "search_local" && !(call.command === "_worker_identity_metadata" && call.mutation === false))).toEqual([]);
   });
 
   it("routes roster reads and revocation through the device-authenticated network adapter", async () => {

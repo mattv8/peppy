@@ -252,7 +252,7 @@ extension NativeSession {
         return DiagnosticsEnrolledContext(origin: identity.origin, deviceBearer: bearer)
     }
 
-    /// Numeric, opt-in events only: no identifiers, URLs or user data.
+    /// Numeric events only: no identifiers, URLs or user data.
     func recordDiagnostic(_ event: DiagnosticEvent, fields: [DiagnosticField: Int64]) async {
         guard let recorder = diagnosticsController?.recorder else { return }
         try? await recorder.record(event: event.rawValue, fields: fields)

@@ -2555,7 +2555,7 @@ async fn configure_server(
         return Err(error);
     }
     if switched {
-        diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
+        diagnostics::wipe_on_device_removal(&*state.store).await;
     }
     if let Some(permit) = permit {
         permit.finish().await?;
@@ -2596,7 +2596,7 @@ async fn activate_native_credential(
         return Err(error);
     }
     if switched_binding {
-        diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
+        diagnostics::wipe_on_device_removal(&*state.store).await;
     }
     if let Some(permit) = permit {
         permit.finish().await?;
@@ -2905,7 +2905,7 @@ async fn revoke_device(state: State<'_, AppState>, device_id: String) -> BridgeR
         && (matches!(&result, Ok(()))
             || matches!(&result, Err(err) if err.code == "invalid_bearer"))
     {
-        diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
+        diagnostics::wipe_on_device_removal(&*state.store).await;
     }
     result
 }
@@ -3949,26 +3949,29 @@ pub fn run() {
             }
             live_typing::install_events(app.handle());
             diagnostics::install(app.handle());
-            diagnostics::start_background_worker(app.handle().clone());
             let revocation_handle = app.handle().clone();
-            // A revoked device credential ends Auto-share and wipes its grant. Idempotent: it
-            // writes nothing once no grant is stored.
+            // Repeated state notifications for one revoked session must not erase new logs.
+            let last_revoked = Arc::new(tokio::sync::Mutex::new(std::sync::Weak::<Session>::new()));
             app.listen(STATE_EVENT, move |_| {
                 let handle = revocation_handle.clone();
+                let last_revoked = last_revoked.clone();
                 tauri::async_runtime::spawn(async move {
                     let Some(state) = handle.try_state::<AppState>() else {
                         return;
                     };
-                    let session = state.session.lock().await.clone();
-                    let revoked = session.is_some_and(|session| {
-                        session
+                    let mut previous = last_revoked.lock().await;
+                    let Some(session) = state.session.lock().await.clone() else {
+                        return;
+                    };
+                    if !previous.ptr_eq(&Arc::downgrade(&session))
+                        && session
                             .status
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner())
                             .revoked
-                    });
-                    if revoked {
-                        diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
+                    {
+                        diagnostics::wipe_on_device_removal(&*state.store).await;
+                        *previous = Arc::downgrade(&session);
                     }
                 });
             });
@@ -4105,6 +4108,7 @@ pub fn run() {
             #[cfg(not(feature = "self-update"))]
             let restart_marker = None;
             app.manage(hosted::HostedState::default());
+            diagnostics::start_background_worker(app.handle().clone());
             purchases::start(app.handle().clone());
             #[cfg(feature = "self-update")]
             if updates::should_start_update_loops(distribution::Distribution::detect()) {
@@ -4516,7 +4520,6 @@ pub fn run() {
         report_update_activity,
         acknowledge_lifecycle,
         diagnostics::get_diagnostics_state,
-        diagnostics::set_diagnostics_enabled,
         diagnostics::clear_diagnostics_log,
         diagnostics::export_diagnostics_log,
         diagnostics::send_diagnostics_report,

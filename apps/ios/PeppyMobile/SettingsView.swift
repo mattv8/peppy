@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var deletingVault = false
     @State private var showingVaultDelete = false
 
+    /// Recording is always on, so the summary shows Auto-share when it runs, otherwise the retained size.
     private var diagnosticsSummaryText: String {
         let state = model.diagnosticsState
         if state.autoShareEnabled {
@@ -18,8 +19,7 @@ struct SettingsView: View {
             }
             return String(format: String(localized: "peppy.diagnostics_auto_share_active_until", table: "Peppy"), expiry)
         }
-        if state.enabled { return String(localized: "peppy.diagnostics_recording", table: "Peppy") }
-        return String(localized: "peppy.settings_off", table: "Peppy")
+        return state.retainedSizeText
     }
 
     var body: some View {

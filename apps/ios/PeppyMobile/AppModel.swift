@@ -100,11 +100,12 @@ final class AppModel {
     var contacts = ContactsState()
 
     let session: NativeSession
-    /// Opt-in diagnostics recorder: local log, one-click report and 7-day Hosted auto-share.
+    /// Always-on diagnostics recorder: local log, one-click report and 7-day Hosted auto-share.
     let diagnostics: DiagnosticsController
     private(set) var diagnosticsState = DiagnosticsStateSnapshot(
-        enabled: false, retainedBytes: 0, limitBytes: 4 * 1024 * 1024, droppedEvents: 0, storageError: false,
-        canSendReport: false, ingestHost: nil, canAutoShare: false, autoShareEnabled: false, autoShareExpiresAtMs: nil
+        retainedBytes: 0, limitBytes: 4 * 1024 * 1024, droppedEvents: 0, storageError: false,
+        canSendReport: false, ingestHost: nil, canAutoShare: false, autoShareEnabled: false, autoShareExpiresAtMs: nil,
+        oldestEventAtMs: nil, newestEventAtMs: nil
     )
     #if DEBUG
     private var isDiagnosticsPreview = false
@@ -262,26 +263,10 @@ final class AppModel {
         applyDiagnosticsState(await diagnostics.state())
     }
 
-    func setDiagnosticsEnabled(_ value: Bool) async throws {
-        #if DEBUG
-        if isDiagnosticsPreview {
-            if value || !diagnosticsState.autoShareEnabled { diagnosticsState.enabled = value }
-            return
-        }
-        #endif
-        do {
-            applyDiagnosticsState(try await diagnostics.setEnabled(value))
-        } catch {
-            await refreshDiagnosticsState()
-            throw error
-        }
-    }
-
     func setDiagnosticsAutoShare(_ enabled: Bool) async throws {
         #if DEBUG
         if isDiagnosticsPreview {
             diagnosticsState.autoShareEnabled = enabled
-            diagnosticsState.enabled = enabled
             return
         }
         #endif
@@ -296,7 +281,9 @@ final class AppModel {
     func sendDiagnosticsReport(category: DiagnosticReportCategory) async -> Result<DiagnosticsReportOutcome, DiagnosticsControllerError> {
         #if DEBUG
         if isDiagnosticsPreview {
-            return .success(DiagnosticsReportOutcome(reportId: "PEPPY-23456789", receivedEvents: 12))
+            return .success(DiagnosticsReportOutcome(
+                reportId: "PEPPY-23456789", receivedEvents: 12
+            ))
         }
         #endif
         let result: Result<DiagnosticsReportOutcome, DiagnosticsControllerError>
@@ -322,7 +309,6 @@ final class AppModel {
         #if DEBUG
         if isDiagnosticsPreview {
             diagnosticsState.retainedBytes = 0
-            if diagnosticsState.autoShareEnabled { diagnosticsState.enabled = false }
             diagnosticsState.autoShareEnabled = false
             return
         }

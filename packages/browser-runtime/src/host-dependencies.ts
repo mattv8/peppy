@@ -437,10 +437,10 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
       async enrollmentRevokeDevice(deviceId) {
         if (!state.enrollment) throw { code: "unavailable" };
         return state.enrollment.revokeDevice(deviceId, async () => {
-          if (!state.activeSession || !(await diagnostics?.hasActiveOrPendingAutoShare().catch(() => true))) return;
+          if (!state.activeSession) return;
           let currentDeviceId: string | undefined;
           try { currentDeviceId = requiredDeviceId(object(await state.activeSession.query("_worker_identity_metadata", {})).deviceId); } catch {}
-          if (deviceId === currentDeviceId) await diagnostics?.wipeOnLifecycleEnd().catch(() => undefined);
+          if (deviceId === currentDeviceId) await diagnostics?.wipeOnDeviceRemoval().catch(() => undefined);
         });
       },
       async enrollmentListVaults() { if (!state.enrollment) throw { code: "unavailable" }; return state.enrollment.listVaults(); },

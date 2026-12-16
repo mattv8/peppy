@@ -2,25 +2,22 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DiagnosticsExportResult, DiagnosticsState } from "@peppy/desktop-ui/bridge-contracts";
-import { peppyCopy } from "../generated/peppyCopy";
+import { formatCopy, peppyCopy } from "../generated/peppyCopy";
+import { formatDiagnosticsDateTime } from "./diagnosticsDisplay";
 import { DiagnosticsSettings, hasDiagnosticsBridge } from "./DiagnosticsSettings";
 import type { DiagnosticsBridge } from "./useDiagnostics";
 
 const MIB = 1024 * 1024;
-const STORAGE_TEXT = "Diagnostics storage is unavailable. Try again later.";
+const STORAGE_TEXT = peppyCopy.diagnostics_error_storage;
 const REVOCATION_TEXT = "Auto-share turned off for this session, but stored consent could not be cleared from disk and may resume after restart.";
-const EXPORT_TEXT = "Could not export the diagnostic log. Try again.";
-const CLEAR_TEXT = "Could not clear diagnostic logs. Try again.";
-const base: DiagnosticsState = { enabled: false, retainedBytes: 0, limitBytes: 4 * MIB, droppedEvents: 0, storageError: false, canSendReport: false, canAutoShare: false, autoShareEnabled: false };
+const SAVE_ERROR_TEXT = peppyCopy.diagnostics_error_save;
+const CLEAR_TEXT = peppyCopy.diagnostics_error_clear;
+const base: DiagnosticsState = { retainedBytes: 0, limitBytes: 4 * MIB, droppedEvents: 0, storageError: false, canSendReport: false, canAutoShare: false, autoShareEnabled: false };
 
 function bridgeWith(initial: Partial<DiagnosticsState> = {}) {
   let current: DiagnosticsState = { ...base, ...initial };
   return {
     get_diagnostics_state: vi.fn(async () => ({ ...current })),
-    set_diagnostics_enabled: vi.fn(async ({ enabled }: { enabled: boolean }) => {
-      current = { ...current, enabled };
-      return { ...current };
-    }),
     export_diagnostics_log: vi.fn(async (): Promise<DiagnosticsExportResult> => ({ outcome: "saved" })),
     clear_diagnostics_log: vi.fn(async () => {
       current = { ...current, retainedBytes: 0 };
@@ -28,21 +25,21 @@ function bridgeWith(initial: Partial<DiagnosticsState> = {}) {
     }),
     send_diagnostics_report: vi.fn(async () => ({ reportId: "PEPPY-23456789", receivedEvents: 1 })),
     set_diagnostics_auto_share: vi.fn(async ({ enabled }: { enabled: boolean }) => {
-      current = { ...current, autoShareEnabled: enabled, enabled };
+      current = { ...current, autoShareEnabled: enabled };
       return { ...current };
     }),
   };
 }
 
-const toggle = () => screen.getByRole<HTMLInputElement>("switch", { name: "Verbose logging" });
-const exportButton = () => screen.getByRole("button", { name: "Export log" });
-const clearButton = () => screen.getByRole("button", { name: "Clear logs" });
+const autoShare = () => screen.getByRole<HTMLInputElement>("switch", { name: peppyCopy.diagnostics_auto_share });
+const exportButton = () => screen.getByRole("button", { name: peppyCopy.diagnostics_save_log });
+const clearButton = () => screen.getByRole("button", { name: peppyCopy.diagnostics_clear_logs });
 const statusMessage = () => document.getElementById("diagnostics-status-message")!;
 const rejectionError = (code: string) => ({ code, message: "native detail" });
 
 async function renderLoaded(bridge: ReturnType<typeof bridgeWith>) {
   const view = render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
-  await waitFor(() => expect(toggle()).toBeEnabled());
+  await waitFor(() => expect(screen.queryByText("Loading diagnostics…")).not.toBeInTheDocument());
   return view;
 }
 
@@ -53,63 +50,49 @@ afterEach(() => {
 });
 
 describe("DiagnosticsSettings", () => {
-  it("puts remote privacy details in the help dialog and orders the overview", async () => {
-    await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1 }));
-    expect(document.getElementById("diagnostics-privacy-remote")).toBeNull();
-    const controls = document.getElementById("diagnostics-controls")!;
-    const localLog = document.getElementById("diagnostics-local-log")!;
-    const report = document.getElementById("diagnostics-report")!;
-    expect(controls.compareDocumentPosition(localLog) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(localLog.compareDocumentPosition(report) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "About diagnostics" }));
-    expect(screen.getByRole("dialog").querySelector("#diagnostics-privacy-remote")).toHaveTextContent("logs.example.test");
-  });
-
-  it.each([[89, "normal"], [90, "near-full"], [100, "full"]] as const)(
-    "shows capacity %i as %s", async (retainedBytes, level) => {
-      await renderLoaded(bridgeWith({ retainedBytes, limitBytes: 100 }));
-      expect(document.getElementById("diagnostics-size-bar")).toHaveAttribute("data-capacity", level);
-    },
-  );
-
-  it("requires both remote diagnostics methods before enabling the section", () => {
+  it("requires the remote and local diagnostics methods before enabling the section", () => {
     const bridge = bridgeWith();
     expect(hasDiagnosticsBridge({ ...bridge, send_diagnostics_report: undefined } as never)).toBe(false);
     expect(hasDiagnosticsBridge({ ...bridge, set_diagnostics_auto_share: undefined } as never)).toBe(false);
+    expect(hasDiagnosticsBridge({ ...bridge, export_diagnostics_log: undefined } as never)).toBe(false);
     expect(hasDiagnosticsBridge(bridge as never)).toBe(true);
   });
 
-  it("hides remote controls without an advertised host", async () => {
+  it("hides remote controls without an advertised host but keeps feedback without logs", async () => {
     await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: true }));
-    expect(document.getElementById("diagnostics-report")).toBeNull();
+    expect(document.getElementById("diagnostics-report-form")).toBeNull();
     expect(document.getElementById("diagnostics-auto-share-group")).toBeNull();
+    expect(document.getElementById("diagnostics-feedback-link")).toBeInTheDocument();
   });
 
   it("hides remote controls for a local-only host", async () => {
     await renderLoaded(bridgeWith({ canSendReport: false, canAutoShare: false, ingestHost: "logs.example.test" }));
-    expect(document.getElementById("diagnostics-report")).toBeNull();
+    expect(document.getElementById("diagnostics-report-form")).toBeNull();
     expect(document.getElementById("diagnostics-auto-share-group")).toBeNull();
+    expect(document.getElementById("diagnostics-controls")).toBeNull();
+    expect(document.getElementById("diagnostics-overview")?.children).toHaveLength(1);
+    expect(document.getElementById("diagnostics-feedback-link")).toBeInTheDocument();
   });
 
-  it("requires consent and locks verbose recording until auto-share is switched off", async () => {
+  it("requires consent to turn Auto-share on and stops it from the same switch", async () => {
     const bridge = bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1 });
     await renderLoaded(bridge);
-    const auto = screen.getByRole("switch", { name: peppyCopy.diagnostics_auto_share });
-    fireEvent.click(auto);
+    fireEvent.click(autoShare());
     expect(screen.getByRole("dialog")).toHaveTextContent("logs.example.test");
     fireEvent.click(document.getElementById("diagnostics-auto-share-cancel")!);
     expect(bridge.set_diagnostics_auto_share).not.toHaveBeenCalled();
-    fireEvent.click(auto);
+
+    fireEvent.click(autoShare());
     fireEvent.click(document.getElementById("diagnostics-auto-share-confirm")!);
-    await waitFor(() => expect(toggle()).toHaveAttribute("aria-disabled", "true"));
-    expect(document.getElementById("diagnostics-enabled-locked-hint")).toBeVisible();
+    await waitFor(() => expect(autoShare()).toBeChecked());
+    expect(bridge.set_diagnostics_auto_share).toHaveBeenCalledWith({ enabled: true });
+
     fireEvent.click(clearButton());
     expect(screen.getByRole("dialog")).toHaveTextContent(peppyCopy.diagnostics_clear_confirm_body_auto_share);
     fireEvent.click(document.getElementById("diagnostics-clear-cancel")!);
-    fireEvent.click(toggle());
-    expect(bridge.set_diagnostics_enabled).not.toHaveBeenCalled();
-    fireEvent.click(auto);
-    await waitFor(() => expect(toggle()).not.toBeChecked());
+
+    fireEvent.click(autoShare());
+    await waitFor(() => expect(autoShare()).not.toBeChecked());
     expect(statusMessage()).toHaveTextContent(peppyCopy.diagnostics_auto_share_turned_off);
   });
 
@@ -120,13 +103,27 @@ describe("DiagnosticsSettings", () => {
     empty.unmount();
     const bridge = bridgeWith({ canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 1 });
     await renderLoaded(bridge);
-    expect(screen.getByRole("option", { name: "Choose a topic" })).toHaveValue("");
-    expect(document.getElementById("diagnostics-report-topic")).toHaveValue("");
     fireEvent.click(screen.getByRole("button", { name: peppyCopy.diagnostics_send_report }));
     expect(document.getElementById("diagnostics-report-topic")).toHaveFocus();
     expect(document.getElementById("diagnostics-report-topic")).toHaveAttribute("aria-invalid", "true");
-    expect(document.getElementById("diagnostics-report-topic-error")).toHaveTextContent(peppyCopy.diagnostics_report_topic_required);
     expect(bridge.send_diagnostics_report).not.toHaveBeenCalled();
+  });
+
+  it("shows the send disclosure with the destination inside the report form", async () => {
+    await renderLoaded(bridgeWith({ canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 1 }));
+
+    const disclosure = document.getElementById("diagnostics-report-disclosure")!;
+    expect(disclosure).toHaveTextContent(formatCopy(peppyCopy.diagnostics_send_report_disclosure, "logs.example.test"));
+    expect(document.getElementById("diagnostics-report-form")).toContainElement(disclosure);
+  });
+
+  it("shows the topic placeholder until a topic is selected", async () => {
+    await renderLoaded(bridgeWith({ canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 1 }));
+    const select = screen.getByRole<HTMLSelectElement>("combobox", { name: peppyCopy.diagnostics_report_topic });
+    expect(select).toHaveValue("");
+    expect(select.selectedOptions[0]).toHaveTextContent(peppyCopy.diagnostics_report_topic_placeholder);
+    fireEvent.change(select, { target: { value: "typing" } });
+    expect(select).toHaveValue("typing");
   });
 
   it("shows upload failures without discarding the selected topic", async () => {
@@ -139,12 +136,12 @@ describe("DiagnosticsSettings", () => {
     expect(document.getElementById("diagnostics-report-topic")).toHaveValue("typing");
   });
 
-  it("copies the report ID and builds a web feedback URL with the reference", async () => {
+  it("copies the reference and links the browser feedback with only the report reference", async () => {
     const bridge = bridgeWith({ canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 1 });
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
     render(<DiagnosticsSettings bridge={bridge} browserHost />);
-    await waitFor(() => expect(toggle()).toBeEnabled());
+    await waitFor(() => expect(screen.queryByText("Loading diagnostics…")).not.toBeInTheDocument());
     fireEvent.change(document.getElementById("diagnostics-report-topic")!, { target: { value: "other" } });
     fireEvent.click(screen.getByRole("button", { name: peppyCopy.diagnostics_send_report }));
     expect(await screen.findByText("PEPPY-23456789")).toBeVisible();
@@ -152,36 +149,79 @@ describe("DiagnosticsSettings", () => {
     fireEvent.click(document.getElementById("diagnostics-report-copy")!);
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("PEPPY-23456789"));
     expect(screen.getByRole("button", { name: peppyCopy.diagnostics_report_copied })).toBeVisible();
-    const url = new URL((document.getElementById("diagnostics-report-github") as HTMLAnchorElement).href);
-    expect(url.searchParams.get("platform")).toBe("Web app");
-    expect(url.searchParams.get("what-happened")).toBe("Diagnostic reference: PEPPY-23456789\n\n");
-    expect(url.searchParams.has("app-version")).toBe(false);
+    const url = new URL((document.getElementById("diagnostics-report-feedback") as HTMLAnchorElement).href);
+    expect(url.href).toBe("https://peppy.pro/feedback#report=PEPPY-23456789");
+    expect(document.getElementById("diagnostics-report-feedback")).toHaveTextContent(peppyCopy.diagnostics_report_feedback);
   });
 
-  it("opens native feedback with the desktop platform and reference", async () => {
+  it("opens native feedback with only the report reference and keeps Done", async () => {
     const bridge = bridgeWith({ canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 1 });
     const openExternalUrl = vi.fn().mockResolvedValue(undefined);
     render(<DiagnosticsSettings bridge={bridge} openExternalUrl={openExternalUrl} />);
-    await waitFor(() => expect(toggle()).toBeEnabled());
+    await waitFor(() => expect(screen.queryByText("Loading diagnostics…")).not.toBeInTheDocument());
     fireEvent.change(document.getElementById("diagnostics-report-topic")!, { target: { value: "sending" } });
     fireEvent.click(screen.getByRole("button", { name: peppyCopy.diagnostics_send_report }));
     await screen.findByText("PEPPY-23456789");
-    fireEvent.click(document.getElementById("diagnostics-report-github")!);
+    fireEvent.click(document.getElementById("diagnostics-report-feedback")!);
     const url = new URL(openExternalUrl.mock.calls[0][0]);
-    expect(url.searchParams.get("platform")).toBe("Desktop macOS/Windows/Linux");
-    expect(url.searchParams.get("what-happened")).toBe("Diagnostic reference: PEPPY-23456789\n\n");
-    expect(url.searchParams.has("app-version")).toBe(false);
+    expect(url.href).toBe("https://peppy.pro/feedback#report=PEPPY-23456789");
+    expect(document.getElementById("diagnostics-report-dismiss")).toHaveTextContent(peppyCopy.diagnostics_report_done);
   });
-  it("renders the section, its heading, and the switch with its description", async () => {
-    const { container } = await renderLoaded(bridgeWith());
+
+  it("sends feedback without logs to the bare URL even when nothing is retained", async () => {
+    const openExternalUrl = vi.fn().mockResolvedValue(undefined);
+    render(<DiagnosticsSettings bridge={bridgeWith()} openExternalUrl={openExternalUrl} />);
+    await waitFor(() => expect(screen.queryByText("Loading diagnostics…")).not.toBeInTheDocument());
+
+    fireEvent.click(document.getElementById("diagnostics-feedback-link")!);
+
+    expect(openExternalUrl).toHaveBeenCalledWith("https://peppy.pro/feedback");
+  });
+
+  it("gives the browser host a bare feedback link without logs", async () => {
+    render(<DiagnosticsSettings bridge={bridgeWith()} browserHost />);
+    await waitFor(() => expect(screen.queryByText("Loading diagnostics…")).not.toBeInTheDocument());
+
+    expect(document.getElementById("diagnostics-feedback-link")).toHaveAttribute("href", "https://peppy.pro/feedback");
+  });
+
+  it("lays out the report first, then Auto-share, then the local log, with no intro paragraph or verbose switch", async () => {
+    const { container } = await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1 }));
 
     expect(container.querySelector("section#settings-diagnostics")).toHaveAttribute("data-settings-section", "diagnostics");
     expect(screen.getByRole("region", { name: "Diagnostics" })).toBe(container.querySelector("section#settings-diagnostics"));
-    expect(toggle()).toHaveAccessibleDescription("Records typing and connection events on this computer for troubleshooting.");
-    expect(toggle()).toHaveAttribute("aria-describedby", "diagnostics-enabled-hint");
+    const report = document.getElementById("diagnostics-report")!;
+    const auto = document.getElementById("diagnostics-auto-share-group")!;
+    const local = document.getElementById("diagnostics-local-log")!;
+    const overview = document.getElementById("diagnostics-overview")!;
+    const controls = document.getElementById("diagnostics-controls")!;
+    expect(overview.children[0]).toBe(controls);
+    expect(overview.children[1]).toBe(local);
+    expect(controls).toContainElement(auto);
+    expect(report.compareDocumentPosition(overview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(report.compareDocumentPosition(auto) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(auto.compareDocumentPosition(local) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(document.getElementById("diagnostics-privacy")).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Verbose logging" })).toBeNull();
+    expect(document.getElementById("diagnostics-enabled-group")).toBeNull();
+    expect(document.getElementById("diagnostics-recording-row")).toBeNull();
     expect(document.getElementById("settings-diagnostics-title")).toHaveAttribute("aria-labelledby", "settings-diagnostics-name");
     expect(document.querySelector("section#settings-diagnostics")).not.toHaveAttribute("aria-busy");
     expect(document.querySelector("#diagnostics-actions #diagnostics-status-message")).toBeInTheDocument();
+  });
+
+  it("explains local recording and sharing in the (i) dialog with the remote destination and Auto-share status", async () => {
+    await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1 }));
+
+    fireEvent.click(screen.getByRole("button", { name: peppyCopy.diagnostics_about }));
+
+    const dialog = screen.getByRole("dialog", { name: peppyCopy.diagnostics_about });
+    expect(dialog).toHaveTextContent(peppyCopy.diagnostics_privacy);
+    expect(dialog.querySelector("#diagnostics-privacy-remote")).toHaveTextContent("logs.example.test");
+    expect(dialog).toHaveTextContent(formatCopy(peppyCopy.diagnostics_privacy_remote, "logs.example.test"));
+    expect(document.getElementById("diagnostics-help-auto-share")).toHaveTextContent(peppyCopy.diagnostics_sharing_off);
+    expect(dialog).toHaveTextContent(peppyCopy.diagnostics_about_report);
+    expect(dialog).toHaveTextContent(peppyCopy.diagnostics_about_log);
   });
 
   it("disables every control until the first state arrives", async () => {
@@ -191,13 +231,12 @@ describe("DiagnosticsSettings", () => {
     render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
 
     expect(screen.getByText("Loading diagnostics…")).toBeInTheDocument();
-    expect(toggle()).toBeDisabled();
     expect(exportButton()).toBeDisabled();
     expect(clearButton()).toBeDisabled();
 
-    await act(async () => resolveLoad({ ...base }));
+    await act(async () => resolveLoad({ ...base, retainedBytes: 1 }));
     expect(screen.queryByText("Loading diagnostics…")).not.toBeInTheDocument();
-    expect(toggle()).toBeEnabled();
+    expect(exportButton()).toBeEnabled();
   });
 
   it("shows the storage message when loading fails and reloads from Try again", async () => {
@@ -206,22 +245,85 @@ describe("DiagnosticsSettings", () => {
     render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
 
     expect(await screen.findByRole("alert")).toHaveTextContent(STORAGE_TEXT);
-    expect(toggle()).toBeDisabled();
+    expect(exportButton()).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
 
-    await waitFor(() => expect(toggle()).toBeEnabled());
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(bridge.get_diagnostics_state).toHaveBeenCalledTimes(2);
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows the retained coverage only when both ends are known", async () => {
+    const oldestEventAtMs = Date.UTC(2026, 11, 14, 9, 0);
+    const newestEventAtMs = Date.UTC(2026, 11, 16, 8, 30);
+    await renderLoaded(bridgeWith({ oldestEventAtMs, newestEventAtMs }));
+
+    expect(document.getElementById("diagnostics-coverage")).toHaveTextContent(
+      formatCopy(peppyCopy.diagnostics_log_coverage, formatDiagnosticsDateTime(oldestEventAtMs)!, formatDiagnosticsDateTime(newestEventAtMs)!),
+    );
+  });
+
+  it("omits the coverage line when either end is unknown", async () => {
+    await renderLoaded(bridgeWith({ oldestEventAtMs: Date.UTC(2026, 11, 14, 9, 0) }));
+
+    expect(document.getElementById("diagnostics-coverage")).toBeNull();
   });
 
   it.each([
-    [{ enabled: true, retainedBytes: 0 }, "Active"],
-    [{ enabled: false, retainedBytes: 2048 }, "Off. Retained logs are still available."],
-    [{ enabled: false, retainedBytes: 0 }, "Off"],
-  ])("describes recording for %o as %s", async (initial, text) => {
-    await renderLoaded(bridgeWith(initial));
+    ["a reversed range", Date.UTC(2026, 11, 16, 8, 30), Date.UTC(2026, 11, 14, 9, 0)],
+    ["an end beyond the Date range", Date.UTC(2026, 11, 14, 9, 0), 9e15],
+    ["a start before the Date range", -9e15, Date.UTC(2026, 11, 14, 9, 0)],
+    ["a NaN end", Date.UTC(2026, 11, 14, 9, 0), Number.NaN],
+    ["an infinite start", Number.POSITIVE_INFINITY, Date.UTC(2026, 11, 14, 9, 0)],
+  ])("suppresses coverage for %s without failing to render", async (_label, oldestEventAtMs, newestEventAtMs) => {
+    await renderLoaded(bridgeWith({ oldestEventAtMs, newestEventAtMs, retainedBytes: 1024 }));
 
-    expect(document.getElementById("diagnostics-recording-value")?.textContent).toBe(text);
+    expect(document.getElementById("diagnostics-coverage")).toBeNull();
+    expect(document.getElementById("diagnostics-size-value")?.textContent).toContain("1 KiB of 4 MiB used");
+  });
+
+  it("shows coverage for a range that starts and ends at the same instant", async () => {
+    const instant = Date.UTC(2026, 11, 14, 9, 0);
+    await renderLoaded(bridgeWith({ oldestEventAtMs: instant, newestEventAtMs: instant }));
+
+    expect(document.getElementById("diagnostics-coverage")).toBeInTheDocument();
+  });
+
+  it("does not show an Auto-share expiry that is not a valid time", async () => {
+    await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, autoShareEnabled: true, autoShareExpiresAtMs: 9e15 }));
+
+    expect(document.getElementById("diagnostics-auto-share-hint")).toHaveTextContent(peppyCopy.diagnostics_auto_share_on);
+    expect(document.getElementById("diagnostics-auto-share-hint")?.textContent).not.toContain("Invalid");
+  });
+
+  describe("stale browser worker guidance", () => {
+    const STALE_TEXT = "The browser worker is out of date. Close other Peppy tabs and reload.";
+    const workerError = (code: string, message: string) => Object.assign(new Error(message), { code });
+
+    it("shows the specific stale-worker guidance from a failed load and clears it after Try again succeeds", async () => {
+      const bridge = bridgeWith();
+      bridge.get_diagnostics_state.mockRejectedValueOnce(workerError("unavailable", STALE_TEXT));
+      render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
+
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toBe(STALE_TEXT);
+      expect(alert).toHaveAttribute("data-diagnostics-error", "load");
+      expect(alert).not.toHaveTextContent(STORAGE_TEXT);
+
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    });
+
+    it.each([
+      ["an unavailable error with another message", workerError("unavailable", "Something else went wrong.")],
+      ["the stale message under another code", workerError("other", STALE_TEXT)],
+      ["the stale message with no code", new Error(STALE_TEXT)],
+    ])("keeps the generic storage text for %s", async (_label, error) => {
+      const bridge = bridgeWith();
+      bridge.get_diagnostics_state.mockRejectedValueOnce(error);
+      render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
+
+      expect((await screen.findByRole("alert")).textContent).toBe(STORAGE_TEXT);
+    });
   });
 
   it("shows the retained size against the limit with a decorative bar", async () => {
@@ -232,6 +334,13 @@ describe("DiagnosticsSettings", () => {
     expect(bar).toHaveAttribute("aria-hidden", "true");
     expect(bar?.querySelector("span")).toHaveStyle({ width: "37.5%" });
   });
+
+  it.each([[89, "normal"], [90, "near-full"], [100, "full"]] as const)(
+    "shows capacity %i as %s", async (retainedBytes, level) => {
+      await renderLoaded(bridgeWith({ retainedBytes, limitBytes: 100 }));
+      expect(document.getElementById("diagnostics-size-bar")).toHaveAttribute("data-capacity", level);
+    },
+  );
 
   it("omits the bar when the limit is zero", async () => {
     await renderLoaded(bridgeWith({ limitBytes: 0 }));
@@ -245,51 +354,11 @@ describe("DiagnosticsSettings", () => {
     expect(document.getElementById("diagnostics-dropped-value")?.textContent).toBe("0");
   });
 
-  it("saves the switch through the host and renders the returned state", async () => {
-    const bridge = bridgeWith();
-    await renderLoaded(bridge);
-
-    fireEvent.click(toggle());
-
-    expect(bridge.set_diagnostics_enabled).toHaveBeenCalledWith({ enabled: true });
-    await waitFor(() => expect(toggle()).toBeChecked());
-    expect(document.getElementById("diagnostics-recording-value")?.textContent).toBe("Active");
-  });
-
-  it("keeps the old state and reports the generic setting error when saving is rejected", async () => {
-    const bridge = bridgeWith();
-    bridge.set_diagnostics_enabled.mockRejectedValueOnce(rejectionError("other"));
-    await renderLoaded(bridge);
-
-    fireEvent.click(toggle());
-
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveAttribute("id", "diagnostics-error");
-    expect(alert).toHaveAttribute("data-diagnostics-error", "setting");
-    expect(alert).toHaveTextContent(peppyCopy.setting_update_error);
-    expect(toggle()).not.toBeChecked();
-    expect(toggle()).toHaveAttribute("aria-describedby", "diagnostics-enabled-hint diagnostics-error");
-    expect(document.querySelector("#diagnostics-enabled-group #diagnostics-error")).toBe(alert);
-    expect(document.querySelectorAll("#diagnostics-error")).toHaveLength(1);
-  });
-
-  it("disables Export and Clear when no logs are retained", async () => {
+  it("disables Save log and Clear logs when no logs are retained", async () => {
     await renderLoaded(bridgeWith({ retainedBytes: 0 }));
 
     expect(exportButton()).toBeDisabled();
     expect(clearButton()).toBeDisabled();
-  });
-
-  it("keeps Export and Clear available after recording stops while logs remain", async () => {
-    const bridge = bridgeWith({ enabled: true, retainedBytes: 4096 });
-    await renderLoaded(bridge);
-
-    fireEvent.click(toggle());
-
-    await waitFor(() => expect(toggle()).not.toBeChecked());
-    expect(exportButton()).toBeEnabled();
-    expect(clearButton()).toBeEnabled();
-    expect(document.getElementById("diagnostics-recording-value")?.textContent).toBe("Off. Retained logs are still available.");
   });
 
   it("reports a saved export and refreshes the state", async () => {
@@ -298,12 +367,12 @@ describe("DiagnosticsSettings", () => {
 
     fireEvent.click(exportButton());
 
-    expect(await screen.findByText("Log exported.")).toHaveAttribute("id", "diagnostics-status-message");
+    expect(await screen.findByText(peppyCopy.diagnostics_log_saved)).toHaveAttribute("id", "diagnostics-status-message");
     await waitFor(() => expect(bridge.get_diagnostics_state).toHaveBeenCalledTimes(2));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("shows nothing for a cancelled export and keeps focus on Export throughout", async () => {
+  it("shows nothing for a cancelled export and keeps focus on Save log throughout", async () => {
     const bridge = bridgeWith({ retainedBytes: 4096 });
     let finishExport!: (result: DiagnosticsExportResult) => void;
     bridge.export_diagnostics_log.mockReturnValueOnce(new Promise<DiagnosticsExportResult>(resolve => { finishExport = resolve; }));
@@ -350,18 +419,6 @@ describe("DiagnosticsSettings", () => {
     expect(bridge.get_diagnostics_state).toHaveBeenCalledTimes(1);
   });
 
-  it("ignores toggle changes while an export is running", async () => {
-    const bridge = bridgeWith({ retainedBytes: 4096 });
-    bridge.export_diagnostics_log.mockReturnValueOnce(new Promise<DiagnosticsExportResult>(() => undefined));
-    await renderLoaded(bridge);
-    fireEvent.click(exportButton());
-
-    fireEvent.click(toggle());
-
-    expect(bridge.set_diagnostics_enabled).not.toHaveBeenCalled();
-    expect(toggle()).not.toBeChecked();
-  });
-
   it("closes the clear dialog on Escape and returns focus to Clear logs", async () => {
     await renderLoaded(bridgeWith({ retainedBytes: 4096 }));
     fireEvent.click(clearButton());
@@ -390,8 +447,7 @@ describe("DiagnosticsSettings", () => {
 
     await act(async () => { window.dispatchEvent(new Event("focus")); });
 
-    await waitFor(() => expect(toggle()).toBeEnabled());
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
   });
 
@@ -416,18 +472,18 @@ describe("DiagnosticsSettings", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(CLEAR_TEXT);
   });
 
-  it("shows the export message when the export is rejected", async () => {
+  it("shows the save message when the export is rejected, placed between the log status and its actions", async () => {
     const bridge = bridgeWith({ retainedBytes: 4096 });
     bridge.export_diagnostics_log.mockRejectedValueOnce(rejectionError("native-dialog"));
     await renderLoaded(bridge);
 
     fireEvent.click(exportButton());
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(EXPORT_TEXT);
+    expect(await screen.findByRole("alert")).toHaveTextContent(SAVE_ERROR_TEXT);
     expect(screen.getByRole("alert")).toHaveAttribute("data-diagnostics-error", "export");
-    expect(document.getElementById("diagnostics-enabled-group")?.querySelector("#diagnostics-error")).toBeNull();
+    expect(document.querySelector("#diagnostics-auto-share-group #diagnostics-error")).toBeNull();
     const errorParagraph = document.getElementById("diagnostics-error");
-    expect(errorParagraph?.previousElementSibling?.id).toBe("diagnostics-privacy");
+    expect(errorParagraph?.previousElementSibling?.id).toBe("diagnostics-status");
     expect(errorParagraph?.nextElementSibling?.id).toBe("diagnostics-actions");
     await waitFor(() => expect(bridge.get_diagnostics_state).toHaveBeenCalledTimes(2));
   });
@@ -448,11 +504,11 @@ describe("DiagnosticsSettings", () => {
 
     fireEvent.click(clearButton());
 
-    const dialog = screen.getByRole("dialog", { name: "Clear diagnostic logs?" });
+    const dialog = screen.getByRole("dialog", { name: peppyCopy.diagnostics_clear_confirm_title });
     expect(dialog).toHaveAttribute("id", "diagnostics-clear-dialog");
     expect(dialog).toHaveAttribute("aria-describedby", "diagnostics-clear-body");
     expect(document.getElementById("diagnostics-clear-dialog")?.getAttribute("data-auto-share-active")).toBeNull();
-    expect(dialog).toHaveTextContent("This removes the logs kept on this computer. It cannot erase copies you already exported.");
+    expect(dialog).toHaveTextContent(peppyCopy.diagnostics_clear_confirm_body);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     expect(bridge.clear_diagnostics_log).not.toHaveBeenCalled();
@@ -512,7 +568,7 @@ describe("DiagnosticsSettings", () => {
   });
 
   it("keeps one live alert when the topic check is followed by the revocation warning", async () => {
-    const bridge = bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, enabled: true, autoShareEnabled: true });
+    const bridge = bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, autoShareEnabled: true });
     bridge.set_diagnostics_auto_share.mockRejectedValueOnce(rejectionError("diagnostics-revocation-unpersisted"));
     await renderLoaded(bridge);
 
@@ -523,7 +579,7 @@ describe("DiagnosticsSettings", () => {
     expect(topic).toHaveAttribute("role", "alert");
     expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
 
-    fireEvent.click(screen.getByRole("switch", { name: peppyCopy.diagnostics_auto_share }));
+    fireEvent.click(autoShare());
 
     await waitFor(() => expect(document.querySelector('[data-diagnostics-error="revocationUnpersisted"]')).toHaveAttribute("role", "alert"));
     const revocation = document.querySelector<HTMLElement>('[data-diagnostics-error="revocationUnpersisted"]')!;
@@ -537,11 +593,11 @@ describe("DiagnosticsSettings", () => {
   });
 
   it("warns that stored consent may resume when turning Auto-share off cannot persist the revocation", async () => {
-    const bridge = bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, enabled: true, autoShareEnabled: true });
+    const bridge = bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, autoShareEnabled: true });
     bridge.set_diagnostics_auto_share.mockRejectedValueOnce(rejectionError("diagnostics-revocation-unpersisted"));
     await renderLoaded(bridge);
 
-    fireEvent.click(screen.getByRole("switch", { name: peppyCopy.diagnostics_auto_share }));
+    fireEvent.click(autoShare());
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveAttribute("data-diagnostics-error", "revocationUnpersisted");
@@ -575,7 +631,7 @@ describe("DiagnosticsSettings", () => {
 
     fireEvent.click(exportButton());
 
-    expect(statusMessage()).toHaveTextContent("Working…");
+    expect(statusMessage()).toHaveTextContent(peppyCopy.diagnostics_working);
     expect(exportButton()).toHaveAttribute("aria-disabled", "true");
     expect(exportButton()).toHaveAttribute("aria-busy", "true");
     expect(clearButton()).toHaveAttribute("aria-disabled", "true");
@@ -586,35 +642,35 @@ describe("DiagnosticsSettings", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
     await act(async () => finishExport({ outcome: "saved" }));
-    expect(statusMessage()).toHaveTextContent("Log exported.");
+    expect(statusMessage()).toHaveTextContent(peppyCopy.diagnostics_log_saved);
     expect(exportButton()).not.toHaveAttribute("aria-busy");
   });
 
   it("shows the storage message from storageError and lets a local action error take precedence", async () => {
-    const bridge = bridgeWith({ storageError: true });
-    bridge.set_diagnostics_enabled.mockRejectedValueOnce(rejectionError("other"));
+    const bridge = bridgeWith({ storageError: true, retainedBytes: 4096 });
+    bridge.export_diagnostics_log.mockRejectedValueOnce(rejectionError("native-dialog"));
     await renderLoaded(bridge);
 
     expect(screen.getByRole("alert")).toHaveTextContent(STORAGE_TEXT);
 
-    fireEvent.click(toggle());
+    fireEvent.click(exportButton());
 
-    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(peppyCopy.setting_update_error));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(SAVE_ERROR_TEXT));
   });
 
-  it("opens the help dialog with three paragraphs and returns focus on Close", async () => {
+  it("opens the help dialog with the explanation and returns focus on Close", async () => {
     await renderLoaded(bridgeWith());
 
-    fireEvent.click(screen.getByRole("button", { name: "About diagnostics" }));
+    fireEvent.click(screen.getByRole("button", { name: peppyCopy.diagnostics_about }));
 
-    const dialog = screen.getByRole("dialog", { name: "About diagnostics" });
-    expect(dialog).toHaveTextContent("Verbose logging adds a little overhead. Turn it off after testing.");
-    expect(dialog).toHaveTextContent("When the log is full, the oldest records are removed.");
-    expect(dialog).toHaveTextContent("Dropped events counts records Peppy could not save because the log was busy or unavailable.");
+    const dialog = screen.getByRole("dialog", { name: peppyCopy.diagnostics_about });
+    expect(dialog).toHaveTextContent(peppyCopy.diagnostics_privacy);
+    expect(dialog).toHaveTextContent(peppyCopy.diagnostics_about_report);
+    expect(dialog).toHaveTextContent(peppyCopy.diagnostics_about_log);
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "About diagnostics" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: peppyCopy.diagnostics_about })).toHaveFocus();
   });
 
   it("shows the load error and Try again when a refresh fails before anything has loaded", async () => {
@@ -633,20 +689,19 @@ describe("DiagnosticsSettings", () => {
 
     await act(async () => resolveInitial({ ...base }));
 
-    await waitFor(() => expect(toggle()).toBeEnabled());
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
   });
 
-  it("shows Send report without the Auto-share toggle when the host allows reports only", async () => {
+  it("shows Send report and no Auto-share switch when the host allows reports only", async () => {
     await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: false, ingestHost: "logs.example.test", retainedBytes: 1 }));
 
-    expect(document.getElementById("diagnostics-report")).toBeInTheDocument();
+    expect(document.getElementById("diagnostics-report-form")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: peppyCopy.diagnostics_send_report })).toBeInTheDocument();
     expect(document.getElementById("diagnostics-auto-share-group")).toBeNull();
   });
 
   it("uses the Auto-share warning body in the clear dialog only while Auto-share is active", async () => {
-    await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, enabled: true, autoShareEnabled: true }));
+    await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, autoShareEnabled: true }));
 
     fireEvent.click(clearButton());
 
@@ -656,30 +711,30 @@ describe("DiagnosticsSettings", () => {
     expect(dialog.querySelector("p[data-auto-share-active]")).toHaveAttribute("data-auto-share-active", "true");
   });
 
-  it("describes the locked verbose state in the help dialog without the turn-off instruction", async () => {
-    await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, enabled: true, autoShareEnabled: true }));
+  it("describes the active Auto-share state and its cost in the help dialog", async () => {
+    await renderLoaded(bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, autoShareEnabled: true }));
 
-    fireEvent.click(screen.getByRole("button", { name: "About diagnostics" }));
+    fireEvent.click(screen.getByRole("button", { name: peppyCopy.diagnostics_about }));
 
-    const dialog = screen.getByRole("dialog", { name: "About diagnostics" });
+    const dialog = screen.getByRole("dialog", { name: peppyCopy.diagnostics_about });
     expect(dialog).toHaveTextContent(peppyCopy.diagnostics_auto_share_consent_cost);
-    expect(dialog).not.toHaveTextContent("Turn it off after testing.");
+    expect(document.getElementById("diagnostics-help-auto-share")).toHaveTextContent("Auto-share is on");
   });
 
   it("announces through the status region when Auto-share is turned off", async () => {
-    const bridge = bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, enabled: true, autoShareEnabled: true });
+    const bridge = bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, autoShareEnabled: true });
     await renderLoaded(bridge);
 
-    fireEvent.click(screen.getByRole("switch", { name: peppyCopy.diagnostics_auto_share }));
+    fireEvent.click(autoShare());
 
     await waitFor(() => expect(statusMessage()).toHaveTextContent(peppyCopy.diagnostics_auto_share_turned_off));
     expect(statusMessage()).toHaveAttribute("role", "status");
   });
 
   it("announces through the status region when Auto-share ends in the background", async () => {
-    const bridge = bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, enabled: true, autoShareEnabled: true });
+    const bridge = bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, autoShareEnabled: true });
     await renderLoaded(bridge);
-    bridge.get_diagnostics_state.mockResolvedValueOnce({ ...base, canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, enabled: true, autoShareEnabled: false });
+    bridge.get_diagnostics_state.mockResolvedValueOnce({ ...base, canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1, autoShareEnabled: false });
 
     await act(async () => { window.dispatchEvent(new Event("focus")); });
 
@@ -687,7 +742,7 @@ describe("DiagnosticsSettings", () => {
     expect(statusMessage()).toHaveAttribute("role", "status");
   });
 
-  it("returns focus to Send report when the report result is dismissed", async () => {
+  it("returns focus to Send report when the report result is done", async () => {
     const bridge = bridgeWith({ canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 1 });
     await renderLoaded(bridge);
     fireEvent.change(document.getElementById("diagnostics-report-topic")!, { target: { value: "other" } });
@@ -716,18 +771,19 @@ describe("DiagnosticsSettings", () => {
     expect(document.getElementById("diagnostics-report-copy-status")?.textContent).toBe("");
   });
 
-  it("shows the GitHub open failure without the privacy error", async () => {
+  it("shows the feedback open failure without the privacy error", async () => {
     const bridge = bridgeWith({ canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 1 });
     const openExternalUrl = vi.fn().mockRejectedValue(new Error("no browser"));
     render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} openExternalUrl={openExternalUrl} />);
-    await waitFor(() => expect(toggle()).toBeEnabled());
+    await waitFor(() => expect(screen.queryByText("Loading diagnostics…")).not.toBeInTheDocument());
     fireEvent.change(document.getElementById("diagnostics-report-topic")!, { target: { value: "sending" } });
     fireEvent.click(screen.getByRole("button", { name: peppyCopy.diagnostics_send_report }));
     await screen.findByText("PEPPY-23456789");
 
-    fireEvent.click(document.getElementById("diagnostics-report-github")!);
+    fireEvent.click(document.getElementById("diagnostics-report-feedback")!);
 
-    await waitFor(() => expect(document.getElementById("diagnostics-report-github-error")).toHaveTextContent(peppyCopy.diagnostics_report_github_open_failed));
+    await waitFor(() => expect(document.getElementById("diagnostics-feedback-error")).toHaveTextContent(peppyCopy.diagnostics_report_feedback_open_failed));
+    expect(document.getElementById("diagnostics-feedback-error")).toHaveAttribute("role", "alert");
     expect(document.getElementById("diagnostics-auto-share-privacy-error")).toBeNull();
   });
 
@@ -735,8 +791,8 @@ describe("DiagnosticsSettings", () => {
     const bridge = bridgeWith({ canSendReport: true, canAutoShare: true, ingestHost: "logs.example.test", retainedBytes: 1 });
     const openExternalUrl = vi.fn().mockRejectedValue(new Error("no browser"));
     render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} openExternalUrl={openExternalUrl} />);
-    await waitFor(() => expect(toggle()).toBeEnabled());
-    fireEvent.click(screen.getByRole("switch", { name: peppyCopy.diagnostics_auto_share }));
+    await waitFor(() => expect(screen.queryByText("Loading diagnostics…")).not.toBeInTheDocument());
+    fireEvent.click(autoShare());
 
     fireEvent.click(document.getElementById("diagnostics-auto-share-privacy-link")!);
 
@@ -744,11 +800,11 @@ describe("DiagnosticsSettings", () => {
     expect(document.getElementById("diagnostics-auto-share-dialog")).toContainElement(document.getElementById("diagnostics-auto-share-privacy-error"));
     expect(document.getElementById("diagnostics-auto-share-dialog")).toHaveAttribute("aria-describedby", "diagnostics-auto-share-disclosure");
     expect(document.getElementById("diagnostics-auto-share-privacy-error")).toHaveAttribute("role", "alert");
-    expect(document.getElementById("diagnostics-report-github-error")).toBeNull();
+    expect(document.getElementById("diagnostics-feedback-error")).toBeNull();
     expect(openExternalUrl).toHaveBeenCalledWith("https://peppy.pro/privacy");
 
     fireEvent.click(document.getElementById("diagnostics-auto-share-cancel")!);
-    fireEvent.click(screen.getByRole("switch", { name: peppyCopy.diagnostics_auto_share }));
+    fireEvent.click(autoShare());
     expect(document.getElementById("diagnostics-auto-share-privacy-error")).toBeNull();
   });
 
@@ -763,14 +819,14 @@ describe("DiagnosticsSettings", () => {
       Object.defineProperty(document, "visibilityState", { configurable: true, get: () => value });
     }
 
-    it("refreshes the size every 2 s while recording and visible", async () => {
+    it("refreshes the size every 2 s while the loaded section is visible", async () => {
       vi.useFakeTimers();
-      const bridge = bridgeWith({ enabled: true, retainedBytes: 0 });
+      const bridge = bridgeWith({ retainedBytes: 0 });
       render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
       await flush();
       expect(bridge.get_diagnostics_state).toHaveBeenCalledTimes(1);
 
-      bridge.get_diagnostics_state.mockResolvedValueOnce({ ...base, enabled: true, retainedBytes: 5 * 1024 });
+      bridge.get_diagnostics_state.mockResolvedValueOnce({ ...base, retainedBytes: 5 * 1024 });
       await act(async () => { vi.advanceTimersByTime(2_000); });
       await flush();
 
@@ -778,9 +834,10 @@ describe("DiagnosticsSettings", () => {
       expect(document.getElementById("diagnostics-size-value")?.textContent).toContain("5 KiB of 4 MiB used");
     });
 
-    it("does not poll while recording is off", async () => {
+    it("does not poll when the first load fails and no state has arrived", async () => {
       vi.useFakeTimers();
-      const bridge = bridgeWith({ enabled: false });
+      const bridge = bridgeWith();
+      bridge.get_diagnostics_state.mockRejectedValueOnce(rejectionError("other"));
       render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
       await flush();
 
@@ -790,7 +847,7 @@ describe("DiagnosticsSettings", () => {
 
     it("does not poll while the window is hidden and resumes when it is visible", async () => {
       vi.useFakeTimers();
-      const bridge = bridgeWith({ enabled: true });
+      const bridge = bridgeWith();
       setVisibility("hidden");
       try {
         render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
@@ -811,7 +868,7 @@ describe("DiagnosticsSettings", () => {
 
     it("stops polling when the section unmounts", async () => {
       vi.useFakeTimers();
-      const bridge = bridgeWith({ enabled: true });
+      const bridge = bridgeWith();
       const view = render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
       await flush();
       view.unmount();
@@ -822,7 +879,7 @@ describe("DiagnosticsSettings", () => {
 
     it("refreshes after an action even when an earlier poll never settles", async () => {
       vi.useFakeTimers();
-      const bridge = bridgeWith({ enabled: true, retainedBytes: 4096 });
+      const bridge = bridgeWith({ retainedBytes: 4096 });
       render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
       await flush();
       bridge.get_diagnostics_state.mockReturnValueOnce(new Promise<DiagnosticsState>(() => undefined));
@@ -838,7 +895,7 @@ describe("DiagnosticsSettings", () => {
 
     it("starts no second silent poll while one is unresolved", async () => {
       vi.useFakeTimers();
-      const bridge = bridgeWith({ enabled: true });
+      const bridge = bridgeWith();
       render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
       await flush();
       bridge.get_diagnostics_state.mockReturnValueOnce(new Promise<DiagnosticsState>(() => undefined));
@@ -852,7 +909,7 @@ describe("DiagnosticsSettings", () => {
 
     it("keeps the last values and shows nothing when a silent poll fails", async () => {
       vi.useFakeTimers();
-      const bridge = bridgeWith({ enabled: true, retainedBytes: 1024 });
+      const bridge = bridgeWith({ retainedBytes: 1024 });
       render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
       await flush();
       bridge.get_diagnostics_state.mockRejectedValueOnce(rejectionError("other"));
@@ -862,12 +919,11 @@ describe("DiagnosticsSettings", () => {
 
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       expect(document.getElementById("diagnostics-size-value")?.textContent).toContain("1 KiB of 4 MiB used");
-      expect(toggle()).toBeChecked();
     });
 
     it("does not poll while an export is running", async () => {
       vi.useFakeTimers();
-      const bridge = bridgeWith({ enabled: true, retainedBytes: 4096 });
+      const bridge = bridgeWith({ retainedBytes: 4096 });
       bridge.export_diagnostics_log.mockReturnValueOnce(new Promise<DiagnosticsExportResult>(() => undefined));
       render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
       await flush();
@@ -878,9 +934,9 @@ describe("DiagnosticsSettings", () => {
       expect(bridge.get_diagnostics_state).toHaveBeenCalledTimes(1);
     });
 
-    it("ignores a poll that started before a toggle when it resolves after the toggle", async () => {
+    it("ignores a poll that started before a clear when it resolves after the clear", async () => {
       vi.useFakeTimers();
-      const bridge = bridgeWith({ enabled: true, retainedBytes: 0 });
+      const bridge = bridgeWith({ retainedBytes: 4096 });
       render(<DiagnosticsSettings bridge={bridge as DiagnosticsBridge} />);
       await flush();
 
@@ -888,14 +944,14 @@ describe("DiagnosticsSettings", () => {
       bridge.get_diagnostics_state.mockReturnValueOnce(new Promise<DiagnosticsState>(resolve => { resolvePoll = resolve; }));
       await act(async () => { vi.advanceTimersByTime(2_000); });
 
-      bridge.set_diagnostics_enabled.mockResolvedValueOnce({ ...base, enabled: false, retainedBytes: 777 });
-      fireEvent.click(toggle());
+      bridge.clear_diagnostics_log.mockResolvedValueOnce({ ...base, retainedBytes: 777 });
+      fireEvent.click(document.getElementById("diagnostics-clear")!);
+      fireEvent.click(document.getElementById("diagnostics-clear-confirm")!);
       await flush();
       expect(document.getElementById("diagnostics-size-value")?.textContent).toContain("777 B of 4 MiB used");
 
-      await act(async () => resolvePoll({ ...base, enabled: true, retainedBytes: 1 }));
+      await act(async () => resolvePoll({ ...base, retainedBytes: 1 }));
       await flush();
-      expect(document.getElementById("diagnostics-recording-value")?.textContent).toBe("Off. Retained logs are still available.");
       expect(document.getElementById("diagnostics-size-value")?.textContent).toContain("777 B of 4 MiB used");
     });
   });

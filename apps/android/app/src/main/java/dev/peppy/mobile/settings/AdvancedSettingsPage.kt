@@ -31,11 +31,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun AdvancedSettingsPage(state: SettingsState, onBack: () -> Unit, isPlay: Boolean = false) {
+internal fun AdvancedSettingsPage(state: SettingsState, onBack: () -> Unit) {
     DetailPage(PageChrome(title = stringResource(R.string.peppy_settings_advanced), tag = "settings-advanced", onBack = onBack)) {
         ConnectionGroup(state)
         if (state.relayInAdvanced) CustomRelayGroup(state)
-        DiagnosticsSettings(unlocked = state.keysReady, isPlay = isPlay)
+        DiagnosticsSettings(unlocked = state.keysReady)
     }
 }
 

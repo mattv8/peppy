@@ -1,6 +1,8 @@
 package dev.peppy.mobile.diagnostics
 
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -8,6 +10,28 @@ import org.junit.rules.TemporaryFolder
 
 class DiagnosticsUploadSpoolTest {
     @get:Rule val temporaryFolder = TemporaryFolder()
+
+    @Test fun epochReadDoesNotWaitForSpoolWriterLock() {
+        val spool = DiagnosticsUploadSpool(temporaryFolder.newFolder())
+        val acquired = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val read = CountDownLatch(1)
+        val holder = Thread {
+            synchronized(spool) {
+                acquired.countDown()
+                release.await()
+            }
+        }
+        holder.start()
+        try {
+            assertTrue(acquired.await(2, TimeUnit.SECONDS))
+            Thread { spool.epoch(); read.countDown() }.start()
+            assertTrue("epoch read blocked by spool writer", read.await(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            holder.join()
+        }
+    }
 
     @Test fun persistsRotatesAcknowledgesAndClears() {
         val directory = temporaryFolder.newFolder()
@@ -78,6 +102,62 @@ class DiagnosticsUploadSpoolTest {
         spool.acknowledgeDrained(second.size)
         assertEquals(records, first + second)
         assertTrue(spool.peekBatch().isEmpty())
+    }
+
+    @Test fun entryCapturedWhileInactiveIsDroppedAfterGrant() {
+        val spool = DiagnosticsUploadSpool(temporaryFolder.newFolder())
+        val admitted = spool.epoch()
+        spool.setActive(true)
+        spool.appendEntries(listOf(SpoolEntry(record(1), admitted)))
+        assertTrue(spool.peekBatch().isEmpty())
+    }
+
+    @Test fun entriesCapturedUnderTheCurrentGrantAreSpooledTogether() {
+        val spool = DiagnosticsUploadSpool(temporaryFolder.newFolder())
+        spool.setActive(true)
+        val admitted = spool.epoch()
+        spool.appendEntries(listOf(SpoolEntry(record(1), admitted), SpoolEntry(record(2), admitted)))
+        assertEquals(listOf(record(1), record(2)), spool.peekBatch())
+    }
+
+    @Test fun stopAndRegrantDiscardEntriesQueuedUnderTheEarlierGrant() {
+        val spool = DiagnosticsUploadSpool(temporaryFolder.newFolder())
+        spool.setActive(true)
+        val queued = spool.epoch()
+        spool.setActive(false)
+        spool.setActive(true)
+        spool.appendEntries(listOf(SpoolEntry(record(1), queued)))
+        assertTrue(spool.peekBatch().isEmpty())
+        spool.appendEntries(listOf(SpoolEntry(record(2), spool.epoch())))
+        assertEquals(listOf(record(2)), spool.peekBatch())
+    }
+
+    @Test fun stopDiscardsEntriesCapturedUnderTheGrantEvenBeforeAppend() {
+        val spool = DiagnosticsUploadSpool(temporaryFolder.newFolder())
+        spool.setActive(true)
+        val queued = spool.epoch()
+        spool.setActive(false)
+        spool.appendEntries(listOf(SpoolEntry(record(1), queued)))
+        assertTrue(spool.peekBatch().isEmpty())
+    }
+
+    @Test fun clearRotatesTheEpochAndDiscardsPendingEntries() {
+        val spool = DiagnosticsUploadSpool(temporaryFolder.newFolder())
+        spool.setActive(true)
+        val queued = spool.epoch()
+        spool.clear()
+        spool.setActive(true)
+        spool.appendEntries(listOf(SpoolEntry(record(1), queued)))
+        assertTrue(spool.peekBatch().isEmpty())
+    }
+
+    @Test fun mixedBatchKeepsOnlyEntriesOfTheCurrentEpoch() {
+        val spool = DiagnosticsUploadSpool(temporaryFolder.newFolder())
+        spool.setActive(true)
+        val stale = spool.epoch()
+        spool.setActive(true)
+        spool.appendEntries(listOf(SpoolEntry(record(1), stale), SpoolEntry(record(2), spool.epoch())))
+        assertEquals(listOf(record(2)), spool.peekBatch())
     }
 
     private fun assertBatchWithinCaps(batch: List<String>) {

@@ -84,9 +84,8 @@ fn draft_trace_survives_the_recorder_export() {
         .any(|line| is_valid_record(line) && line.contains("trace=42 74=2 29=2 4=12")));
 }
 
-const COMMANDS: [&str; 6] = [
+const COMMANDS: [&str; 5] = [
     "get_diagnostics_state",
-    "set_diagnostics_enabled",
     "clear_diagnostics_log",
     "export_diagnostics_log",
     "send_diagnostics_report",
@@ -742,7 +741,6 @@ fn record_is_a_no_op_while_recording_is_off() {
 #[test]
 fn state_and_export_results_serialize_to_the_contract_shapes() {
     let state = DiagnosticsState {
-        enabled: true,
         retained_bytes: 10,
         limit_bytes: MAX_TOTAL_BYTES,
         dropped_events: 2,
@@ -752,11 +750,12 @@ fn state_and_export_results_serialize_to_the_contract_shapes() {
         can_auto_share: false,
         auto_share_enabled: false,
         auto_share_expires_at_ms: None,
+        oldest_event_at_ms: None,
+        newest_event_at_ms: None,
     };
     assert_eq!(
         serde_json::to_value(state).unwrap(),
         serde_json::json!({
-            "enabled": true,
             "retainedBytes": 10,
             "limitBytes": 4_194_304,
             "droppedEvents": 2,
@@ -766,6 +765,23 @@ fn state_and_export_results_serialize_to_the_contract_shapes() {
             "autoShareEnabled": false,
         })
     );
+    let anchored = DiagnosticsState {
+        retained_bytes: 10,
+        limit_bytes: MAX_TOTAL_BYTES,
+        dropped_events: 0,
+        storage_error: false,
+        can_send_report: false,
+        ingest_host: None,
+        can_auto_share: false,
+        auto_share_enabled: false,
+        auto_share_expires_at_ms: None,
+        oldest_event_at_ms: Some(1_000),
+        newest_event_at_ms: Some(2_000),
+    };
+    let value = serde_json::to_value(anchored).unwrap();
+    assert_eq!(value["oldestEventAtMs"], 1_000);
+    assert_eq!(value["newestEventAtMs"], 2_000);
+    assert!(value.get("enabled").is_none());
     let saved = DiagnosticsExportResult {
         outcome: ExportOutcome::Saved,
     };
