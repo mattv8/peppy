@@ -416,11 +416,14 @@ async fn run_owner_enrollment_smoke() {
     )
     .await;
     assert_eq!(attachment["result"]["isError"], false);
-    assert_eq!(attachment["result"]["content"][0]["type"], "image");
-    assert_eq!(attachment["result"]["content"][0]["mimeType"], "image/png");
+    let meta: serde_json::Value =
+        serde_json::from_str(attachment["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["status"], "ready");
+    assert_eq!(attachment["result"]["content"][1]["type"], "image");
+    assert_eq!(attachment["result"]["content"][1]["mimeType"], "image/png");
     assert_eq!(
         base64::engine::general_purpose::STANDARD
-            .decode(attachment["result"]["content"][0]["data"].as_str().unwrap())
+            .decode(attachment["result"]["content"][1]["data"].as_str().unwrap())
             .unwrap(),
         incoming_image_bytes
     );
@@ -1298,7 +1301,9 @@ async fn wait_for_public_attachment(
                 ),
             )
             .await;
-            if value["result"]["isError"] == false {
+            if value["result"]["isError"] == false
+                && value["result"]["content"][1]["type"] == "image"
+            {
                 return value;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
