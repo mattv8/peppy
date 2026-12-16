@@ -53,9 +53,16 @@ fn json_log_format(value: Option<&str>) -> bool {
     value == Some("json")
 }
 
+fn log_service_started(json: bool) {
+    if json {
+        tracing::info!("service.started");
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if json_log_format(std::env::var("PEPPY_LOG_FORMAT").ok().as_deref()) {
+    let json = json_log_format(std::env::var("PEPPY_LOG_FORMAT").ok().as_deref());
+    if json {
         tracing_subscriber::fmt()
             .with_env_filter("peppy_push_relay=info")
             .event_format(JsonEvent)
@@ -112,6 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
+    log_service_started(json);
     axum::serve(
         listener,
         app(state).into_make_service_with_connect_info::<SocketAddr>(),
@@ -122,22 +130,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn startup_event_is_json_only() {
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let output = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .event_format(super::JsonEvent)
+            .with_writer(move || capture.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            super::log_service_started(false);
+            super::log_service_started(true);
+        });
+        let bytes = output.0.lock().unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(value["level"], "INFO");
+        assert_eq!(value["target"], "peppy_push_relay");
+        assert_eq!(
+            value["fields"],
+            serde_json::json!({"message": "service.started"})
+        );
+        assert!(value["timestamp_ms"].as_u64().is_some());
+    }
+
     #[test]
     fn json_event_is_one_parseable_line_with_typed_fields() {
-        use std::io::Write;
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone)]
-        struct Capture(Arc<Mutex<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let capture = Capture(Arc::new(Mutex::new(Vec::new())));
         let output = capture.clone();
         let subscriber = tracing_subscriber::fmt()
