@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ExternalLink, Info, Modal } from "@peppy/desktop-ui";
 import type { DiagnosticCategory } from "@peppy/desktop-ui/bridge-contracts";
 import { formatCopy, peppyCopy } from "../generated/peppyCopy";
-import { diagnosticsUsagePercent, formatDiagnosticsSize } from "./diagnosticsDisplay";
+import { diagnosticsCapacityLevel, diagnosticsUsagePercent, formatDiagnosticsSize } from "./diagnosticsDisplay";
 import { useDiagnostics, type DiagnosticsBridge, type DiagnosticsErrorKind } from "./useDiagnostics";
 
 export { hasDiagnosticsBridge, type DiagnosticsBridge } from "./useDiagnostics";
@@ -138,67 +138,73 @@ export function DiagnosticsSettings({ bridge, browserHost = false, openExternalU
       <p>{locked ? peppyCopy.diagnostics_auto_share_consent_cost : "Verbose logging adds a little overhead. Turn it off after testing."}</p>
       <p>When the log is full, the oldest records are removed.</p>
       <p>Dropped events counts records Peppy could not save because the log was busy or unavailable.</p>
+      {remote && <p id="diagnostics-privacy-remote">{formatCopy(peppyCopy.diagnostics_privacy_remote, host!)}</p>}
     </Modal>}
     {!loaded && errorKind === null && <p id="diagnostics-loading" className="settings-note" role="status">Loading diagnostics…</p>}
-    <div id="diagnostics-enabled-group" data-setting="diagnostics-enabled" data-locked-by={locked ? "auto-share" : undefined}>
-      <div id="diagnostics-enabled-row" className="settings-control-row">
-        <label htmlFor="diagnostics-enabled">Verbose logging</label>
-        <span className="settings-switch">
-          <input
-            id="diagnostics-enabled"
-            type="checkbox"
-            role="switch"
-            aria-checked={state?.enabled === true || locked}
-            aria-describedby={["diagnostics-enabled-hint", locked && "diagnostics-enabled-locked-hint", errorKind === "setting" && "diagnostics-error"].filter(Boolean).join(" ")}
-            aria-busy={busy === "toggle" || undefined}
-            aria-disabled={actionsBusy || locked || undefined}
-            disabled={!loaded}
-            checked={state?.enabled === true || locked}
-            onChange={(event) => { if (!locked && !actionsBusy) void setRecording(event.target.checked); }}
-          />
-          <span aria-hidden />
-        </span>
+    <div id="diagnostics-overview">
+      <div id="diagnostics-controls">
+        <div id="diagnostics-enabled-group" data-setting="diagnostics-enabled" data-locked-by={locked ? "auto-share" : undefined}>
+          <div id="diagnostics-enabled-row" className="settings-control-row">
+            <label htmlFor="diagnostics-enabled">Verbose logging</label>
+            <span className="settings-switch">
+              <input
+                id="diagnostics-enabled"
+                type="checkbox"
+                role="switch"
+                aria-checked={state?.enabled === true || locked}
+                aria-describedby={["diagnostics-enabled-hint", locked && "diagnostics-enabled-locked-hint", errorKind === "setting" && "diagnostics-error"].filter(Boolean).join(" ")}
+                aria-busy={busy === "toggle" || undefined}
+                aria-disabled={actionsBusy || locked || undefined}
+                disabled={!loaded}
+                checked={state?.enabled === true || locked}
+                onChange={(event) => { if (!locked && !actionsBusy) void setRecording(event.target.checked); }}
+              />
+              <span aria-hidden />
+            </span>
+          </div>
+          <p id="diagnostics-enabled-hint" className="settings-field-hint">Records typing and connection events on this computer for troubleshooting.</p>
+          {locked && <p id="diagnostics-enabled-locked-hint" className="settings-field-hint">{peppyCopy.diagnostics_verbose_locked_hint}</p>}
+          {errorInSetting && errorNode}
+        </div>
+        {autoShare && <div id="diagnostics-auto-share-group" data-setting="diagnostics-auto-share">
+          <div id="diagnostics-auto-share-row" className="settings-control-row">
+            <label htmlFor="diagnostics-auto-share">{peppyCopy.diagnostics_auto_share}</label>
+            <span className="settings-switch"><input id="diagnostics-auto-share" ref={autoShareRef} type="checkbox" role="switch"
+              checked={locked} aria-checked={locked} aria-haspopup={!locked ? "dialog" : undefined} aria-busy={busy === "autoShare" || undefined}
+              aria-disabled={actionsBusy || undefined} aria-describedby={`diagnostics-auto-share-hint${errorInAutoShare ? " diagnostics-error" : ""}`}
+              onChange={() => { if (!actionsBusy) { if (locked) void setAutoShare(false); else openConsent(); } }} /><span aria-hidden /></span>
+          </div>
+          <p id="diagnostics-auto-share-hint" className="settings-field-hint" data-auto-share-expires-at={expiry}>{locked ? (date ? formatCopy(peppyCopy.diagnostics_auto_share_active_until, date) : peppyCopy.diagnostics_auto_share_on) : formatCopy(peppyCopy.diagnostics_auto_share_hint_off, host!)}</p>
+          {errorInAutoShare && errorNode}
+        </div>}
       </div>
-      <p id="diagnostics-enabled-hint" className="settings-field-hint">Records typing and connection events on this computer for troubleshooting.</p>
-      {locked && <p id="diagnostics-enabled-locked-hint" className="settings-field-hint">{peppyCopy.diagnostics_verbose_locked_hint}</p>}
-      {errorInSetting && errorNode}
-    </div>
-    {autoShare && <div id="diagnostics-auto-share-group" data-setting="diagnostics-auto-share">
-      <div id="diagnostics-auto-share-row" className="settings-control-row">
-        <label htmlFor="diagnostics-auto-share">{peppyCopy.diagnostics_auto_share}</label>
-        <span className="settings-switch"><input id="diagnostics-auto-share" ref={autoShareRef} type="checkbox" role="switch"
-          checked={locked} aria-checked={locked} aria-haspopup={!locked ? "dialog" : undefined} aria-busy={busy === "autoShare" || undefined}
-          aria-disabled={actionsBusy || undefined} aria-describedby={`diagnostics-auto-share-hint${errorInAutoShare ? " diagnostics-error" : ""}`}
-          onChange={() => { if (!actionsBusy) { if (locked) void setAutoShare(false); else openConsent(); } }} /><span aria-hidden /></span>
+      <div id="diagnostics-local-log">
+        {state && <dl id="diagnostics-status" data-diagnostics-status>
+          <div id="diagnostics-size-row">
+            <dt>Retained log size</dt>
+            <dd id="diagnostics-size-value">
+              {formatCopy(peppyCopy.attachment_storage_used_of_limit, formatDiagnosticsSize(state.retainedBytes), formatDiagnosticsSize(state.limitBytes))}
+              {state.limitBytes > 0 && <div id="diagnostics-size-bar" aria-hidden="true" data-capacity={diagnosticsCapacityLevel(state.retainedBytes, state.limitBytes)}><span style={{ width: `${diagnosticsUsagePercent(state.retainedBytes, state.limitBytes)}%` }} /></div>}
+            </dd>
+          </div>
+          <div id="diagnostics-recording-row">
+            <dt>Recording</dt>
+            <dd id="diagnostics-recording-value">{recordingLabel}</dd>
+          </div>
+          <div id="diagnostics-dropped-row">
+            <dt>Dropped events</dt>
+            <dd id="diagnostics-dropped-value">{state.droppedEvents}</dd>
+          </div>
+        </dl>}
+        <p id="diagnostics-privacy" className="settings-field-hint">{peppyCopy.diagnostics_privacy}</p>
+        {errorInGeneral && errorNode}
+        <div id="diagnostics-actions">
+          <button id="diagnostics-export" type="button" className="secondary-button" disabled={!loaded || !hasRetained} aria-disabled={actionsBusy || undefined} aria-busy={busy === "export" || undefined} onClick={() => void exportLog()}>Export log</button>
+          <button id="diagnostics-clear" ref={clearButtonRef} type="button" className="secondary-button" aria-haspopup="dialog" disabled={!loaded || !hasRetained} aria-disabled={actionsBusy || undefined} aria-busy={busy === "clear" || undefined} onClick={() => { if (!actionsBusy) setClearOpen(true); }}>Clear logs</button>
+          {errorKind === "load" && <button id="diagnostics-retry" type="button" className="secondary-button" onClick={retryLoad}>Try again</button>}
+          <p id="diagnostics-status-message" role="status">{statusText}</p>
+        </div>
       </div>
-      <p id="diagnostics-auto-share-hint" className="settings-field-hint" data-auto-share-expires-at={expiry}>{locked ? (date ? formatCopy(peppyCopy.diagnostics_auto_share_active_until, date) : peppyCopy.diagnostics_auto_share_on) : formatCopy(peppyCopy.diagnostics_auto_share_hint_off, host!)}</p>
-      {errorInAutoShare && errorNode}
-    </div>}
-    {state && <dl id="diagnostics-status" data-diagnostics-status>
-      <div id="diagnostics-recording-row">
-        <dt>Recording</dt>
-        <dd id="diagnostics-recording-value">{recordingLabel}</dd>
-      </div>
-      <div id="diagnostics-size-row">
-        <dt>Retained log size</dt>
-        <dd id="diagnostics-size-value">
-          {formatCopy(peppyCopy.attachment_storage_used_of_limit, formatDiagnosticsSize(state.retainedBytes), formatDiagnosticsSize(state.limitBytes))}
-          {state.limitBytes > 0 && <div id="diagnostics-size-bar" aria-hidden="true"><span style={{ width: `${diagnosticsUsagePercent(state.retainedBytes, state.limitBytes)}%` }} /></div>}
-        </dd>
-      </div>
-      <div id="diagnostics-dropped-row">
-        <dt>Dropped events</dt>
-        <dd id="diagnostics-dropped-value">{state.droppedEvents}</dd>
-      </div>
-    </dl>}
-    <p id="diagnostics-privacy" className="settings-field-hint">{peppyCopy.diagnostics_privacy}</p>
-    {remote && <p id="diagnostics-privacy-remote" className="settings-field-hint">{formatCopy(peppyCopy.diagnostics_privacy_remote, host!)}</p>}
-    {errorInGeneral && errorNode}
-    <div id="diagnostics-actions">
-      <button id="diagnostics-export" type="button" className="secondary-button" disabled={!loaded || !hasRetained} aria-disabled={actionsBusy || undefined} aria-busy={busy === "export" || undefined} onClick={() => void exportLog()}>Export log</button>
-      <button id="diagnostics-clear" ref={clearButtonRef} type="button" className="secondary-button" aria-haspopup="dialog" disabled={!loaded || !hasRetained} aria-disabled={actionsBusy || undefined} aria-busy={busy === "clear" || undefined} onClick={() => { if (!actionsBusy) setClearOpen(true); }}>Clear logs</button>
-      {errorKind === "load" && <button id="diagnostics-retry" type="button" className="secondary-button" onClick={retryLoad}>Try again</button>}
-      <p id="diagnostics-status-message" role="status">{statusText}</p>
     </div>
     {remote && <div id="diagnostics-report" data-settings-subsection="diagnostics-report">
       <h3 id="diagnostics-report-title">{peppyCopy.diagnostics_send_report_title}</h3>
@@ -206,7 +212,7 @@ export function DiagnosticsSettings({ bridge, browserHost = false, openExternalU
       <form id="diagnostics-report-form" data-diagnostics-form="report" noValidate aria-labelledby="diagnostics-report-title" aria-describedby="diagnostics-report-disclosure" onSubmit={event => { event.preventDefault(); void submitReport(); }}>
         <div id="diagnostics-report-topic-field" className="settings-field"><label htmlFor="diagnostics-report-topic">{peppyCopy.diagnostics_report_topic}</label>
           <select id="diagnostics-report-topic" name="category" ref={topicRef} value={category} data-diagnostics-category={category} disabled={actionsBusy} aria-invalid={topicError || undefined} aria-describedby={topicError ? "diagnostics-report-topic-error" : undefined} onChange={event => { setCategory(event.target.value as DiagnosticCategory | ""); setTopicError(false); }}>
-            <option value="" />{CATEGORIES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+            <option value="">{peppyCopy.diagnostics_report_topic_placeholder}</option>{CATEGORIES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
           </select>
           {topicError && <p id="diagnostics-report-topic-error" className="settings-error" role={alertRole("topic")}>{peppyCopy.diagnostics_report_topic_required}</p>}
         </div>
