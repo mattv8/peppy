@@ -135,7 +135,7 @@ jobs:
           node-version-file: .node-version
       - run: npm install --global corepack@0.36.0
       - run: corepack enable && pnpm install --frozen-lockfile --filter @peppy/desktop --ignore-scripts
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
           components: rustfmt
@@ -219,7 +219,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify Gradle wrapper binaries
-        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - name: Lint GitHub Actions workflows
         run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 && "$(go env GOPATH)/bin/actionlint" .github/workflows/*.yml
       - name: Audit GitHub Actions workflows
@@ -239,7 +239,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
           components: rustfmt, clippy
@@ -384,7 +384,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - run: bash .github/scripts/remove-unpinned-rust-toolchains.sh 1.98.1
@@ -442,7 +442,7 @@ jobs:
         with:
           name: desktop-dist-${{ github.sha }}
           path: apps/desktop/dist
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - run: bash .github/scripts/remove-unpinned-rust-toolchains.sh 1.98.1
@@ -511,7 +511,7 @@ jobs:
         with:
           name: desktop-dist-${{ github.sha }}
           path: apps/desktop/dist
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - run: bash .github/scripts/remove-unpinned-rust-toolchains.sh 1.98.1
@@ -629,7 +629,7 @@ jobs:
           "$RUNNER_TEMP/installer-tests/bin/python" -m pip install --require-hashes --only-binary=:all: -r packaging/macos/dmg/requirements.txt
           PYTHONPATH=packaging/macos/dmg "$RUNNER_TEMP/installer-tests/bin/python" -m unittest discover -s packaging/macos/dmg/tests
           python3 packaging/windows/installer/tests/test_installer_assets.py
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
           components: rustfmt, clippy
@@ -697,7 +697,7 @@ jobs:
         with:
           name: desktop-dist-${{ github.sha }}
           path: apps/desktop/dist
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - run: bash .github/scripts/remove-unpinned-rust-toolchains.sh 1.98.1
@@ -820,7 +820,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.98.1
       - run: bash .github/scripts/remove-unpinned-rust-toolchains.sh 1.98.1
