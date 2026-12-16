@@ -849,6 +849,7 @@
     <string name="peppy_diagnostics_send_report_empty">No log to send yet. Turn on Verbose logging, then repeat the problem.</string>
     <string name="peppy_diagnostics_send_report">Send report</string>
     <string name="peppy_diagnostics_report_topic">What went wrong?</string>
+    <string name="peppy_diagnostics_report_topic_placeholder">Choose a topic</string>
     <string name="peppy_diagnostics_report_topic_required">Choose what went wrong first.</string>
     <string name="peppy_diagnostics_category_sending">Sending messages</string>
     <string name="peppy_diagnostics_category_receiving">Receiving messages</string>
