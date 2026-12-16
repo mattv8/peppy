@@ -4,7 +4,6 @@ import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
-import android.net.Uri
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -17,7 +16,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -49,11 +47,9 @@ class DiagnosticsSettingsRemoteTest {
     private fun string(id: Int): String = context.getString(id)
 
     private fun remoteState(
-        enabled: Boolean = false,
         bytes: Long = 1024,
         autoShareEnabled: Boolean = false,
     ) = DiagnosticsState(
-        enabled = enabled,
         bytes = bytes,
         canSendReport = true,
         ingestHost = HOST,
@@ -65,8 +61,6 @@ class DiagnosticsSettingsRemoteTest {
     private fun setSettings(
         state: DiagnosticsState,
         unlocked: Boolean = true,
-        isPlay: Boolean = false,
-        appVersion: String = "",
         onAutoShareChanged: suspend (Boolean) -> Unit = {},
         onSendReport: suspend (DiagnosticReportCategory) -> DiagnosticsReportResult? = { null },
         hostContext: Context? = null,
@@ -80,12 +74,9 @@ class DiagnosticsSettingsRemoteTest {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     DiagnosticsSettingsContent(
                         state = state,
-                        onEnabledChanged = {},
-                        onShare = {},
+                        onSave = {},
                         onClear = {},
                         unlocked = unlocked,
-                        isPlay = isPlay,
-                        appVersion = appVersion,
                         onAutoShareChanged = onAutoShareChanged,
                         onSendReport = onSendReport,
                     )
@@ -122,7 +113,8 @@ class DiagnosticsSettingsRemoteTest {
     fun communityBuildHidesRemoteControls() {
         setSettings(DiagnosticsState(bytes = 1024))
 
-        compose.onNodeWithTag("diagnostics-verbose-sync-logging").assertIsDisplayed()
+        compose.onNodeWithTag("diagnostics-verbose-sync-logging").assertDoesNotExist()
+        compose.onNodeWithTag("diagnostics-feedback-without-logs").assertExists()
         compose.onNodeWithTag("diagnostics-auto-share").assertDoesNotExist()
         compose.onNodeWithTag("diagnostics-privacy-remote-text").assertDoesNotExist()
         compose.onNodeWithTag("diagnostics-send-report-row").assertDoesNotExist()
@@ -156,11 +148,10 @@ class DiagnosticsSettingsRemoteTest {
     }
 
     @Test
-    fun activeAutoShareLocksVerboseLoggingAndChangesClearWarning() {
-        setSettings(remoteState(enabled = true, autoShareEnabled = true))
+    fun activeAutoShareChangesClearWarning() {
+        setSettings(remoteState(autoShareEnabled = true))
 
-        compose.onNodeWithTag("diagnostics-verbose-sync-logging").assertIsNotEnabled()
-        assertEquals(string(R.string.peppy_diagnostics_verbose_locked_hint), textOf("diagnostics-verbose-sync-logging-subtitle"))
+        compose.onNodeWithTag("diagnostics-verbose-sync-logging").assertDoesNotExist()
 
         compose.onNodeWithTag("diagnostics-clear-logs").performScrollTo().performClick()
         compose.onNodeWithTag("diagnostics-clear-confirmation", useUnmergedTree = true).assertExists()
@@ -180,7 +171,7 @@ class DiagnosticsSettingsRemoteTest {
     fun lockedScreenStillAllowsTurningAutoShareOff() {
         val calls = mutableListOf<Boolean>()
         setSettings(
-            remoteState(enabled = true, autoShareEnabled = true),
+            remoteState(autoShareEnabled = true),
             unlocked = false,
             onAutoShareChanged = { calls += it },
         )
@@ -196,6 +187,35 @@ class DiagnosticsSettingsRemoteTest {
 
         compose.onNodeWithTag("diagnostics-send-report-row-button").performScrollTo().assertIsNotEnabled()
         compose.onNodeWithTag("diagnostics-send-report-empty").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("diagnostics-feedback-without-logs").performScrollTo().assertIsEnabled()
+    }
+
+    @Test
+    fun feedbackWithoutLogsUsesBareUrlWhenIngestIsUnavailable() {
+        var opened: String? = null
+        setSettings(DiagnosticsState(), uriHandler = object : UriHandler {
+            override fun openUri(uri: String) { opened = uri }
+        })
+        compose.onNodeWithTag("diagnostics-feedback-without-logs").performScrollTo().performClick()
+        assertEquals("https://peppy.pro/feedback", opened)
+    }
+
+    @Test
+    fun feedbackWithoutLogsDescribesBrowserOpen() {
+        setSettings(DiagnosticsState())
+        compose.onNodeWithTag("diagnostics-feedback-without-logs").performScrollTo()
+        assertTrue(contentDescriptionOf("diagnostics-feedback-without-logs").contains(string(R.string.peppy_about_opens_in_browser)))
+    }
+
+    @Test
+    fun coverageAppearsOnlyForKnownEndpoints() {
+        var state by mutableStateOf(DiagnosticsState(bytes = 1024))
+        compose.setContent {
+            DiagnosticsSettingsContent(state = state, onSave = {}, onClear = {})
+        }
+        compose.onNodeWithTag("diagnostics-log-coverage").assertDoesNotExist()
+        state = state.copy(oldestEventAtMs = 1_000L, newestEventAtMs = 2_000L)
+        compose.onNodeWithTag("diagnostics-log-coverage").assertExists()
     }
 
     @Test
@@ -236,18 +256,18 @@ class DiagnosticsSettingsRemoteTest {
     }
 
     @Test
-    fun githubUrlCarriesPlatformVersionAndReferenceForPlayAndApk() {
-        val play = Uri.parse(buildDiagnosticsGithubUrl("PEPPY-23456789", isPlay = true, appVersion = "1.2.3"))
-        assertEquals("https", play.scheme)
-        assertEquals("github.com", play.host)
-        assertEquals("/mattv8/peppy/issues/new", play.path)
-        assertEquals("beta-feedback.yml", play.getQueryParameter("template"))
-        assertEquals("Android (Google Play)", play.getQueryParameter("platform"))
-        assertEquals("1.2.3", play.getQueryParameter("app-version"))
-        assertEquals("Diagnostic reference: PEPPY-23456789\n\n", play.getQueryParameter("what-happened"))
-
-        val apk = Uri.parse(buildDiagnosticsGithubUrl("PEPPY-23456789", isPlay = false, appVersion = "1.2.3"))
-        assertEquals("Android (GitHub APK)", apk.getQueryParameter("platform"))
+    fun reportFeedbackOpensOnlyTheValidatedReference() {
+        var opened: String? = null
+        setSettings(
+            remoteState(),
+            uriHandler = object : UriHandler {
+                override fun openUri(uri: String) { opened = uri }
+            },
+            onSendReport = { DiagnosticsReportResult("PEPPY-23456789", 3) },
+        )
+        sendReportFromSheet()
+        compose.onNodeWithTag("diagnostics-report-feedback").performScrollTo().performClick()
+        assertEquals("https://peppy.pro/feedback#report=PEPPY-23456789", opened)
     }
 
     @Test
@@ -259,7 +279,7 @@ class DiagnosticsSettingsRemoteTest {
     }
 
     @Test
-    fun missingBrowserShowsInlineGithubErrorInsteadOfCrashing() {
+    fun missingBrowserShowsInlineFeedbackErrorInsteadOfCrashing() {
         val missingBrowser = object : UriHandler {
             override fun openUri(uri: String) {
                 throw ActivityNotFoundException()
@@ -272,11 +292,11 @@ class DiagnosticsSettingsRemoteTest {
         )
         sendReportFromSheet()
 
-        compose.onNodeWithTag("diagnostics-report-github").performScrollTo()
-        assertTrue(contentDescriptionOf("diagnostics-report-github").contains(string(R.string.peppy_about_opens_in_browser)))
-        compose.onNodeWithTag("diagnostics-report-github").performClick()
+        compose.onNodeWithTag("diagnostics-report-feedback").performScrollTo()
+        assertTrue(contentDescriptionOf("diagnostics-report-feedback").contains(string(R.string.peppy_about_opens_in_browser)))
+        compose.onNodeWithTag("diagnostics-report-feedback").performClick()
 
-        compose.onNodeWithTag("diagnostics-report-github-error").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("diagnostics-report-feedback-error").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("diagnostics-report-result").assertExists()
     }
 
@@ -325,8 +345,7 @@ class DiagnosticsSettingsRemoteTest {
                 if (mounted) {
                     DiagnosticsSettingsContent(
                         state = state,
-                        onEnabledChanged = {},
-                        onShare = {},
+                        onSave = {},
                         onClear = {},
                         onSendReport = { null },
                         onDismissUploadError = {
@@ -368,8 +387,7 @@ class DiagnosticsSettingsRemoteTest {
                 if (mounted) {
                     DiagnosticsSettingsContent(
                         state = state,
-                        onEnabledChanged = {},
-                        onShare = {},
+                        onSave = {},
                         onClear = {},
                         onSendReport = { null },
                         onDismissUploadError = {

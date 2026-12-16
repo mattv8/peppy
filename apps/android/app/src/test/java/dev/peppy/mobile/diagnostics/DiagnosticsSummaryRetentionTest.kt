@@ -1,5 +1,6 @@
 package dev.peppy.mobile.diagnostics
 
+import android.app.Application
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
@@ -10,13 +11,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestRule
 import org.junit.runner.RunWith
+import org.junit.runners.model.Statement
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+// Keep PeppyApplication's startup recorder and rollup out of the fixture's log files.
+@Config(sdk = [34], application = Application::class)
 class DiagnosticsSummaryRetentionTest {
     private val context = ApplicationProvider.getApplicationContext<android.content.Context>()
     private val retainedDirectory = File(context.noBackupFilesDir, "diagnostics")
@@ -26,6 +31,22 @@ class DiagnosticsSummaryRetentionTest {
     private val detailCurrent = File(retainedDirectory, "current.log")
     private val detailPrevious = File(retainedDirectory, "previous.log")
     private var exportedFile = File(shareDirectory, "unexported")
+
+    // Supply summary records explicitly; exports must not flush a rollup inherited from another test.
+    @get:Rule
+    val isolateSyncDiagnostics = TestRule { base, _ ->
+        object : Statement() {
+            override fun evaluate() {
+                SyncDiagnostics.withTestConfiguration(
+                    enabled = false,
+                    clock = { 0L },
+                    cpuMs = { 0L },
+                    sink = {},
+                    block = base::evaluate,
+                )
+            }
+        }
+    }
 
     @After fun cleanUp() {
         retainedDirectory.deleteRecursively()

@@ -36,9 +36,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal data class DiagnosticsState(
-    val enabled: Boolean = false,
     val bytes: Long = 0,
     val dropped: Long = 0,
+    val oldestEventAtMs: Long? = null,
+    val newestEventAtMs: Long? = null,
     val busy: Boolean = false,
     val error: DiagnosticsError? = null,
     val canSendReport: Boolean = false,
@@ -170,10 +171,11 @@ internal object DiagnosticsController {
     private val activeOperations = AtomicLong()
     /** Serializes grant, upload, clear and lifecycle work. Wipes from non-suspending callers use [autoShareEpoch] instead. */
     private val autoShareLock = Mutex()
+    private val removalLock = Mutex()
+    @Volatile private var removalPending = false
+    private val removalGeneration = AtomicLong()
     private val autoShareEpoch = AtomicLong()
     private val activeExpiresAtMs = AtomicLong()
-    /** Bumped by each Verbose toggle and Auto-share grant, so a deferred expiry wipe can tell whether the user acted since. */
-    private val verboseGeneration = AtomicLong(0L)
     private var expiryJob: Job? = null
     /** Orders a grant write against a concurrent wipe, so a wipe never leaves a grant it did not see. */
     private val epochMonitor = Any()
@@ -185,8 +187,11 @@ internal object DiagnosticsController {
         if (services != null) return
         val app = context.applicationContext
         val spool = DiagnosticsUploadSpool(app)
-        val log = DiagnosticsLog(app, spool = spool) { bytes, dropped, error ->
-            mutableState.update { state -> state.copy(bytes = bytes, dropped = dropped, error = error ?: state.error) }
+        lateinit var log: DiagnosticsLog
+        log = DiagnosticsLog(app, spool = spool) { bytes, dropped, error ->
+            val range = log.retainedTimeRangeMs()
+            mutableState.update { state -> state.copy(bytes = bytes, dropped = dropped,
+                oldestEventAtMs = range?.first, newestEventAtMs = range?.second, error = error ?: state.error) }
         }
         install(
             Services(
@@ -206,6 +211,7 @@ internal object DiagnosticsController {
         )
         // Keystore and gateway reads may be slow, so startup restoration runs off the caller's thread.
         scope.launch {
+            if (removalPending) retryDeviceRemoval(services ?: return@launch)
             restoreAutoShare()
             refreshEnrollment()
         }
@@ -230,6 +236,7 @@ internal object DiagnosticsController {
         install(Services(preferences, log, spool, grantStore, transport, configuredIngestUrl, enrolledContextProvider,
             { enrolledContextProvider().let { if (it.first) it.third?.first else null } }, scheduler, nowMs,
             revocationStore, CoroutineScope(SupervisorJob() + expiryDispatcher)))
+        if (removalPending) scope.launch { services?.let { retryDeviceRemoval(it) } }
         restoreAutoShare()
         refreshEnrollment()
     }
@@ -238,16 +245,21 @@ internal object DiagnosticsController {
         services?.expiryScope?.cancel()
         expiryJob = null
         activeExpiresAtMs.set(0L)
-        autoShareDisabled = false
+        removalPending = runCatching { next.preferences.removalPending() }.getOrDefault(true)
+        autoShareDisabled = removalPending
         services = next
         nextAllowedFlushMs = 0
         backoffStep = 0
+        next.spool.setActive(false)
         val ingestHost = parseDiagnosticsIngestUrl(next.configuredIngestUrl)?.hostDisplay
-        val enabled = next.preferences.enabled()
-        mutableState.value = DiagnosticsState(enabled = enabled, ingestHost = ingestHost, canSendReport = ingestHost != null)
-        SyncDiagnostics.configureRuntime(enabled) { line -> next.log.record(line) }
+        mutableState.value = DiagnosticsState(ingestHost = ingestHost, canSendReport = ingestHost != null && !removalPending,
+            error = if (removalPending) DiagnosticsError.CLEAR else null)
+        SyncDiagnostics.configureRuntime(true) { line ->
+            enforceExpiryIfDue()
+            next.log.record(line)
+        }
         next.log.initialize()
-        if (enabled) next.log.setEnabled(true)
+        next.log.setEnabled(true)
     }
 
     private fun enrollmentContext(context: Context): EnrollmentContext {
@@ -256,14 +268,16 @@ internal object DiagnosticsController {
         return Triple(status.enrolled, status.sharedKeysReady, credential?.let { it.origin to it.bearerToken })
     }
 
-    /** Startup: a valid grant keeps Verbose logging locked on; an expired grant is wiped and Verbose turns off. */
+    /** Restore only a grant with a matching consent binding and no contradictory legacy marker. */
     private fun restoreAutoShare(): Unit = synchronized(epochMonitor) {
         val s = services ?: return
+        if (removalPending) return
         val grant = s.grantStore.read() ?: run {
             if (s.preferences.autoShareStreamId() != null) turnAutoShareOff(s)
             return
         }
-        if (autoShareDisabled || !s.preferences.enabled() || s.preferences.autoShareStreamId() != grant.streamId ||
+        if (autoShareDisabled || s.enrolledOrigin() != HOSTED_ORIGIN || !s.preferences.legacyAllowsAutoShare() ||
+            s.preferences.autoShareStreamId() != grant.streamId ||
             s.revocationStore.isRevoked(grant.streamId) ||
             !validGrant(s, grant.ingestUrl, grant.expiresAtMs)) {
             turnAutoShareOff(s)
@@ -282,39 +296,22 @@ internal object DiagnosticsController {
     fun refreshEnrollmentContext(enrolledOrigin: String?) {
         enforceExpiryIfDue()
         mutableState.update { state ->
-            val hasIngest = state.ingestHost != null
+            val hasIngest = state.ingestHost != null && !removalPending
             state.copy(canSendReport = hasIngest, canAutoShare = hasIngest && enrolledOrigin == HOSTED_ORIGIN)
-        }
-    }
-
-    fun setEnabled(enabled: Boolean) {
-        // Held with the expiry wipe, so a toggle and the wipe's preference commit can never interleave: the later one wins.
-        // Nothing called from here waits on epochMonitor: runtime config is a volatile write and the log hands off asynchronously.
-        synchronized(epochMonitor) {
-            val s = services ?: return
-            // Verbose logging stays locked on while Auto-share is active; turning Auto-share off is the only release.
-            if (!enabled && mutableState.value.autoShareEnabled) return
-            verboseGeneration.incrementAndGet()
-            if (enabled || s.preferences.enabled()) s.preferences.setEnabled(enabled)
-            exportGeneration.incrementAndGet()
-            exportUri = null
-            mutableState.update { it.copy(enabled = enabled, error = null) }
-            SyncDiagnostics.configureRuntime(enabled) { line ->
-                if (enforceExpiryIfDue()) return@configureRuntime
-                s.log.record(line)
-            }
-            s.log.setEnabled(enabled)
         }
     }
 
     suspend fun export(): Uri? {
         val activeLog = services?.log ?: return null
+        if (removalPending) return null
         val requestGeneration = exportGeneration.get()
         beginOperation()
         return try {
             val uri = activeLog.export()
-            if (requestGeneration != exportGeneration.get()) return null
-            exportUri = uri
+            synchronized(epochMonitor) {
+                if (removalPending || requestGeneration != exportGeneration.get()) return null
+                exportUri = uri
+            }
             mutableState.update { it.copy(error = if (uri == null) DiagnosticsError.EXPORT else null) }
             uri
         } catch (error: CancellationException) {
@@ -333,9 +330,14 @@ internal object DiagnosticsController {
      */
     suspend fun sendReport(category: DiagnosticReportCategory): DiagnosticsReportResult? {
         val s = services ?: return null
+        if (removalPending) return null
+        val generation = exportGeneration.get()
         beginOperation()
         return try {
-            withContext(Dispatchers.IO) { uploadReport(s, category) }
+            val result = withContext(Dispatchers.IO) { uploadReport(s, category) }
+            synchronized(epochMonitor) {
+                if (removalPending || generation != exportGeneration.get()) null else result
+            }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
@@ -346,8 +348,10 @@ internal object DiagnosticsController {
     }
 
     private suspend fun uploadReport(s: Services, category: DiagnosticReportCategory): DiagnosticsReportResult? {
+        val generation = exportGeneration.get()
         val endpoint = parseDiagnosticsIngestUrl(s.configuredIngestUrl) ?: return reportFailed()
         val lines = s.log.readRetainedReportLines()
+        if (removalPending || generation != exportGeneration.get()) return null
         if (lines.isEmpty()) return reportFailed()
         val reportId = generateReportId()
         val payload = serializeBoundedGzipped(
@@ -359,10 +363,24 @@ internal object DiagnosticsController {
             kind = DiagnosticsOtlpKind.Report(reportId, category),
             nowEpochNanos = s.nowMs() * NANOS_PER_MILLI,
         )
-        val status = s.transport.uploadReport(endpoint.baseUrl, payload.gzipBytes)
-        if (status !in 200..299) return reportFailed()
-        mutableState.update { it.copy(error = null) }
-        return DiagnosticsReportResult(reportId, payload.emittedEvents)
+        val status = try {
+            s.transport.uploadReport(endpoint.baseUrl, payload.gzipBytes) {
+                !removalPending && generation == exportGeneration.get()
+            }
+        } catch (error: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw error
+            if (removalPending || generation != exportGeneration.get()) return null
+            throw error
+        } catch (error: Exception) {
+            if (removalPending || generation != exportGeneration.get()) return null
+            throw error
+        }
+        return synchronized(epochMonitor) {
+            if (removalPending || generation != exportGeneration.get()) return@synchronized null
+            if (status !in 200..299) return@synchronized reportFailed()
+            mutableState.update { it.copy(error = null) }
+            DiagnosticsReportResult(reportId, payload.emittedEvents)
+        }
     }
 
     private fun reportFailed(): DiagnosticsReportResult? {
@@ -371,8 +389,7 @@ internal object DiagnosticsController {
     }
 
     /**
-     * Turns Auto-share on (mints a 7-day grant and locks Verbose logging on) or off (wipes the grant and spool and
-     * turns Verbose logging off). Turning it on needs an unlocked, enrolled hosted account; turning it off always works.
+     * Turns Auto-share on with a 7-day grant or off by wiping the grant and spool. Local recording continues.
      */
     suspend fun setAutoShare(context: Context, enabled: Boolean): Boolean = withContext(Dispatchers.IO) {
         initialize(context)
@@ -396,6 +413,7 @@ internal object DiagnosticsController {
     }
 
     private suspend fun enableAutoShare(s: Services): Boolean {
+        if (removalPending) return autoShareFailed()
         val epoch = autoShareEpoch.get()
         val (enrolled, keysReady, origin) = withContext(Dispatchers.IO) { s.enrollment() }
         if (!enrolled || !keysReady || origin == null || origin.first != HOSTED_ORIGIN) return autoShareFailed()
@@ -408,16 +426,15 @@ internal object DiagnosticsController {
         }
         if (!validGrant(s, minted.ingestUrl, expiresAtMs)) return autoShareFailed()
         synchronized(epochMonitor) {
-            if (autoShareEpoch.get() != epoch || s.enrollment() != Triple(enrolled, keysReady, origin)) return false
+            if (removalPending || autoShareEpoch.get() != epoch || s.enrollment() != Triple(enrolled, keysReady, origin)) return false
             try {
                 if (runCatching { s.spool.clear() }.isFailure) return autoShareFailed()
                 val grant = DiagnosticsStoredGrant(minted.grantToken, expiresAtMs, UUID.randomUUID().toString(), ingest.baseUrl)
                 s.grantStore.write(grant)
-                if (!s.preferences.commitAutoShareState(true, grant.streamId)) {
+                if (!s.preferences.commitAutoShareState(grant.streamId)) {
                     s.grantStore.clear()
                     return autoShareFailed()
                 }
-                verboseGeneration.incrementAndGet()
                 activateAutoShare(s, expiresAtMs)
                 s.scheduler(true)
                 autoShareDisabled = false
@@ -443,15 +460,10 @@ internal object DiagnosticsController {
         return false
     }
 
-    /** Verbose logging locked on, with the spool fed from the next record onward. */
+    /** Feed the spool from the next record onward without restarting local recording. */
     private fun activateAutoShare(s: Services, expiresAtMs: Long) {
         s.spool.setActive(true)
-        SyncDiagnostics.configureRuntime(true) { line ->
-            if (enforceExpiryIfDue()) return@configureRuntime
-            s.log.record(line)
-        }
-        s.log.setEnabled(true)
-        mutableState.update { it.copy(enabled = true, autoShareEnabled = true, autoShareExpiresAtMs = expiresAtMs) }
+        mutableState.update { it.copy(autoShareEnabled = true, autoShareExpiresAtMs = expiresAtMs) }
         activeExpiresAtMs.set(expiresAtMs)
         expiryJob?.cancel()
         expiryJob = s.expiryScope.launch {
@@ -478,10 +490,8 @@ internal object DiagnosticsController {
         val s = services ?: return false
         val exp = activeExpiresAtMs.get()
         if (exp <= 0L || s.nowMs() < exp) return false
-        val generation = synchronized(epochMonitor) {
+        val expired = synchronized(epochMonitor) {
             if (services !== s || activeExpiresAtMs.get() != exp || s.nowMs() < exp) return@synchronized null
-            // Taken before any state changes, so a Verbose toggle made after this fence is seen by the deferred wipe.
-            val generationAtExpiry = verboseGeneration.incrementAndGet()
             activeExpiresAtMs.set(0L)
             bumpEpoch()
             autoShareDisabled = true
@@ -490,28 +500,23 @@ internal object DiagnosticsController {
             s.spool.setActive(false)
             s.transport.cancelContinuousUploads()
             try { s.scheduler(false) } catch (_: Exception) { }
-            try { SyncDiagnostics.configureRuntime(false) { line -> s.log.record(line) } } catch (_: Exception) { }
-            try { s.log.setEnabled(false) } catch (_: Exception) { }
-            mutableState.update { it.copy(enabled = false, autoShareEnabled = false, autoShareExpiresAtMs = null) }
-            generationAtExpiry
+            mutableState.update { it.copy(autoShareEnabled = false, autoShareExpiresAtMs = null) }
+            true
         }
-        if (generation != null) s.expiryScope.launch(Dispatchers.IO) { wipeAfterExpiry(s, generation) }
-        return generation != null
+        if (expired == true) s.expiryScope.launch(Dispatchers.IO) { wipeAfterExpiry(s) }
+        return expired == true
     }
 
     /**
-     * Persistent half of an expiry. Always clears the grant and spool. Local Verbose the user turned on after the expiry
-     * is kept; otherwise Verbose is stored as off. Skipped when the service was replaced or Auto-share was granted again.
+     * Persistent half of an expiry, skipped when the service was replaced or Auto-share was granted again.
      */
-    private fun wipeAfterExpiry(s: Services, generationAtExpiry: Long) {
+    private fun wipeAfterExpiry(s: Services) {
         synchronized(epochMonitor) {
             if (services !== s || !autoShareDisabled) return
             val oldStreamId = runCatching { s.grantStore.read()?.streamId }.getOrNull() ?: s.preferences.autoShareStreamId()
             val grantCleared = runCatching { s.grantStore.clear() }.getOrDefault(false)
             val spoolCleared = runCatching { s.spool.clear() }.isSuccess
-            val verboseChanged = verboseGeneration.get() != generationAtExpiry
-            val keepLocalVerbose = verboseChanged && mutableState.value.enabled
-            val prefCommitted = runCatching { s.preferences.commitAutoShareState(keepLocalVerbose, null) }.getOrDefault(false)
+            val prefCommitted = runCatching { s.preferences.commitAutoShareState(null) }.getOrDefault(false)
             val revocationFailed = !grantCleared && !prefCommitted && oldStreamId != null &&
                 !s.revocationStore.markRevoked(oldStreamId)
             val failed = !grantCleared || !spoolCleared || !prefCommitted
@@ -521,7 +526,7 @@ internal object DiagnosticsController {
         }
     }
 
-    /** Wipes the grant, spool and schedule, and turns Verbose logging off. Retained local log files are kept. */
+    /** Wipes the grant, spool and schedule. Retained local log files are kept. */
     private fun turnAutoShareOff(s: Services): Boolean = synchronized(epochMonitor) {
         val oldStreamId = runCatching { s.grantStore.read()?.streamId }.getOrNull() ?: s.preferences.autoShareStreamId()
         bumpEpoch()
@@ -532,16 +537,14 @@ internal object DiagnosticsController {
         s.transport.cancelContinuousUploads()
         val grantCleared = runCatching { s.grantStore.clear() }.getOrDefault(false)
         val spoolCleared = runCatching { s.spool.clear() }.isSuccess
-        val prefCommitted = runCatching { s.preferences.commitAutoShareState(false, null) }.getOrDefault(false)
+        val prefCommitted = runCatching { s.preferences.commitAutoShareState(null) }.getOrDefault(false)
         // Double failure: the emergency revocation is the only durable record that this stream must not restore.
         val revocationFailed = !grantCleared && !prefCommitted && oldStreamId != null &&
             !s.revocationStore.markRevoked(oldStreamId)
         try { s.scheduler(false) } catch (_: Exception) { }
         resetBackoff()
-        try { SyncDiagnostics.configureRuntime(false) { line -> s.log.record(line) } } catch (_: Exception) { }
-        try { s.log.setEnabled(false) } catch (_: Exception) { }
         val failed = !grantCleared || !spoolCleared || !prefCommitted
-        mutableState.update { it.copy(enabled = false, autoShareEnabled = false, autoShareExpiresAtMs = null,
+        mutableState.update { it.copy(autoShareEnabled = false, autoShareExpiresAtMs = null,
             error = when {
                 revocationFailed -> DiagnosticsError.STORAGE
                 failed -> DiagnosticsError.AUTO_SHARE
@@ -557,15 +560,22 @@ internal object DiagnosticsController {
     /** Clears the retained logs. Auto-share, if active, is turned off first, and its grant and spool are wiped. */
     suspend fun clear() {
         val s = services ?: return
-        exportGeneration.incrementAndGet()
-        exportUri = null
+        if (removalPending) {
+            retryDeviceRemoval(s)
+            return
+        }
+        synchronized(epochMonitor) {
+            exportGeneration.incrementAndGet()
+            exportUri = null
+        }
+        s.transport.cancelReportUploads()
         beginOperation()
         try {
             autoShareLock.withLock {
                 bumpEpoch()
-                if (mutableState.value.autoShareEnabled) turnAutoShareOff(s)
+                turnAutoShareOff(s)
+                s.log.clear()
             }
-            s.log.clear()
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
@@ -658,12 +668,58 @@ internal object DiagnosticsController {
         synchronized(epochMonitor) {
             bumpEpoch()
             val s = services ?: return
-            if (!mutableState.value.autoShareEnabled && s.grantStore.read() == null) return
+            if (!mutableState.value.autoShareEnabled && s.grantStore.read() == null &&
+                s.preferences.autoShareStreamId() == null) return
             turnAutoShareOff(s)
         }
     }
 
-    fun isExportCurrent(uri: Uri): Boolean = uri == exportUri
+    /** Fence sharing and exports immediately; cleanup runs independently of an in-flight mint or upload. */
+    fun wipeOnDeviceRemoval() {
+        val s = services ?: return
+        synchronized(epochMonitor) {
+            removalPending = true
+            removalGeneration.incrementAndGet()
+            exportGeneration.incrementAndGet()
+            exportUri = null
+            bumpEpoch()
+            autoShareDisabled = true
+            activeExpiresAtMs.set(0L)
+            expiryJob?.cancel()
+            expiryJob = null
+            s.spool.setActive(false)
+            s.transport.cancelContinuousUploads()
+            s.transport.cancelReportUploads()
+            try { s.scheduler(false) } catch (_: Exception) { }
+            val persisted = runCatching { s.preferences.setRemovalPending(true) }.getOrDefault(false)
+            turnAutoShareOff(s)
+            mutableState.update { it.copy(autoShareEnabled = false, autoShareExpiresAtMs = null,
+                canSendReport = false, canAutoShare = false,
+                error = if (persisted) DiagnosticsError.CLEAR else DiagnosticsError.STORAGE) }
+        }
+        scope.launch { retryDeviceRemoval(s) }
+    }
+
+    private suspend fun retryDeviceRemoval(s: Services) = removalLock.withLock {
+        val generation = removalGeneration.get()
+        if (services !== s || !removalPending) return@withLock
+        val sharingCleared = turnAutoShareOff(s)
+        val logsCleared = try { s.log.clear() } catch (_: Exception) { false }
+        synchronized(epochMonitor) {
+            if (services !== s || removalGeneration.get() != generation) return@synchronized
+            val cleared = sharingCleared && logsCleared &&
+                runCatching { s.preferences.setRemovalPending(false) }.getOrDefault(false)
+            if (cleared) {
+                removalPending = false
+                mutableState.update { it.copy(error = null) }
+            } else {
+                mutableState.update { it.copy(error = DiagnosticsError.CLEAR) }
+            }
+        }
+        if (!removalPending) refreshEnrollment()
+    }
+
+    fun isExportCurrent(uri: Uri): Boolean = !removalPending && uri == exportUri
 
     fun clearUploadError() {
         mutableState.update { if (it.error == DiagnosticsError.UPLOAD) it.copy(error = null) else it }

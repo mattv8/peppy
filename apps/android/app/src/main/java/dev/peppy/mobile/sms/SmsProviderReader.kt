@@ -159,6 +159,15 @@ class SmsProviderReader(context: Context) {
         if (!SyncDiagnostics.enabled) return block()
         diagnosticPass?.let { pass ->
             pass.count++
+            if (pass.count > MAX_TIMED_PROVIDER_READS) {
+                pass.durationMs = -1L
+                return try {
+                    block().also { pass.rows += rows(it) }
+                } catch (error: Exception) {
+                    pass.errors++
+                    throw error
+                }
+            }
             val startedMs = SyncDiagnostics.nowMs()
             return try {
                 block().also {
@@ -171,12 +180,11 @@ class SmsProviderReader(context: Context) {
                 throw error
             }
         }
-        val startedMs = SyncDiagnostics.nowMs()
         return try {
             block().also { result ->
                 SyncDiagnostics.record(
                     SyncTraceEvent.PROVIDER_QUERY,
-                    SyncTraceField.DURATION_MS to (SyncDiagnostics.nowMs() - startedMs).coerceAtLeast(0),
+                    SyncTraceField.DURATION_MS to -1L,
                     SyncTraceField.SUCCESS to 1,
                     SyncTraceField.ROWS to rows(result),
                 )
@@ -184,7 +192,7 @@ class SmsProviderReader(context: Context) {
         } catch (error: Exception) {
             SyncDiagnostics.record(
                 SyncTraceEvent.PROVIDER_QUERY,
-                SyncTraceField.DURATION_MS to (SyncDiagnostics.nowMs() - startedMs).coerceAtLeast(0),
+                SyncTraceField.DURATION_MS to -1L,
                 SyncTraceField.SUCCESS to 0,
                 SyncTraceField.ROWS to 0,
             )
@@ -219,6 +227,7 @@ class SmsProviderReader(context: Context) {
         private val COLUMNS = arrayOf("_id", "thread_id", "sub_id", "address", "body", "date", "date_sent", "type", "read", "seen", "status", "creator")
         const val MAX_PAGE = 50
         const val MAX_STRING = 32 * 1024
+        private const val MAX_TIMED_PROVIDER_READS = 16
     }
 
     private class ProviderDiagnosticPass(

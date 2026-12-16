@@ -1,7 +1,7 @@
-//! Opt-in desktop diagnostics log, the counterpart of Android's `DiagnosticsLog`. Records are
+//! Always-on desktop diagnostics log, the counterpart of Android's `DiagnosticsLog`. Records are
 //! numbers only (no identifiers, content or values derived from user data), bounded and validated; the writer
 //! lives in `recorder.rs`. Other modules record through `record`, which costs one atomic load while
-//! recording is off.
+//! no log is installed. Sharing is separate: see `upload.rs`.
 
 pub(crate) mod drafts;
 pub(crate) mod otlp;
@@ -93,9 +93,12 @@ pub mod head_typing_outcome {
 }
 
 const DIRECTORY: &str = "diagnostics";
-const PREFERENCE_FILE: &str = "enabled";
+/// The retired recording switch. Read once to migrate Auto-share state, then removed.
+const LEGACY_PREFERENCE_FILE: &str = "enabled";
 /// Marks the Auto-share stream that the stored grant belongs to. Exists only while Auto-share is on.
 const AUTO_SHARE_STREAM_FILE: &str = "auto_share_stream";
+/// Prefix of a current marker. A marker without it was written before the prefix existed.
+const AUTO_SHARE_STREAM_PREFIX: &str = "v2:";
 
 static ACTIVE: OnceLock<DiagnosticsLog> = OnceLock::new();
 static SESSION: OnceLock<u64> = OnceLock::new();
@@ -279,8 +282,8 @@ fn elapsed_ms() -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Creates the recorder under the app's local data directory and starts its writer. Recording
-/// stays off unless the persisted preference says otherwise. Creates no log files while off.
+/// Creates the recorder under the app's local data directory and starts it. Recording is always
+/// on and reads no setting; the writer creates files on its first record.
 pub fn install(app: &tauri::AppHandle) {
     if ACTIVE.get().is_some() {
         return;
@@ -288,18 +291,20 @@ pub fn install(app: &tauri::AppHandle) {
     let Ok(local) = app.path().app_local_data_dir() else {
         return;
     };
-    let directory = local.join(DIRECTORY);
     let _ = elapsed_ms();
     let log = DiagnosticsLog::new(
-        directory.clone(),
+        local.join(DIRECTORY),
         header(&app.package_info().version.to_string()),
     );
-    log.set_enabled(read_preference(&directory));
-    if log.enabled() {
-        record_session_start(&log);
-    }
+    start_recording(&log);
     log.spawn_worker();
     let _ = ACTIVE.set(log);
+}
+
+/// Turns recording on and records the session start. Recording has no user setting.
+pub(super) fn start_recording(log: &DiagnosticsLog) {
+    log.set_enabled(true);
+    record_session_start(log);
 }
 
 pub(super) fn record_session_start(log: &DiagnosticsLog) {
@@ -310,38 +315,55 @@ pub(super) fn record_session_start(log: &DiagnosticsLog) {
     record_traced_to(log, EVENT_SESSION_START, 0, &[(FIELD_WALL_CLOCK_MS, now)]);
 }
 
-fn read_preference(directory: &Path) -> bool {
-    fs::read(directory.join(PREFERENCE_FILE)).is_ok_and(|bytes| bytes == b"1")
+/// Reads the legacy preference, then removes it whatever the outcome. `None` when absent, `Some(true)`
+/// for the bytes `1`, and `Some(false)` for any other content.
+pub(super) fn take_legacy_preference(directory: &Path) -> Option<bool> {
+    let legacy = fs::read(directory.join(LEGACY_PREFERENCE_FILE))
+        .ok()
+        .map(|bytes| bytes == b"1");
+    let _ = remove_legacy_preference(directory);
+    legacy
 }
 
-pub(super) fn write_preference(directory: &Path, enabled: bool) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    let bytes: &[u8] = if enabled { b"1" } else { b"0" };
-    crate::fsutil::write_private_atomic(&directory.join(PREFERENCE_FILE), bytes)
+pub(super) fn legacy_preference_present(directory: &Path) -> bool {
+    directory.join(LEGACY_PREFERENCE_FILE).exists()
 }
 
-/// Removes the preference file. Falls back to writing `0` only when the removal fails for another
-/// reason, so ordinary disablement leaves no file behind.
-pub(super) fn disable_preference_if_present(directory: &Path) -> io::Result<()> {
-    match fs::remove_file(directory.join(PREFERENCE_FILE)) {
+pub(super) fn remove_legacy_preference(directory: &Path) -> io::Result<()> {
+    match fs::remove_file(directory.join(LEGACY_PREFERENCE_FILE)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => write_preference(directory, false),
+        Err(error) => Err(error),
     }
+}
+
+/// The Auto-share stream named by the marker. A `legacy` marker has no version prefix and is
+/// trusted only together with the legacy preference.
+pub(super) struct ArmedStream {
+    pub(super) stream_id: String,
+    pub(super) legacy: bool,
 }
 
 /// Records the stream that the stored Auto-share grant belongs to.
 pub(super) fn write_auto_share_stream(directory: &Path, stream_id: &str) -> io::Result<()> {
     fs::create_dir_all(directory)?;
-    crate::fsutil::write_private_atomic(
-        &directory.join(AUTO_SHARE_STREAM_FILE),
-        stream_id.as_bytes(),
-    )
+    let marker = format!("{AUTO_SHARE_STREAM_PREFIX}{stream_id}");
+    crate::fsutil::write_private_atomic(&directory.join(AUTO_SHARE_STREAM_FILE), marker.as_bytes())
 }
 
 /// The stream recorded by `write_auto_share_stream`, or `None` when it is absent or unreadable.
-pub(super) fn read_auto_share_stream(directory: &Path) -> Option<String> {
-    fs::read_to_string(directory.join(AUTO_SHARE_STREAM_FILE)).ok()
+pub(super) fn read_auto_share_stream(directory: &Path) -> Option<ArmedStream> {
+    let text = fs::read_to_string(directory.join(AUTO_SHARE_STREAM_FILE)).ok()?;
+    if let Some(stream_id) = text.strip_prefix(AUTO_SHARE_STREAM_PREFIX) {
+        return Some(ArmedStream {
+            stream_id: stream_id.to_owned(),
+            legacy: false,
+        });
+    }
+    Some(ArmedStream {
+        stream_id: text,
+        legacy: true,
+    })
 }
 
 pub(super) fn remove_auto_share_stream_if_present(directory: &Path) -> io::Result<()> {
@@ -464,7 +486,6 @@ mod header_tests {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticsState {
-    pub enabled: bool,
     pub retained_bytes: u64,
     pub limit_bytes: u64,
     pub dropped_events: u64,
@@ -476,12 +497,16 @@ pub struct DiagnosticsState {
     pub auto_share_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_share_expires_at_ms: Option<i64>,
+    /// Wall-clock bounds of the retained records. Absent unless they are accurately anchored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_event_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newest_event_at_ms: Option<i64>,
 }
 
 impl From<Status> for DiagnosticsState {
     fn from(status: Status) -> Self {
         Self {
-            enabled: status.enabled,
             retained_bytes: status.retained_bytes,
             limit_bytes: MAX_TOTAL_BYTES,
             dropped_events: status.dropped,
@@ -491,6 +516,8 @@ impl From<Status> for DiagnosticsState {
             can_auto_share: false,
             auto_share_enabled: false,
             auto_share_expires_at_ms: None,
+            oldest_event_at_ms: None,
+            newest_event_at_ms: None,
         }
     }
 }
@@ -577,22 +604,6 @@ pub async fn get_diagnostics_state(
 }
 
 #[tauri::command]
-pub async fn set_diagnostics_enabled(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, crate::AppState>,
-    enabled: bool,
-) -> BridgeResult<DiagnosticsState> {
-    let _operation = crate::admit_update_operation(&state)?;
-    crate::require_main(window.label())?;
-    let is_hosted = upload::session_grant_context(&state)
-        .await
-        .is_some_and(|ctx| ctx.is_hosted);
-    upload::global()
-        .set_verbose_enabled(active()?, &*state.store, is_hosted, enabled)
-        .await
-}
-
-#[tauri::command]
 pub async fn clear_diagnostics_log(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, crate::AppState>,
@@ -619,7 +630,7 @@ pub async fn send_diagnostics_report(
     upload::global().send_report(active()?, category).await
 }
 
-/// Turns the 7-day Hosted Auto-share on or off. Turning it on mints a grant and forces Verbose on.
+/// Turns the 7-day Hosted Auto-share on or off. Turning it on mints a grant; recording is unchanged.
 #[tauri::command]
 pub async fn set_diagnostics_auto_share(
     window: tauri::WebviewWindow,
@@ -638,19 +649,31 @@ pub async fn set_diagnostics_auto_share(
         .await
 }
 
-/// Ends Auto-share for a sign-out, account deletion, start-over or device revocation. Writes
-/// nothing when no grant is stored.
+/// Ends Auto-share for sign-out or a lost session. Discards queued uploads and the grant, keeps the
+/// retained records, and keeps recording. Writes nothing when no grant is stored.
 pub async fn wipe_auto_share_on_lifecycle_end(store: &dyn crate::secure_store::SecretStore) {
     match ACTIVE.get() {
         Some(log) => upload::global().wipe_on_lifecycle_end(log, store).await,
-        None if matches!(
-            upload::stored_grant_presence(store),
-            upload::StoredGrantPresence::Present
-        ) =>
-        {
-            let _ = store.delete(upload::GRANT_ACCOUNT);
-        }
-        None => {}
+        None => wipe_grant_without_log(store),
+    }
+}
+
+/// Explicit device removal (unenrollment, device revocation, vault replacement): ends Auto-share
+/// and clears the retained records. Recording continues for the next context.
+pub(crate) async fn wipe_on_device_removal(store: &dyn crate::secure_store::SecretStore) {
+    match ACTIVE.get() {
+        Some(log) => upload::global().wipe_on_device_removal(log, store).await,
+        None => wipe_grant_without_log(store),
+    }
+}
+
+/// Removes a stored grant when no log is installed. Leaves empty storage untouched.
+fn wipe_grant_without_log(store: &dyn crate::secure_store::SecretStore) {
+    if matches!(
+        upload::stored_grant_presence(store),
+        upload::StoredGrantPresence::Present
+    ) {
+        let _ = store.delete(upload::GRANT_ACCOUNT);
     }
 }
 
@@ -662,7 +685,9 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(600);
 pub fn start_background_worker(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         if let (Some(log), Some(state)) = (ACTIVE.get(), app.try_state::<crate::AppState>()) {
-            upload::global().hydrate(log, &*state.store).await;
+            upload::global()
+                .hydrate(log, &*state.store, background_has_hosted_enrollment(&state))
+                .await;
         }
         loop {
             tokio::time::sleep(FLUSH_INTERVAL).await;
@@ -676,11 +701,19 @@ pub fn start_background_worker(app: tauri::AppHandle) {
             }
             if let Some(log) = ACTIVE.get() {
                 upload::global()
-                    .flush_spool_if_due(log, &*state.store)
+                    .flush_spool_if_due(
+                        log,
+                        &*state.store,
+                        background_has_hosted_enrollment(&state),
+                    )
                     .await;
             }
         }
     });
+}
+
+fn background_has_hosted_enrollment(state: &crate::AppState) -> bool {
+    crate::hosted::hosted_origin().is_ok_and(|origin| upload::has_hosted_enrollment(state, &origin))
 }
 
 /// Snapshots the log first, then asks for a destination. The webview never receives a path.
@@ -694,7 +727,11 @@ pub async fn export_diagnostics_log(
     crate::require_main(window.label())?;
     let log = active()?;
     // This export owns its snapshot until it is saved or discarded; other exports never touch it.
-    let staged = blocking(move || log.stage_export().map_err(export_error)).await?;
+    let staged = upload::global()
+        .with_retained_access(log, || {
+            blocking(move || log.stage_export().map_err(export_error))
+        })
+        .await?;
     let destination =
         match crate::dialogs::save_file(&app, "Export diagnostic log", &export_file_name()).await {
             Ok(Some(destination)) => destination,
@@ -709,11 +746,14 @@ pub async fn export_diagnostics_log(
                 return Err(error);
             }
         };
-    blocking(move || {
-        log.persist_export(staged, &destination)
-            .map_err(export_error)
-    })
-    .await?;
+    upload::global()
+        .with_retained_access(log, || {
+            blocking(move || {
+                log.persist_export(staged, &destination)
+                    .map_err(export_error)
+            })
+        })
+        .await?;
     Ok(DiagnosticsExportResult {
         outcome: ExportOutcome::Saved,
     })

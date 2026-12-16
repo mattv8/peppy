@@ -1,25 +1,17 @@
 package dev.peppy.mobile.diagnostics
 
-import android.net.Uri
-import dev.peppy.mobile.approval.actions
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 
-
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
 class DiagnosticsSettingsStateTest {
     @Test
-    fun disabledDiagnosticsRetainsExistingLogActions() {
-        val actions = diagnosticsActions(DiagnosticsState(enabled = false, bytes = 128, dropped = 3))
-
-        assertTrue(actions.canShare)
+    fun retainedLogsEnableSaveAndClear() {
+        val actions = diagnosticsActions(DiagnosticsState(bytes = 128, dropped = 3))
+        assertTrue(actions.canSave)
         assertTrue(actions.canClear)
         assertEquals("128 B", diagnosticsSize(128))
     }
@@ -27,45 +19,66 @@ class DiagnosticsSettingsStateTest {
     @Test
     fun emptyDiagnosticsDisablesLogActions() {
         val actions = diagnosticsActions(DiagnosticsState())
-
-        assertFalse(actions.canShare)
+        assertFalse(actions.canSave)
         assertFalse(actions.canClear)
-        assertEquals("0 B", diagnosticsSize(0))
     }
 
     @Test
-    fun shareIntentGrantsOnlyReadAccessToTheCurrentExport() {
-        val uri = Uri.parse("content://dev.peppy.mobile.fileprovider/diagnostics-share/log.txt")
-        val intent = diagnosticsShareIntent(uri)
-
-        assertEquals("text/plain", intent.type)
-        assertEquals(uri, intent.getParcelableExtra<Uri>(android.content.Intent.EXTRA_STREAM))
-        assertEquals(uri, intent.clipData?.getItemAt(0)?.uri)
-        assertTrue(intent.flags and android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
-        assertEquals(0, intent.flags and android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-    }
-
-    @Test
-    fun staleExportDoesNotLaunchChooser() {
-        val uri = Uri.parse("content://dev.peppy.mobile.fileprovider/diagnostics-share/log.txt")
-        var launches = 0
-
-        launchDiagnosticsShareIfCurrent(uri, isCurrent = { false }) { launches += 1 }
-
-        assertEquals(0, launches)
-    }
-
-    @Test
-    fun currentExportLaunchesAnAndroidChooser() {
-        val uri = Uri.parse("content://dev.peppy.mobile.fileprovider/diagnostics-share/log.txt")
-        var chooser: android.content.Intent? = null
-
-        launchDiagnosticsShareIfCurrent(uri, isCurrent = { true }) { chooser = it }
-
-        assertEquals(android.content.Intent.ACTION_CHOOSER, chooser?.action)
-        assertEquals(
-            android.content.Intent.ACTION_SEND,
-            chooser?.getParcelableExtra<android.content.Intent>(android.content.Intent.EXTRA_INTENT)?.action,
+    fun saveCopiesCurrentSnapshot() = runBlocking {
+        val output = ByteArrayOutputStream()
+        var cleaned = false
+        val saved = copyDiagnosticsSnapshot(
+            openInput = { ByteArrayInputStream("snapshot".toByteArray()) },
+            openOutput = { output }, isCurrent = { true }, cleanup = { cleaned = true },
         )
+        assertTrue(saved)
+        assertEquals("snapshot", output.toString())
+        assertFalse(cleaned)
+    }
+
+    @Test
+    fun staleSnapshotRemovesPartialOutput() = runBlocking {
+        var checks = 0
+        var cleaned = false
+        val saved = copyDiagnosticsSnapshot(
+            openInput = { ByteArrayInputStream(ByteArray(32)) },
+            openOutput = { ByteArrayOutputStream() }, isCurrent = { ++checks < 3 }, cleanup = { cleaned = true },
+        )
+        assertFalse(saved)
+        assertTrue(cleaned)
+    }
+
+    @Test
+    fun failedWriteRemovesPartialOutput() = runBlocking {
+        var cleaned = false
+        val saved = copyDiagnosticsSnapshot(
+            openInput = { ByteArrayInputStream(byteArrayOf(1)) },
+            openOutput = { throw java.io.IOException("failed") }, isCurrent = { true }, cleanup = { cleaned = true },
+        )
+        assertFalse(saved)
+        assertTrue(cleaned)
+    }
+
+    @Test
+    fun cancellationRemovesPartialOutputAndPropagates() = runBlocking {
+        var cleaned = false
+        try {
+            copyDiagnosticsSnapshot(
+                openInput = { ByteArrayInputStream(byteArrayOf(1)) },
+                openOutput = { throw CancellationException("cancelled") },
+                isCurrent = { true },
+                cleanup = { cleaned = true },
+            )
+            fail("Cancellation must propagate")
+        } catch (_: CancellationException) {
+            assertTrue(cleaned)
+        }
+    }
+
+    @Test
+    fun feedbackReferenceMustBeValid() {
+        assertEquals("https://peppy.pro/feedback#report=PEPPY-23456789", diagnosticsFeedbackUrl("PEPPY-23456789"))
+        assertEquals("https://peppy.pro/feedback", diagnosticsFeedbackUrl("PEPPY-INVALID!"))
+        assertEquals("https://peppy.pro/feedback", diagnosticsFeedbackUrl(null))
     }
 }

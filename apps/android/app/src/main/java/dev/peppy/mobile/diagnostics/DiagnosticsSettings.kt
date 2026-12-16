@@ -2,8 +2,9 @@ package dev.peppy.mobile.diagnostics
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,6 +47,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,7 +67,6 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import dev.peppy.mobile.BuildConfig
 import dev.peppy.mobile.R
 import dev.peppy.mobile.approval.actions
 import dev.peppy.mobile.ui.ActionRow
@@ -74,22 +75,30 @@ import dev.peppy.mobile.ui.DetailsStatusRow
 import dev.peppy.mobile.ui.InfoButton
 import dev.peppy.mobile.ui.SettingToggleRow
 import dev.peppy.mobile.ui.SettingsGroup
+import java.io.InputStream
+import java.io.OutputStream
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal data class DiagnosticsActions(
-    val canShare: Boolean,
+    val canSave: Boolean,
     val canClear: Boolean,
 )
 
 internal fun diagnosticsActions(state: DiagnosticsState) = DiagnosticsActions(
-    canShare = state.bytes > 0 && !state.busy,
+    canSave = state.bytes > 0 && !state.busy,
     canClear = state.bytes > 0 && !state.busy,
 )
+
+private fun diagnosticsTime(epochMs: Long): String =
+    DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(epochMs))
 
 internal fun diagnosticsSize(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
@@ -97,42 +106,50 @@ internal fun diagnosticsSize(bytes: Long): String = when {
     else -> String.format(java.util.Locale.US, "%.1f MiB", bytes / (1024.0 * 1024.0))
 }
 
-internal fun diagnosticsShareIntent(uri: Uri): Intent = Intent(Intent.ACTION_SEND).apply {
-    type = "text/plain"
-    putExtra(Intent.EXTRA_STREAM, uri)
-    clipData = ClipData.newRawUri("diagnostic-log", uri)
-    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+internal suspend fun copyDiagnosticsSnapshot(
+    openInput: () -> InputStream?,
+    openOutput: () -> OutputStream?,
+    isCurrent: () -> Boolean,
+    cleanup: () -> Unit,
+): Boolean {
+    var complete = false
+    try {
+        if (!isCurrent()) return false
+        val input = openInput() ?: return false
+        input.use { source ->
+            val output = openOutput() ?: return false
+            output.use { destination ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    if (!isCurrent()) return false
+                    val count = source.read(buffer)
+                    if (count < 0) break
+                    destination.write(buffer, 0, count)
+                }
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        complete = isCurrent()
+        return complete
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        return false
+    } finally {
+        if (!complete) runCatching { cleanup() }
+    }
 }
 
-internal fun launchDiagnosticsShareIfCurrent(
-    uri: Uri,
-    isCurrent: (Uri) -> Boolean,
-    launch: (Intent) -> Unit,
-) {
-    if (isCurrent(uri)) launch(Intent.createChooser(diagnosticsShareIntent(uri), null))
-}
-
-private const val DIAGNOSTIC_REFERENCE_ISSUE_PREFIX = "Diagnostic reference: "
-private const val GITHUB_PLATFORM_PLAY = "Android (Google Play)"
-private const val GITHUB_PLATFORM_APK = "Android (GitHub APK)"
 private const val REPORT_COPIED_MS = 2_000L
 private const val LARGE_FONT_SCALE = 1.15f
 
-/** Builds the prefilled GitHub feedback URL. Query values are encoded by [Uri.Builder], never concatenated. */
-internal fun buildDiagnosticsGithubUrl(reportId: String, isPlay: Boolean, appVersion: String): String =
-    Uri.Builder()
-        .scheme("https")
-        .authority("github.com")
-        .appendPath("mattv8")
-        .appendPath("peppy")
-        .appendPath("issues")
-        .appendPath("new")
-        .appendQueryParameter("template", "beta-feedback.yml")
-        .appendQueryParameter("platform", if (isPlay) GITHUB_PLATFORM_PLAY else GITHUB_PLATFORM_APK)
-        .appendQueryParameter("app-version", appVersion)
-        .appendQueryParameter("what-happened", "$DIAGNOSTIC_REFERENCE_ISSUE_PREFIX$reportId\n\n")
-        .build()
-        .toString()
+internal fun diagnosticsFeedbackUrl(reportId: String?): String =
+    if (reportId != null && Regex("^PEPPY-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$").matches(reportId)) {
+        "https://peppy.pro/feedback#report=$reportId"
+    } else {
+        "https://peppy.pro/feedback"
+    }
 
 private fun DiagnosticReportCategory.labelRes(): Int = when (this) {
     DiagnosticReportCategory.SENDING -> R.string.peppy_diagnostics_category_sending
@@ -147,31 +164,87 @@ private fun DiagnosticReportCategory.labelRes(): Int = when (this) {
 
 /**
  * Diagnostics section. [unlocked] is false on the locked screen: Auto-share can still be turned off there, but not on.
- * [isPlay] picks the Play or APK label for the GitHub feedback link.
  */
 @Composable
-internal fun DiagnosticsSettings(unlocked: Boolean = true, isPlay: Boolean = false) {
+internal fun DiagnosticsSettings(unlocked: Boolean = true) {
     val state by DiagnosticsController.state.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var saveStatus by remember { mutableStateOf<Boolean?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var choosingDestination by rememberSaveable { mutableStateOf(false) }
+    var pendingExport by rememberSaveable { mutableStateOf<Uri?>(null) }
+    val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { destination ->
+        choosingDestination = false
+        val source = pendingExport
+        pendingExport = null
+        if (destination != null) {
+            saving = true
+            saveStatus = null
+            scope.launch {
+                try {
+                    saveStatus = withContext(Dispatchers.IO) {
+                        val resolver = context.contentResolver
+                        if (source == null) {
+                            runCatching { resolver.delete(destination, null, null) }
+                            false
+                        } else {
+                            copyDiagnosticsSnapshot(
+                                openInput = { resolver.openInputStream(source) },
+                                openOutput = { resolver.openOutputStream(destination, "wt") },
+                                isCurrent = { DiagnosticsController.isExportCurrent(source) },
+                                cleanup = {
+                                    try {
+                                        if (resolver.delete(destination, null, null) == 0) {
+                                            resolver.openOutputStream(destination, "wt")?.close()
+                                        }
+                                    } catch (_: Exception) {
+                                        runCatching { resolver.openOutputStream(destination, "wt")?.close() }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                } finally {
+                    saving = false
+                }
+            }
+        }
+    }
 
     DiagnosticsSettingsContent(
-        state = state,
-        onEnabledChanged = DiagnosticsController::setEnabled,
-        onShare = {
+        state = state.copy(busy = state.busy || saving || choosingDestination),
+        onSave = {
+            saving = true
+            saveStatus = null
             scope.launch {
-                val uri = withContext(Dispatchers.IO) { DiagnosticsController.export() } ?: return@launch
-                launchDiagnosticsShareIfCurrent(uri, DiagnosticsController::isExportCurrent, context::startActivity)
+                try {
+                    val source = withContext(Dispatchers.IO) { DiagnosticsController.export() }
+                    if (source != null && DiagnosticsController.isExportCurrent(source)) {
+                        pendingExport = source
+                        try {
+                            choosingDestination = true
+                            saveLauncher.launch("peppy-diagnostics.txt")
+                        } catch (_: RuntimeException) {
+                            choosingDestination = false
+                            pendingExport = null
+                            saveStatus = false
+                        }
+                    } else {
+                        saveStatus = false
+                    }
+                } finally {
+                    saving = false
+                }
             }
         },
+        saveStatus = saveStatus,
         onClear = {
             scope.launch {
                 withContext(Dispatchers.IO) { DiagnosticsController.clear() }
             }
         },
         unlocked = unlocked,
-        isPlay = isPlay,
-        appVersion = BuildConfig.VERSION_NAME,
         onAutoShareChanged = { enabled -> DiagnosticsController.setAutoShare(context, enabled) },
         onSendReport = { category -> DiagnosticsController.sendReport(category) },
         onDismissUploadError = { DiagnosticsController.clearUploadError() },
@@ -182,12 +255,10 @@ internal fun DiagnosticsSettings(unlocked: Boolean = true, isPlay: Boolean = fal
 @Composable
 internal fun DiagnosticsSettingsContent(
     state: DiagnosticsState,
-    onEnabledChanged: (Boolean) -> Unit,
-    onShare: () -> Unit,
+    onSave: () -> Unit,
     onClear: () -> Unit,
     unlocked: Boolean = true,
-    isPlay: Boolean = false,
-    appVersion: String = "",
+    saveStatus: Boolean? = null,
     onAutoShareChanged: suspend (Boolean) -> Unit = {},
     onSendReport: suspend (DiagnosticReportCategory) -> DiagnosticsReportResult? = { null },
     onDismissUploadError: () -> Unit = {},
@@ -206,13 +277,32 @@ internal fun DiagnosticsSettingsContent(
     var reportResult by remember { mutableStateOf<DiagnosticsReportResult?>(null) }
     var selectedCategory by remember { mutableStateOf<DiagnosticReportCategory?>(null) }
     var topicRequiredError by remember { mutableStateOf(false) }
-    val verboseLoggingLabel = stringResource(R.string.peppy_diagnostics_verbose_sync_logging)
     val workingLabel = stringResource(R.string.peppy_diagnostics_working)
     val ingestHost = state.ingestHost?.takeIf { it.isNotBlank() }
     val showRemoteReport = state.canSendReport && ingestHost != null
     val showAutoShare = state.canSendReport && state.canAutoShare && ingestHost != null
     val autoShareLockedOff = !unlocked && !state.autoShareEnabled
-    val groupError = state.error?.takeUnless { it == DiagnosticsError.UPLOAD && sheetOwnsUploadError }
+    // A failed save shows its own notice, so the group does not repeat the EXPORT error beside it.
+    val groupError = state.error?.takeUnless {
+        (it == DiagnosticsError.UPLOAD && sheetOwnsUploadError) || (it == DiagnosticsError.EXPORT && saveStatus == false)
+    }
+    val title = stringResource(R.string.peppy_diagnostics_title)
+    val expiresAtMs = state.autoShareExpiresAtMs
+    val sharingStatus = when {
+        state.autoShareEnabled && expiresAtMs != null -> stringResource(R.string.peppy_diagnostics_sharing_until, diagnosticsTime(expiresAtMs))
+        state.autoShareEnabled -> stringResource(R.string.peppy_diagnostics_sharing_on)
+        else -> stringResource(R.string.peppy_diagnostics_sharing_off)
+    }
+    val infoBody = listOfNotNull(
+        stringResource(R.string.peppy_diagnostics_privacy),
+        stringResource(R.string.peppy_diagnostics_about_report),
+        stringResource(R.string.peppy_diagnostics_about_log),
+        ingestHost?.let { stringResource(R.string.peppy_diagnostics_privacy_remote, it) }
+            ?: stringResource(R.string.peppy_diagnostics_no_upload),
+        sharingStatus.takeIf { showAutoShare },
+    ).joinToString("\n\n")
+    val uriHandler = LocalUriHandler.current
+    var feedbackOpenFailed by remember { mutableStateOf(false) }
 
     LaunchedEffect(unlocked) { if (!unlocked) consentVisible = false }
     LaunchedEffect(state.error) {
@@ -258,32 +348,60 @@ internal fun DiagnosticsSettingsContent(
         }
     }
 
-    SettingsGroup(
-        "diagnostics-section",
-        stringResource(R.string.peppy_diagnostics_title),
-    ) {
-        SettingToggleRow(
-            title = verboseLoggingLabel,
-            tag = "diagnostics-verbose-sync-logging",
-            checked = state.enabled || state.autoShareEnabled,
-            enabled = !state.busy && !state.autoShareEnabled,
-            onCheckedChange = onEnabledChanged,
-            subtitle = when {
-                state.autoShareEnabled -> stringResource(R.string.peppy_diagnostics_verbose_locked_hint)
-                state.enabled -> stringResource(R.string.peppy_diagnostics_recording)
-                else -> stringResource(R.string.peppy_settings_off)
-            },
-            titleTrailing = {
-                InfoButton(
-                    topic = verboseLoggingLabel,
-                    title = verboseLoggingLabel,
-                    body = stringResource(R.string.peppy_diagnostics_verbose_sync_logging_hint) + "\n\n" + stringResource(R.string.peppy_diagnostics_overhead),
-                    tag = "info-diagnostics-section",
-                )
-            },
+    SettingsGroup("diagnostics-section", title) {
+        InfoButton(
+            topic = title,
+            title = stringResource(R.string.peppy_diagnostics_about),
+            body = infoBody,
+            tag = "info-diagnostics-section",
         )
+        Text(
+            stringResource(R.string.peppy_diagnostics_report_problem),
+            Modifier.padding(top = 8.dp).semantics { heading() },
+            style = MaterialTheme.typography.titleSmall,
+        )
+        if (showRemoteReport) {
+            ActionRow(
+                tag = "diagnostics-send-report-row",
+                label = stringResource(R.string.peppy_diagnostics_send_report_title),
+                actionLabel = stringResource(R.string.peppy_diagnostics_send_report),
+                onAction = { reportSheetVisible = true },
+                enabled = state.bytes > 0 && !state.busy,
+            )
+            if (state.bytes == 0L) {
+                Text(
+                    stringResource(R.string.peppy_diagnostics_send_report_empty),
+                    Modifier.testTag("diagnostics-send-report-empty"),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+        val feedbackWithoutLogsLabel = stringResource(R.string.peppy_diagnostics_feedback_without_logs)
+        val opensInBrowser = stringResource(R.string.peppy_about_opens_in_browser)
+        TextButton(
+            onClick = { feedbackOpenFailed = !openUriSafely(uriHandler, diagnosticsFeedbackUrl(null)) },
+            modifier = Modifier
+                .semantics { contentDescription = "$feedbackWithoutLogsLabel, $opensInBrowser" }
+                .testTag("diagnostics-feedback-without-logs"),
+        ) {
+            Text(feedbackWithoutLogsLabel)
+            Spacer(Modifier.width(8.dp))
+            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+        }
+        Text(
+            stringResource(R.string.peppy_diagnostics_feedback_eligibility),
+            Modifier.testTag("diagnostics-feedback-eligibility"),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (feedbackOpenFailed) {
+            Text(
+                stringResource(R.string.peppy_diagnostics_report_feedback_open_failed),
+                Modifier.testTag("diagnostics-feedback-error").semantics { liveRegion = LiveRegionMode.Assertive },
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         if (showAutoShare) {
-            val expiresAtMs = state.autoShareExpiresAtMs
             // SettingToggleRow exposes no modifier for its subtitle, so the polite live region wraps the whole row.
             Box(Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }) {
                 SettingToggleRow(
@@ -301,14 +419,28 @@ internal fun DiagnosticsSettingsContent(
                         autoShareLockedOff -> stringResource(R.string.peppy_diagnostics_auto_share_locked_hint)
                         state.autoShareEnabled && expiresAtMs != null -> stringResource(
                             R.string.peppy_diagnostics_auto_share_active_until,
-                            DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(expiresAtMs)),
+                            diagnosticsTime(expiresAtMs),
                         )
                         state.autoShareEnabled -> stringResource(R.string.peppy_diagnostics_auto_share_on)
-                        else -> stringResource(R.string.peppy_diagnostics_auto_share_hint_off, ingestHost)
+                        else -> stringResource(R.string.peppy_diagnostics_auto_share_off)
                     },
                     subtitleTag = if (autoShareLockedOff) "diagnostics-auto-share-locked-hint" else "diagnostics-auto-share-subtitle",
                 )
             }
+        }
+        Text(
+            stringResource(R.string.peppy_diagnostics_local_log),
+            Modifier.padding(top = 16.dp).semantics { heading() },
+            style = MaterialTheme.typography.titleSmall,
+        )
+        val oldest = state.oldestEventAtMs
+        val newest = state.newestEventAtMs
+        if (oldest != null && newest != null) {
+            Text(
+                stringResource(R.string.peppy_diagnostics_log_coverage, diagnosticsTime(oldest), diagnosticsTime(newest)),
+                Modifier.testTag("diagnostics-log-coverage"),
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
         DetailsStatusRow(
             "diagnostics-retained-size",
@@ -320,41 +452,25 @@ internal fun DiagnosticsSettingsContent(
             stringResource(R.string.peppy_diagnostics_dropped_events),
             state.dropped.toString(),
         )
-        Text(
-            stringResource(R.string.peppy_diagnostics_privacy),
-            Modifier.padding(vertical = 8.dp).testTag("diagnostics-privacy-text"),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        if (showRemoteReport) {
-            Text(
-                stringResource(R.string.peppy_diagnostics_privacy_remote, ingestHost),
-                Modifier.padding(bottom = 8.dp).testTag("diagnostics-privacy-remote-text"),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        when (saveStatus) {
+            true -> Text(
+                stringResource(R.string.peppy_diagnostics_log_saved),
+                Modifier.testTag("diagnostics-save-status").semantics { liveRegion = LiveRegionMode.Polite },
+                color = MaterialTheme.colorScheme.onSurface,
             )
-            ActionRow(
-                tag = "diagnostics-send-report-row",
-                label = stringResource(R.string.peppy_diagnostics_send_report_title),
-                actionLabel = stringResource(R.string.peppy_diagnostics_send_report),
-                onAction = { reportSheetVisible = true },
-                enabled = state.bytes > 0 && !state.busy,
+            false -> Text(
+                stringResource(R.string.peppy_diagnostics_error_save),
+                Modifier.testTag("diagnostics-save-status").semantics { liveRegion = LiveRegionMode.Assertive },
+                color = MaterialTheme.colorScheme.error,
             )
-            if (state.bytes == 0L) {
-                Text(
-                    stringResource(R.string.peppy_diagnostics_send_report_empty),
-                    Modifier.padding(bottom = 4.dp).testTag("diagnostics-send-report-empty"),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            null -> Unit
         }
         groupError?.let { error ->
             Text(
                 stringResource(
                     when (error) {
                         DiagnosticsError.STORAGE -> R.string.peppy_diagnostics_error_storage
-                        DiagnosticsError.EXPORT -> R.string.peppy_diagnostics_error_export
+                        DiagnosticsError.EXPORT -> R.string.peppy_diagnostics_error_save
                         DiagnosticsError.CLEAR -> R.string.peppy_diagnostics_error_clear
                         DiagnosticsError.UPLOAD -> R.string.peppy_diagnostics_error_upload
                         DiagnosticsError.AUTO_SHARE -> R.string.peppy_diagnostics_error_auto_share
@@ -374,10 +490,10 @@ internal fun DiagnosticsSettingsContent(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedButton(
-                onClick = onShare,
-                enabled = actions.canShare,
-                modifier = Modifier.testTag("diagnostics-share-log"),
-            ) { Text(stringResource(R.string.peppy_diagnostics_share_log)) }
+                onClick = onSave,
+                enabled = actions.canSave,
+                modifier = Modifier.testTag("diagnostics-save-log"),
+            ) { Text(stringResource(R.string.peppy_diagnostics_save_log)) }
             OutlinedButton(
                 onClick = { clearConfirmationVisible = true },
                 enabled = actions.canClear,
@@ -489,8 +605,6 @@ internal fun DiagnosticsSettingsContent(
                     DiagnosticsReportSuccess(
                         result = result,
                         clipboard = clipboard,
-                        isPlay = isPlay,
-                        appVersion = appVersion,
                         onDone = { closeReportSheet() },
                     )
                 }
@@ -620,18 +734,16 @@ private fun ReportSendButton(sending: Boolean, onSend: () -> Unit, modifier: Mod
 private fun DiagnosticsReportSuccess(
     result: DiagnosticsReportResult,
     clipboard: ClipboardManager?,
-    isPlay: Boolean,
-    appVersion: String,
     onDone: () -> Unit,
 ) {
     val uriHandler = LocalUriHandler.current
     val headingFocus = remember { FocusRequester() }
     var copied by remember { mutableStateOf(false) }
     var copyFailed by remember { mutableStateOf(false) }
-    var githubOpenFailed by remember { mutableStateOf(false) }
-    val githubUrl = buildDiagnosticsGithubUrl(result.reportId, isPlay, appVersion)
+    var feedbackOpenFailed by remember { mutableStateOf(false) }
+    val feedbackUrl = diagnosticsFeedbackUrl(result.reportId)
     val opensInBrowser = stringResource(R.string.peppy_about_opens_in_browser)
-    val githubLabel = stringResource(R.string.peppy_diagnostics_report_github)
+    val feedbackLabel = stringResource(R.string.peppy_diagnostics_report_feedback)
 
     LaunchedEffect(Unit) { headingFocus.requestFocus() }
     LaunchedEffect(copied) {
@@ -693,31 +805,31 @@ private fun DiagnosticsReportSuccess(
             )
         }
         OutlinedButton(
-            onClick = { githubOpenFailed = !openUriSafely(uriHandler, githubUrl) },
+            onClick = { feedbackOpenFailed = !openUriSafely(uriHandler, feedbackUrl) },
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 8.dp)
-                .semantics { contentDescription = "$githubLabel, $opensInBrowser" }
-                .testTag("diagnostics-report-github"),
+                .semantics { contentDescription = "$feedbackLabel, $opensInBrowser" }
+                .testTag("diagnostics-report-feedback"),
         ) {
             Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text(githubLabel)
+            Text(feedbackLabel)
         }
-        if (githubOpenFailed) {
+        if (feedbackOpenFailed) {
             Text(
-                stringResource(R.string.peppy_diagnostics_report_github_open_failed),
+                stringResource(R.string.peppy_diagnostics_report_feedback_open_failed),
                 Modifier
                     .padding(top = 8.dp)
-                    .testTag("diagnostics-report-github-error")
+                    .testTag("diagnostics-report-feedback-error")
                     .semantics { liveRegion = LiveRegionMode.Assertive },
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
         Text(
-            stringResource(R.string.peppy_diagnostics_report_github_note),
-            Modifier.padding(top = 8.dp).testTag("diagnostics-report-github-note"),
+            stringResource(R.string.peppy_diagnostics_report_feedback_note),
+            Modifier.padding(top = 8.dp).testTag("diagnostics-report-feedback-note"),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

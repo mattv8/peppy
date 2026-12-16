@@ -1604,13 +1604,20 @@ describe("BrowserBridge", () => {
     vi.useRealTimers();
   });
 
+  it("rejects diagnostics state from an older worker with a recording preference", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const state = bridge.get_diagnostics_state();
+    port.reply({ id: 1, ok: true, value: { enabled: false } });
+    await expect(state).rejects.toMatchObject({ code: "unavailable" });
+  });
+
   it("sends each diagnostics RPC with its exact argument shape", async () => {
     const port = new TestPort();
     const bridge = new BrowserBridge(port as unknown as MessagePort);
-    const stateValue = { enabled: true, retainedBytes: 0, limitBytes: 4194304, droppedEvents: 0, storageError: false, canSendReport: true, ingestHost: "ingest.example.test", canAutoShare: false, autoShareEnabled: false };
+    const stateValue = { retainedBytes: 0, limitBytes: 4194304, droppedEvents: 0, storageError: false, canSendReport: true, ingestHost: "ingest.example.test", canAutoShare: false, autoShareEnabled: false };
     const results = [
       bridge.get_diagnostics_state(),
-      bridge.set_diagnostics_enabled({ enabled: true }),
       bridge.clear_diagnostics_log(),
       bridge.send_diagnostics_report({ category: "rcs_link" }),
       bridge.set_diagnostics_auto_share({ enabled: false }),
@@ -1618,14 +1625,13 @@ describe("BrowserBridge", () => {
 
     expect(port.sent).toEqual([
       { id: 1, command: "get_diagnostics_state", args: {} },
-      { id: 2, command: "set_diagnostics_enabled", args: { enabled: true } },
-      { id: 3, command: "clear_diagnostics_log", args: {} },
-      { id: 4, command: "send_diagnostics_report", args: { category: "rcs_link" } },
-      { id: 5, command: "set_diagnostics_auto_share", args: { enabled: false } },
+      { id: 2, command: "clear_diagnostics_log", args: {} },
+      { id: 3, command: "send_diagnostics_report", args: { category: "rcs_link" } },
+      { id: 4, command: "set_diagnostics_auto_share", args: { enabled: false } },
     ]);
     const reportValue = { reportId: "PEPPY-23456789", receivedEvents: 2 };
-    [stateValue, stateValue, stateValue, reportValue, stateValue].forEach((value, index) => port.reply({ id: index + 1, ok: true, value }));
-    await expect(Promise.all(results)).resolves.toEqual([stateValue, stateValue, stateValue, reportValue, stateValue]);
+    [stateValue, stateValue, reportValue, stateValue].forEach((value, index) => port.reply({ id: index + 1, ok: true, value }));
+    await expect(Promise.all(results)).resolves.toEqual([stateValue, stateValue, reportValue, stateValue]);
   });
 
   it("rejects a diagnostics report upload with the bridge error code", async () => {

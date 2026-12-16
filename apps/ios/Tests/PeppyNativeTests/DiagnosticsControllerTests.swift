@@ -5,31 +5,186 @@ import Testing
 @Suite struct DiagnosticsControllerTests {
     private let grantAccount = "diagnostics-auto-share-v1"
 
-    @Test func zeroFootprintWhileDefaultOff() async throws {
+    @Test func stoppedDuringFinalEnrollmentLookupDoesNotFlush() async throws {
+        let harness = makeHarness(hosted: true)
+        defer { try? FileManager.default.removeItem(at: harness.root) }
+        try await enableAutoShare(harness)
+        try await harness.log.record(event: 40)
+        let gate = EnrollmentLookupGate()
+        let clock = harness.clock
+        let controller = DiagnosticsController(
+            directory: harness.directory, log: harness.log, transport: harness.transport,
+            secureStore: harness.store, configuredIngestUrl: "https://ingest.example.org",
+            enrolledContextProvider: { await gate.context() }, now: { clock.now }
+        )
+        await controller.setTestHooks(afterFlushPeek: { gate.arm() })
+        let flush = Task { await controller.flushSpoolIfDue() }
+        for await _ in gate.pause.paused { break }
+        _ = try await harness.controller.setAutoShare(false)
+        gate.pause.release()
+        await flush.value
+        #expect(harness.transport.requests.filter { $0.url.path == "/v1/logs" }.isEmpty)
+    }
+
+    @Test func removalDuringReportPreparationDoesNotUpload() async throws {
+        let harness = makeHarness()
+        defer { try? FileManager.default.removeItem(at: harness.root) }
+        try await harness.log.record(event: 40)
+        let pause = PauseOnce()
+        let controller = harness.controller
+        await controller.setTestHooks(afterReportRead: { await pause.pauseIfArmed() })
+        let report = Task { try await controller.sendReport(category: .other) }
+        for await _ in pause.paused { break }
+        await controller.wipeOnDeviceRemoval()
+        pause.release()
+        await #expect(throws: DiagnosticsControllerError.self) { try await report.value }
+        #expect(harness.transport.requests.filter { $0.url.path == "/report/v1/logs" }.isEmpty)
+    }
+
+    @Test func failedWipeMarkerStillDeletesRecordsAndRevokesGrant() async throws {
+        let harness = makeHarness(hosted: true)
+        defer { try? FileManager.default.removeItem(at: harness.root) }
+        try await enableAutoShare(harness)
+        try await harness.log.record(event: 40)
+        let marker = harness.root.appendingPathComponent("diagnostics-wipe-pending")
+        try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+
+        await harness.controller.wipeOnDeviceRemoval()
+
+        #expect(harness.store.value(grantAccount) == nil)
+        #expect(!(FileManager.default.fileExists(atPath: harness.directory.appendingPathComponent("current.log").path)))
+        #expect(await harness.log.peekSpoolBatch().isEmpty)
+        #expect((await harness.controller.state()).storageError)
+        try await harness.log.record(event: 40)
+        #expect(await harness.log.retainedLines().isEmpty)
+    }
+
+    @Test func pendingDeviceWipeSurvivesRestartWithoutGrant() async throws {
+        let harness = makeHarness()
+        defer { try? FileManager.default.removeItem(at: harness.root) }
+        try await harness.log.record(event: 40)
+        let marker = harness.root.appendingPathComponent("diagnostics-wipe-pending")
+        try Data("pending".utf8).write(to: marker)
+        let blocked = DiagnosticsLog(directory: harness.directory)
+        try await blocked.record(event: 40, fields: [.durationMs: 99])
+        #expect(await blocked.retainedLines().isEmpty)
+        #expect(await blocked.retainedBytes() == 0)
+        let restarted = restartedController(harness)
+        let state = await restarted.state()
+        #expect(!state.storageError)
+        #expect(state.retainedBytes == 0)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @Test func failedDeviceWipeBlocksRestartUntilDeletionSucceedsWithoutGrant() async throws {
+        let harness = makeHarness()
+        defer { try? FileManager.default.removeItem(at: harness.root) }
+        try await harness.log.record(event: 40)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: harness.directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: harness.directory.path) }
+        await harness.controller.wipeOnDeviceRemoval()
+        #expect((await harness.controller.state()).storageError)
+        let restarted = restartedController(harness)
+        let blocked = await restarted.state()
+        #expect(blocked.storageError)
+        #expect(blocked.retainedBytes == 0)
+        await #expect(throws: DiagnosticsControllerError.storageFailed) { try await restarted.exportFile() }
+        await #expect(throws: DiagnosticsControllerError.storageFailed) { try await restarted.sendReport(category: .other) }
+        try await restarted.recorder.record(event: 40)
+        #expect(await restarted.recorder.retainedLines().isEmpty)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: harness.directory.path)
+        #expect(!(await restarted.state()).storageError)
+        try await restarted.recorder.record(event: 40)
+        #expect(!(await restarted.recorder.retainedLines()).isEmpty)
+    }
+
+    @Test func restoredGrantRequiresHostedEnrollment() async throws {
+        for context in [DiagnosticsEnrolledContext?.none, DiagnosticsEnrolledContext(origin: "https://community.example", deviceBearer: "device")] {
+            let harness = makeHarness(hosted: true)
+            defer { try? FileManager.default.removeItem(at: harness.root) }
+            try await enableAutoShare(harness)
+            let clock = harness.clock
+            let controller = DiagnosticsController(
+                directory: harness.directory, log: harness.log, transport: harness.transport,
+                secureStore: harness.store, configuredIngestUrl: "https://ingest.example.org",
+                enrolledContextProvider: { context }, now: { clock.now }
+            )
+            let state = await controller.state()
+            #expect(!state.autoShareEnabled)
+            #expect(harness.store.value(grantAccount) == nil)
+        }
+    }
+
+    @Test func recordingIsAlwaysOnAndClearKeepsItRunning() async throws {
         let harness = makeHarness()
         defer { try? FileManager.default.removeItem(at: harness.root) }
 
         let initial = await harness.controller.state()
-        #expect(!initial.enabled)
         #expect(initial.retainedBytes == 0)
-        _ = try await harness.controller.setEnabled(false)
-        _ = try await harness.controller.clearLogs()
-        await harness.controller.hydrate()
-        #expect(!FileManager.default.fileExists(atPath: harness.root.path))
+        #expect(initial.oldestEventAtMs == nil)
+        #expect(initial.newestEventAtMs == nil)
+
+        try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 4])
+        #expect((await harness.controller.state()).retainedBytes > 0)
+
+        let cleared = try await harness.controller.clearLogs()
+        #expect(cleared.retainedBytes == 0)
+        try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 5])
+        #expect((await harness.controller.state()).retainedBytes > 0)
     }
 
-    @Test func enablingWritesPreferenceAndDisablingKeepsItZero() async throws {
-        let harness = makeHarness()
+    @Test func timingBoundsAreAnchoredToTheSessionClock() async throws {
+        let uptime = UptimeClock(86_400.0)
+        let harness = makeHarness(uptime: { uptime.now })
         defer { try? FileManager.default.removeItem(at: harness.root) }
-        let preference = harness.directory.appendingPathComponent("enabled")
 
-        let enabled = try await harness.controller.setEnabled(true)
-        #expect(enabled.enabled)
-        #expect(try String(contentsOf: preference, encoding: .utf8) == "1")
+        try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 1])
+        uptime.advance(by: 2)
+        try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 2])
 
-        let disabled = try await harness.controller.setEnabled(false)
-        #expect(!disabled.enabled)
-        #expect(try String(contentsOf: preference, encoding: .utf8) == "0")
+        let state = await harness.controller.state()
+        let oldest = try #require(state.oldestEventAtMs)
+        let newest = try #require(state.newestEventAtMs)
+        // Both bounds come from the same launch anchor, so the span is exactly the elapsed time between the records.
+        #expect(newest - oldest == 2_000)
+        #expect(oldest <= Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    @Test func deviceRemovalWipesRecordsConsentAndBroadcastsRevocation() async throws {
+        let harness = makeHarness(hosted: true)
+        defer { try? FileManager.default.removeItem(at: harness.root) }
+        try await enableAutoShare(harness)
+        try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 3])
+        let recorder = SnapshotRecorder()
+        await harness.controller.setStateObserver { recorder.record($0) }
+
+        await harness.controller.wipeOnDeviceRemoval()
+
+        #expect(harness.store.value(grantAccount) == nil)
+        #expect(await harness.log.retainedLines().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: harness.directory.appendingPathComponent("enabled").path))
+        #expect(recorder.snapshots.contains { !$0.autoShareEnabled && $0.retainedBytes == 0 })
+        #expect(!(await harness.controller.state()).storageError)
+    }
+
+    @Test func deviceRemovalFailureIsReportedWithoutThrowingAndStillBroadcastsRevocation() async throws {
+        let harness = makeHarness(hosted: true)
+        defer { try? FileManager.default.removeItem(at: harness.root) }
+        try await enableAutoShare(harness)
+        try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 3])
+        let recorder = SnapshotRecorder()
+        await harness.controller.setStateObserver { recorder.record($0) }
+        harness.store.failDelete = true
+
+        // Must not throw: enrollment callers await it without `try`.
+        await harness.controller.wipeOnDeviceRemoval()
+
+        #expect(recorder.snapshots.contains { !$0.autoShareEnabled })
+        #expect((await harness.controller.state()).storageError)
+        harness.store.failDelete = false
+        await harness.controller.wipeOnDeviceRemoval()
+        #expect(harness.store.value(grantAccount) == nil)
+        #expect(!(await harness.controller.state()).storageError)
     }
 
     @Test func communityAndHostedCapabilities() async throws {
@@ -58,7 +213,7 @@ import Testing
     @Test func sendReportPostsGzippedOtlpWithoutAuthorization() async throws {
         let harness = makeHarness()
         defer { try? FileManager.default.removeItem(at: harness.root) }
-        _ = try await harness.controller.setEnabled(true)
+        try await harness.log.setEnabled(true)
         try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 12])
         harness.transport.respond { _ in HTTPResponse(status: 200, url: nil, body: Data("{}".utf8)) }
 
@@ -91,7 +246,7 @@ import Testing
         #expect(harness.transport.requests.isEmpty)
     }
 
-    @Test func autoShareMintsGrantAndLocksVerboseOn() async throws {
+    @Test func autoShareMintsGrant() async throws {
         let harness = makeHarness(hosted: true)
         defer { try? FileManager.default.removeItem(at: harness.root) }
         harness.transport.respond { _ in grantResponse(expiresAtSeconds: Self.clockStart + 604_800) }
@@ -99,15 +254,11 @@ import Testing
         let state = try await harness.controller.setAutoShare(true)
 
         #expect(state.autoShareEnabled)
-        #expect(state.enabled)
         #expect(state.autoShareExpiresAtMs == (Self.clockStart + 604_800) * 1000)
         let grantRequest = try #require(harness.transport.requests.first)
         #expect(grantRequest.url.absoluteString == "https://peppy.pro/hosted/v1/diagnostics/grant")
         #expect(grantRequest.headers["Authorization"] == "Bearer pst_test")
         #expect(harness.store.value(grantAccount) != nil)
-        await #expect(throws: DiagnosticsControllerError.verboseLockedByAutoShare) {
-            try await harness.controller.setEnabled(false)
-        }
     }
 
     @Test func autoShareRequiresHostedEnrollment() async throws {
@@ -130,14 +281,13 @@ import Testing
         let state = try await harness.controller.setAutoShare(false)
 
         #expect(!state.autoShareEnabled)
-        #expect(!state.enabled)
         #expect(harness.store.value(grantAccount) == nil)
         let spool = await harness.log.peekSpoolBatch()
         #expect(spool.isEmpty)
         #expect(state.retainedBytes == retainedBefore)
     }
 
-    @Test func unauthorizedFlushWipesGrantSpoolAndVerbose() async throws {
+    @Test func unauthorizedFlushWipesGrantSpool() async throws {
         let harness = makeHarness(hosted: true)
         defer { try? FileManager.default.removeItem(at: harness.root) }
         try await enableAutoShare(harness)
@@ -151,7 +301,6 @@ import Testing
         #expect(flush.headers["Authorization"] == "Bearer grant-token")
         let state = await harness.controller.state()
         #expect(!state.autoShareEnabled)
-        #expect(!state.enabled)
         #expect(harness.store.value(grantAccount) == nil)
         let spool = await harness.log.peekSpoolBatch()
         #expect(spool.isEmpty)
@@ -194,7 +343,7 @@ import Testing
         #expect(harness.transport.requests.count == requestsAfterGrant + 2)
     }
 
-    @Test func clearLogsWipesGrantSpoolAndVerbose() async throws {
+    @Test func clearLogsWipesGrantSpool() async throws {
         let harness = makeHarness(hosted: true)
         defer { try? FileManager.default.removeItem(at: harness.root) }
         try await enableAutoShare(harness)
@@ -203,7 +352,6 @@ import Testing
         let state = try await harness.controller.clearLogs()
 
         #expect(!state.autoShareEnabled)
-        #expect(!state.enabled)
         #expect(state.retainedBytes == 0)
         #expect(harness.store.value(grantAccount) == nil)
         let spool = await harness.log.peekSpoolBatch()
@@ -211,7 +359,7 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: harness.directory.appendingPathComponent("enabled").path))
     }
 
-    @Test func lifecycleEndWipesGrantSpoolAndVerbose() async throws {
+    @Test func lifecycleEndWipesGrantSpool() async throws {
         let harness = makeHarness(hosted: true)
         defer { try? FileManager.default.removeItem(at: harness.root) }
         try await enableAutoShare(harness)
@@ -221,7 +369,6 @@ import Testing
 
         let state = await harness.controller.state()
         #expect(!state.autoShareEnabled)
-        #expect(!state.enabled)
         #expect(harness.store.value(grantAccount) == nil)
         let spool = await harness.log.peekSpoolBatch()
         #expect(spool.isEmpty)
@@ -236,7 +383,6 @@ import Testing
         let state = await harness.controller.state()
 
         #expect(!state.autoShareEnabled)
-        #expect(!state.enabled)
         #expect(harness.store.value(grantAccount) == nil)
     }
 
@@ -244,7 +390,7 @@ import Testing
         let harness = makeHarness()
         defer { try? FileManager.default.removeItem(at: harness.root) }
         // The enabling write is the session_start anchor, which is the oldest retained line.
-        _ = try await harness.controller.setEnabled(true)
+        try await harness.log.setEnabled(true)
         for index in 0..<12_000 {
             try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: Int64(index % 97)])
         }
@@ -297,7 +443,7 @@ import Testing
     @Test func recorderIsTheSharedLogForHookEvents() async throws {
         let harness = makeHarness()
         defer { try? FileManager.default.removeItem(at: harness.root) }
-        _ = try await harness.controller.setEnabled(true)
+        try await harness.log.setEnabled(true)
 
         #expect(harness.controller.recorder === harness.log)
         try await harness.controller.recorder.record(event: DiagnosticEvent.contactPass.rawValue, fields: [.outcome: 1])
@@ -318,7 +464,6 @@ import Testing
         // The Keychain still holds the grant, but the preference is off and the pending cleanup blocks restoring it.
         let blocked = await harness.controller.state()
         #expect(!blocked.autoShareEnabled)
-        #expect(!blocked.enabled)
         #expect(harness.store.value(grantAccount) != nil)
 
         harness.store.failDelete = false
@@ -327,7 +472,7 @@ import Testing
         #expect(harness.store.value(grantAccount) == nil)
     }
 
-    @Test func leftoverGrantIsNeverRestoredAfterRestartWithoutVerbosePreference() async throws {
+    @Test func leftoverGrantIsNeverRestoredAfterRestartWithoutConsentPreference() async throws {
         for preference in [String?.none, "0"] {
             let harness = makeHarness(hosted: true)
             defer { try? FileManager.default.removeItem(at: harness.root) }
@@ -342,7 +487,6 @@ import Testing
             let state = await restartedController(harness).state()
 
             #expect(!state.autoShareEnabled, "preference \(preference ?? "missing")")
-            #expect(!state.enabled)
             #expect(harness.store.value(grantAccount) == nil)
         }
     }
@@ -454,7 +598,7 @@ import Testing
         let harness = makeHarness()
         defer { try? FileManager.default.removeItem(at: harness.root) }
         // Enabling writes the session_start anchor, which ends up older than the retained tail.
-        _ = try await harness.controller.setEnabled(true)
+        try await harness.log.setEnabled(true)
         let fields = Dictionary(uniqueKeysWithValues: [
             DiagnosticField.delayMs, .attempt, .durationMs, .count, .status,
             .outcome, .reason, .dropped, .enabled, .wallClockMs,
@@ -475,7 +619,7 @@ import Testing
         #expect(text.contains("\"peppy.estimated_wall_clock_ms\""))
     }
 
-    @Test func failedKeychainDeleteThenVerboseOnDoesNotResurrectAfterRestart() async throws {
+    @Test func failedKeychainDeleteThenRecordingDoesNotResurrectAfterRestart() async throws {
         let harness = makeHarness(hosted: true)
         defer { try? FileManager.default.removeItem(at: harness.root) }
         try await enableAutoShare(harness)
@@ -484,11 +628,10 @@ import Testing
             try await harness.controller.setAutoShare(false)
         }
 
-        _ = try await harness.controller.setEnabled(true)
+        try await harness.log.setEnabled(true)
         let state = await restartedController(harness).state()
 
         #expect(!state.autoShareEnabled)
-        #expect(state.enabled)
     }
 
     @Test func doubleRevokeFailureFailsClosedOnRestart() async throws {
@@ -509,8 +652,7 @@ import Testing
         #expect(try String(contentsOf: revokedFile, encoding: .utf8).contains(streamId))
         let restarted = await restartedController(harness).state()
         #expect(!restarted.autoShareEnabled)
-        // The leftover "auto" preference is not a manual Verbose.
-        #expect(!restarted.enabled)
+        // The leftover "auto" preference grants no recording consent.
     }
 
     @Test func unreadableSentinelFailsClosedOnRestart() async throws {
@@ -527,14 +669,16 @@ import Testing
         #expect(harness.store.value(grantAccount) == nil)
     }
 
-    @Test func standaloneVerboseSurvivesLifecycleEndWithoutGrant() async throws {
+    @Test func recordingSurvivesLifecycleEndWithoutGrant() async throws {
         let harness = makeHarness(hosted: true)
         defer { try? FileManager.default.removeItem(at: harness.root) }
-        _ = try await harness.controller.setEnabled(true)
+        try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 1])
 
         await harness.controller.wipeOnLifecycleEnd()
 
-        #expect((await harness.controller.state()).enabled)
+        #expect((await harness.controller.state()).retainedBytes > 0)
+        try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 2])
+        #expect(await harness.log.retainedLines().contains { $0.hasSuffix(" 6=2") })
     }
 
     @Test func remintClearsLeftoverSpoolBeforeActivating() async throws {
@@ -595,7 +739,7 @@ import Testing
         #expect(!(await harness.controller.state()).autoShareEnabled)
     }
 
-    @Test func interruptedMigrationEgressesElapsedTimeWithVerboseOff() async throws {
+    @Test func interruptedMigrationEgressesElapsedTime() async throws {
         let harness = makeHarness()
         defer { try? FileManager.default.removeItem(at: harness.root) }
         try FileManager.default.createDirectory(at: harness.directory, withIntermediateDirectories: true)
@@ -647,7 +791,7 @@ import Testing
         let uptime = UptimeClock(86_400.0)
         let harness = makeHarness(hosted: true, uptime: { uptime.now })
         defer { try? FileManager.default.removeItem(at: harness.root) }
-        _ = try await harness.controller.setEnabled(true)
+        try await harness.log.setEnabled(true)
         uptime.advance(by: 2.5)
         try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 3])
 
@@ -675,7 +819,7 @@ import Testing
         #expect(!flushed.contains { $0.count > 6 })
     }
 
-    @Test func retainedForeignSessionsEgressAsElapsedTimeWithVerboseOff() async throws {
+    @Test func retainedForeignSessionsEgressAsElapsedTime() async throws {
         let harness = makeHarness()
         defer { try? FileManager.default.removeItem(at: harness.root) }
         try FileManager.default.createDirectory(at: harness.directory, withIntermediateDirectories: true)
@@ -698,7 +842,7 @@ import Testing
         #expect(try attributeValues("peppy.estimated_wall_clock_ms", in: report.body).contains("1700000000350"))
     }
 
-    @Test func manualVerboseSurvivesLifecycleEndAfterFailedAutoShareRevoke() async throws {
+    @Test func recordingSurvivesLifecycleEndAfterFailedAutoShareRevoke() async throws {
         let harness = makeHarness(hosted: true)
         defer { try? FileManager.default.removeItem(at: harness.root) }
         try await enableAutoShare(harness)
@@ -707,16 +851,13 @@ import Testing
             try await harness.controller.setAutoShare(false)
         }
 
-        _ = try await harness.controller.setEnabled(true)
-        #expect((await harness.controller.state()).enabled)
+        try await harness.log.setEnabled(true)
 
         await harness.controller.wipeOnLifecycleEnd()
-        #expect((await harness.controller.state()).enabled)
 
-        // Restart while the Keychain grant still exists: the stale grant must not turn Auto-share back on or switch Verbose off.
+        // Restart while the Keychain grant still exists: the stale grant must not turn Auto-share back on.
         let restarted = await restartedController(harness).state()
         #expect(!restarted.autoShareEnabled)
-        #expect(restarted.enabled)
     }
 
     @Test func leadingZeroIPv4IngestIsRejected() async {
@@ -803,7 +944,6 @@ import Testing
             let state = try await controller.setAutoShare(true)
 
             #expect(!state.autoShareEnabled)
-            #expect(!state.enabled)
             #expect(harness.store.value(grantAccount) == nil)
             #expect(!FileManager.default.fileExists(atPath: harness.directory.appendingPathComponent("auto_share_stream").path))
         }
@@ -829,14 +969,12 @@ import Testing
         let state = try await controller.setAutoShare(true)
 
         #expect(!state.autoShareEnabled)
-        #expect(!state.enabled)
         let streamId = try storedStreamId(harness)
         let revoked = try String(contentsOf: harness.root.appendingPathComponent("diagnostics-revoked-streams"), encoding: .utf8)
         #expect(revoked.contains(streamId))
 
         let restarted = await restartedController(harness).state()
         #expect(!restarted.autoShareEnabled)
-        #expect(!restarted.enabled)
     }
 
     @Test func flushOvertakenByRevokeSendsNothingAndDoesNotAck() async throws {
@@ -891,7 +1029,6 @@ import Testing
         }
 
         #expect(expired?.autoShareEnabled == false)
-        #expect(expired?.enabled == false)
         #expect(harness.store.value(grantAccount) == nil)
     }
 
@@ -929,7 +1066,6 @@ import Testing
 
             #expect(transport.requests.isEmpty)
             #expect(!state.autoShareEnabled)
-            #expect(!state.enabled)
             #expect(harness.store.value(grantAccount) == nil)
         }
     }
@@ -950,13 +1086,11 @@ import Testing
         let state = try await controller.setAutoShare(true)
 
         #expect(state.autoShareEnabled)
-        #expect(state.enabled)
         let streamId = try storedStreamId(harness)
         #expect(try storedGrantField("grantToken", harness) == "grant-token-2")
         #expect(try String(contentsOf: harness.directory.appendingPathComponent("auto_share_stream"), encoding: .utf8) == streamId)
         let restarted = await restartedController(harness).state()
         #expect(restarted.autoShareEnabled)
-        #expect(restarted.enabled)
     }
 
     @Test func emptyRevocationLedgerFailsClosedAndNeverRestoresGrant() async throws {
@@ -974,7 +1108,6 @@ import Testing
         // A valid grant, matching sentinel and "auto" preference: only the truncated ledger stands between it and restore.
         let restarted = await restartedController(harness).state()
         #expect(!restarted.autoShareEnabled)
-        #expect(!restarted.enabled)
     }
 
     @Test func flushResponseArrivingAfterExpiryExpiresWithoutAcking() async throws {
@@ -993,7 +1126,7 @@ import Testing
 
         await controller.flushSpoolIfDue()
 
-        #expect(recorder.snapshots.contains { !$0.autoShareEnabled && !$0.enabled })
+        #expect(recorder.snapshots.contains { !$0.autoShareEnabled })
         #expect(harness.store.value(grantAccount) == nil)
         #expect(!(await controller.state()).autoShareEnabled)
     }
@@ -1023,7 +1156,6 @@ import Testing
 
         let state = await controller.state()
         #expect(state.autoShareEnabled)
-        #expect(state.enabled)
         let batch = await harness.log.peekSpoolBatch()
         #expect(batch.contains { $0.contains(" 6=77") })
 
@@ -1053,12 +1185,10 @@ import Testing
         let state = await controller.state()
 
         #expect(state.autoShareEnabled)
-        #expect(state.enabled)
         let batch = await log.peekSpoolBatch()
         #expect(batch.contains { $0.contains(" 6=77") })
         let restarted = await restartedController(harness).state()
         #expect(restarted.autoShareEnabled)
-        #expect(restarted.enabled)
     }
 
     @Test func laterControllerOnSharedLogOutranksEarlierGeneration() async throws {
@@ -1074,9 +1204,7 @@ import Testing
         let state = try await second.setAutoShare(false)
 
         #expect(!state.autoShareEnabled)
-        #expect(!state.enabled)
         #expect(await harness.log.peekSpoolBatch().isEmpty)
-        #expect(!(await harness.log.isEnabled()))
     }
 
     @Test func staleMintOnFirstControllerDoesNotUndoOffFromSecondController() async throws {
@@ -1103,14 +1231,11 @@ import Testing
         #expect(harness.store.value(grantAccount) == nil)
         let secondState = await second.state()
         #expect(!secondState.autoShareEnabled)
-        #expect(!secondState.enabled)
-        #expect(!(await harness.log.isEnabled()))
         try await harness.log.record(event: DiagnosticEvent.foregroundSync.rawValue, fields: [.durationMs: 5])
         #expect(await harness.log.peekSpoolBatch().isEmpty)
 
         let fresh = await restartedController(harness).state()
         #expect(!fresh.autoShareEnabled)
-        #expect(!fresh.enabled)
     }
 
     @Test func olderControllerExpiredCleanupDoesNotStopNewerControllerRecording() async throws {
@@ -1141,7 +1266,6 @@ import Testing
         #expect(await harness.log.isEnabled())
         let secondState = await second.state()
         #expect(secondState.autoShareEnabled)
-        #expect(secondState.enabled)
         #expect(await harness.log.peekSpoolBatch().contains { $0.contains(" 6=77") })
 
         harness.transport.respond { _ in HTTPResponse(status: 200, url: nil, body: Data()) }
@@ -1151,7 +1275,6 @@ import Testing
 
         let fresh = await restartedController(harness).state()
         #expect(fresh.autoShareEnabled)
-        #expect(fresh.enabled)
     }
 
     @Test func olderControllerExpiryWatcherDoesNotRevokeNewerControllerGrant() async throws {
@@ -1197,7 +1320,6 @@ import Testing
         #expect(await harness.log.isEnabled())
         let secondState = await second.state()
         #expect(secondState.autoShareEnabled)
-        #expect(secondState.enabled)
         #expect(await harness.log.peekSpoolBatch().contains { $0.contains(" 6=88") })
 
         harness.transport.respond { _ in HTTPResponse(status: 200, url: nil, body: Data()) }
@@ -1207,7 +1329,6 @@ import Testing
 
         let restarted = await restartedController(harness).state()
         #expect(restarted.autoShareEnabled)
-        #expect(restarted.enabled)
     }
 
     @Test func olderControllerDirectExpiryEnforcementDoesNotRevokeNewerControllerGrant() async throws {
@@ -1231,7 +1352,6 @@ import Testing
         #expect(await harness.log.isEnabled())
         let secondState = await second.state()
         #expect(secondState.autoShareEnabled)
-        #expect(secondState.enabled)
         #expect(await harness.log.peekSpoolBatch().contains { $0.contains(" 6=89") })
 
         harness.transport.respond { _ in HTTPResponse(status: 200, url: nil, body: Data()) }
@@ -1241,7 +1361,6 @@ import Testing
 
         let restarted = await restartedController(harness).state()
         #expect(restarted.autoShareEnabled)
-        #expect(restarted.enabled)
     }
 
     @Test func failedRevokePendingCleanupOnFirstControllerDoesNotDeleteNewerControllerGrant() async throws {
@@ -1270,7 +1389,6 @@ import Testing
 
         #expect(try storedGrantField("grantToken", harness) == "grant-token-b")
         #expect(firstState.autoShareEnabled)
-        #expect(firstState.enabled)
         #expect((await second.state()).autoShareEnabled)
         #expect(await harness.log.isEnabled())
         #expect(await harness.log.peekSpoolBatch().contains { $0.contains(" 6=91") })
@@ -1282,7 +1400,6 @@ import Testing
 
         let restarted = await restartedController(harness).state()
         #expect(restarted.autoShareEnabled)
-        #expect(restarted.enabled)
     }
 
     @Test func hydrationOverlappingInFlightMintCommitPreservesCommittedGrant() async throws {
@@ -1312,7 +1429,6 @@ import Testing
 
             #expect(try storedGrantField("grantToken", harness) == "grant-token-b")
             #expect(firstState.autoShareEnabled)
-            #expect(firstState.enabled)
             #expect(await harness.log.isEnabled())
             #expect(await harness.log.peekSpoolBatch().contains { $0.contains(" 6=94") })
         }
@@ -1346,10 +1462,8 @@ import Testing
             #expect(await harness.log.isEnabled())
             let secondState = await second.state()
             #expect(secondState.autoShareEnabled)
-            #expect(secondState.enabled)
             let firstState = await first.state()
             #expect(firstState.autoShareEnabled)
-            #expect(firstState.enabled)
             #expect(await harness.log.peekSpoolBatch().contains { $0.contains(" 6=95") })
 
             harness.transport.respond { _ in HTTPResponse(status: 200, url: nil, body: Data()) }
@@ -1359,7 +1473,6 @@ import Testing
 
             let restarted = await restartedController(harness).state()
             #expect(restarted.autoShareEnabled)
-            #expect(restarted.enabled)
         }
     }
 
@@ -1641,6 +1754,20 @@ private final class SnapshotRecorder: @unchecked Sendable {
 }
 
 /// Pauses one call until the test releases it, and lets the test know when the call has paused.
+private final class EnrollmentLookupGate: @unchecked Sendable {
+    let pause = PauseOnce()
+    private let lock = NSLock()
+    private var armed = false
+
+    func arm() { lock.withLock { armed = true } }
+
+    func context() async -> DiagnosticsEnrolledContext? {
+        let shouldPause = lock.withLock { armed }
+        if shouldPause { await pause.pauseIfArmed() }
+        return DiagnosticsEnrolledContext(origin: HostedAccountClient.productionOrigin, deviceBearer: "pst_test")
+    }
+}
+
 private final class PauseOnce: @unchecked Sendable {
     let paused: AsyncStream<Void>
     private let pausedContinuation: AsyncStream<Void>.Continuation

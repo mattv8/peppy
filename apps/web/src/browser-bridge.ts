@@ -659,8 +659,11 @@ export class BrowserBridge implements DesktopBridge {
   public subscribe_lifecycle(): () => void { return () => undefined; }
   public subscribe_lifecycle_finished(): () => void { return () => undefined; }
   public lock_sync(): Promise<void> { return this.call("lock_sync"); }
-  public get_diagnostics_state(): Promise<DiagnosticsState> { return this.call("get_diagnostics_state"); }
-  public set_diagnostics_enabled(input: { enabled: boolean }): Promise<DiagnosticsState> { return this.call("set_diagnostics_enabled", { enabled: input.enabled }); }
+  public async get_diagnostics_state(): Promise<DiagnosticsState> {
+    const state = await this.call<DiagnosticsState>("get_diagnostics_state");
+    if (isRecord(state) && "enabled" in state) throw new BrowserBridgeError("unavailable", "The browser worker is out of date. Close other Peppy tabs and reload.");
+    return state;
+  }
   public clear_diagnostics_log(): Promise<DiagnosticsState> { return this.call("clear_diagnostics_log"); }
   public async export_diagnostics_log(): Promise<DiagnosticsExportResult> {
     const { content } = await this.call<{ content: string }>("export_diagnostics_log");

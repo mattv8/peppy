@@ -1,14 +1,39 @@
 import { describe, expect, it } from "vitest";
-import { diagnosticsUsagePercent, formatDiagnosticsSize, recordingText } from "./diagnosticsDisplay";
+import { diagnosticsUsagePercent, formatDiagnosticsDateTime, formatDiagnosticsRange, formatDiagnosticsSize } from "./diagnosticsDisplay";
 
-describe("recordingText", () => {
+const DAY_MS = 86_400_000;
+const EPOCH = Date.UTC(2026, 11, 14, 9, 0);
+
+describe("formatDiagnosticsDateTime", () => {
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 8.64e15 + 1, -8.64e15 - 1])("returns undefined for %d instead of throwing", value => {
+    expect(formatDiagnosticsDateTime(value)).toBeUndefined();
+  });
+
+  it("formats the largest representable instants", () => {
+    expect(formatDiagnosticsDateTime(8.64e15)).toEqual(expect.any(String));
+    expect(formatDiagnosticsDateTime(-8.64e15)).toEqual(expect.any(String));
+  });
+});
+
+describe("formatDiagnosticsRange", () => {
+  it("formats an ordered range with both ends", () => {
+    const range = formatDiagnosticsRange(EPOCH, EPOCH + DAY_MS);
+    expect(range).toEqual({ oldest: formatDiagnosticsDateTime(EPOCH), newest: formatDiagnosticsDateTime(EPOCH + DAY_MS) });
+  });
+
+  it("allows an equal start and end", () => {
+    expect(formatDiagnosticsRange(EPOCH, EPOCH)).toBeDefined();
+  });
+
   it.each([
-    [{ enabled: true, retainedBytes: 0 }, "Active"],
-    [{ enabled: true, retainedBytes: 4096 }, "Active"],
-    [{ enabled: false, retainedBytes: 4096 }, "Off. Retained logs are still available."],
-    [{ enabled: false, retainedBytes: 0 }, "Off"],
-  ])("describes %o as %s", (input, text) => {
-    expect(recordingText(input)).toBe(text);
+    ["a reversed range", EPOCH + DAY_MS, EPOCH],
+    ["a missing end", EPOCH, null],
+    ["a missing start", undefined, EPOCH],
+    ["an out-of-range end", EPOCH, 9e15],
+    ["an out-of-range start", -9e15, EPOCH],
+    ["a non-finite end", EPOCH, Number.NaN],
+  ])("returns undefined for %s", (_label, oldest, newest) => {
+    expect(formatDiagnosticsRange(oldest, newest)).toBeUndefined();
   });
 });
 

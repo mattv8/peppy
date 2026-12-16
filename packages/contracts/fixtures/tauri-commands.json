@@ -712,10 +712,6 @@
     "args": ["enabled"]
   },
   {
-    "command": "set_diagnostics_enabled",
-    "args": ["enabled"]
-  },
-  {
     "command": "set_maximize_button_region",
     "args": ["region"]
   },

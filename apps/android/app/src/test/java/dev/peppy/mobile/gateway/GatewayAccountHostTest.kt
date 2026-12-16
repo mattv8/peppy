@@ -295,11 +295,11 @@ class GatewayAccountHostTest : GatewayTestBase() {
     private fun assertAutoShareWiped(grants: DiagnosticsGrantStore) {
         assertNull(grants.read())
         assertFalse(DiagnosticsController.state.value.autoShareEnabled)
-        assertFalse(DiagnosticsController.state.value.enabled)
+        assertTrue(dev.peppy.mobile.diagnostics.SyncDiagnostics.enabled)
     }
 
     private class AutoShareTransport : DiagnosticsTransport {
-        override fun uploadReport(ingestBaseUrl: String, gzippedPayload: ByteArray): Int = 200
+        override fun uploadReport(ingestBaseUrl: String, gzippedPayload: ByteArray, canProceed: () -> Boolean): Int = 200
 
         override fun mintGrant(deviceBearer: String, hostedOrigin: String): DiagnosticsGrantWireResponse =
             DiagnosticsGrantWireResponse(
