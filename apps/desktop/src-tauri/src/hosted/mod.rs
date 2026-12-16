@@ -679,7 +679,7 @@ pub(crate) async fn hosted_delete_account(
     let _operation = crate::admit_update_operation(&state)?;
     crate::require_main(window.label())?;
     let deleted = delete_account_core(&*state.store, &hosted, &hosted_origin()?).await?;
-    crate::diagnostics::wipe_auto_share_on_lifecycle_end(&*state.store).await;
+    crate::diagnostics::wipe_on_device_removal(&*state.store).await;
     Ok(deleted)
 }
 

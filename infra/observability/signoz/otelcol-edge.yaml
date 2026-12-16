@@ -122,6 +122,20 @@ processors:
           - set(body, "")
           - delete_key(attributes, "peppy._type_ok")
 
+  # Public authenticated metrics: reserved host and container names never reach SigNoz from this
+  # path. The private metrics path (an operator ingest overlay, port 4327) is the only one that
+  # produces Hosts-view labels, so a continuous client must not be able to forge them.
+  # Datapoint keys are matched with String(Keys(attributes)), which renders each key quoted.
+  # The SigNoz writer turns every non-alphanumeric character into "_", so the reserved names and
+  # keys are matched case-insensitively with any separator, not only "." and "_".
+  filter/authenticated_reserved_metrics:
+    error_mode: propagate
+    metrics:
+      metric:
+        - 'IsMatch(name, "(?i)^(system|container)[^a-z0-9]")'
+      datapoint:
+        - 'IsMatch(String(Keys(attributes)), "(?i)\"(host[^a-z0-9]name|os[^a-z0-9]type|ingest[^a-z0-9]tenant|container[^a-z0-9][^\"]*)\"")'
+
   # Continuous pipelines: keep low-cardinality resource attributes only.
   transform/authenticated_logs:
     log_statements:
@@ -214,5 +228,5 @@ service:
       exporters: [otlp/signoz]
     metrics/authenticated:
       receivers: [otlp/authenticated]
-      processors: [memory_limiter, transform/authenticated_metrics, redaction/authenticated, batch]
+      processors: [memory_limiter, filter/authenticated_reserved_metrics, transform/authenticated_metrics, redaction/authenticated, batch]
       exporters: [otlp/signoz]

@@ -723,15 +723,20 @@ This reference records non-obvious Peppy domain constraints.
   restore the defaults afterward. Keep distinct lanes for toolchains and target
   triples that cannot share outputs (for example `wasm32-unknown-emscripten`,
   Android, iOS, and release bundles), and do not merge them into host lanes.
-- Iterate with the narrowest command that covers the change, such as
-  `cargo test -p <package> --lib` or `--test <name>`, `cargo clippy -p <package>
-  --all-targets`, and `--manifest-path apps/desktop/src-tauri/Cargo.toml` for the
-  desktop lane. Keep the required regression, security, and integration tests for
-  the touched area. Focused runs do not replace them.
-- Worker sessions do not run workspace-wide gates or the full desktop-manifest
-  test suite. The coordinating session owns those: the root
-  `cargo test --workspace --locked`, the full desktop-manifest tests, and
-  all-target Clippy. It runs them once per final state, after writers finish.
+- Before committing or pushing, run focused tests, lint, formatting, and
+  contract checks for the affected code. Include relevant regression, security,
+  and integration tests. Reuse fresh passing results for unchanged code.
+  Use `cargo test -p <package> --lib` or `--test <name>` and
+  `cargo clippy -p <package> --all-targets`. For desktop Rust, specify
+  `--manifest-path apps/desktop/src-tauri/Cargo.toml`.
+- Leave full workspace, desktop, and cross-platform suites to PR CI by default.
+  Run broader checks locally when explicitly requested, when investigating a
+  failure, when changing foundational shared behavior, or when CI does not
+  cover the affected paths.
+- Worker sessions run focused checks only. The coordinating session chooses
+  local coverage and monitors CI after pushing. Confirm the applicable jobs
+  ran or reused valid results, and resolve failures caused by the change
+  before declaring the PR ready to merge.
 - Before a large build (a workspace gate, a release bundle, or the first build after
   a profile change), measure the target directory and free space with `du -sk`
   and `df -h`. If free space is insufficient for the planned command, stop and

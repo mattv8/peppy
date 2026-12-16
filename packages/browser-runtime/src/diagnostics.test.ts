@@ -59,21 +59,28 @@ it("does not restore Auto-share after both the wipe write and deletion fail", as
   const persisted = await backing.read();
   fail = true;
   await expect(subject.setAutoShare(false)).rejects.toMatchObject({ code: "diagnostics-storage" });
-  expect(await subject.getState()).toMatchObject({ enabled: false, autoShareEnabled: false, storageError: true });
+  expect(await subject.getState()).toMatchObject({ autoShareEnabled: false, storageError: true });
   fail = false;
   expect(await backing.read()).toEqual(persisted);
 
   const restarted = harness({ store, revocationStore, isHostedSession: () => true }).controller;
-  expect(await restarted.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+  expect(await restarted.getState()).toMatchObject({ autoShareEnabled: false });
   expect((await backing.read())?.grant ?? null).toBeNull();
 });
 
-it("rejects clear when durable deletion fails", async () => {
+it("rejects clear when the durable write of the cleared records fails", async () => {
   const backing = createMemoryDiagnosticsStore();
   await backing.write({ enabled: false, current: "event=1 session=1 timestamp_ms=1 trace=1", previous: "", grant: null });
-  const controller = harness({ store: { ...backing, deleteAll: async () => { throw new Error("failed"); } } }).controller;
+  const controller = harness({
+    store: {
+      ...backing,
+      write: async () => {
+        throw new Error("failed");
+      },
+    },
+  }).controller;
   await expect(controller.clear()).rejects.toMatchObject({ code: "diagnostics-storage" });
-  expect(await controller.getState()).toMatchObject({ enabled: false, storageError: true });
+  expect(await controller.getState()).toMatchObject({ storageError: true });
 });
 
 it.each(["off", "clear", "lifecycle"] as const)("cancels a pending mint on %s", async (action) => {
@@ -87,7 +94,7 @@ it.each(["off", "clear", "lifecycle"] as const)("cancels a pending mint on %s", 
   resolve(await grantFor(clock)());
   await expect(on).rejects.toMatchObject({ code: "diagnostics-auto-share" });
   await off;
-  expect(await controller.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+  expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
   expect((await store.read())?.grant ?? null).toBeNull();
 });
 
@@ -119,11 +126,11 @@ it("clear rejects when deletion fails during Auto-share and a restart does not r
   expect(persisted?.grant).not.toBeNull();
 
   await expect(subject.clear()).rejects.toMatchObject({ code: "diagnostics-storage" });
-  expect(await subject.getState()).toMatchObject({ enabled: false, autoShareEnabled: false, storageError: true });
+  expect(await subject.getState()).toMatchObject({ autoShareEnabled: false, storageError: true });
   expect(await backing.read()).toEqual(persisted);
 
   const restarted = harness({ store, revocationStore, isHostedSession: () => true }).controller;
-  expect(await restarted.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+  expect(await restarted.getState()).toMatchObject({ autoShareEnabled: false });
   expect((await backing.read())?.grant ?? null).toBeNull();
 });
 
@@ -164,7 +171,7 @@ describe("failed cleanup reporting", () => {
     expect(await backing.read()).toEqual(persisted);
 
     const restarted = harness({ store, revocationStore, isHostedSession: () => true }).controller;
-    expect(await restarted.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+    expect(await restarted.getState()).toMatchObject({ autoShareEnabled: false });
   });
 
   it("reports a recorded revocation when both writes and deletion fail and the revocation is durable", async () => {
@@ -263,7 +270,7 @@ describe("failed cleanup reporting", () => {
     fail = false;
 
     const restarted = harness({ store, revocationStore, isHostedSession: () => true }).controller;
-    expect(await restarted.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+    expect(await restarted.getState()).toMatchObject({ autoShareEnabled: false });
   });
 });
 
@@ -355,6 +362,30 @@ async function gunzip(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   return new Response(stream).text();
 }
 
+function suspendCompression() {
+  const OriginalCompressionStream = globalThis.CompressionStream;
+  let resume!: () => void;
+  let started!: () => void;
+  const waiting = new Promise<void>(resolve => { started = resolve; });
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  vi.stubGlobal("CompressionStream", class {
+    readonly readable: ReadableStream;
+    readonly writable: WritableStream;
+    constructor() {
+      const input = new TransformStream({
+        async transform(chunk, controller) {
+          started();
+          await gate;
+          controller.enqueue(chunk);
+        },
+      });
+      this.writable = input.writable;
+      this.readable = input.readable.pipeThrough(new OriginalCompressionStream("gzip"));
+    }
+  });
+  return { waiting, resume };
+}
+
 function attribute(record: { attributes: Attribute[] }, key: string): Attribute["value"] | undefined {
   return record.attributes.find((entry) => entry.key === key)?.value;
 }
@@ -383,29 +414,46 @@ describe("IndexedDB diagnostics store", () => {
     openSpy.mockRestore();
   });
 
-  it("stays strictly off with zero writes when hydrating an empty store", async () => {
+  it("starts recording on hydrate without any user setting and writes only after coalescing", async () => {
     const store = createMemoryDiagnosticsStore();
     const write = vi.spyOn(store, "write");
     const { controller } = harness({ store });
 
     await controller.hydrate();
-    expect((await controller.getState()).enabled).toBe(false);
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await controller.getState()).not.toHaveProperty("enabled");
     controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 1]]);
     expect(write).not.toHaveBeenCalled();
-    expect(await store.read()).toBeNull();
+
+    await controller.flushPersistence();
+    expect(write).toHaveBeenCalledOnce();
+    const persisted = await store.read();
+    expect(persisted).toMatchObject({ enabled: false, grant: null });
+    expect(persisted?.current).toContain("event=30 ");
   });
 });
 
 describe("BrowserDiagnosticsController recording", () => {
-  it("is a no-op while disabled", async () => {
+  it("records without any runtime setting once hydrated and exposes no verbose setter", async () => {
+    const { controller } = harness();
+    expect((controller as unknown as { setEnabled?: unknown }).setEnabled).toBeUndefined();
+    await controller.hydrate();
+    const before = (await controller.getState()).retainedBytes;
+    controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 1]]);
+    expect(await controller.getState()).toMatchObject({ droppedEvents: 0 });
+    expect((await controller.getState()).retainedBytes).toBeGreaterThan(before);
+  });
+
+  it("drops events recorded before hydration completes", async () => {
     const { controller } = harness();
     controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 1]]);
-    expect(await controller.getState()).toMatchObject({ enabled: false, retainedBytes: 0, droppedEvents: 0 });
+    await controller.hydrate();
+    expect(await controller.exportLog()).not.toContain("event=30 ");
   });
 
   it("drops invalid and oversize lines and counts them", async () => {
     const { controller } = harness();
-    await controller.setEnabled(true);
+    await controller.hydrate();
     const before = (await controller.getState()).retainedBytes;
 
     controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.DRAFT_STAGE, 1.5]]);
@@ -419,7 +467,7 @@ describe("BrowserDiagnosticsController recording", () => {
 
   it("rotates current into previous and keeps retained logs within the limit", async () => {
     const { controller } = harness();
-    await controller.setEnabled(true);
+    await controller.hydrate();
     for (let index = 0; index < 60_000; index += 1) {
       controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, index]]);
     }
@@ -433,32 +481,131 @@ describe("BrowserDiagnosticsController recording", () => {
     expect(exported).toContain(" trace=60000 ");
   });
 
-  it("clear keeps manual Verbose on while dropping its retained lines", async () => {
+  it("clear drops retained lines and keeps recording", async () => {
     const { controller, store } = harness();
-    await controller.setEnabled(true);
+    await controller.hydrate();
     controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.DRAFT_STAGE, 1]]);
     const state = await controller.clear();
-    expect(state).toMatchObject({ enabled: true, retainedBytes: 0 });
-    expect(await store.read()).toMatchObject({ enabled: true, current: "", previous: "", grant: null });
+    expect(state).toMatchObject({ autoShareEnabled: false, retainedBytes: 0, oldestEventAtMs: null, newestEventAtMs: null });
+
+    controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 2]]);
+    await controller.flushPersistence();
+    const persisted = await store.read();
+    expect(persisted).toMatchObject({ grant: null });
+    expect(persisted?.current).toContain("event=30 ");
+    expect(persisted?.current).not.toContain("event=37 ");
   });
 
-  it("clear wipes stored data while manual Verbose is off", async () => {
+  it("clear on stored records writes them back empty", async () => {
     const { controller, store } = harness();
-    await controller.setEnabled(true);
+    await controller.hydrate();
     controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.DRAFT_STAGE, 1]]);
+    await controller.flushPersistence();
 
-    await controller.setEnabled(false);
-    controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.DRAFT_STAGE, 1]]);
     await controller.clear();
-    expect(await store.read()).toBeNull();
+    expect(await store.read()).toMatchObject({ current: "", previous: "", grant: null });
+  });
+
+  it("reports the retained event time range from cached timestamps", async () => {
+    const { controller, clock } = harness();
+    await controller.hydrate();
+    const start = clock.now;
+    clock.now += 100;
+    controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 1]]);
+
+    expect(await controller.getState()).toMatchObject({ oldestEventAtMs: start, newestEventAtMs: start + 100 });
+  });
+
+  it("restores the retained time range from persisted lines after a restart", async () => {
+    const store = createMemoryDiagnosticsStore();
+    const first = harness({ store });
+    await first.controller.hydrate();
+    const start = first.clock.now;
+    first.clock.now += 250;
+    first.controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 1]]);
+    await first.controller.flushPersistence();
+
+    // The restart begins a new session, whose session_start line is the newest retained line.
+    const restarted = harness({ store, nowMs: () => start + 10_000 }).controller;
+    expect(await restarted.getState()).toMatchObject({ oldestEventAtMs: start, newestEventAtMs: start + 10_000 });
   });
 });
 
 describe("report upload", () => {
+  it("keeps the fence until all overlapping cleanups finish, even if one fails", async () => {
+    const backing = createMemoryDiagnosticsStore();
+    const releases: Array<() => void> = [];
+    let pause = false;
+    const store = { ...backing, read: async () => {
+      if (pause) await new Promise<void>(resolve => releases.push(resolve));
+      return backing.read();
+    }, deleteAll: async () => { throw new Error("delete failed"); } };
+    const { controller } = harness({ store });
+    await controller.hydrate();
+    pause = true;
+    const removal = controller.wipeOnDeviceRemoval();
+    const clear = controller.clear();
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    pause = false;
+    releases[0]();
+    await expect(removal).rejects.toMatchObject({ code: "diagnostics-storage" });
+    await expect(controller.exportLog()).rejects.toMatchObject({ code: "diagnostics-storage" });
+    await expect(controller.sendReport("other")).rejects.toMatchObject({ code: "diagnostics-upload" });
+    releases[1]();
+    await clear;
+    await expect(controller.exportLog()).resolves.toContain("schema=1");
+  });
+
+  it.each(["clear", "removal"] as const)("blocks reports and exports during %s", async action => {
+    const backing = createMemoryDiagnosticsStore();
+    let release!: () => void;
+    let entered!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let pause = false;
+    const store = { ...backing, read: async () => {
+      if (pause) { entered(); await gate; }
+      return backing.read();
+    } };
+    const { controller, fetchImpl } = harness({ store });
+    await controller.hydrate();
+    controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 42]]);
+    pause = true;
+    const cleanup = action === "clear" ? controller.clear() : controller.wipeOnDeviceRemoval();
+    await waiting;
+    try {
+      await expect(controller.sendReport("other")).rejects.toMatchObject({ code: "diagnostics-upload" });
+      await expect(controller.exportLog()).rejects.toMatchObject({ code: "diagnostics-storage" });
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      pause = false;
+      release();
+      await cleanup;
+    }
+  });
+
+  it.each(["clear", "removal"] as const)("cancels report preparation on %s", async action => {
+    const { controller, fetchImpl } = harness();
+    await controller.hydrate();
+    const compression = suspendCompression();
+    try {
+      const report = controller.sendReport("other");
+      await compression.waiting;
+      if (action === "clear") await controller.clear();
+      else await controller.wipeOnDeviceRemoval();
+      compression.resume();
+      await expect(report).rejects.toMatchObject({ code: "diagnostics-upload" });
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      compression.resume();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("serializes a gzipped OTLP report with a wall-clock anchor and posts it without credentials", async () => {
     const { controller, clock, fetchImpl } = harness();
     const start = clock.now;
-    await controller.setEnabled(true);
+    await controller.hydrate();
     clock.now += 250;
     controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.DRAFT_STAGE, 2]], 9);
 
@@ -506,6 +653,7 @@ describe("report upload", () => {
 
   it("rejects a report when nothing is retained or no ingest URL is configured", async () => {
     const { controller } = harness();
+    await controller.clear();
     await expect(controller.sendReport("other")).rejects.toMatchObject({ code: "diagnostics-upload" });
 
     const unconfigured = harness({ configuredIngestUrl: undefined }).controller;
@@ -515,7 +663,7 @@ describe("report upload", () => {
 
   it("throws a diagnostics-upload error on a non-2xx response", async () => {
     const { controller, fetchImpl } = harness();
-    await controller.setEnabled(true);
+    await controller.hydrate();
     fetchImpl.mockResolvedValueOnce(new Response(null, { status: 500 }));
     await expect(controller.sendReport("sending")).rejects.toMatchObject({ code: "diagnostics-upload" });
   });
@@ -534,12 +682,65 @@ describe("report upload", () => {
 });
 
 describe("Auto-share", () => {
-  it("locks Verbose on while active and refuses to turn it off", async () => {
+  it("ends the stream without posting when the grant expires during compression", async () => {
+    const { controller, clock, store, fetchImpl } = harness({ isHostedSession: () => true, mintGrant: grantFor({ now: 1_700_000_000_000 }, 60) });
+    await controller.setAutoShare(true);
+    const compression = suspendCompression();
+    try {
+      const flush = controller.flushSpoolOnce();
+      await compression.waiting;
+      clock.now += 60_000;
+      compression.resume();
+      await flush;
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+      expect((await store.read())?.grant).toBeNull();
+      expect((await controller.getState()).retainedBytes).toBeGreaterThan(0);
+    } finally {
+      compression.resume();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("discards a valid stored grant outside Hosted while retaining local records", async () => {
+    const store = createMemoryDiagnosticsStore();
+    await store.write({ enabled: true, current: "event=37 session=1 timestamp_ms=1700000000000 trace=1 19=42\n", previous: "", grant: {
+      grantToken: "token", expiresAtMs: 1_700_003_600_000, streamId: "stream", ingestUrl: INGEST,
+    } });
+    const { controller, fetchImpl } = harness({ store, isHostedSession: () => false });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await controller.exportLog()).toContain("19=42");
+    expect((await store.read())?.grant).toBeNull();
+    await controller.flushSpoolOnce();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("stops sharing on Hosted session loss, retains records, and never sends the queued spool", async () => {
+    let hosted = true;
+    const { controller, store, fetchImpl } = harness({ isHostedSession: () => hosted, mintGrant: grantFor({ now: 1_700_000_000_000 }) });
+    await controller.setAutoShare(true);
+    controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 42]]);
+    hosted = false;
+    await controller.flushSpoolOnce();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await controller.exportLog()).toContain("19=42");
+    expect((await store.read())?.grant).toBeNull();
+    hosted = true;
+    await controller.flushSpoolOnce();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+  it("keeps recording while Auto-share runs and keeps recording after it is turned off", async () => {
     const { controller, clock } = harness({ isHostedSession: () => true, mintGrant: grantFor({ now: 1_700_000_000_000 }) });
     const state = await controller.setAutoShare(true);
-    expect(state).toMatchObject({ enabled: true, autoShareEnabled: true, canAutoShare: true });
+    expect(state).toMatchObject({ autoShareEnabled: true, canAutoShare: true });
     expect(state.autoShareExpiresAtMs).toBe(Math.floor(clock.now / 1000) * 1000 + 3600 * 1000);
-    await expect(controller.setEnabled(false)).rejects.toMatchObject({ code: "diagnostics-auto-share" });
+    expect(state).not.toHaveProperty("enabled");
+
+    await controller.setAutoShare(false);
+    const before = (await controller.getState()).retainedBytes;
+    controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 1]]);
+    expect((await controller.getState()).retainedBytes).toBeGreaterThan(before);
   });
 
   it("refuses to start outside hosted sessions", async () => {
@@ -549,15 +750,15 @@ describe("Auto-share", () => {
     expect(mintGrant).not.toHaveBeenCalled();
   });
 
-  it("turning Auto-share off wipes the grant and spool and turns Verbose off but keeps logs", async () => {
+  it("turning Auto-share off wipes the grant and spool and keeps logs recording", async () => {
     const { controller, store, fetchImpl } = harness({ isHostedSession: () => true, mintGrant: grantFor({ now: 1_700_000_000_000 }) });
     await controller.setAutoShare(true);
     controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 1]]);
 
     const state = await controller.setAutoShare(false);
-    expect(state).toMatchObject({ enabled: false, autoShareEnabled: false });
+    expect(state).toMatchObject({ autoShareEnabled: false });
     expect(state.retainedBytes).toBeGreaterThan(0);
-    expect(await store.read()).toMatchObject({ enabled: false, grant: null });
+    expect(await store.read()).toMatchObject({ grant: null });
 
     await controller.flushSpoolOnce();
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -581,30 +782,30 @@ describe("Auto-share", () => {
     expect(attribute(record, "peppy.report_id")).toBeUndefined();
   });
 
-  it("a 401 wipes the grant and spool and turns Verbose off", async () => {
+  it("a 401 discards the grant and spool and keeps recording", async () => {
     const { controller, store, fetchImpl } = harness({ isHostedSession: () => true, mintGrant: grantFor({ now: 1_700_000_000_000 }) });
     await controller.setAutoShare(true);
     fetchImpl.mockResolvedValueOnce(new Response(null, { status: 401 }));
     await controller.flushSpoolOnce();
 
-    expect(await controller.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
-    expect(await store.read()).toMatchObject({ enabled: false, grant: null });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await store.read()).toMatchObject({ grant: null });
     await controller.flushSpoolOnce();
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it("an expired grant turns Auto-share and Verbose off when flushing", async () => {
+  it("an expired grant ends Auto-share and keeps recording when flushing", async () => {
     const { controller, clock, store, fetchImpl } = harness({ isHostedSession: () => true, mintGrant: grantFor({ now: 1_700_000_000_000 }, 60) });
     await controller.setAutoShare(true);
     clock.now += 61_000;
     await controller.flushSpoolOnce();
 
     expect(fetchImpl).not.toHaveBeenCalled();
-    expect(await controller.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
-    expect(await store.read()).toMatchObject({ enabled: false, grant: null });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await store.read()).toMatchObject({ grant: null });
   });
 
-  it("hydrating an expired persisted grant turns Verbose off and cleans the store", async () => {
+  it("hydrating an expired persisted grant ends Auto-share and cleans the store", async () => {
     const store = createMemoryDiagnosticsStore();
     const { clock } = harness();
     await store.write({
@@ -615,21 +816,82 @@ describe("Auto-share", () => {
     });
     const { controller } = harness({ store });
 
-    expect(await controller.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await store.read()).toMatchObject({ grant: null });
+  });
+
+  it("a legacy disabled marker with a grant starts local recording and discards the grant", async () => {
+    const store = createMemoryDiagnosticsStore();
+    const { clock } = harness();
+    await store.write({
+      enabled: false,
+      current: "event=30 session=1 timestamp_ms=1 trace=1",
+      previous: "",
+      grant: { grantToken: "grant-token-1", expiresAtMs: clock.now + 60_000, streamId: "stream", ingestUrl: INGEST },
+    });
+    const { controller } = harness({ store });
+
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await controller.getState()).toHaveProperty("retainedBytes");
     expect(await store.read()).toMatchObject({ enabled: false, grant: null });
   });
 
-  it("clear and lifecycle end wipe the grant and spool and turn Verbose off", async () => {
+  it("a missing legacy marker with a grant is ambiguous and fails closed", async () => {
+    const store = createMemoryDiagnosticsStore();
+    const { clock } = harness();
+    await store.write({
+      current: "",
+      previous: "",
+      grant: { grantToken: "grant-token-1", expiresAtMs: clock.now + 60_000, streamId: "stream", ingestUrl: INGEST },
+    } as unknown as DiagnosticsPersistedRecord);
+    const { controller } = harness({ store });
+
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await store.read()).toMatchObject({ grant: null });
+  });
+
+  it("a legacy enabled marker with a valid unrevoked grant resumes Auto-share", async () => {
+    const store = createMemoryDiagnosticsStore();
+    const { clock } = harness();
+    await store.write({
+      enabled: true,
+      current: "",
+      previous: "",
+      grant: { grantToken: "grant-token-1", expiresAtMs: clock.now + 60_000, streamId: "stream", ingestUrl: INGEST },
+    });
+    const { controller } = harness({ store, isHostedSession: () => true });
+
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: true });
+  });
+
+  it("a revoked stored grant is not resurrected on restart", async () => {
+    const store = createMemoryDiagnosticsStore();
+    const revocationStore = createMemoryDiagnosticsRevocationStore();
+    const { clock } = harness();
+    await revocationStore.markRevoked("stream");
+    await store.write({
+      enabled: true,
+      current: "",
+      previous: "",
+      grant: { grantToken: "grant-token-1", expiresAtMs: clock.now + 60_000, streamId: "stream", ingestUrl: INGEST },
+    });
+    const { controller } = harness({ store, revocationStore, isHostedSession: () => true });
+
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await store.read()).toMatchObject({ grant: null });
+  });
+
+  it("clear and lifecycle end end Auto-share, with clear dropping the grant and lines", async () => {
     const first = harness({ isHostedSession: () => true, mintGrant: grantFor({ now: 1_700_000_000_000 }) });
     await first.controller.setAutoShare(true);
-    expect(await first.controller.clear()).toMatchObject({ enabled: false, autoShareEnabled: false, retainedBytes: 0 });
+    expect(await first.controller.clear()).toMatchObject({ autoShareEnabled: false, retainedBytes: 0 });
     expect(await first.store.read()).toBeNull();
 
     const second = harness({ isHostedSession: () => true, mintGrant: grantFor({ now: 1_700_000_000_000 }) });
     await second.controller.setAutoShare(true);
     await second.controller.wipeOnLifecycleEnd();
-    expect(await second.controller.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
-    expect(await second.store.read()).toMatchObject({ enabled: false, grant: null });
+    expect(await second.controller.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await second.store.read()).toMatchObject({ grant: null });
   });
 
   it("drops a batch on other 4xx without retrying", async () => {
@@ -640,7 +902,7 @@ describe("Auto-share", () => {
     await controller.flushSpoolOnce();
 
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(await controller.getState()).toMatchObject({ enabled: true, autoShareEnabled: true });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: true });
   });
 
   it("keeps a batch on 5xx and backs off exponentially", async () => {
@@ -667,6 +929,124 @@ describe("Auto-share", () => {
   });
 });
 
+describe("device removal wipe", () => {
+  it("deletes records and resumes recording when the wipe marker cannot be written", async () => {
+    const store = createMemoryDiagnosticsStore();
+    const revocationStore = { ...createMemoryDiagnosticsRevocationStore(), markRevoked: async () => { throw new Error("marker unavailable"); }, clear: async () => { throw new Error("marker unavailable"); } };
+    const { controller } = harness({ store, revocationStore });
+    await controller.hydrate();
+    controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 123]]);
+    await controller.flushPersistence();
+    await expect(controller.wipeOnDeviceRemoval()).resolves.toBeUndefined();
+    expect(await store.read()).toBeNull();
+    controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 456]]);
+    await controller.flushPersistence();
+    expect((await store.read())?.current).toContain("19=456");
+    expect((await store.read())?.current).not.toContain("19=123");
+  });
+
+  it("fails closed when both the wipe marker and primary deletion fail", async () => {
+    const backing = createMemoryDiagnosticsStore();
+    const store = { ...backing, deleteAll: vi.fn(async () => { throw new Error("delete failed"); }) };
+    const revocationStore = { ...createMemoryDiagnosticsRevocationStore(), markRevoked: async () => { throw new Error("marker unavailable"); } };
+    const { controller } = harness({ store, revocationStore });
+    await controller.hydrate();
+    await expect(controller.wipeOnDeviceRemoval()).rejects.toMatchObject({ code: "diagnostics-storage" });
+    expect(store.deleteAll).toHaveBeenCalledOnce();
+    controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT);
+    expect((await controller.getState()).retainedBytes).toBe(0);
+  });
+
+  it("never restores or uploads a stored grant when the wipe marker cannot be read", async () => {
+    const store = createMemoryDiagnosticsStore();
+    await store.write({ enabled: true, current: "event=37 session=1 timestamp_ms=1700000000000 trace=1\n", previous: "", grant: {
+      grantToken: "grant-token-1", expiresAtMs: 1_700_003_600_000, streamId: "stream", ingestUrl: INGEST,
+    } });
+    const revocationStore = { ...createMemoryDiagnosticsRevocationStore(), isRevoked: async () => { throw new Error("marker unavailable"); } };
+    const { controller, fetchImpl } = harness({ store, revocationStore, isHostedSession: () => true, mintGrant: grantFor({ now: 1_700_000_000_000 }) });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false, storageError: true });
+    await controller.flushSpoolOnce();
+    await expect(controller.sendReport("other")).rejects.toMatchObject({ code: "diagnostics-upload" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("does not restore grantless records after failed deletion and recovers on restart", async () => {
+    const backing = createMemoryDiagnosticsStore();
+    const revocationStore = createMemoryDiagnosticsRevocationStore();
+    let fail = true;
+    const store = { ...backing, deleteAll: async () => {
+      if (fail) throw new Error("blocked");
+      await backing.deleteAll();
+    } };
+    const first = harness({ store, revocationStore }).controller;
+    await first.hydrate();
+    first.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 123]]);
+    await first.flushPersistence();
+    await expect(first.wipeOnDeviceRemoval()).rejects.toThrow();
+    fail = false;
+    const restarted = harness({ store, revocationStore }).controller;
+    expect(await restarted.exportLog()).not.toContain("19=123");
+    restarted.record(WEB_DIAGNOSTIC_EVENTS.DRAFT, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 456]]);
+    await restarted.flushPersistence();
+    expect((await backing.read())?.current).toContain("19=456");
+  });
+
+  it("reports true timestamp extrema after a wall clock rollback", async () => {
+    const { controller, clock } = harness();
+    await controller.hydrate();
+    const start = clock.now;
+    clock.now += 100;
+    controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT);
+    clock.now -= 200;
+    controller.record(WEB_DIAGNOSTIC_EVENTS.DRAFT);
+    expect(await controller.getState()).toMatchObject({ oldestEventAtMs: start - 100, newestEventAtMs: start + 100 });
+  });
+
+  it("fails closed when the independent wipe marker cannot be read", async () => {
+    const store = createMemoryDiagnosticsStore();
+    await store.write({ enabled: false, current: "event=37 session=1 timestamp_ms=100 trace=1 19=123\n", previous: "", grant: null });
+    const revocationStore = { ...createMemoryDiagnosticsRevocationStore(), isRevoked: async () => { throw new Error("unavailable"); } };
+    const { controller } = harness({ store, revocationStore });
+    expect(await controller.exportLog()).not.toContain("19=123");
+    expect((await controller.getState()).storageError).toBe(true);
+  });
+
+  it("combines extrema across restored segments despite rollback", async () => {
+    const store = createMemoryDiagnosticsStore();
+    await store.write({ enabled: false, previous: "event=37 session=1 timestamp_ms=1700000000300 trace=1\n", current: "event=37 session=1 timestamp_ms=1699999999900 trace=2\n", grant: null });
+    const { controller } = harness({ store });
+    expect(await controller.getState()).toMatchObject({ oldestEventAtMs: 1699999999900, newestEventAtMs: 1700000000300 });
+  });
+
+  it("omits coverage when a retained timestamp is outside the Date range", async () => {
+    const store = createMemoryDiagnosticsStore();
+    await store.write({ enabled: false, current: "event=37 session=1 timestamp_ms=9000000000000000 trace=1\n", previous: "", grant: null });
+    const { controller } = harness({ store });
+    expect(await controller.getState()).toMatchObject({ oldestEventAtMs: null, newestEventAtMs: null });
+  });
+  it("deletes retained records and consent, fences old writes, and resumes recording in a new session", async () => {
+    const store = createMemoryDiagnosticsStore();
+    const { controller } = harness({ store, isHostedSession: () => true, mintGrant: grantFor({ now: 1_700_000_000_000 }) });
+    await controller.setAutoShare(true);
+    controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 7]]);
+    await controller.flushPersistence();
+
+    await controller.wipeOnDeviceRemoval();
+
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
+    const exported = await controller.exportLog();
+    expect(exported).not.toContain("event=30 ");
+    expect(await store.read()).toBeNull();
+
+    controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 8]]);
+    await controller.flushPersistence();
+    const persisted = await store.read();
+    expect(persisted).toMatchObject({ grant: null });
+    expect(persisted?.current).toContain("event=38 ");
+    expect(persisted?.current).not.toContain("trace=0 ");
+  });
+});
+
 describe("bounded upload bodies", () => {
   const MIB = 1024 * 1024;
 
@@ -679,7 +1059,7 @@ describe("bounded upload bodies", () => {
 
   it("caps a report to 3000 records, keeps the older session anchor, and stays under 4 MiB decompressed", async () => {
     const { controller, fetchImpl } = harness();
-    await controller.setEnabled(true);
+    await controller.hydrate();
     for (let index = 0; index < 4_000; index += 1) {
       controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, index]]);
     }
@@ -724,12 +1104,13 @@ describe("bounded upload bodies", () => {
 });
 
 describe("persisted record", () => {
-  it("writes only the persisted record shape", async () => {
+  it("writes only the persisted record shape with the consent marker false without a grant", async () => {
     const store: DiagnosticsBackingStore = createMemoryDiagnosticsStore();
     const { controller } = harness({ store });
-    await controller.setEnabled(true);
+    await controller.hydrate();
+    await controller.flushPersistence();
     const record = (await store.read()) as DiagnosticsPersistedRecord;
-    expect(record.enabled).toBe(true);
+    expect(record.enabled).toBe(false);
     expect(record.current).toContain("event=38 ");
     expect(record.grant).toBeNull();
   });
@@ -758,22 +1139,23 @@ describe("IndexedDB revocation store", () => {
   });
 });
 
-describe("manual Verbose without Auto-share", () => {
-  it("survives a restart, a lifecycle end, and keeps its lines until cleared", async () => {
+describe("recording without Auto-share", () => {
+  it("survives a restart and a lifecycle end, and keeps its lines until cleared", async () => {
     const store = createMemoryDiagnosticsStore();
     const first = harness({ store }).controller;
-    await first.setEnabled(true);
+    await first.hydrate();
     first.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, 1]]);
     // Waits for the coalesced write of the recorded line before the restart reads the store.
+    await first.flushPersistence();
     await first.wipeOnLifecycleEnd();
 
     const restarted = harness({ store }).controller;
-    expect(await restarted.getState()).toMatchObject({ enabled: true, autoShareEnabled: false });
+    expect(await restarted.getState()).toMatchObject({ autoShareEnabled: false });
     expect((await restarted.getState()).retainedBytes).toBeGreaterThan(0);
 
     await restarted.wipeOnLifecycleEnd();
-    expect(await restarted.getState()).toMatchObject({ enabled: true, autoShareEnabled: false });
-    expect(await store.read()).toMatchObject({ enabled: true, grant: null });
+    expect(await restarted.getState()).toMatchObject({ autoShareEnabled: false });
+    expect(await store.read()).toMatchObject({ grant: null });
     expect((await store.read())?.current).toContain("event=30 ");
   });
 
@@ -803,6 +1185,21 @@ describe("manual Verbose without Auto-share", () => {
 
     await controller.wipeOnLifecycleEnd();
     expect(deleteAll).toHaveBeenCalledOnce();
+  });
+
+  it("coalesces many recorded lines into one write and persists them after the bounded delay", async () => {
+    const store = createMemoryDiagnosticsStore();
+    const write = vi.spyOn(store, "write");
+    const { controller } = harness({ store });
+    await controller.hydrate();
+    for (let index = 0; index < 1_000; index += 1) {
+      controller.record(WEB_DIAGNOSTIC_EVENTS.LIVE_SOCKET, [[WEB_DIAGNOSTIC_FIELDS.COUNT, index]]);
+    }
+    expect(write).not.toHaveBeenCalled();
+
+    await vi.waitFor(() => expect(write).toHaveBeenCalled(), { timeout: 3_000 });
+    expect(write.mock.calls.length).toBe(1);
+    expect((await store.read())?.current).toContain(" trace=1000 ");
   });
 });
 
@@ -838,6 +1235,6 @@ describe("Auto-share ingest origin", () => {
       grant: { grantToken: "grant-token-1", expiresAtMs: clock.now + 60_000, streamId: "stream", ingestUrl: "https://ingest.example.test:8443" },
     });
     const { controller } = harness({ store });
-    expect(await controller.getState()).toMatchObject({ enabled: false, autoShareEnabled: false });
+    expect(await controller.getState()).toMatchObject({ autoShareEnabled: false });
   });
 });

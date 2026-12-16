@@ -92,6 +92,21 @@ class SyncDiagnosticsRollupTest {
         }
     }
 
+    @Test fun repeatedExportsDoNotRescanThreadsBeforeTheWindow() {
+        rolled {
+            rollup().startOnOwner(0L, 0L)
+            assertEquals(1, source.threadReads)
+            repeat(5) {
+                now += 1_000L
+                rollup().flushOnOwner(0L, 0L)
+            }
+            assertEquals(1, source.threadReads)
+            now = START_MS + WINDOW_MS
+            rollup().flushOnOwner(0L, 0L)
+            assertEquals(2, source.threadReads)
+        }
+    }
+
     @Test fun flushBeforeAnyStartWritesNothing() {
         rolled {
             assertTrue(rollup().flushOnOwner(0L, 0L).isEmpty())
@@ -283,6 +298,7 @@ class SyncDiagnosticsRollupTest {
         var tx = 0L
         var statLines: List<String>? = emptyList()
         val reads = AtomicInteger()
+        var threadReads = 0
 
         override fun uptimeMs(): Long = read { uptime }
         override fun processCpuMs(): Long = read { cpu }
@@ -290,7 +306,7 @@ class SyncDiagnosticsRollupTest {
         override fun uidTxBytes(): Long = read { tx }
         override fun mainThreadId(): Long = read { MAIN_TID }
         override fun clockTicksPerSecond(): Long = read { 100L }
-        override fun taskStatLines(): List<String>? = read { statLines }
+        override fun taskStatLines(): List<String>? = read { threadReads++; statLines }
 
         private fun <T> read(value: () -> T): T {
             reads.incrementAndGet()

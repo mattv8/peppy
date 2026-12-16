@@ -896,11 +896,11 @@ class TypingBridgeTest {
         val core = FakeCore(calls)
         val transport = FakeTransport(calls)
         val bridge = bridge(core, transport, calls)
-        bridge.start(credentials())
-        transport.enable(listOf("gateway"), "gateway")
-        core.countersResult = listOf(1 to 9L)
         val records = mutableListOf<String>()
         SyncDiagnostics.withTestConfiguration(false, { 10L }, { 0L }, records::add) {
+            bridge.start(credentials())
+            transport.enable(listOf("gateway"), "gateway")
+            core.countersResult = listOf(1 to 9L)
             bridge.onFrame("frame")
             bridge.receive("""{"google_conversation_id":"owned","state":"started"}""")
         }

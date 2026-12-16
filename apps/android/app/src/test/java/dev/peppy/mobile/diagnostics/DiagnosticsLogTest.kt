@@ -32,6 +32,30 @@ class DiagnosticsLogTest {
     private val context = ApplicationProvider.getApplicationContext<android.content.Context>()
     private val retainedDirectory = File(context.noBackupFilesDir, "diagnostics")
     private val shareDirectory = File(context.cacheDir, "diagnostics-share")
+    private val spoolDirectory = File(context.cacheDir, "diagnostics-spool-test")
+    private val anchorWallClockMs = 1_700_000_000_000L
+    private val queuedRecord = "event=1 session=7 timestamp_ms=3000 trace=0"
+
+    @Test fun preConsentRollupCountersStayLocalWhenSampledAfterGrant() = runBlocking {
+        val spool = DiagnosticsUploadSpool(spoolDirectory)
+        val log = DiagnosticsLog(context, spool = spool, sessionStart = anchoredSessionStart()) { _, _, _ -> }
+        SyncDiagnostics.withTestConfiguration(
+            enabled = true,
+            clock = { 1_000L },
+            cpuMs = { 0L },
+            sink = log::record,
+            rollup = true,
+        ) {
+            log.setEnabled(true)
+            runBlocking { log.readRetainedReportLines() }
+            SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to 3L)
+            spool.setActive(true)
+            runBlocking { log.export() }
+            val local = File(retainedDirectory, "summary-current.log").readLines()
+            assertTrue(local.any { it.startsWith("event=33 ") && it.contains(" 91=3 ") })
+            assertFalse(spool.peekBatch().any { it.startsWith("event=32 ") || it.startsWith("event=33 ") })
+        }
+    }
 
     @Test fun reportSharesBudgetsAndPreservesOldSessionAnchor() = runBlocking {
         retainedDirectory.mkdirs()
@@ -93,6 +117,7 @@ class DiagnosticsLogTest {
     @After fun cleanUp() {
         retainedDirectory.deleteRecursively()
         shareDirectory.deleteRecursively()
+        spoolDirectory.deleteRecursively()
     }
 
     @Test fun disabledLoggerDoesNotCreateRetainedDirectory() {
@@ -443,7 +468,7 @@ class DiagnosticsLogTest {
         var error: DiagnosticsError? = null
         val log = DiagnosticsLog(context) { _, _, nextError -> error = nextError }
 
-        log.clear()
+        assertEquals(false, log.clear())
 
         assertEquals(DiagnosticsError.CLEAR, error)
         assertTrue(undeletable.exists())
@@ -455,7 +480,7 @@ class DiagnosticsLogTest {
         repeat(128) { log.record(record(1, " 30=$it")) }
         assertNotNull(log.export())
 
-        log.clear()
+        assertEquals(true, log.clear())
 
         assertEquals(listOf("summary-current.log"), retainedDirectory.listFiles().orEmpty().map(File::getName))
         assertEquals(1, File(retainedDirectory, "summary-current.log").readLines().size)
@@ -488,6 +513,121 @@ class DiagnosticsLogTest {
         file.bufferedWriter().use { output ->
             repeat(4_500) { index -> output.appendLine(record(event, " 30=$event$index 31=$payload")) }
         }
+    }
+
+    @Test fun retainedTimeRangeCoversAnchoredRecords() = runBlocking {
+        val log = DiagnosticsLog(context, sessionStart = anchoredSessionStart()) { _, _, _ -> }
+        assertNull(log.retainedTimeRangeMs())
+        log.setEnabled(true)
+        log.record(queuedRecord)
+        log.readRetainedReportLines()
+        assertEquals(anchorWallClockMs to anchorWallClockMs + 2_000, log.retainedTimeRangeMs())
+    }
+
+    @Test fun retainedTimeRangeStaysUnknownForUnanchoredRecords() = runBlocking {
+        val log = DiagnosticsLog(context, sessionStart = anchoredSessionStart()) { _, _, _ -> }
+        log.setEnabled(true)
+        log.record("event=1 session=9 timestamp_ms=3000 trace=0")
+        assertTrue(log.readRetainedReportLines().contains("event=1 session=9 timestamp_ms=3000 trace=0"))
+        assertNull(log.retainedTimeRangeMs())
+    }
+
+    @Test fun retainedTimeRangeIsRestoredFromAnchoredFilesAfterRestart() = runBlocking {
+        writeAnchoredFiles()
+        val log = DiagnosticsLog(context, sessionStart = anchoredSessionStart()) { _, _, _ -> }
+        log.readRetainedReportLines()
+        assertEquals(anchorWallClockMs to anchorWallClockMs + 2_000, log.retainedTimeRangeMs())
+    }
+
+    @Test fun clearRemovesTheRetainedTimeRange() = runBlocking {
+        writeAnchoredFiles()
+        val log = DiagnosticsLog(context, sessionStart = anchoredSessionStart()) { _, _, _ -> }
+        log.readRetainedReportLines()
+        assertNotNull(log.retainedTimeRangeMs())
+        log.clear()
+        assertNull(log.retainedTimeRangeMs())
+    }
+
+    @Test fun rotationDropsTheOldestFileFromTheRetainedTimeRange() = runBlocking {
+        retainedDirectory.mkdirs()
+        File(retainedDirectory, "summary-current.log").writeText(anchorLine())
+        File(retainedDirectory, "previous.log").writeText("event=1 session=7 timestamp_ms=600 trace=0\n")
+        // Fills the current detail file to 300 bytes short of its 1792 KiB cap, so the next record rotates it.
+        // Lines stay within MAX_RECORD_BYTES, or repair would drop them.
+        File(retainedDirectory, "current.log").bufferedWriter().use { out ->
+            repeat(3669) { out.write(sizedDetailLine(2_000L + it, 500)); out.write("\n") }
+            out.write(sizedDetailLine(5_669L, 208))
+            out.write("\n")
+        }
+        val log = DiagnosticsLog(context, sessionStart = anchoredSessionStart()) { _, _, _ -> }
+        log.readRetainedReportLines()
+        assertEquals(anchorWallClockMs - 400 to anchorWallClockMs + 4_669, log.retainedTimeRangeMs())
+
+        log.setEnabled(true)
+        log.record(sizedDetailLine(1_000_000L, 400))
+        log.readRetainedReportLines()
+
+        assertEquals(anchorWallClockMs to anchorWallClockMs + 999_000, log.retainedTimeRangeMs())
+    }
+
+    @Test fun recordsQueuedBeforeConsentNeverReachTheUploadSpool() = runBlocking {
+        val spool = DiagnosticsUploadSpool(spoolDirectory)
+        val log = DiagnosticsLog(context, spool = spool, sessionStart = anchoredSessionStart()) { _, _, _ -> }
+        val release = CountDownLatch(1)
+        assertTrue(log.submitOwnerTask { release.await() })
+        log.setEnabled(true)
+        log.record(queuedRecord)
+        spool.setActive(true)
+        release.countDown()
+        assertTrue(log.readRetainedReportLines().contains(queuedRecord))
+        assertFalse(spool.peekBatch().contains(queuedRecord))
+    }
+
+    @Test fun recordsAdmittedAfterConsentReachTheUploadSpool() = runBlocking {
+        val spool = DiagnosticsUploadSpool(spoolDirectory)
+        spool.setActive(true)
+        val log = DiagnosticsLog(context, spool = spool, sessionStart = anchoredSessionStart()) { _, _, _ -> }
+        log.setEnabled(true)
+        log.record(queuedRecord)
+        log.readRetainedReportLines()
+        assertTrue(spool.peekBatch().contains(queuedRecord))
+    }
+
+    @Test fun stopAndRegrantDiscardRecordsQueuedUnderTheEarlierGrant() = runBlocking {
+        val spool = DiagnosticsUploadSpool(spoolDirectory)
+        spool.setActive(true)
+        val log = DiagnosticsLog(context, spool = spool, sessionStart = anchoredSessionStart()) { _, _, _ -> }
+        val release = CountDownLatch(1)
+        assertTrue(log.submitOwnerTask { release.await() })
+        log.setEnabled(true)
+        log.record(queuedRecord)
+        spool.setActive(false)
+        spool.setActive(true)
+        release.countDown()
+        assertTrue(log.readRetainedReportLines().contains(queuedRecord))
+        assertFalse(spool.peekBatch().contains(queuedRecord))
+    }
+
+    private fun anchoredSessionStart() = SessionStartRecord(
+        linkIncluded = { false },
+        session = { 7L },
+        elapsedMs = { 1_000L },
+        wallClockMs = { anchorWallClockMs },
+        uptimeMs = { 1_000L },
+    )
+
+    private fun anchorLine(): String = "event=31 session=7 timestamp_ms=1000 trace=0 74=$anchorWallClockMs\n"
+
+    private fun writeAnchoredFiles() {
+        retainedDirectory.mkdirs()
+        File(retainedDirectory, "summary-current.log").writeText(anchorLine())
+        File(retainedDirectory, "current.log").writeText("event=1 session=7 timestamp_ms=3000 trace=0\n")
+    }
+
+    /** A session 7 detail record of exactly [totalBytes] bytes, newline included. */
+    private fun sizedDetailLine(elapsedMs: Long, totalBytes: Int): String {
+        val prefix = "event=1 session=7 timestamp_ms=$elapsedMs trace=0 1="
+        return prefix + "1".repeat(totalBytes - 1 - prefix.length)
     }
 
     private fun record(event: Int = 1, fields: String = ""): String = "event=$event session=1 timestamp_ms=1 trace=1$fields"

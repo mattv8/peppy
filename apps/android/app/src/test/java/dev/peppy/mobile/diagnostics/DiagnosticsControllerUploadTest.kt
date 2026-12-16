@@ -9,13 +9,13 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.file.AtomicMoveNotSupportedException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -101,6 +101,50 @@ class DiagnosticsControllerUploadTest {
         File(directory, fileName).writeText(lines.joinToString("") { "$it\n" })
     }
 
+    @Test fun legacyDisabledGrantIsRejectedButLocalRecordingContinues() = runBlocking {
+        initController()
+        assertTrue(enableAutoShare())
+        context.getSharedPreferences("diagnostics", Context.MODE_PRIVATE).edit().putBoolean("enabled", false).commit()
+        initController()
+        assertFalse(DiagnosticsController.state.value.autoShareEnabled)
+        log.record(RECORD)
+        assertTrue(log.readRetainedReportLines().contains(RECORD))
+    }
+
+    @Test fun stoppingSharingAndClearingStillAllowLocalRecording() = runBlocking {
+        initController()
+        assertTrue(enableAutoShare())
+        assertTrue(DiagnosticsController.setAutoShare(context, false))
+        log.record(RECORD)
+        assertTrue(log.readRetainedReportLines().contains(RECORD))
+        DiagnosticsController.clear()
+        log.record(RECORD)
+        assertTrue(log.readRetainedReportLines().contains(RECORD))
+    }
+
+    @Test fun deviceRemovalWipesRetainedRecordsAndGrantButRecordingResumes() = runBlocking {
+        initController()
+        assertTrue(enableAutoShare())
+        log.record(RECORD)
+        assertTrue(log.readRetainedReportLines().contains(RECORD))
+        DiagnosticsController.wipeOnDeviceRemoval()
+        awaitUntil { !DiagnosticsPreferences(context).removalPending() }
+        assertNull(grantStore.read())
+        assertFalse(log.readRetainedReportLines().contains(RECORD))
+        log.record(RECORD)
+        assertTrue(log.readRetainedReportLines().contains(RECORD))
+    }
+
+    @Test fun expiryStopsSharingWithoutStoppingRecording() = runBlocking {
+        initController()
+        assertTrue(enableAutoShare())
+        now += EXPIRY_JUMP_MS
+        assertTrue(DiagnosticsController.enforceExpiryIfDue())
+        log.record(RECORD)
+        assertTrue(log.readRetainedReportLines().contains(RECORD))
+        assertFalse(DiagnosticsController.state.value.autoShareEnabled)
+    }
+
     @Test fun sendReportUploadsGzippedOtlpWithStateSummaryAndDetailRecords() {
         writeRetained("summary-current.log", listOf("event=31 session=7 timestamp_ms=1 trace=1 74=1700000000000"))
         writeRetained("current.log", listOf("event=10 session=7 timestamp_ms=100 trace=2 1=2"))
@@ -110,30 +154,41 @@ class DiagnosticsControllerUploadTest {
 
         assertNotNull(result)
         assertTrue(result!!.reportId.matches(Regex("PEPPY-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}")))
-        assertEquals(3, result.receivedEvents)
+        assertEquals(4, result.receivedEvents)
         val payload = transport.reportBodies.single()
         assertEquals(0x1f, payload[0].toInt() and 0xff)
         val json = GZIPInputStream(ByteArrayInputStream(payload)).readBytes().toString(Charsets.UTF_8)
         val logRecords = JSONObject(json).getJSONArray("resourceLogs").getJSONObject(0)
             .getJSONArray("scopeLogs").getJSONObject(0).getJSONArray("logRecords")
-        assertEquals(3, logRecords.length())
+        val eventCodes = (0 until logRecords.length()).map { index ->
+            val attributes = logRecords.getJSONObject(index).getJSONArray("attributes")
+            (0 until attributes.length()).asSequence().map { attributes.getJSONObject(it) }
+                .single { it.getString("key") == "peppy.event_code" }
+                .getJSONObject("value").getInt("intValue")
+        }
+        assertEquals(listOf(24, 31, 31, 10), eventCodes)
         assertNull(DiagnosticsController.state.value.error)
     }
 
     @Test fun reportLinesAreCappedToNewestDetailRecords() {
-        writeRetained("current.log", (1..MAX_DETAIL + 5).map { "event=10 session=7 timestamp_ms=$it trace=$it" })
+        val detail = (1..MAX_DETAIL + 5).map { "event=10 session=7 timestamp_ms=$it trace=$it" }
+        writeRetained("current.log", detail)
         initController()
 
         val lines = runBlocking { log.readRetainedReportLines() }
 
-        assertEquals(MAX_DETAIL + 1, lines.size)
+        assertEquals(MAX_DETAIL + 2, lines.size)
         assertTrue(lines.first().startsWith("event=24 "))
-        assertEquals("event=10 session=7 timestamp_ms=${MAX_DETAIL + 5} trace=${MAX_DETAIL + 5}", lines.last())
+        assertTrue(lines[1].startsWith("event=31 "))
+        assertEquals(detail.takeLast(MAX_DETAIL), lines.drop(2))
     }
 
     @Test fun reportWithoutRetainedLogsFailsWithUploadError() {
+        // Prevent the startup anchor from being persisted without disabling recording.
+        File(context.noBackupFilesDir, "diagnostics").writeText("")
         initController()
 
+        assertTrue(runBlocking { log.readRetainedReportLines().isEmpty() })
         val result = runBlocking { DiagnosticsController.sendReport(DiagnosticReportCategory.OTHER) }
 
         assertNull(result)
@@ -149,15 +204,12 @@ class DiagnosticsControllerUploadTest {
         assertTrue(enableAutoShare())
 
         val state = DiagnosticsController.state.value
-        assertTrue(state.enabled)
         assertTrue(state.autoShareEnabled)
         assertEquals((NOW_MS / 1000 + GRANT_SECONDS) * 1000, state.autoShareExpiresAtMs)
         val stored = grantStore.read()
         assertNotNull(stored)
         assertEquals(INGEST_URL, stored!!.ingestUrl)
         assertTrue(scheduled.last())
-        DiagnosticsController.setEnabled(false)
-        assertTrue(DiagnosticsController.state.value.enabled)
     }
 
     @Test fun wipeDuringFirstMintPreventsActivation() = runBlocking {
@@ -171,9 +223,97 @@ class DiagnosticsControllerUploadTest {
         release.countDown()
         assertFalse(result.await())
         assertFalse(DiagnosticsController.state.value.autoShareEnabled)
-        assertFalse(DiagnosticsController.state.value.enabled)
         assertNull(grantStore.read())
         assertFalse(scheduled.contains(true))
+    }
+
+    @Test fun removalDoesNotWaitForMintAndFencesGrant() = runBlocking {
+        initController()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        transport.onMint = { entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+        val mint = async(Dispatchers.Default) { DiagnosticsController.setAutoShare(context, true) }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        val removed = CountDownLatch(1)
+        val thread = Thread { DiagnosticsController.wipeOnDeviceRemoval(); removed.countDown() }.apply { start() }
+        try {
+            assertTrue(removed.await(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            thread.join()
+        }
+        assertFalse(mint.await())
+        assertFalse(DiagnosticsController.state.value.autoShareEnabled)
+    }
+
+    @Test fun removalBeforeReportSendBlocksUpload() = runBlocking {
+        writeRetained("current.log", listOf(RECORD))
+        initController()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        transport.beforeReport = { entered.countDown(); release.await(5, TimeUnit.SECONDS) }
+        val report = async(Dispatchers.Default) { DiagnosticsController.sendReport(DiagnosticReportCategory.OTHER) }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        DiagnosticsController.wipeOnDeviceRemoval()
+        release.countDown()
+        assertNull(report.await())
+        assertTrue(transport.reportBodies.isEmpty())
+    }
+
+    @Test fun removalDuringReportSuppressesSuccessfulResult() = runBlocking {
+        writeRetained("current.log", listOf(RECORD))
+        initController()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        transport.afterReport = { entered.countDown(); release.await(5, TimeUnit.SECONDS) }
+        val report = async(Dispatchers.Default) { DiagnosticsController.sendReport(DiagnosticReportCategory.OTHER) }
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        DiagnosticsController.wipeOnDeviceRemoval()
+        release.countDown()
+        assertNull(report.await())
+    }
+
+    @Test fun removalDeletesGrantBeforeReturning() {
+        initController()
+        assertTrue(enableAutoShare())
+        DiagnosticsController.wipeOnDeviceRemoval()
+        assertNull(grantStore.read())
+    }
+
+    @Test fun pendingRemovalBlocksExportAndReportUntilCleanupIsDurable() = runBlocking {
+        val allowFenceRemoval = AtomicBoolean(false)
+        val preferences = object : DiagnosticsPreferences(context) {
+            override fun setRemovalPending(pending: Boolean): Boolean =
+                if (!pending && !allowFenceRemoval.get()) false else super.setRemovalPending(pending)
+        }
+        assertTrue(preferences.setRemovalPending(true))
+        initController(preferences)
+        awaitUntil { DiagnosticsController.state.value.error == DiagnosticsError.CLEAR }
+        assertNull(DiagnosticsController.export())
+        assertNull(DiagnosticsController.sendReport(DiagnosticReportCategory.OTHER))
+        assertTrue(preferences.removalPending())
+        initController(preferences)
+        assertNull(DiagnosticsController.export())
+        allowFenceRemoval.set(true)
+        DiagnosticsController.clear()
+        assertFalse(preferences.removalPending())
+    }
+
+    @Test fun failedDeletionKeepsRemovalFenceAcrossRestart() = runBlocking {
+        val preferences = DiagnosticsPreferences(context)
+        preferences.setRemovalPending(false)
+        initController(preferences)
+        val obstruction = File(context.noBackupFilesDir, "diagnostics/undeletable").apply { mkdirs() }
+        File(obstruction, "child").writeText("blocked")
+        DiagnosticsController.wipeOnDeviceRemoval()
+        DiagnosticsController.clear()
+        assertTrue(preferences.removalPending())
+        assertNull(DiagnosticsController.export())
+        initController(preferences)
+        assertNull(DiagnosticsController.sendReport(DiagnosticReportCategory.OTHER))
+        obstruction.deleteRecursively()
+        DiagnosticsController.clear()
+        assertFalse(preferences.removalPending())
     }
 
     @Test fun mintRejectsDifferentOriginAndInvalidExpiry() {
@@ -198,7 +338,7 @@ class DiagnosticsControllerUploadTest {
             INGEST_URL to (NOW_MS + (GRANT_SECONDS + 301) * 1000),
             INGEST_URL to Long.MAX_VALUE,
         )) {
-            DiagnosticsPreferences(context).commitAutoShareState(true, "c23ec519-7e31-4be1-9149-1c04e195de06")
+            DiagnosticsPreferences(context).commitAutoShareState("c23ec519-7e31-4be1-9149-1c04e195de06")
             grantStore.write(DiagnosticsStoredGrant("grant-token", expiry, "c23ec519-7e31-4be1-9149-1c04e195de06", url))
             initController()
             assertFalse(DiagnosticsController.state.value.autoShareEnabled)
@@ -209,7 +349,7 @@ class DiagnosticsControllerUploadTest {
     @Test fun disabledPreferencePreventsGrantRestoration() {
         initController()
         assertTrue(enableAutoShare())
-        DiagnosticsPreferences(context).setEnabled(false)
+        context.getSharedPreferences("diagnostics", Context.MODE_PRIVATE).edit().putBoolean("enabled", false).commit()
         initController()
         assertFalse(DiagnosticsController.state.value.autoShareEnabled)
         assertNull(grantStore.read())
@@ -234,7 +374,6 @@ class DiagnosticsControllerUploadTest {
         flush()
         assertEquals(0, transport.continuousCalls)
         failDeletion = false
-        DiagnosticsController.setEnabled(true)
         initController()
         assertFalse(DiagnosticsController.state.value.autoShareEnabled)
         assertNull(grantStore.read())
@@ -247,7 +386,6 @@ class DiagnosticsControllerUploadTest {
         assertFalse(enableAutoShare())
 
         assertEquals(DiagnosticsError.AUTO_SHARE, DiagnosticsController.state.value.error)
-        assertFalse(DiagnosticsController.state.value.enabled)
         assertEquals(0, transport.mintCalls)
         assertNull(grantStore.read())
     }
@@ -261,7 +399,6 @@ class DiagnosticsControllerUploadTest {
         assertTrue(runBlocking { DiagnosticsController.setAutoShare(context, false) })
 
         assertFalse(DiagnosticsController.state.value.autoShareEnabled)
-        assertFalse(DiagnosticsController.state.value.enabled)
         assertNull(grantStore.read())
         assertTrue(File(context.noBackupFilesDir, "diagnostics/current.log").isFile)
     }
@@ -276,7 +413,6 @@ class DiagnosticsControllerUploadTest {
 
         assertNull(grantStore.read())
         assertTrue(spool.peekBatch().isEmpty())
-        assertFalse(DiagnosticsController.state.value.enabled)
         assertFalse(DiagnosticsController.state.value.autoShareEnabled)
     }
 
@@ -303,7 +439,6 @@ class DiagnosticsControllerUploadTest {
         assertEquals(0, transport.continuousCalls)
         assertNull(grantStore.read())
         assertTrue(spool.peekBatch().isEmpty())
-        assertFalse(DiagnosticsController.state.value.enabled)
     }
 
     @Test fun expiredGrantIsWipedOnStartup() {
@@ -315,7 +450,6 @@ class DiagnosticsControllerUploadTest {
 
         assertNull(grantStore.read())
         assertFalse(DiagnosticsController.state.value.autoShareEnabled)
-        assertFalse(DiagnosticsController.state.value.enabled)
     }
 
     @Test fun validGrantIsRestoredOnStartupWithVerboseLockedOn() {
@@ -324,7 +458,6 @@ class DiagnosticsControllerUploadTest {
 
         initController()
 
-        assertTrue(DiagnosticsController.state.value.enabled)
         assertTrue(DiagnosticsController.state.value.autoShareEnabled)
         assertTrue(scheduled.last())
     }
@@ -338,7 +471,6 @@ class DiagnosticsControllerUploadTest {
 
         assertNull(grantStore.read())
         assertTrue(spool.peekBatch().isEmpty())
-        assertFalse(DiagnosticsController.state.value.enabled)
         assertFalse(DiagnosticsController.state.value.autoShareEnabled)
     }
 
@@ -351,7 +483,6 @@ class DiagnosticsControllerUploadTest {
 
         assertNull(grantStore.read())
         assertTrue(spool.peekBatch().isEmpty())
-        assertFalse(DiagnosticsController.state.value.enabled)
     }
 
     @Test fun clientErrorDropsBatchWithoutRetry() {
@@ -420,8 +551,8 @@ class DiagnosticsControllerUploadTest {
         }
         grantStore = DiagnosticsGrantStore(directory, secretBox)
         val preferences = object : DiagnosticsPreferences(context) {
-            override fun commitAutoShareState(enabled: Boolean, streamId: String?): Boolean =
-                if (!enabled && failDeletion) false else super.commitAutoShareState(enabled, streamId)
+            override fun commitAutoShareState(streamId: String?): Boolean =
+                if (streamId == null && failDeletion) false else super.commitAutoShareState(streamId)
         }
         initController(preferences)
         assertTrue(enableAutoShare())
@@ -464,7 +595,6 @@ class DiagnosticsControllerUploadTest {
         now += EXPIRY_JUMP_MS
         DiagnosticsController.refreshEnrollmentContext("https://peppy.pro")
         assertFalse(DiagnosticsController.state.value.autoShareEnabled)
-        assertFalse(DiagnosticsController.state.value.enabled)
         // The durable spool wipe runs off the caller's thread; once it lands, a record offered after expiry is refused.
         awaitUntil { spool.peekBatch().isEmpty() }
         spool.append(RECORD)
@@ -497,8 +627,8 @@ class DiagnosticsControllerUploadTest {
         }
         grantStore = DiagnosticsGrantStore(directory, secretBox)
         val preferences = object : DiagnosticsPreferences(context) {
-            override fun commitAutoShareState(enabled: Boolean, streamId: String?): Boolean =
-                if (!enabled && failDeletion) false else super.commitAutoShareState(enabled, streamId)
+            override fun commitAutoShareState(streamId: String?): Boolean =
+                if (streamId == null && failDeletion) false else super.commitAutoShareState(streamId)
         }
         val unwritableRevocations = FileDiagnosticsRevocationStore(temporaryFolder.newFolder("unwritable-revocations"))
         initController(preferences, revocationStore = unwritableRevocations)
@@ -522,7 +652,6 @@ class DiagnosticsControllerUploadTest {
 
         clock.set(NOW_MS + WATCHDOG_LIFETIME_MS)
         awaitUntil { !DiagnosticsController.state.value.autoShareEnabled }
-        assertFalse(DiagnosticsController.state.value.enabled)
         awaitUntil { grantStore.read() == null }
     }
 
@@ -552,6 +681,41 @@ class DiagnosticsControllerUploadTest {
                 // Accepting proves the call is registered and in flight; the server never answers the TLS handshake.
                 server.accept().use {
                     okHttp.cancelContinuousUploads()
+                    val cause = try {
+                        upload.get(5, TimeUnit.SECONDS)
+                        null
+                    } catch (error: ExecutionException) {
+                        error.cause
+                    }
+                    assertTrue("expected a cancelled upload, got $cause", cause is IOException)
+                }
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun reportTransportChecksGuardBeforeOpeningConnection() {
+        val transport = OkHttpDiagnosticsTransport()
+        try {
+            transport.uploadReport("https://127.0.0.1:1", RECORD.toByteArray()) { false }
+            fail("expected cancellation")
+        } catch (_: java.util.concurrent.CancellationException) {
+            // Guard denied the send.
+        }
+    }
+
+    @Test fun cancelReportUploadsAbortsInFlightOkHttpCall() {
+        val transport = OkHttpDiagnosticsTransport()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+                server.soTimeout = 10_000
+                val upload = executor.submit<Int> {
+                    transport.uploadReport("https://127.0.0.1:${server.localPort}", RECORD.toByteArray()) { true }
+                }
+                server.accept().use {
+                    transport.cancelReportUploads()
                     val cause = try {
                         upload.get(5, TimeUnit.SECONDS)
                         null
@@ -676,68 +840,6 @@ class DiagnosticsControllerUploadTest {
 
         clock.set(NOW_MS + WATCHDOG_LIFETIME_MS)
         awaitUntil { !DiagnosticsController.state.value.autoShareEnabled }
-        assertFalse(DiagnosticsController.state.value.enabled)
-    }
-
-    @Test fun verboseTurnedOnAfterExpiryIsKeptWhileGrantIsWiped() {
-        val clock = AtomicLong(NOW_MS)
-        val preferences = DiagnosticsPreferences(context)
-        initController(preferences, nowMs = clock::get)
-        assertTrue(enableAutoShare())
-        clock.set(NOW_MS + GRANT_SECONDS * 1000)
-        assertTrue(DiagnosticsController.enforceExpiryIfDue())
-
-        DiagnosticsController.setEnabled(true)
-
-        awaitUntil { grantStore.read() == null && preferences.autoShareStreamId() == null }
-        assertTrue(DiagnosticsController.state.value.enabled)
-        assertFalse(DiagnosticsController.state.value.autoShareEnabled)
-        assertTrue(preferences.enabled())
-    }
-
-    /** Blocks the first [exists] call after [armed] is set. grantStore.clear() makes that call while holding epochMonitor. */
-    private inner class BlockingGrantDirectory(root: File) : File(root, "blocking-grant") {
-        val armed = AtomicBoolean(false)
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-
-        override fun exists(): Boolean {
-            if (armed.compareAndSet(true, false)) {
-                entered.countDown()
-                release.await(10, TimeUnit.SECONDS)
-            }
-            return super.exists()
-        }
-    }
-
-    /** Blocks the first Auto-share-off commit (no stream id) after [armed] is set, and records the Verbose value it wrote. */
-    private inner class GatedPreferences(ctx: Context) : DiagnosticsPreferences(ctx) {
-        val armed = AtomicBoolean(false)
-        val entered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        @Volatile var gatedEnabled: Boolean? = null
-
-        override fun commitAutoShareState(enabled: Boolean, streamId: String?): Boolean {
-            if (streamId == null && armed.compareAndSet(true, false)) {
-                gatedEnabled = enabled
-                entered.countDown()
-                release.await(10, TimeUnit.SECONDS)
-            }
-            return super.commitAutoShareState(enabled, streamId)
-        }
-    }
-
-    /** The controller's private lock, so a test can hold it across an expiry and a toggle. */
-    private fun epochMonitor(): Any =
-        DiagnosticsController::class.java.getDeclaredField("epochMonitor").apply { isAccessible = true }.get(null)
-
-    /** Fails unless [thread] is waiting on a monitor, which is what a serialized toggle does during the wipe. */
-    private fun awaitBlocked(thread: Thread) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (thread.state != Thread.State.BLOCKED) {
-            if (System.nanoTime() > deadline) fail("expected ${thread.name} to block on epochMonitor, was ${thread.state}")
-            Thread.sleep(5)
-        }
     }
 
     @Test fun atomicMoveUnsupportedFailsClosedAndSurfacesStorageError() {
@@ -759,8 +861,8 @@ class DiagnosticsControllerUploadTest {
         }
         grantStore = DiagnosticsGrantStore(directory, secretBox)
         val preferences = object : DiagnosticsPreferences(context) {
-            override fun commitAutoShareState(enabled: Boolean, streamId: String?): Boolean =
-                if (!enabled && failDeletion) false else super.commitAutoShareState(enabled, streamId)
+            override fun commitAutoShareState(streamId: String?): Boolean =
+                if (streamId == null && failDeletion) false else super.commitAutoShareState(streamId)
         }
         val failingRevocations = FileDiagnosticsRevocationStore(File(temporaryFolder.root, "off-revocations")) { _, _ ->
             throw AtomicMoveNotSupportedException("source", "target", "no atomic move")
@@ -772,58 +874,6 @@ class DiagnosticsControllerUploadTest {
         assertFalse(runBlocking { DiagnosticsController.setAutoShare(context, false) })
 
         assertEquals(DiagnosticsError.STORAGE, DiagnosticsController.state.value.error)
-    }
-
-    @Test fun toggleDuringExpiryWipeWaitsAndLaterToggleWins() {
-        val clock = AtomicLong(NOW_MS)
-        val directory = BlockingGrantDirectory(temporaryFolder.root)
-        grantStore = DiagnosticsGrantStore(directory, secretBox)
-        val preferences = DiagnosticsPreferences(context)
-        initController(preferences, nowMs = clock::get)
-        assertTrue(enableAutoShare())
-        clock.set(NOW_MS + GRANT_SECONDS * 1000)
-        directory.armed.set(true)
-
-        assertTrue(DiagnosticsController.enforceExpiryIfDue())
-        assertTrue(directory.entered.await(5, TimeUnit.SECONDS))
-        // The wipe is inside grantStore.clear() holding epochMonitor, so the toggle must wait for it.
-        val toggle = Thread { DiagnosticsController.setEnabled(true) }.apply { start() }
-        awaitBlocked(toggle)
-        directory.release.countDown()
-        toggle.join(5_000)
-
-        assertFalse(toggle.isAlive)
-        assertTrue(DiagnosticsController.state.value.enabled)
-        assertTrue(preferences.enabled())
-        assertNull(preferences.autoShareStreamId())
-        assertNull(grantStore.read())
-    }
-
-    @Test fun disablingVerboseDuringExpiryWipeIsNotOverwrittenByKeptLocalVerbose() {
-        val clock = AtomicLong(NOW_MS)
-        val preferences = GatedPreferences(context)
-        initController(preferences, nowMs = clock::get)
-        assertTrue(enableAutoShare())
-        clock.set(NOW_MS + GRANT_SECONDS * 1000)
-        preferences.armed.set(true)
-
-        // Holding the monitor lets the fence and the user's Verbose-on both land before the wipe samples its state.
-        synchronized(epochMonitor()) {
-            assertTrue(DiagnosticsController.enforceExpiryIfDue())
-            DiagnosticsController.setEnabled(true)
-        }
-        assertTrue(preferences.entered.await(5, TimeUnit.SECONDS))
-        // The wipe sampled Verbose as on and is parked at its commit; a disable issued now must wait for the wipe.
-        assertEquals(true, preferences.gatedEnabled)
-        val toggle = Thread { DiagnosticsController.setEnabled(false) }.apply { start() }
-        awaitBlocked(toggle)
-        preferences.release.countDown()
-        toggle.join(5_000)
-
-        assertFalse(toggle.isAlive)
-        assertFalse(DiagnosticsController.state.value.enabled)
-        assertFalse(preferences.enabled())
-        assertNull(preferences.autoShareStreamId())
     }
 
     private companion object {
@@ -848,14 +898,19 @@ class DiagnosticsControllerUploadTest {
         val continuousBodies = mutableListOf<ByteArray>()
         var onMint: () -> Unit = {}
         var beforeContinuous: () -> Unit = {}
+        var beforeReport: () -> Unit = {}
+        var afterReport: () -> Unit = {}
         var cancellations = 0
         var mintUrl = INGEST_URL
         var mintExpiry: Long? = null
         /** Statuses for successive continuous uploads; [OFFLINE] raises an IOException. */
         val continuousStatuses = ArrayDeque<Int>()
 
-        override fun uploadReport(ingestBaseUrl: String, gzippedPayload: ByteArray): Int {
+        override fun uploadReport(ingestBaseUrl: String, gzippedPayload: ByteArray, canProceed: () -> Boolean): Int {
+            beforeReport()
+            if (!canProceed()) throw java.util.concurrent.CancellationException()
             reportBodies += gzippedPayload
+            afterReport()
             return 200
         }
 

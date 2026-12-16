@@ -197,7 +197,6 @@ internal fun SettingsScreen(
         )
         SettingsRoute.Advanced -> AdvancedSettingsPage(
             state = state,
-            isPlay = isPlay,
             onBack = { route = SettingsRoute.Root },
         )
     }

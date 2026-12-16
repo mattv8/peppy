@@ -174,31 +174,7 @@ impl Client {
         now: i64,
     ) -> Result<Option<DeferredMediaStatus>, Error> {
         let s = self.lock()?;
-        let requested: Option<bool> = s
-            .conn
-            .query_row(
-                "SELECT requested FROM mms_deferred_originals WHERE attachment_id=?",
-                [id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(requested) = requested else {
-            return Ok(None);
-        };
-        let row = attachment_row(&s.conn, id)?.ok_or(Error::Database)?;
-        Ok(Some(if row.remote_object_id.is_some() {
-            DeferredMediaStatus::Available
-        } else if let Some(reason) = requested
-            .then(|| retry_reason(&s.conn, id, now))
-            .transpose()?
-            .flatten()
-        {
-            DeferredMediaStatus::Retryable { reason }
-        } else if requested {
-            DeferredMediaStatus::UploadQueued
-        } else {
-            DeferredMediaStatus::Held
-        }))
+        deferred_status_in(&s.conn, id, now)
     }
 
     pub fn request_mms_media_sync(
@@ -311,6 +287,37 @@ impl Client {
         tx.commit()?;
         Ok(true)
     }
+}
+
+pub(crate) fn deferred_status_in(
+    conn: &Connection,
+    id: AttachmentId,
+    now: i64,
+) -> Result<Option<DeferredMediaStatus>, Error> {
+    let requested: Option<bool> = conn
+        .query_row(
+            "SELECT requested FROM mms_deferred_originals WHERE attachment_id=?",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    let row = attachment_row(conn, id)?.ok_or(Error::Database)?;
+    Ok(Some(if row.remote_object_id.is_some() {
+        DeferredMediaStatus::Available
+    } else if let Some(reason) = requested
+        .then(|| retry_reason(conn, id, now))
+        .transpose()?
+        .flatten()
+    {
+        DeferredMediaStatus::Retryable { reason }
+    } else if requested {
+        DeferredMediaStatus::UploadQueued
+    } else {
+        DeferredMediaStatus::Held
+    }))
 }
 
 fn failure_text(reason: &str) -> Option<&'static str> {

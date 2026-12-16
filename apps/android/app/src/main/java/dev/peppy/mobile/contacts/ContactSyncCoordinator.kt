@@ -149,15 +149,19 @@ internal class ContactSyncCoordinator(
         var durationMs = 0L
     }
 
-    /** Counts and times one provider read into the pass meter; the disabled path is the bare read, with no lambda. */
+    /** Count all reads, but bound clock calls; an incomplete timing is reported as unknown. */
     private inline fun <T> timedRead(block: () -> T): T {
         val meter = providerMeter ?: return block()
+        meter.reads++
+        if (meter.reads > MAX_TIMED_PROVIDER_READS) {
+            meter.durationMs = -1L
+            return block()
+        }
         val startedMs = SyncDiagnostics.nowMs()
         try {
             return block()
         } finally {
-            meter.reads++
-            meter.durationMs += SyncDiagnostics.nowMs() - startedMs
+            if (meter.durationMs >= 0L) meter.durationMs += SyncDiagnostics.nowMs() - startedMs
         }
     }
 
@@ -870,6 +874,7 @@ internal class ContactSyncCoordinator(
 
     companion object {
         private const val TAG = "ContactSyncCoordinator"
+        private const val MAX_TIMED_PROVIDER_READS = 16
         const val BATCH = 200
         const val PAGE = 200
         const val PASS_CONTACTS = 600

@@ -1,12 +1,26 @@
-import type { DiagnosticsState } from "@peppy/desktop-ui/bridge-contracts";
-
 const BYTES_PER_KIB = 1024;
 const BYTES_PER_MIB = 1024 * BYTES_PER_KIB;
 
-/** Only claims retained logs when there are some. */
-export function recordingText({ enabled, retainedBytes }: Pick<DiagnosticsState, "enabled" | "retainedBytes">): string {
-  if (enabled) return "Active";
-  return retainedBytes > 0 ? "Off. Retained logs are still available." : "Off";
+/** The largest magnitude a JavaScript Date can represent, in epoch milliseconds. */
+const MAX_EPOCH_MS = 8.64e15;
+
+/** True only for finite epoch milliseconds that a Date can represent; anything else is never shown. */
+export function isDiagnosticsEpochMs(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= MAX_EPOCH_MS;
+}
+
+/** Local date and time for a Unix epoch millisecond value, or undefined when the value is not a valid time. */
+export function formatDiagnosticsDateTime(epochMs: number | null | undefined): string | undefined {
+  if (!isDiagnosticsEpochMs(epochMs)) return undefined;
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(epochMs);
+}
+
+/** The retained range as two local date-times. Undefined when either end is invalid or the range is reversed. */
+export function formatDiagnosticsRange(oldestMs: number | null | undefined, newestMs: number | null | undefined): { oldest: string; newest: string } | undefined {
+  if (!isDiagnosticsEpochMs(oldestMs) || !isDiagnosticsEpochMs(newestMs) || oldestMs > newestMs) return undefined;
+  const oldest = formatDiagnosticsDateTime(oldestMs);
+  const newest = formatDiagnosticsDateTime(newestMs);
+  return oldest && newest ? { oldest, newest } : undefined;
 }
 
 /** Binary units, matching the "4 MiB" retention cap. */

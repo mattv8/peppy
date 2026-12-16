@@ -53,7 +53,7 @@ struct DraftEvent {
     value: Option<i64>,
 }
 static NEXT_TRACE: AtomicU64 = AtomicU64::new(1);
-// The opt-in recorder is process-wide, so native sessions share its cooldown.
+// The recorder is process-wide, so native sessions share its cooldown.
 // Clear and switch changes advance its generation and reset the effective cooldown.
 static BACKGROUND_FAILURES: OnceLock<Mutex<Slots>> = OnceLock::new();
 

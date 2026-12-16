@@ -116,6 +116,22 @@ class SmsProviderReaderTest {
         assertTrue(summary.contains("${SyncTraceField.DURATION_MS.code}=14"))
     }
 
+    @Test fun longDiagnosticPassBoundsQueryTimingAndMarksDurationUnknown() {
+        provider.rows += row(1)
+        var clockReads = 0
+        val events = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { clockReads++; 100L }, { 0L }, events::add) {
+            reader.beginDiagnosticPass()
+            repeat(100) { reader.read(1) }
+            reader.finishDiagnosticPass()
+        }
+        val summary = events.single { it.contains("event=${SyncTraceEvent.PROVIDER_QUERY.code}") }
+        assertTrue(summary.contains("${SyncTraceField.COUNT.code}=100"))
+        assertTrue(summary.contains("${SyncTraceField.ROWS.code}=100"))
+        assertTrue(summary.contains("${SyncTraceField.DURATION_MS.code}=-1"))
+        assertTrue(clockReads <= 33)
+    }
+
     private fun row(id: Long): Array<Any?> = arrayOf(id, 1L, 1L, "+15551234", "body", id * 1000, id * 1000 + 1, 1L, 1L, 1L, 0L, null)
 
     class FakeSmsProvider : ContentProvider() {

@@ -68,6 +68,12 @@ private final class RecorderGeneration: @unchecked Sendable {
     }
 }
 
+/// Oldest and newest retained wall-clock times. `unknown` means a rotation, repair or clear invalidated the cache, and the next read recomputes it once.
+private enum TimingState: Equatable {
+    case unknown, empty, uncertain
+    case bounded(oldest: Int64, newest: Int64)
+}
+
 public actor DiagnosticsLog {
     public static let fileLimit = 2 * 1024 * 1024
     public static let autoShareSpoolBytes = 512 * 1024
@@ -81,7 +87,12 @@ public actor DiagnosticsLog {
     private let appVersion: String?
     private let uptime: @Sendable () -> TimeInterval
     private let launchUptime: TimeInterval
+    /// Internal readiness gate, set on the first accepted record. Recording is always on, so this is never a user choice.
     private var enabled = false
+    private var wipePending: Bool
+    /// Wall-clock and elapsed times captured when this launch's recorder started. Anchors every own-session timestamp.
+    private var ownAnchor: (wallMs: Int64, elapsedMs: UInt64)?
+    private var timing: TimingState = .unknown
     private var autoShareActive = false
     /// The newest controller generation that armed or cleared the spool. Fenced calls from an older generation are ignored.
     private var autoShareGeneration = 0
@@ -104,16 +115,20 @@ public actor DiagnosticsLog {
         uptime: @Sendable @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.directory = directory
+        self.wipePending = FileManager.default.fileExists(atPath: directory.deletingLastPathComponent().appendingPathComponent("diagnostics-wipe-pending").path)
         self.appVersion = appVersion
         self.uptime = uptime
         self.launchUptime = uptime()
     }
 
-    public func setEnabled(_ value: Bool) throws {
+    /// Starts the readiness gate and writes this launch's `session_start` anchor. Internal: recording is always on.
+    func setEnabled(_ value: Bool) throws {
         guard enabled != value else { return }
         enabled = value
         if value {
-            try record(event: DiagnosticEvent.sessionStart.rawValue, fields: [.wallClockMs: Int64(Date().timeIntervalSince1970 * 1000)])
+            let wallMs = Int64(Date().timeIntervalSince1970 * 1000)
+            ownAnchor = (wallMs: wallMs, elapsedMs: elapsedMilliseconds())
+            try record(event: DiagnosticEvent.sessionStart.rawValue, fields: [.wallClockMs: wallMs])
         }
     }
 
@@ -147,14 +162,13 @@ public actor DiagnosticsLog {
         return true
     }
 
-    /// Stops spooling and clears it, unless a newer generation has armed it since. Optionally stops recording too.
+    /// Stops spooling and clears it, unless a newer generation has armed it since. Recording itself is never stopped.
     @discardableResult
-    func deactivateAutoShare(forGenerationAtMost maxGeneration: Int, stopRecording: Bool = false) -> Bool {
+    func deactivateAutoShare(forGenerationAtMost maxGeneration: Int) -> Bool {
         guard autoShareGeneration <= maxGeneration else { return false }
         autoShareGeneration = maxGeneration
         autoShareActive = false
         clearSpool()
-        if stopRecording { try? setEnabled(false) }
         return true
     }
 
@@ -218,7 +232,8 @@ public actor DiagnosticsLog {
     }
 
     func accept(_ line: String) throws {
-        guard enabled else { return }
+        guard !wipePending else { return }
+        if !enabled { try setEnabled(true) }
         guard Self.valid(line) else { droppedEvents += 1; return }
         let bytes = Data((line + "\n").utf8)
         do {
@@ -229,6 +244,7 @@ public actor DiagnosticsLog {
             throw error
         }
         storageError = false
+        noteAcceptedTiming(line)
         if autoShareActive {
             spool.append(line)
             spoolBytes += bytes.count
@@ -246,6 +262,7 @@ public actor DiagnosticsLog {
         if size + bytes.count > Self.fileLimit {
             if FileManager.default.fileExists(atPath: previous.path) { try FileManager.default.removeItem(at: previous) }
             if FileManager.default.fileExists(atPath: current.path) { try FileManager.default.moveItem(at: current, to: previous) }
+            timing = .unknown
         }
         if !FileManager.default.fileExists(atPath: current.path) {
             // The marker counts toward the file limit, which the rotation check above already covers for later appends.
@@ -262,14 +279,69 @@ public actor DiagnosticsLog {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
     }
 
-    public func isEnabled() -> Bool { enabled }
+    func isEnabled() -> Bool { enabled }
 
     public func retainedBytes() -> Int {
-        ["previous.log", "current.log"].reduce(0) { $0 + fileSize(directory.appendingPathComponent($1)) }
+        guard !wipePending else { return 0 }
+        return ["previous.log", "current.log"].reduce(0) { $0 + fileSize(directory.appendingPathComponent($1)) }
+    }
+
+    /// Oldest and newest retained wall-clock milliseconds, or nil when they cannot be anchored accurately.
+    /// Own-session lines are anchored by this launch's recorder. Foreign lines need their own retained `session_start`.
+    /// Reads incrementally on every accept, and rescans only after a rotation, repair or clear.
+    func timingBounds() -> (oldestMs: Int64?, newestMs: Int64?) {
+        guard !wipePending else { return (nil, nil) }
+        if timing == .unknown { timing = computeTiming() }
+        guard case let .bounded(oldest, newest) = timing else { return (nil, nil) }
+        return (oldest, newest)
+    }
+
+    /// Anchors one accepted line when it belongs to this launch. Any other session leaves the cache for a rescan.
+    private func noteAcceptedTiming(_ line: String) {
+        guard let anchor = ownAnchor, let stamp = Self.sessionAndTimestamp(line), stamp.session == String(Self.session) else {
+            timing = .unknown
+            return
+        }
+        let wallMs = anchor.wallMs + Int64(stamp.timestamp) - Int64(anchor.elapsedMs)
+        switch timing {
+        case .unknown, .uncertain: break
+        case .empty: timing = .bounded(oldest: wallMs, newest: wallMs)
+        case let .bounded(oldest, newest): timing = .bounded(oldest: min(oldest, wallMs), newest: max(newest, wallMs))
+        }
+    }
+
+    /// Full rescan, called only when the cache is invalid. Every retained line needs its session's `session_start` wall anchor.
+    private func computeTiming() -> TimingState {
+        let lines = retainedLines()
+        guard !lines.isEmpty else { return .empty }
+        var anchors: [String: (wallMs: Int64, elapsedMs: Int64)] = [:]
+        for line in lines where line.hasPrefix("event=\(DiagnosticEvent.sessionStart.rawValue) ") {
+            guard let wallMs = Self.wallClockField(line), let stamp = Self.sessionAndTimestamp(line) else { continue }
+            anchors[stamp.session] = (wallMs, Int64(stamp.timestamp))
+        }
+        if let anchor = ownAnchor {
+            anchors[String(Self.session)] = (anchor.wallMs, Int64(anchor.elapsedMs))
+        }
+        var oldest = Int64.max
+        var newest = Int64.min
+        for line in lines {
+            guard let stamp = Self.sessionAndTimestamp(line), let anchor = anchors[stamp.session] else { return .uncertain }
+            let wallMs = anchor.wallMs + Int64(stamp.timestamp) - anchor.elapsedMs
+            oldest = min(oldest, wallMs)
+            newest = max(newest, wallMs)
+        }
+        return .bounded(oldest: oldest, newest: newest)
+    }
+
+    /// The `74=` wall-clock field of a `session_start` line.
+    private static func wallClockField(_ line: String) -> Int64? {
+        line.split(separator: " ").first { $0.hasPrefix("\(DiagnosticField.wallClockMs.rawValue)=") }
+            .flatMap { Int64($0.dropFirst("\(DiagnosticField.wallClockMs.rawValue)=".count)) }
     }
 
     /// Read-only: never creates files or writes the migration journal.
     public func retainedLines() -> [String] {
+        guard !wipePending else { return [] }
         guard let files = try? readLogFiles(skippingUnreadable: true) else { return [] }
         let origins = Self.origins(files, journal: files.contains { !$0.isElapsedBase } ? loadJournal() : [:])
         return Self.rebase(files, origins: origins).flatMap { $0 }
@@ -285,6 +357,7 @@ public actor DiagnosticsLog {
             if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
         }
         if FileManager.default.fileExists(atPath: migrationJournalURL.path) { try FileManager.default.removeItem(at: migrationJournalURL) }
+        timing = .unknown
         clearSpool()
         try Self.removeAbandonedExports()
     }
@@ -415,6 +488,7 @@ public actor DiagnosticsLog {
             try afterRepairingFile?(file.name)
         }
         if FileManager.default.fileExists(atPath: migrationJournalURL.path) { try? FileManager.default.removeItem(at: migrationJournalURL) }
+        timing = .unknown
         repaired = true
     }
 
@@ -424,6 +498,7 @@ public actor DiagnosticsLog {
     }
 
     public func snapshot() throws -> String {
+        guard !wipePending else { throw DiagnosticsControllerError.storageFailed }
         let causes = liveTypingCauseNames().map { "\($0.code):\($0.name)" }.joined(separator: ",")
         let version = appVersion.map { " app_version=\($0)" } ?? ""
         let header = "schema=1 platform=ios\(version) live_typing_causes=\(causes)\n"
@@ -441,6 +516,7 @@ public actor DiagnosticsLog {
     }
 
     public func exportFile() throws -> URL {
+        guard !wipePending else { throw DiagnosticsControllerError.storageFailed }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
@@ -448,5 +524,10 @@ public actor DiagnosticsLog {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("peppy-diagnostics-\(formatter.string(from: Date())).log.txt")
         try snapshot().write(to: url, atomically: true, encoding: .utf8)
         return url
+    }
+
+    func setWipePending(_ pending: Bool) {
+        wipePending = pending
+        if pending { clearSpool() }
     }
 }

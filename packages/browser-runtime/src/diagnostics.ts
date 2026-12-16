@@ -3,7 +3,6 @@ export type DiagnosticCategory = "sending" | "receiving" | "rcs_link" | "typing"
 export type DiagnosticsReportResult = { reportId: string; receivedEvents: number };
 
 export type DiagnosticsState = {
-  enabled: boolean;
   retainedBytes: number;
   limitBytes: number;
   droppedEvents: number;
@@ -13,13 +12,23 @@ export type DiagnosticsState = {
   canAutoShare: boolean;
   autoShareEnabled: boolean;
   autoShareExpiresAtMs?: number;
+  /** Wall-clock time of the oldest retained line, or null when it cannot be anchored. */
+  oldestEventAtMs?: number | null;
+  /** Wall-clock time of the newest retained line, or null when it cannot be anchored. */
+  newestEventAtMs?: number | null;
 };
 
 export type DiagnosticsGrantWireResponse = { grant_token: string; expires_at: number; daily_bytes: number; ingest_url: string };
 
 export type DiagnosticsStoredGrant = { grantToken: string; expiresAtMs: number; streamId: string; ingestUrl: string };
 
+/**
+ * `enabled` is the Auto-share consent marker, not a logging setting: new writes set it true only alongside a grant.
+ * Legacy records used it as the Verbose marker; a grant is honoured only when the marker is exactly true.
+ */
 export type DiagnosticsPersistedRecord = { enabled: boolean; current: string; previous: string; grant: DiagnosticsStoredGrant | null };
+
+type Span = { firstMs: number | null; lastMs: number | null };
 
 /** `diagnostics-revocation-unpersisted`: a failed cleanup whose Auto-share revocation could not be recorded, so stored consent may resume after restart. */
 export class BrowserDiagnosticsError extends Error {
@@ -131,9 +140,13 @@ const REPORT_MAX_LINES = 3_000;
 const CONTINUOUS_BATCH_MAX_LINES = 2_000;
 const CONTINUOUS_BATCH_MAX_BYTES = 256 * 1024;
 const DEFAULT_PERIODIC_INTERVAL_MS = 10 * 60_000;
+// Recorded lines persist at most this long after the first unsaved line; one snapshot write covers the whole batch.
+const PERSIST_DELAY_MS = 1_000;
+const EMPTY_SPAN: Span = { firstMs: null, lastMs: null };
 const BACKOFF_MS = [60_000, 120_000, 240_000, 480_000, 900_000] as const;
 const DEFAULT_DB_NAME = "peppy-diagnostics-v1";
 const REVOCATION_DB_NAME = "peppy-diagnostics-revoked";
+const DEVICE_WIPE_MARKER = "device-wipe-pending";
 const MAX_GRANT_LIFETIME_MS = (604800 + 300) * 1000;
 const CLEANUP_FAILED_MESSAGE = "Could not clear diagnostics storage.";
 const CLEANUP_REVOKED_MESSAGE = "Could not clear diagnostics storage; Auto-share was revoked and the revocation was recorded.";
@@ -434,12 +447,16 @@ export class BrowserDiagnosticsController {
   private readonly periodicIntervalMs: number;
 
   private hydration: Promise<void> | null = null;
-  private enabled = false;
+  private recorderReady = false;
   private current = "";
   private currentBytes = 0;
+  private currentSpan: Span = EMPTY_SPAN;
   private previous = "";
   private previousBytes = 0;
+  private previousSpan: Span = EMPTY_SPAN;
   private droppedEvents = 0;
+  private recordDirty = false;
+  private recordTimer: ReturnType<typeof setTimeout> | null = null;
   private storageError = false;
   private grant: DiagnosticsStoredGrant | null = null;
   private knownStreamId: string | null = null;
@@ -450,6 +467,8 @@ export class BrowserDiagnosticsController {
   private traceSeq = 0;
   private epoch = 0;
   private transitionEpoch = 0;
+  private reportGeneration = 0;
+  private cleanupsInProgress = 0;
   private inFlightMint: Promise<DiagnosticsState> | null = null;
   private persistChain: Promise<void> = Promise.resolve();
   private persistQueued = false;
@@ -462,7 +481,7 @@ export class BrowserDiagnosticsController {
 
   constructor(options: BrowserDiagnosticsControllerOptions = {}) {
     this.store = options.store ?? createMemoryDiagnosticsStore();
-    this.revocationStore = options.revocationStore ?? createIndexedDbRevocationStore();
+    this.revocationStore = options.revocationStore ?? (options.store ? createIndexedDbRevocationStore() : createMemoryDiagnosticsRevocationStore());
     this.appVersion = options.appVersion ?? "unknown";
     this.environment = options.environment ?? "production";
     this.ingest = options.configuredIngestUrl === undefined ? null : parseIngestUrl(options.configuredIngestUrl);
@@ -472,6 +491,7 @@ export class BrowserDiagnosticsController {
     this.nowMsSource = options.nowMs ?? (() => Date.now());
     this.monotonicMs = options.monotonicMs ?? (() => performance.now());
     this.periodicIntervalMs = options.periodicIntervalMs ?? DEFAULT_PERIODIC_INTERVAL_MS;
+    // No hydration here: the host starts recording explicitly, so an unused controller holds no store reads or timers.
   }
 
   hydrate(): Promise<void> {
@@ -484,36 +504,33 @@ export class BrowserDiagnosticsController {
     return this.snapshotState();
   }
 
-  async setEnabled(enabled: boolean): Promise<DiagnosticsState> {
+  /** Writes any unsaved recorded lines now. Callers use it at lifecycle boundaries such as page hide. */
+  async flushPersistence(): Promise<void> {
     await this.hydrate();
-    if (!enabled && this.autoShareEnabled) {
-      throw new BrowserDiagnosticsError("diagnostics-auto-share", "Turn off Auto-share before turning off diagnostics logging.");
-    }
-    if (enabled === this.enabled) return this.snapshotState();
-    if (enabled) {
-      this.startVerbose();
-    } else {
-      this.enabled = false;
-    }
-    await this.persist();
-    return this.snapshotState();
+    if (this.recordDirty) await this.persist();
+    await this.persistChain;
   }
 
   record(event: number, fields: ReadonlyArray<readonly [number, number]> = [], trace?: number): void {
-    if (!this.enabled) return;
+    // Readiness gate: lines recorded before the persisted state is loaded would otherwise be overwritten by it.
+    if (!this.recorderReady) return;
+    const timestamp = this.now();
     const traceSeq = trace ?? ++this.traceSeq;
-    let line = `event=${event} session=${this.sessionToken} timestamp_ms=${this.now()} trace=${traceSeq}`;
+    let line = `event=${event} session=${this.sessionToken} timestamp_ms=${timestamp} trace=${traceSeq}`;
     for (const [code, value] of fields) line += ` ${code}=${value}`;
     // The pattern admits only ASCII, so the string length equals the UTF-8 byte length.
     if (line.length > MAX_LINE_BYTES || !LINE_PATTERN.test(line)) {
       this.droppedEvents += 1;
       return;
     }
-    this.appendLine(line);
+    this.appendLine(line, timestamp);
   }
 
   async exportLog(): Promise<string> {
+    const generation = this.reportGeneration;
+    if (this.cleanupsInProgress > 0) throw new BrowserDiagnosticsError("diagnostics-storage", "Diagnostics cleanup is in progress.");
     await this.hydrate();
+    if (this.cleanupsInProgress > 0 || generation !== this.reportGeneration) throw new BrowserDiagnosticsError("diagnostics-storage", "Diagnostics export was cancelled.");
     const events = [...EVENT_NAMES].map(([code, name]) => `${name}:${code}`).join(",");
     const fields = [...FIELD_NAMES].map(([code, name]) => `${name}:${code}`).join(",");
     const header = `schema=1 platform=web version=${this.appVersion} events=${events} fields=${fields}\n`;
@@ -522,36 +539,82 @@ export class BrowserDiagnosticsController {
   }
 
   /**
-   * Drops retained logs. Ending active Auto-share also turns Verbose off. A failed cleanup throws diagnostics-storage:
-   * the message says whether the Auto-share revocation was recorded, or warns that stored consent may remain on disk
-   * when it could not be recorded.
+   * Removes retained records and ends Auto-share, discarding its pending uploads. Recording continues. A failed cleanup
+   * throws diagnostics-storage: the message says whether the Auto-share revocation was recorded, or warns that stored
+   * consent may remain on disk when it could not be recorded.
    */
   async clear(): Promise<DiagnosticsState> {
+    this.cleanupsInProgress++;
+    this.reportGeneration++;
     this.transitionEpoch++;
     this.mintAbort?.abort();
-    await this.hydrate();
-    await this.inFlightMint?.catch(() => {});
-    await this.persistChain;
-    const stored = await this.readStored();
-    const autoShareActive = this.autoShareEnabled || this.grant !== null || stored.record?.grant != null;
-    const streamId = this.grant?.streamId ?? stored.record?.grant?.streamId;
-    this.endAutoShare(autoShareActive);
-    this.current = "";
-    this.currentBytes = 0;
-    this.previous = "";
-    this.previousBytes = 0;
-    this.droppedEvents = 0;
-    if (autoShareActive || !stored.readable || (!this.enabled && stored.record !== null)) {
-      await this.deleteStore([streamId], !stored.readable && streamId === undefined);
-    } else if (this.enabled) {
-      // Manual Verbose stays on; only its retained lines are dropped.
-      await this.persistClearedLines();
+    try {
+      await this.hydrate();
+      await this.inFlightMint?.catch(() => {});
+      await this.persistChain;
+      const stored = await this.readStored();
+      const autoShareActive = this.autoShareEnabled || this.grant !== null || stored.record?.grant != null;
+      const streamId = this.grant?.streamId ?? stored.record?.grant?.streamId;
+      this.endAutoShare();
+      this.clearRetainedLines();
+      if (autoShareActive || !stored.readable) {
+        await this.deleteStore([streamId], !stored.readable && streamId === undefined);
+      } else if (stored.record !== null) {
+        await this.persistClearedLines();
+      }
+      return this.snapshotState();
+    } finally {
+      this.cleanupsInProgress--;
     }
-    return this.snapshotState();
+  }
+
+  /**
+   * Destructive wipe for removal events (explicit unenroll, account deletion, device revocation, vault replacement):
+   * fences in-flight work, ends Auto-share, deletes every retained record and the stored consent, then starts a fresh
+   * session so recording resumes for the new context. A failed cleanup throws like `clear`.
+   */
+  async wipeOnDeviceRemoval(): Promise<void> {
+    this.cleanupsInProgress++;
+    this.reportGeneration++;
+    this.transitionEpoch++;
+    this.mintAbort?.abort();
+    try {
+      await this.hydrate();
+      await this.inFlightMint?.catch(() => {});
+      await this.persistChain;
+      const stored = await this.readStored();
+      const streamId = this.grant?.streamId ?? stored.record?.grant?.streamId;
+      this.endAutoShare();
+      this.clearRetainedLines();
+      this.recorderReady = false;
+      let markerWritten = false;
+      try {
+        await this.revocationStore.markRevoked(DEVICE_WIPE_MARKER);
+        markerWritten = true;
+      } catch {
+        // Deletion can still succeed even when the independent marker store is unavailable.
+      }
+      await this.deleteStore([streamId], !stored.readable && streamId === undefined);
+      if (markerWritten) {
+        try {
+          await this.revocationStore.clear(DEVICE_WIPE_MARKER);
+        } catch {
+          this.storageError = true;
+          throw new BrowserDiagnosticsError("diagnostics-storage", "Could not complete diagnostics device wipe.");
+        }
+      }
+      this.recorderReady = true;
+      this.emitSessionStart();
+    } finally {
+      this.cleanupsInProgress--;
+    }
   }
 
   async sendReport(category: DiagnosticCategory): Promise<DiagnosticsReportResult> {
+    const generation = this.reportGeneration;
+    if (this.cleanupsInProgress > 0) throw new BrowserDiagnosticsError("diagnostics-upload", "Diagnostics cleanup is in progress.");
     await this.hydrate();
+    if (this.cleanupsInProgress > 0 || generation !== this.reportGeneration) throw new BrowserDiagnosticsError("diagnostics-upload", "Diagnostics report was cancelled.");
     if (!this.ingest) throw new BrowserDiagnosticsError("diagnostics-upload", "Diagnostics upload is not configured.");
     if (this.currentBytes + this.previousBytes === 0) throw new BrowserDiagnosticsError("diagnostics-upload", "There are no diagnostics to send.");
     const reportId = generateReportId();
@@ -562,6 +625,7 @@ export class BrowserDiagnosticsController {
       kind: { type: "report", reportId, category },
       nowEpochNanos: this.nowEpochNanos(),
     });
+    if (this.cleanupsInProgress > 0 || generation !== this.reportGeneration) throw new BrowserDiagnosticsError("diagnostics-upload", "Diagnostics report was cancelled.");
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.ingest.baseUrl}/report/v1/logs`, {
@@ -609,19 +673,13 @@ export class BrowserDiagnosticsController {
     }
   }
 
-  async hasActiveOrPendingAutoShare(): Promise<boolean> {
-    if (this.autoShareEnabled || this.grant !== null || this.inFlightMint !== null) return true;
-    const stored = await this.readStored();
-    return !stored.readable || stored.record?.grant != null;
-  }
-
   private async activateAutoShare(mint: (signal: AbortSignal) => Promise<DiagnosticsGrantWireResponse>, epoch: number): Promise<DiagnosticsState> {
     const grant = await this.mintAutoShareGrant(mint);
     if (epoch !== this.transitionEpoch) throw new BrowserDiagnosticsError("diagnostics-auto-share", "Auto-share was cancelled.");
     await this.persistChain;
     if (epoch !== this.transitionEpoch) throw new BrowserDiagnosticsError("diagnostics-auto-share", "Auto-share was cancelled.");
     try {
-      await this.store.write({ ...this.snapshotRecord(), enabled: true, grant });
+      await this.store.write(this.snapshotRecord(grant));
       this.storageError = false;
     } catch {
       this.storageError = true;
@@ -637,7 +695,8 @@ export class BrowserDiagnosticsController {
     this.autoShareEnabled = true;
     this.knownStreamId = grant.streamId;
     this.startPeriodicFlush();
-    if (!this.enabled) this.startVerbose();
+    // A new stream begins with its own session anchor; earlier retained lines are never backfilled into it.
+    this.emitSessionStart();
     await this.persist();
     return this.snapshotState();
   }
@@ -650,15 +709,16 @@ export class BrowserDiagnosticsController {
   }
 
   /**
-   * Ends Auto-share at lifecycle end. A failed cleanup throws diagnostics-storage: the message says whether the
-   * revocation was recorded, or warns that stored consent may remain on disk when it could not be recorded.
+   * Ends Auto-share at lifecycle end (sign-out, expiry of the session). Retained records are kept. A failed cleanup
+   * throws diagnostics-storage: the message says whether the revocation was recorded, or warns that stored consent
+   * may remain on disk when it could not be recorded.
    */
   async wipeOnLifecycleEnd(): Promise<void> {
     this.transitionEpoch++;
     await this.releaseAutoShare();
   }
 
-  /** Clean worker shutdown: stops the periodic flush and in-flight requests, keeping persisted grant and logs. */
+  /** Clean worker shutdown: stops the periodic flush and in-flight requests, keeping persisted grant and logs. Callers flush persistence separately. */
   stopTimer(): void {
     this.stopPeriodicFlush();
     this.uploadAbort?.abort();
@@ -668,50 +728,59 @@ export class BrowserDiagnosticsController {
   }
 
   private async loadPersisted(): Promise<void> {
-    let record: DiagnosticsPersistedRecord | null;
     try {
-      record = await this.store.read();
+      if (await this.revocationStore.isRevoked(DEVICE_WIPE_MARKER)) {
+        await this.store.deleteAll();
+        await this.revocationStore.clear(DEVICE_WIPE_MARKER);
+      }
     } catch {
       this.storageError = true;
       return;
     }
+    let record: DiagnosticsPersistedRecord | null = null;
+    try {
+      record = await this.store.read();
+    } catch {
+      this.storageError = true;
+    }
+    if (record) {
+      this.current = typeof record.current === "string" ? record.current : "";
+      this.currentBytes = utf8Length(this.current);
+      this.currentSpan = spanOf(this.current);
+      this.previous = typeof record.previous === "string" ? record.previous : "";
+      this.previousBytes = utf8Length(this.previous);
+      this.previousSpan = spanOf(this.previous);
+    }
+    this.startRecorder();
     if (!record) return;
 
-    this.enabled = record.enabled === true;
-    this.current = typeof record.current === "string" ? record.current : "";
-    this.currentBytes = utf8Length(this.current);
-    this.previous = typeof record.previous === "string" ? record.previous : "";
-    this.previousBytes = utf8Length(this.previous);
-
-    let grant = record.grant ?? null;
-    let cleaned = false;
-    // Only an invalid or revoked grant turns Verbose off; manual Verbose without a grant is preserved.
-    if (grant && !(await this.isUsableStoredGrant(grant))) {
-      grant = null;
-      this.enabled = false;
-      cleaned = true;
+    // Fail closed: only an exact legacy-or-current consent marker with a usable, unrevoked grant resumes Auto-share.
+    const candidate = record.enabled === true ? record.grant ?? null : null;
+    const grant = candidate && (await this.isUsableStoredGrant(candidate)) ? candidate : null;
+    if (record.grant !== null && record.grant !== undefined && grant === null) {
+      await this.wipeStore().catch(() => {});
+      return;
     }
-    if (grant && !this.enabled) {
-      // Auto-share cannot run without the Verbose lock it forces on.
-      grant = null;
-      cleaned = true;
-    }
-    this.grant = grant;
     if (grant) {
+      this.grant = grant;
       this.knownStreamId = grant.streamId;
       this.autoShareEnabled = true;
       this.startPeriodicFlush();
     }
-    if (this.enabled) this.emitSessionStart();
-    if (cleaned) await this.wipeStore().catch(() => {});
+  }
+
+  private startRecorder(): void {
+    this.recorderReady = true;
+    this.emitSessionStart();
   }
 
   private async isUsableStoredGrant(grant: DiagnosticsStoredGrant): Promise<boolean> {
+    if (!this.isHostedSession()) return false;
     const grantIngest = typeof grant.ingestUrl === "string" ? parseIngestUrl(grant.ingestUrl) : null;
     if (!this.ingest || !grantIngest || !sameHost(grantIngest, this.ingest)) return false;
     if (typeof grant.grantToken !== "string" || !grant.grantToken || typeof grant.streamId !== "string" || !grant.streamId) return false;
     if (!Number.isSafeInteger(grant.expiresAtMs) || grant.expiresAtMs <= this.now() || grant.expiresAtMs > this.now() + MAX_GRANT_LIFETIME_MS) return false;
-    return !(await this.isRevoked(grant.streamId));
+    return !(await this.isRevoked(grant.streamId)) && this.isHostedSession();
   }
 
   private async isRevoked(streamId: string): Promise<boolean> {
@@ -725,7 +794,6 @@ export class BrowserDiagnosticsController {
 
   private snapshotState(): DiagnosticsState {
     return {
-      enabled: this.enabled,
       retainedBytes: this.currentBytes + this.previousBytes,
       limitBytes: LIMIT_BYTES,
       droppedEvents: this.droppedEvents,
@@ -735,7 +803,20 @@ export class BrowserDiagnosticsController {
       canAutoShare: this.ingest !== null && this.isHostedSession(),
       autoShareEnabled: this.autoShareEnabled,
       autoShareExpiresAtMs: this.autoShareEnabled ? this.grant?.expiresAtMs : undefined,
+      oldestEventAtMs: this.oldestRetainedMs(),
+      newestEventAtMs: this.newestRetainedMs(),
     };
+  }
+
+  // Cached per segment, including clock rollbacks; unknown coverage propagates across segments.
+  private oldestRetainedMs(): number | null {
+    const spans = [this.previousBytes > 0 ? this.previousSpan : null, this.currentBytes > 0 ? this.currentSpan : null].filter((span): span is Span => span !== null);
+    return spans.length === 0 || spans.some(span => span.firstMs === null) ? null : Math.min(...spans.map(span => span.firstMs!));
+  }
+
+  private newestRetainedMs(): number | null {
+    const spans = [this.previousBytes > 0 ? this.previousSpan : null, this.currentBytes > 0 ? this.currentSpan : null].filter((span): span is Span => span !== null);
+    return spans.length === 0 || spans.some(span => span.lastMs === null) ? null : Math.max(...spans.map(span => span.lastMs!));
   }
 
   private now(): number {
@@ -746,28 +827,58 @@ export class BrowserDiagnosticsController {
     return BigInt(this.now()) * 1_000_000n;
   }
 
-  private startVerbose(): void {
-    this.enabled = true;
-    this.emitSessionStart();
-  }
-
   private emitSessionStart(): void {
     this.sessionToken = randomSessionToken();
     this.record(WEB_DIAGNOSTIC_EVENTS.SESSION_START, [[WEB_DIAGNOSTIC_FIELDS.WALL_CLOCK_MS, this.now()]]);
   }
 
-  private appendLine(line: string): void {
+  private appendLine(line: string, timestamp: number): void {
     const bytes = line.length + 1;
-    if (this.currentBytes + bytes > ROTATE_BYTES) {
-      this.previous = this.current;
-      this.previousBytes = this.currentBytes;
-      this.current = "";
-      this.currentBytes = 0;
-    }
+    if (this.currentBytes + bytes > ROTATE_BYTES) this.rotate();
+    const wasEmpty = this.currentBytes === 0;
     this.current += `${line}\n`;
     this.currentBytes += bytes;
+    this.currentSpan = includeTimestamp(this.currentSpan, timestamp, wasEmpty);
     if (this.autoShareEnabled) this.pushSpool(line, bytes);
-    void this.persist();
+    this.markRecordDirty();
+  }
+
+  private rotate(): void {
+    this.previous = this.current;
+    this.previousBytes = this.currentBytes;
+    this.previousSpan = this.currentSpan;
+    this.current = "";
+    this.currentBytes = 0;
+    this.currentSpan = EMPTY_SPAN;
+  }
+
+  private clearRetainedLines(): void {
+    this.current = "";
+    this.currentBytes = 0;
+    this.currentSpan = EMPTY_SPAN;
+    this.previous = "";
+    this.previousBytes = 0;
+    this.previousSpan = EMPTY_SPAN;
+    this.droppedEvents = 0;
+    this.cancelRecordTimer();
+  }
+
+  // Lines recorded within the delay share one pending write instead of rewriting the store per event.
+  private markRecordDirty(): void {
+    this.recordDirty = true;
+    if (this.recordTimer !== null) return;
+    const timer = setTimeout(() => {
+      this.recordTimer = null;
+      if (this.recordDirty) void this.persist();
+    }, PERSIST_DELAY_MS);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.recordTimer = timer;
+  }
+
+  private cancelRecordTimer(): void {
+    if (this.recordTimer !== null) clearTimeout(this.recordTimer);
+    this.recordTimer = null;
+    this.recordDirty = false;
   }
 
   private pushSpool(line: string, bytes: number): void {
@@ -810,7 +921,8 @@ export class BrowserDiagnosticsController {
     return { grantToken: wire.grant_token, expiresAtMs, streamId: crypto.randomUUID(), ingestUrl: ingestUrl.baseUrl };
   }
 
-  private endAutoShare(turnVerboseOff: boolean): void {
+  // Ends the stream and discards queued uploads only; recording continues.
+  private endAutoShare(): void {
     this.epoch += 1;
     this.uploadAbort?.abort();
     this.uploadAbort = null;
@@ -823,7 +935,6 @@ export class BrowserDiagnosticsController {
     this.autoShareEnabled = false;
     this.failures = 0;
     this.nextAllowedFlushMs = 0;
-    if (turnVerboseOff) this.enabled = false;
   }
 
   private startPeriodicFlush(): void {
@@ -845,8 +956,8 @@ export class BrowserDiagnosticsController {
     await this.hydrate();
     const grant = this.grant;
     if (!this.autoShareEnabled || !grant) return;
-    if (this.now() >= grant.expiresAtMs) {
-      this.endAutoShare(true);
+    if (!this.isHostedSession() || this.now() >= grant.expiresAtMs) {
+      this.endAutoShare();
       await this.wipeStore(grant.streamId).catch(() => {});
       return;
     }
@@ -866,6 +977,11 @@ export class BrowserDiagnosticsController {
         nowEpochNanos: this.nowEpochNanos(),
       });
       if (epoch !== this.epoch) return;
+      if (!this.isHostedSession() || this.now() >= grant.expiresAtMs) {
+        this.endAutoShare();
+        await this.wipeStore(grant.streamId).catch(() => {});
+        return;
+      }
       if (eventCount === 0) {
         this.dropBatch(batch.slice(0, consumedLines));
         return;
@@ -894,7 +1010,7 @@ export class BrowserDiagnosticsController {
       this.failures = 0;
       this.nextAllowedFlushMs = 0;
     } else if (status === 401 || status === 403) {
-      this.endAutoShare(true);
+      this.endAutoShare();
       await this.wipeStore(grant.streamId).catch(() => {});
     } else if (status >= 400 && status < 500) {
       this.dropBatch(batch);
@@ -916,12 +1032,14 @@ export class BrowserDiagnosticsController {
     this.nextAllowedFlushMs = this.monotonicMs() + delay;
   }
 
-  private snapshotRecord(): DiagnosticsPersistedRecord {
+  // Taking a snapshot captures every unsaved line, so it also settles the pending delayed write.
+  private snapshotRecord(grant: DiagnosticsStoredGrant | null = this.grant): DiagnosticsPersistedRecord {
+    this.cancelRecordTimer();
     return {
-      enabled: this.enabled,
+      enabled: grant !== null,
       current: this.current,
       previous: this.previous,
-      grant: this.grant ? { ...this.grant } : null,
+      grant: grant ? { ...grant } : null,
     };
   }
 
@@ -946,6 +1064,7 @@ export class BrowserDiagnosticsController {
 
   private deleteStore(streamIds: ReadonlyArray<string | undefined> = [], consentUnknown = false): Promise<void> {
     this.persistQueued = false;
+    this.cancelRecordTimer();
     const operation = this.persistChain.then(async () => {
       try {
         await this.store.deleteAll();
@@ -961,19 +1080,19 @@ export class BrowserDiagnosticsController {
   private async releaseAutoShare(): Promise<void> {
     this.mintAbort?.abort();
     const activeStreamId = this.grant?.streamId;
-    this.endAutoShare(this.autoShareEnabled || this.grant !== null);
+    this.endAutoShare();
     await this.hydrate();
     await this.inFlightMint?.catch(() => {});
     await this.wipeStore(activeStreamId);
   }
 
-  /** Ends Auto-share durably. With no Auto-share state anywhere, it makes no writes and keeps manual Verbose and logs. */
+  /** Ends Auto-share durably, keeping retained lines. With no Auto-share state anywhere, it makes no writes. */
   private wipeStore(activeStreamId?: string): Promise<void> {
     const operation = this.persistChain.then(async () => {
       const stored = await this.readStored();
       const storedGrant = stored.record?.grant ?? null;
       if (stored.readable && storedGrant === null && !this.autoShareEnabled && this.grant === null) return;
-      this.endAutoShare(true);
+      this.endAutoShare();
       if (!stored.readable) {
         await this.deleteUnreadableStorage(activeStreamId);
         return;
@@ -1148,6 +1267,24 @@ function lineBytes(lines: readonly string[]): number {
 
 function utf8Length(text: string): number {
   return new TextEncoder().encode(text).byteLength;
+}
+
+// Scan once on hydration, never on state polling.
+function spanOf(text: string): Span {
+  if (text.length === 0) return EMPTY_SPAN;
+  const lines = splitLines(text);
+  let span = EMPTY_SPAN;
+  for (let index = 0; index < lines.length; index++) {
+    span = includeTimestamp(span, parseLine(lines[index])?.timestampMs ?? NaN, index === 0);
+  }
+  return span;
+}
+
+function includeTimestamp(span: Span, timestamp: number, empty: boolean): Span {
+  if (!Number.isSafeInteger(timestamp) || Math.abs(timestamp) > 8_640_000_000_000_000) return EMPTY_SPAN;
+  if (empty) return { firstMs: timestamp, lastMs: timestamp };
+  if (span.firstMs === null || span.lastMs === null) return EMPTY_SPAN;
+  return { firstMs: Math.min(span.firstMs, timestamp), lastMs: Math.max(span.lastMs, timestamp) };
 }
 
 function randomSessionToken(): number {

@@ -8101,36 +8101,6 @@
         }
       }
     },
-    "peppy.diagnostics_verbose_sync_logging": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Verbose sync logging"
-          }
-        }
-      }
-    },
-    "peppy.diagnostics_verbose_sync_logging_hint": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Records bounded sync timing and counters on this phone for troubleshooting."
-          }
-        }
-      }
-    },
-    "peppy.diagnostics_recording": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Recording"
-          }
-        }
-      }
-    },
     "peppy.diagnostics_retained_size": {
       "localizations": {
         "en": {
@@ -8156,17 +8126,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Logs are kept on this device. They hold timing, counters, and build information only, not message contents, contacts, phone numbers, or credentials."
-          }
-        }
-      }
-    },
-    "peppy.diagnostics_overhead": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Verbose logging adds overhead. Turn it off after testing."
+            "value": "Peppy records diagnostics on this device, keeping up to 4 MiB. Records contain timing, outcomes, counters, data sizes, and build information, not message contents, contacts, phone numbers, or credentials."
           }
         }
       }
@@ -8206,7 +8166,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This removes retained logs from this phone. It cannot erase copies you already shared."
+            "value": "This removes retained logs and pending uploads from this device. Recording continues. Copies you saved, shared, or sent are not erased."
           }
         }
       }
@@ -8236,7 +8196,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not prepare the diagnostic log to share. Try again."
+            "value": "Could not prepare the diagnostic log to save or share. Try again."
           }
         }
       }
@@ -8266,17 +8226,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nothing is sent to %1$@ unless you choose Send report or turn on Auto-share."
-          }
-        }
-      }
-    },
-    "peppy.diagnostics_verbose_locked_hint": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "On while Auto-share is on. Turn off Auto-share to turn this off."
+            "value": "Diagnostics are sent to %1$@ only when you choose Send report or turn on Auto-share."
           }
         }
       }
@@ -8346,7 +8296,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "For 7 days, Peppy regularly sends diagnostic records to %1$@. They hold counters, timing, data sizes, and build information, with a random ID that changes each time you turn this on. They never include message contents, contacts, phone numbers, or account or vault IDs."
+            "value": "For 7 days, Peppy regularly sends diagnostic records to %1$@ using a random ID that changes each time you turn Auto-share on. Records contain timing, outcomes, counters, data sizes, and build information, not message contents, contacts, phone numbers, credentials, or account or vault IDs. Reports may overlap with current or past Auto-share records and can be matched using timestamps and session information."
           }
         }
       }
@@ -8356,7 +8306,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Verbose logging stays on while Auto-share is on. This uses a little more battery and data."
+            "value": "Auto-share uses network data and may use additional battery."
           }
         }
       }
@@ -8396,7 +8346,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto-share is off. Verbose logging is off."
+            "value": "Auto-share is off. Local recording continues."
           }
         }
       }
@@ -8406,7 +8356,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto-share ended. Verbose logging is off."
+            "value": "Auto-share ended. Local recording continues."
           }
         }
       }
@@ -8426,7 +8376,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This removes retained logs from this device and turns off Auto-share and Verbose logging. It cannot erase copies you already shared or sent."
+            "value": "This removes retained logs and pending uploads from this device and ends Auto-share. Recording continues. Copies you saved, shared, or sent are not erased."
           }
         }
       }
@@ -8446,7 +8396,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sends the retained log to %1$@. It holds diagnostic records only: no messages, contacts, phone numbers, or account or vault IDs."
+            "value": "Sends some retained diagnostic records to %1$@. Records contain timing, outcomes, counters, data sizes, and build information, not message contents, contacts, phone numbers, credentials, or account or vault IDs."
           }
         }
       }
@@ -8456,7 +8406,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No log to send yet. Turn on Verbose logging, then repeat the problem."
+            "value": "No log to send yet. Try again after repeating the problem."
           }
         }
       }
@@ -8606,7 +8556,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Include this reference when you contact the developer."
+            "value": "Open Peppy feedback to include this reference automatically, or copy it to share separately."
           }
         }
       }
@@ -8626,7 +8576,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Copy ID"
+            "value": "Copy reference"
           }
         }
       }
@@ -8651,36 +8601,6 @@
         }
       }
     },
-    "peppy.diagnostics_report_github": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open GitHub feedback"
-          }
-        }
-      }
-    },
-    "peppy.diagnostics_report_github_note": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "GitHub issues are public. Do not include phone numbers, names, or message text."
-          }
-        }
-      }
-    },
-    "peppy.diagnostics_report_github_open_failed": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "GitHub could not be opened. Try again."
-          }
-        }
-      }
-    },
     "peppy.diagnostics_report_done": {
       "localizations": {
         "en": {
@@ -8697,6 +8617,196 @@
           "stringUnit": {
             "state": "translated",
             "value": "Could not send the report. Check your connection and try again."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_feedback": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Peppy feedback"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_feedback_without_logs": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send feedback without logs"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_feedback_eligibility": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feedback requires sign-in and is available to beta testers and subscribers."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_no_upload": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This app is not configured to send diagnostics."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_sharing_off": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-share is off."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_sharing_on": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-share is on."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_sharing_until": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-share is on until %1$@."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_feedback_note": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peppy feedback requires sign-in and is available to beta testers or subscribers. Submitting feedback links this report to your account. Reports may overlap with current or past Auto-share records and can be matched using timestamps and session information."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_feedback_open_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not open Peppy feedback. Try again."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_save_log": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save log"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_log_saved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Log saved."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_error_save": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the diagnostic log. Try again."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_report_problem": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Report a problem"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_local_log": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local log"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_about": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "About diagnostics"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_about_report": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send a report when you want help with a problem. You can also send feedback without logs."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_about_log": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When the log fills, oldest records are replaced. Dropped events are records that could not be saved. Clearing ends Auto-share and discards pending uploads; recording continues."
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_log_coverage": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retained log: %1$@ to %2$@"
+          }
+        }
+      }
+    },
+    "peppy.diagnostics_auto_share_off": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off"
           }
         }
       }

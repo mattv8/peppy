@@ -212,29 +212,8 @@ configured with an ingest origin; without one, the UI hides both controls.
   compose service can send traffic to the wildcard target. The validator
   passes `--dns-search .`; prefer a collector host without such a search
   domain.
-- Hosted server operational logs (`hosted`, `relay`, `hosted-mcp`) are a separate,
-  optional path into the same stack. They are not diagnostics and carry no grant:
-  each host's native journal shipper authenticates with its own mTLS client
-  certificate to a private HAProxy listener, and the edge keeps only exact event
-  names from the contract in the
-  [README](../infra/observability/signoz/README.md#server-log-ingest-private-overlay).
-  The listener is published only on a DOCKER-USER-restricted address; never
-  expose it on the public front door.
-- The server-log overlay requires an internal `SERVER_LOGS_HOP_TOKEN` shared only by HAProxy and
-  the edge receivers. Shippers never receive it, and no token value is printed or committed.
-- Server-log identities are the exact certificate CNs `replica-a` and `replica-b`
-  from a dedicated client CA. Routing and replica stamping happen at HAProxy and
-  the edge receiver, so a client cannot choose its replica.
-- The shipper selects Hosted services started with `--log-driver journald`
-  and an exact `peppy:<service>:<revision>:<slot>` tag. API and relay use the
-  Hosted release SHA; the singleton MCP worker uses the public source revision.
-  Read them through the native journal, never the Docker socket or json-file logs.
-- The central copy of server logs expires 30 days after its timestamp, by the
-  shared TTL in [`ensure-log-retention.sh`](../infra/observability/signoz/ensure-log-retention.sh).
-  That expiry is logical; host journals, container logs, backups, and UI exports
-  keep their own retention. Changing either window, or adding server-log fields,
-  needs the Hosted privacy policy update through a
-  [platform companion pull request](#platform-companion-pull-requests).
+Hosted's private server-log and host-metric ingest is operated from separate, private infrastructure; any change to what it collects still needs the Hosted privacy policy update through a platform companion PR.
+
 - Diagnostics changes that alter collected or shared data need the Hosted
   privacy policy update through a
   [platform companion pull request](#platform-companion-pull-requests).

@@ -2,7 +2,6 @@ import Darwin
 import Foundation
 
 public struct DiagnosticsStateSnapshot: Equatable, Sendable {
-    public var enabled: Bool
     public var retainedBytes: Int
     public var limitBytes: Int
     public var droppedEvents: Int
@@ -12,9 +11,12 @@ public struct DiagnosticsStateSnapshot: Equatable, Sendable {
     public var canAutoShare: Bool
     public var autoShareEnabled: Bool
     public var autoShareExpiresAtMs: Int64?
+    /// Unix epoch milliseconds of the oldest retained record. Nil unless the range is accurately anchored.
+    public var oldestEventAtMs: Int64?
+    /// Unix epoch milliseconds of the newest retained record. Nil unless the range is accurately anchored.
+    public var newestEventAtMs: Int64?
 
     public init(
-        enabled: Bool,
         retainedBytes: Int,
         limitBytes: Int,
         droppedEvents: Int,
@@ -23,9 +25,10 @@ public struct DiagnosticsStateSnapshot: Equatable, Sendable {
         ingestHost: String?,
         canAutoShare: Bool,
         autoShareEnabled: Bool,
-        autoShareExpiresAtMs: Int64?
+        autoShareExpiresAtMs: Int64?,
+        oldestEventAtMs: Int64? = nil,
+        newestEventAtMs: Int64? = nil
     ) {
-        self.enabled = enabled
         self.retainedBytes = retainedBytes
         self.limitBytes = limitBytes
         self.droppedEvents = droppedEvents
@@ -35,21 +38,30 @@ public struct DiagnosticsStateSnapshot: Equatable, Sendable {
         self.canAutoShare = canAutoShare
         self.autoShareEnabled = autoShareEnabled
         self.autoShareExpiresAtMs = autoShareExpiresAtMs
+        self.oldestEventAtMs = oldestEventAtMs
+        self.newestEventAtMs = newestEventAtMs
     }
 }
 
 public struct DiagnosticsReportOutcome: Equatable, Sendable {
     public let reportId: String
     public let receivedEvents: Int
+    /// The feedback form, with the report reference in the fragment only when the id is well formed. Otherwise the bare URL.
+    public let feedbackURL: URL
+
+    private static let feedbackBaseURL = URL(string: "https://peppy.pro/feedback")!
+    private static let validReportIdPattern = "^PEPPY-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$"
 
     public init(reportId: String, receivedEvents: Int) {
         self.reportId = reportId
         self.receivedEvents = receivedEvents
+        let isValid = reportId.range(of: Self.validReportIdPattern, options: .regularExpression) != nil
+        feedbackURL = isValid ? URL(string: "\(Self.feedbackBaseURL.absoluteString)#report=\(reportId)") ?? Self.feedbackBaseURL : Self.feedbackBaseURL
     }
 }
 
 public enum DiagnosticsControllerError: Error, Equatable, Sendable {
-    case emptyLog, missingIngestUrl, verboseLockedByAutoShare, notHosted, uploadFailed, autoShareFailed, storageFailed
+    case emptyLog, missingIngestUrl, notHosted, uploadFailed, autoShareFailed, storageFailed
 }
 
 public struct DiagnosticsEnrolledContext: Equatable, Sendable {
@@ -198,8 +210,7 @@ private struct PendingRevokeCleanup: Equatable {
 private enum ReconcileDecision {
     case discardInvalid(grant: AutoShareGrant, epoch: Int)
     case restore(grant: AutoShareGrant, epoch: Int)
-    case manualVerbose(epoch: Int)
-    case disarmed(epoch: Int, shouldStop: Bool)
+    case disarmed(epoch: Int)
 }
 
 private struct AutoShareGrant: Codable, Equatable, Sendable {
@@ -220,7 +231,7 @@ private struct ValidatedIngest {
     let host: String
 }
 
-/// Owns the opt-in diagnostics recorder: local preference, one-click reports and the 7-day Hosted auto-share.
+/// Owns the local recorder, one-time reports and optional 7-day Hosted Auto-share.
 public actor DiagnosticsController {
     private static let grantAccount = "diagnostics-auto-share-v1"
     private static let grantPath = "/hosted/v1/diagnostics/grant"
@@ -263,6 +274,7 @@ public actor DiagnosticsController {
     private var afterMintClearSpool: (@Sendable () async -> Void)?
     private var afterMintCommit: (@Sendable () async -> Void)?
     private var afterFlushPeek: (@Sendable () async -> Void)?
+    private var afterReportRead: (@Sendable () async -> Void)?
     private var afterHydrate: (@Sendable () async -> Void)?
     private var afterRevokeDurableWrites: (@Sendable () async -> Void)?
     /// Reports each expiry-watcher check, with whether the grant was past expiry at that check. Kept across checks.
@@ -270,6 +282,12 @@ public actor DiagnosticsController {
     /// One-shot reconcile boundaries: just before the reconcile takes the generation lock, and just after it releases the lock.
     private var beforeReconcileLock: (@Sendable () async -> Void)?
     private var afterReconcileLock: (@Sendable () async -> Void)?
+    /// Set when `wipeOnDeviceRemoval` could not delete records or consent. Surfaces as `storageError`; the next removal retries.
+    private var pendingDeviceWipe = false
+    private var deviceWipeInProgress = false
+    private var deviceWipeMarker: URL {
+        directory.deletingLastPathComponent().appendingPathComponent("diagnostics-wipe-pending")
+    }
     private var isFlushing = false
     private var consecutiveFailures = 0
     private var nextAllowedFlushMs: Int64 = 0
@@ -315,6 +333,7 @@ public actor DiagnosticsController {
         afterMintClearSpool: (@Sendable () async -> Void)? = nil,
         afterMintCommit: (@Sendable () async -> Void)? = nil,
         afterFlushPeek: (@Sendable () async -> Void)? = nil,
+        afterReportRead: (@Sendable () async -> Void)? = nil,
         afterHydrate: (@Sendable () async -> Void)? = nil,
         afterRevokeDurableWrites: (@Sendable () async -> Void)? = nil,
         onExpiryWatchCheck: (@Sendable (Bool) async -> Void)? = nil,
@@ -327,6 +346,7 @@ public actor DiagnosticsController {
         self.afterMintClearSpool = afterMintClearSpool
         self.afterMintCommit = afterMintCommit
         self.afterFlushPeek = afterFlushPeek
+        self.afterReportRead = afterReportRead
         self.afterHydrate = afterHydrate
         self.afterRevokeDurableWrites = afterRevokeDurableWrites
     }
@@ -335,6 +355,20 @@ public actor DiagnosticsController {
 
     /// Reconciles the Keychain grant and the local preference with the recorder. Safe to call repeatedly.
     public func hydrate() async {
+        if pendingDeviceWipe || FileManager.default.fileExists(atPath: deviceWipeMarker.path) {
+            pendingDeviceWipe = true
+            await log.setWipePending(true)
+            if !FileManager.default.fileExists(atPath: deviceWipeMarker.path) {
+                do {
+                    try FileManager.default.createDirectory(at: deviceWipeMarker.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try Data("pending".utf8).write(to: deviceWipeMarker, options: .atomic)
+                } catch {
+                    // Still attempt every cleanup; the missing marker keeps the wipe pending.
+                }
+            }
+            await completeDeviceWipe()
+            guard !pendingDeviceWipe else { return }
+        }
         await reconcileAutoShare()
         if let hook = afterHydrate {
             afterHydrate = nil
@@ -343,6 +377,7 @@ public actor DiagnosticsController {
     }
 
     private func reconcileAutoShare() async {
+        let context = await enrolledContextProvider?()
         if let hook = beforeReconcileLock {
             beforeReconcileLock = nil
             await hook()
@@ -353,7 +388,9 @@ public actor DiagnosticsController {
                 retryPendingGrantCleanup(pending, generation: generation)
             }
             if let grant = restoredGrant(currentGeneration: generation) {
-                guard let ingest = Self.validateIngest(grant.ingestUrl),
+                guard context?.origin == HostedAccountClient.productionOrigin,
+                      context?.deviceBearer.isEmpty == false,
+                      let ingest = Self.validateIngest(grant.ingestUrl),
                       isGrantAcceptable(expiresAtMs: grant.expiresAtMs, ingest: ingest)
                 else {
                     return .discardInvalid(grant: grant, epoch: generation)
@@ -363,13 +400,12 @@ public actor DiagnosticsController {
             }
             activeGrant = nil
             cancelExpiryWatch()
-            // Only a hand-set Verbose with no Auto-share sentinel turns on. A legacy "1" with a sentinel is an Auto-share leftover.
+            // A legacy "1" with no sentinel is ambiguous consent evidence: fail closed and discard any grant.
             if readPreference() == "1", readAutoShareStreamState() == .absent {
                 _ = deleteGrantIfPresent()
-                return .manualVerbose(epoch: generation)
             }
             _ = clearDisarmedResidue(generation: generation)
-            return .disarmed(epoch: generation, shouldStop: !standaloneVerboseIsOn())
+            return .disarmed(epoch: generation)
         }
         if let hook = afterReconcileLock {
             afterReconcileLock = nil
@@ -382,14 +418,11 @@ public actor DiagnosticsController {
         case let .restore(grant, epoch):
             guard (try? await log.setEnabled(true, generation: epoch)) == true else { return }
             // Arm only if nothing was revoked or enabled while the log was being enabled.
-            guard log.currentGeneration() == epoch, activeGrant == grant, await log.activateAutoShare(generation: epoch) else { return }
+            guard await enrolledContextProvider?() == context,
+                  log.currentGeneration() == epoch, activeGrant == grant, await log.activateAutoShare(generation: epoch) else { return }
             scheduleExpiryWatch(for: grant)
-        case let .manualVerbose(epoch):
-            guard log.currentGeneration() == epoch else { return }
-            _ = try? await log.setEnabled(true, generation: epoch)
-        case let .disarmed(epoch, shouldStop):
-            let stop = shouldStop && log.currentGeneration() == epoch && activeGrant == nil
-            await log.deactivateAutoShare(forGenerationAtMost: epoch, stopRecording: stop)
+        case let .disarmed(epoch):
+            await log.deactivateAutoShare(forGenerationAtMost: epoch)
         }
     }
 
@@ -402,12 +435,12 @@ public actor DiagnosticsController {
     private func currentStateSnapshot() async -> DiagnosticsStateSnapshot {
         let context = await enrolledContextProvider?()
         let ingest = configuredIngest
-        let enabled = await log.isEnabled()
         let retainedBytes = await log.retainedBytes()
         let droppedEvents = await log.droppedEvents
-        let storageError = await log.storageError
+        let logStorageError = await log.storageError
+        let storageError = logStorageError || pendingDeviceWipe
+        let timing = await log.timingBounds()
         return DiagnosticsStateSnapshot(
-            enabled: enabled,
             retainedBytes: retainedBytes,
             limitBytes: DiagnosticsLog.fileLimit * 2,
             droppedEvents: droppedEvents,
@@ -416,31 +449,15 @@ public actor DiagnosticsController {
             ingestHost: ingest?.host,
             canAutoShare: ingest != nil && context?.origin == HostedAccountClient.productionOrigin,
             autoShareEnabled: activeGrant != nil,
-            autoShareExpiresAtMs: activeGrant?.expiresAtMs
+            autoShareExpiresAtMs: activeGrant?.expiresAtMs,
+            oldestEventAtMs: timing.oldestMs,
+            newestEventAtMs: timing.newestMs
         )
-    }
-
-    public func setEnabled(_ value: Bool) async throws -> DiagnosticsStateSnapshot {
-        let epoch = log.advanceGeneration()
-        await hydrate()
-        await enforceExpiryIfDue(forGrant: nil, bumpEpoch: false, expectedEpoch: epoch)
-        if !value, activeGrant != nil { throw DiagnosticsControllerError.verboseLockedByAutoShare }
-        // A newer generation owns recording, so this stale enable or disable changes nothing.
-        guard let commitEpoch = try log.performCommitIfCurrentGeneration(epoch, { _ in
-            if value {
-                // A manual Verbose must not restore an older grant, so its stream sentinel goes.
-                if activeGrant == nil { try? removeAutoShareStreamIfPresent() }
-                try writePreference("1")
-            } else {
-                try writePreferenceIfPresent("0")
-            }
-        }) else { return await state() }
-        try await log.setEnabled(value, generation: commitEpoch)
-        return await state()
     }
 
     public func exportFile() async throws -> URL {
         await hydrate()
+        guard !pendingDeviceWipe else { throw DiagnosticsControllerError.storageFailed }
         return try await log.exportFile()
     }
 
@@ -449,11 +466,18 @@ public actor DiagnosticsController {
     /// Reports always go to the configured ingest, never to a grant's URL.
     public func sendReport(category: DiagnosticReportCategory) async throws -> DiagnosticsReportOutcome {
         await hydrate()
+        guard !pendingDeviceWipe else { throw DiagnosticsControllerError.storageFailed }
         guard let ingest = configuredIngest else { throw DiagnosticsControllerError.missingIngestUrl }
+        let epoch = log.currentGeneration()
         guard await log.retainedBytes() > 0 else { throw DiagnosticsControllerError.emptyLog }
         let lines = await log.retainedLines()
         guard !lines.isEmpty else { throw DiagnosticsControllerError.emptyLog }
+        if let hook = afterReportRead {
+            afterReportRead = nil
+            await hook()
+        }
         let stateLine = await log.stateLine()
+        guard log.currentGeneration() == epoch, !pendingDeviceWipe else { throw DiagnosticsControllerError.storageFailed }
         let reportId = DiagnosticsOtlpSerializer.generateReportId()
         let payload: BoundedOtlpPayload
         do {
@@ -514,12 +538,13 @@ public actor DiagnosticsController {
     public func setAutoShare(_ enabled: Bool) async throws -> DiagnosticsStateSnapshot {
         let epoch = log.advanceGeneration()
         await hydrate()
+        guard !pendingDeviceWipe else { throw DiagnosticsControllerError.storageFailed }
         if enabled {
             // A revoke, clear or wipe that landed during hydration wins over this enable.
             guard log.currentGeneration() == epoch else { return await state() }
             try await mintGrant(epoch: epoch)
         } else {
-            // Turning Auto-share off must not touch a standalone manual Verbose, so only grant residue is cleared.
+            // Turning Auto-share off clears only grant residue. Recording is never stopped.
             if activeGrant != nil {
                 guard await revokeAutoShare() != .failedCleanup else { throw DiagnosticsControllerError.storageFailed }
             } else {
@@ -531,19 +556,22 @@ public actor DiagnosticsController {
         return await state()
     }
 
+    /// Removes retained records, ends Auto-share and discards pending records. Recording continues afterwards.
     public func clearLogs() async throws -> DiagnosticsStateSnapshot {
         _ = log.advanceGeneration()
         await hydrate()
+        guard !pendingDeviceWipe else { throw DiagnosticsControllerError.storageFailed }
         if activeGrant != nil {
             guard await revokeAutoShare() != .failedCleanup else { throw DiagnosticsControllerError.storageFailed }
         } else if hasGrantResidue() {
             guard await disarmResidueAsNewGeneration() else { throw DiagnosticsControllerError.storageFailed }
         }
         try await log.clear()
-        if !(await log.isEnabled()) { try removePreferenceIfPresent() }
+        try removePreferenceIfPresent()
         return await state()
     }
 
+    /// Sign-out or any account change that keeps the device enrolled: ends Auto-share and keeps retained records.
     public func wipeOnLifecycleEnd() async {
         _ = log.advanceGeneration()
         await hydrate()
@@ -555,9 +583,61 @@ public actor DiagnosticsController {
         await stateObserver?(await currentStateSnapshot())
     }
 
+    /// Destructive removal: device revocation, vault replacement or account deletion. Ends Auto-share, deletes retained
+    /// records, the spool and consent, and fences in-flight writes. The revocation ledger is kept so old streams stay revoked.
+    /// Never throws: a failed step is recorded in `pendingDeviceWipe`, retried on the next hydrate, and surfaced as
+    /// `storageError`. The state observer is notified on every path, so the revocation is broadcast even when a step failed.
+    public func wipeOnDeviceRemoval() async {
+        _ = log.advanceGeneration()
+        pendingDeviceWipe = true
+        await log.setWipePending(true)
+        do {
+            try FileManager.default.createDirectory(at: deviceWipeMarker.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("pending".utf8).write(to: deviceWipeMarker, options: .atomic)
+        } catch {
+            // Still revoke and delete what we can. A missing marker keeps recording blocked.
+        }
+        await completeDeviceWipe()
+        await stateObserver?(await currentStateSnapshot())
+    }
+
+    private func completeDeviceWipe() async {
+        guard !deviceWipeInProgress else { return }
+        deviceWipeInProgress = true
+        defer { deviceWipeInProgress = false }
+        pendingDeviceWipe = true
+        await log.setWipePending(true)
+        var removalComplete = true
+        if activeGrant != nil {
+            if await revokeAutoShare() == .failedCleanup { removalComplete = false }
+        } else if hasGrantResidue() {
+            if !(await disarmResidueAsNewGeneration()) { removalComplete = false }
+        }
+        removalComplete = await removeRecordsAndConsent() && removalComplete
+        if removalComplete && (try? Data(contentsOf: deviceWipeMarker)) == Data("pending".utf8) {
+            do { try FileManager.default.removeItem(at: deviceWipeMarker) } catch { removalComplete = false }
+        } else {
+            removalComplete = false
+        }
+        pendingDeviceWipe = !removalComplete
+        if removalComplete { await log.setWipePending(false) }
+    }
+
+    /// Deletes retained records and the consent preference. Returns false when either step failed.
+    private func removeRecordsAndConsent() async -> Bool {
+        var removed = true
+        do { try await log.clear() } catch { removed = false }
+        do { try removePreferenceIfPresent() } catch { removed = false }
+        return removed
+    }
+
     /// Drains one spool batch when due. Failed uploads wait for the next call; they never loop immediately.
     public func flushSpoolIfDue() async {
         await hydrate()
+        guard !pendingDeviceWipe,
+              let context = await enrolledContextProvider?(),
+              context.origin == HostedAccountClient.productionOrigin,
+              !context.deviceBearer.isEmpty else { return }
         guard !isFlushing else { return }
         isFlushing = true
         defer { isFlushing = false }
@@ -604,10 +684,14 @@ public actor DiagnosticsController {
         }
 
         // Serialization is synchronous, but the clock can still cross expiry while the body is built: expire before any request.
-        guard log.currentGeneration() == epoch, currentMilliseconds() < grant.expiresAtMs else {
+        guard log.currentGeneration() == epoch, currentMilliseconds() < grant.expiresAtMs,
+              let currentContext = await enrolledContextProvider?(),
+              currentContext == context else {
             await enforceExpiryIfDue(forGrant: grant)
             return
         }
+        guard log.currentGeneration() == epoch, activeGrant == grant,
+              currentMilliseconds() < grant.expiresAtMs, !pendingDeviceWipe else { return }
 
         let status: Int?
         do {
@@ -732,7 +816,7 @@ public actor DiagnosticsController {
         scheduleExpiryWatch(for: grant)
     }
 
-    /// Removes the grant, stops spooling, and turns Verbose logging off. Local retained logs are kept.
+    /// Removes the grant, stops spooling and marks consent off. Local retained logs and recording are kept.
     /// Each step runs on its own, so a Keychain failure never leaves the preference on. A `targetGrant` that no
     /// longer owns the stored Auto-share is superseded, and nothing is touched. `.failedCleanup` means a durable
     /// step failed, and the cleanup retries on the next hydrate.
@@ -778,17 +862,15 @@ public actor DiagnosticsController {
             afterRevokeDurableWrites = nil
             await hook()
         }
-        let shouldStop = log.currentGeneration() == transition.generation && activeGrant == nil && !standaloneVerboseIsOn()
-        await log.deactivateAutoShare(forGenerationAtMost: transition.generation, stopRecording: shouldStop)
+        await log.deactivateAutoShare(forGenerationAtMost: transition.generation)
         return outcome
     }
 
-    /// Clears disarmed residue under a fresh generation, which also fences out any enable still in flight. Recording
-    /// stops unless a newer generation owns it or manual Verbose is on. Returns false when residue could not be cleared.
+    /// Clears disarmed residue under a fresh generation, which also fences out any enable still in flight.
+    /// Returns false when residue could not be cleared.
     private func disarmResidueAsNewGeneration() async -> Bool {
         guard let transition = log.performGenerationTransition(bump: true, expected: 0, { generation in clearDisarmedResidue(generation: generation) }) else { return false }
-        let shouldStop = log.currentGeneration() == transition.generation && activeGrant == nil && !standaloneVerboseIsOn()
-        await log.deactivateAutoShare(forGenerationAtMost: transition.generation, stopRecording: shouldStop)
+        await log.deactivateAutoShare(forGenerationAtMost: transition.generation)
         return transition.value
     }
 
@@ -852,7 +934,7 @@ public actor DiagnosticsController {
 
     /// Retries a failed revoke's cleanup, but only against storage that still belongs to the failing grant. A replacement
     /// grant, or a newer generation's grant, is left alone and the pending cleanup is dropped. Called under the generation lock,
-    /// so it takes `generation` as a parameter and never reads the log. The standalone preference is left alone.
+    /// so it takes `generation` as a parameter and never reads the log.
     private func retryPendingGrantCleanup(_ pending: PendingRevokeCleanup, generation: Int) {
         let keychainStream = storedKeychainStreamId()
         let sentinelStream = storedStreamId()
@@ -891,7 +973,7 @@ public actor DiagnosticsController {
             cancelExpiryWatch()
         }
         // Under the generation lock: a newer grant, stream or enable is left alone.
-        let shouldStop = log.withGenerationLock { _ -> Bool in
+        log.withGenerationLock { _ in
             let newerGrant = storedGrantIsNewer(than: grant)
             let newerStream = streamIsNewer(than: grant)
             var keychainRemoved = true
@@ -905,11 +987,9 @@ public actor DiagnosticsController {
             // Cleanup that failed on storage still holding this grant is retried later, bound to this grant and generation.
             let failedRollback = (!newerGrant && !keychainRemoved) || (!newerStream && !streamRemoved)
             if failedRollback { pendingRevokeCleanup = PendingRevokeCleanup(streamId: grant.streamId, generation: epoch) }
-            let clean = !newerGrant && !newerStream && activeGrant == nil && !standaloneVerboseIsOn()
-            if clean { try? writePreferenceIfPresent("0") }
-            return clean
+            if !newerGrant, !newerStream, activeGrant == nil { try? writePreferenceIfPresent("0") }
         }
-        await log.deactivateAutoShare(forGenerationAtMost: epoch, stopRecording: shouldStop)
+        await log.deactivateAutoShare(forGenerationAtMost: epoch)
     }
 
     /// A stored grant that belongs to another stream is newer than `grant`, so this rollback must leave it alone.
@@ -947,11 +1027,6 @@ public actor DiagnosticsController {
         return keychainMayMatch || streamMayMatch
     }
 
-    /// Manual Verbose: the preference is "1" and no Auto-share sentinel is present.
-    private func standaloneVerboseIsOn() -> Bool {
-        readPreference() == "1" && readAutoShareStreamState() == .absent
-    }
-
     /// Deletes the Keychain grant when one may exist. Returns false when the delete failed.
     @discardableResult
     private func deleteGrantIfPresent() -> Bool {
@@ -964,7 +1039,7 @@ public actor DiagnosticsController {
         }
     }
 
-    /// Clears Auto-share residue while no grant is armed. Standalone Verbose is never touched here. A preference
+    /// Clears Auto-share residue while no grant is armed. A preference
     /// left as "auto", or beside a stream sentinel, is set to off. Returns false only when residue stays with no
     /// recorded revocation, so a later launch could restore it.
     @discardableResult

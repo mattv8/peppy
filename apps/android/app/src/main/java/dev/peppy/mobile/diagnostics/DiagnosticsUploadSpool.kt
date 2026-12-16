@@ -5,21 +5,41 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
+/** One record for the upload spool, with the spool epoch that was current when the record was admitted. */
+internal class SpoolEntry(val line: String, val epoch: Long)
+
 internal class DiagnosticsUploadSpool(private val directory: File) {
     constructor(context: Context) : this(File(context.noBackupFilesDir, "diagnostics-spool"))
 
     private val file = File(directory, "records.log")
     private var active = false
+    /**
+     * Rotates on every [setActive] call and on [clear]. An entry is spooled only while its admission epoch is still
+     * current, so records admitted before a grant, or under an earlier grant, never upload after a stop, regrant or clear.
+     */
+    @Volatile private var rotatingEpoch = 0L
     private var outstanding: List<String>? = null
     private var evictedFromOutstanding = 0
 
-    @Synchronized fun setActive(active: Boolean) { this.active = active }
+    @Synchronized fun setActive(active: Boolean) {
+        this.active = active
+        rotatingEpoch++
+    }
+
+    /** The epoch a record admitted now belongs to. */
+    fun epoch(): Long = rotatingEpoch
 
     @Synchronized fun append(line: String) = appendBatch(listOf(line))
 
-    @Synchronized fun appendBatch(lines: List<String>) {
+    /** Spools [lines] under the epoch current at this call. */
+    @Synchronized fun appendBatch(lines: List<String>) = appendEntries(lines.map { SpoolEntry(it, rotatingEpoch) })
+
+    /** Spools the entries whose epoch is still current, as one atomic write. Stale or inactive entries are dropped. */
+    @Synchronized fun appendEntries(entries: List<SpoolEntry>) {
         if (!active) return
-        val valid = lines.filter { DiagnosticsLog.RECORD_PATTERN.matches(it) && recordBytes(it) <= MAX_SPOOL_BYTES }
+        val valid = entries
+            .filter { it.epoch == rotatingEpoch && DiagnosticsLog.RECORD_PATTERN.matches(it.line) && recordBytes(it.line) <= MAX_SPOOL_BYTES }
+            .map { it.line }
         if (valid.isEmpty()) return
         val records = read().toMutableList()
         var total = records.sumOf { recordBytes(it) }
@@ -64,6 +84,7 @@ internal class DiagnosticsUploadSpool(private val directory: File) {
 
     @Synchronized fun clear() {
         active = false
+        rotatingEpoch++
         outstanding = null
         evictedFromOutstanding = 0
         if (directory.exists() && !directory.deleteRecursively()) error("Unable to clear diagnostic spool")

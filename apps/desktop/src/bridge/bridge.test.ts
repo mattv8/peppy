@@ -1050,21 +1050,19 @@ describe("diagnostics fixture and missing host", () => {
     resetFixtureDiagnosticsForTests();
   });
 
-  it("seeds retained logs, grows them only while recording, and cancels an export with nothing retained", async () => {
-    expect(await fixtureBridge.get_diagnostics_state!()).toMatchObject({ enabled: false, retainedBytes: 1.5 * 1024 * 1024, limitBytes: 4 * 1024 * 1024 });
-
-    await fixtureBridge.set_diagnostics_enabled!({ enabled: true });
-    const recordingBytes = (await fixtureBridge.get_diagnostics_state!()).retainedBytes;
-    expect(recordingBytes).toBeGreaterThan(1.5 * 1024 * 1024);
-
-    await fixtureBridge.set_diagnostics_enabled!({ enabled: false });
-    const stoppedBytes = (await fixtureBridge.get_diagnostics_state!()).retainedBytes;
-    expect(await fixtureBridge.get_diagnostics_state!()).toMatchObject({ enabled: false, retainedBytes: stoppedBytes });
-    expect(stoppedBytes).toBe(recordingBytes);
-
+  it("keeps recording independently of auto-share and cancels an export after clear", async () => {
+    const first = await fixtureBridge.get_diagnostics_state!();
+    expect(first).not.toHaveProperty("enabled");
+    expect(first.limitBytes).toBe(4 * 1024 * 1024);
+    expect(fixtureBridge).not.toHaveProperty("set_diagnostics_enabled");
+    expect(tauriBridge).not.toHaveProperty("set_diagnostics_enabled");
+    await fixtureBridge.set_diagnostics_auto_share!({ enabled: true });
+    await fixtureBridge.set_diagnostics_auto_share!({ enabled: false });
+    expect((await fixtureBridge.get_diagnostics_state!()).retainedBytes).toBeGreaterThan(first.retainedBytes);
     expect(await fixtureBridge.export_diagnostics_log!()).toEqual({ outcome: "saved" });
     await fixtureBridge.clear_diagnostics_log!();
     expect(await fixtureBridge.export_diagnostics_log!()).toEqual({ outcome: "cancelled" });
+    expect((await fixtureBridge.get_diagnostics_state!()).retainedBytes).toBeGreaterThan(0);
   });
 
   it("omits the diagnostics methods from the missing-host bridge", () => {

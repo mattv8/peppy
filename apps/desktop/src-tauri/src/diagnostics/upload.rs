@@ -25,8 +25,8 @@ use zeroize::{Zeroize, Zeroizing};
 use super::otlp::{self, OtlpBatchKind};
 use super::recorder::{DiagnosticsLog, MAX_TOTAL_BYTES};
 use super::{
-    disable_preference_if_present, read_auto_share_stream, record_session_start,
-    remove_auto_share_stream_if_present, storage_error, write_auto_share_stream, write_preference,
+    legacy_preference_present, read_auto_share_stream, remove_auto_share_stream_if_present,
+    remove_legacy_preference, storage_error, take_legacy_preference, write_auto_share_stream,
     DiagnosticsReportResult, DiagnosticsState,
 };
 use crate::error::{BridgeError, BridgeResult};
@@ -48,6 +48,8 @@ const BACKOFF_STEPS: [Duration; 5] = [
 
 /// Revoked Auto-share streams, next to the `diagnostics/` directory.
 const REVOKED_STREAMS_FILE: &str = "diagnostics-revoked-streams";
+/// A removal fence outside the directory whose contents might fail to delete.
+const PENDING_WIPE_FILE: &str = "diagnostics-device-wipe-pending";
 /// Bridge code of storage failures; the same code `storage_error` uses in `diagnostics.rs`.
 const CLEANUP_RECORDED_MESSAGE: &str = "Auto-share is off and its access is revoked, but some diagnostic files could not be removed. Check free space and try again.";
 const REVOCATION_UNPERSISTED_MESSAGE: &str = "Auto-share could not be fully turned off: the revocation could not be saved, so consent may remain. Check free space and try again.";
@@ -58,7 +60,6 @@ const NO_RECORDS: &str = "No diagnostic records are retained yet.";
 const REPORT_FAILED: &str = "Could not send diagnostic report.";
 const HOSTED_ONLY: &str = "Auto-share is only available for Peppy Hosted accounts.";
 const AUTO_SHARE_FAILED: &str = "Could not change Auto-share. Try again.";
-const VERBOSE_LOCKED: &str = "Turn off Auto-share before turning off Verbose logging.";
 
 /// An HTTPS ingest endpoint that passed `parse_ingest_url`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,6 +271,18 @@ pub(crate) async fn session_grant_context(state: &crate::AppState) -> Option<Ses
     })
 }
 
+/// Startup does not yet have an open vault session. Use the native active binding and validate its
+/// stored device credential without opening the vault or relying on the renderer.
+pub(super) fn has_hosted_enrollment(state: &crate::AppState, hosted_origin: &str) -> bool {
+    state.config().ok().is_some_and(|config| {
+        config.active_binding().is_some_and(|binding| {
+            binding.origin == hosted_origin
+                && crate::credentials::stored_credential(&*state.store, binding)
+                    .is_ok_and(|credential| credential.is_some())
+        })
+    })
+}
+
 /// The HTTP reply that the controller needs: the status and a bounded body.
 pub(crate) struct HttpOutcome {
     pub(crate) status: u16,
@@ -364,6 +377,7 @@ impl DiagnosticsTransport for ReqwestDiagnosticsTransport {
 struct ControllerState {
     hydrated: bool,
     wipe_storage_error: bool,
+    device_wipe_pending: bool,
     grant: Option<StoredGrant>,
     consecutive_failures: u32,
     next_allowed_flush: Option<Instant>,
@@ -415,6 +429,41 @@ impl RevocationStore for FileRevocationStore {
     }
 }
 
+fn pending_wipe_path(log: &DiagnosticsLog) -> PathBuf {
+    let directory = log.directory();
+    directory
+        .parent()
+        .unwrap_or(directory)
+        .join(PENDING_WIPE_FILE)
+}
+
+fn device_wipe_pending(controller: &ControllerState, log: &DiagnosticsLog) -> bool {
+    controller.device_wipe_pending
+        || !matches!(fs::symlink_metadata(pending_wipe_path(log)), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+fn write_pending_wipe(log: &DiagnosticsLog) -> io::Result<()> {
+    let marker = pending_wipe_path(log);
+    if let Some(parent) = marker.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    crate::fsutil::write_private_atomic(&marker, b"1")
+}
+
+fn remove_pending_wipe(log: &DiagnosticsLog) -> io::Result<()> {
+    // Do not remove the fence until retained-file deletions are durable on Unix.
+    #[cfg(unix)]
+    match fs::File::open(log.directory()) {
+        Ok(directory) => directory.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    match fs::remove_file(pending_wipe_path(log)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 pub(crate) struct DiagnosticsUploader {
     configured_ingest: Option<ValidatedIngestUrl>,
     app_version: String,
@@ -454,13 +503,39 @@ impl DiagnosticsUploader {
         u128::try_from(self.now_ms().max(0)).unwrap_or(0) * 1_000_000
     }
 
-    /// Loads the stored grant once. Ends Auto-share when the grant expired or Verbose is off.
-    pub(crate) async fn hydrate(&self, log: &'static DiagnosticsLog, store: &dyn SecretStore) {
+    /// Retries any interrupted device wipe before considering restoration of Hosted consent.
+    pub(crate) async fn hydrate(
+        &self,
+        log: &'static DiagnosticsLog,
+        store: &dyn SecretStore,
+        is_hosted: bool,
+    ) {
         let mut controller = self.controller.lock().await;
-        self.hydrate_locked(&mut controller, log, store);
+        if device_wipe_pending(&controller, log) {
+            let _ = self.finish_device_wipe(&mut controller, log, store).await;
+        } else {
+            self.refresh_locked(&mut controller, log, store, is_hosted);
+        }
     }
 
-    /// Current state for the settings UI. Reads only; it writes nothing while recording is off.
+    /// Holds the removal fence through an export stage or its final save, but not the dialog.
+    pub(super) async fn with_retained_access<T, F, Fut>(
+        &self,
+        log: &DiagnosticsLog,
+        operation: F,
+    ) -> BridgeResult<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = BridgeResult<T>>,
+    {
+        let controller = self.controller.lock().await;
+        if device_wipe_pending(&controller, log) {
+            return Err(storage_error());
+        }
+        operation().await
+    }
+
+    /// Current state for the settings UI. Missing or expired consent is not restored.
     pub(crate) async fn state(
         &self,
         log: &'static DiagnosticsLog,
@@ -468,37 +543,11 @@ impl DiagnosticsUploader {
         is_hosted: bool,
     ) -> DiagnosticsState {
         let mut controller = self.controller.lock().await;
-        self.refresh_locked(&mut controller, log, store);
+        self.refresh_locked(&mut controller, log, store, is_hosted);
         self.snapshot(&controller, log, is_hosted)
     }
 
-    /// Turns Verbose logging on or off. Refused while Auto-share holds it on.
-    pub(crate) async fn set_verbose_enabled(
-        &self,
-        log: &'static DiagnosticsLog,
-        store: &dyn SecretStore,
-        is_hosted: bool,
-        enabled: bool,
-    ) -> BridgeResult<DiagnosticsState> {
-        let mut controller = self.controller.lock().await;
-        self.refresh_locked(&mut controller, log, store);
-        if !enabled && log.is_auto_share_active() {
-            return Err(auto_share_error(VERBOSE_LOCKED));
-        }
-        let was_enabled = log.enabled();
-        if enabled {
-            write_preference(log.directory(), true).map_err(|_| storage_error())?;
-        } else {
-            disable_preference_if_present(log.directory()).map_err(|_| storage_error())?;
-        }
-        log.set_enabled(enabled);
-        if enabled && !was_enabled {
-            record_session_start(log);
-        }
-        Ok(self.snapshot(&controller, log, is_hosted))
-    }
-
-    /// Deletes the retained logs. Ends Auto-share when it was on.
+    /// Deletes the retained logs. Ends Auto-share when it was on; recording continues.
     pub(crate) async fn clear_logs(
         &self,
         log: &'static DiagnosticsLog,
@@ -507,11 +556,13 @@ impl DiagnosticsUploader {
     ) -> BridgeResult<DiagnosticsState> {
         self.teardown_generation.fetch_add(1, Ordering::AcqRel);
         let mut controller = self.controller.lock().await;
-        self.refresh_locked(&mut controller, log, store);
-        let was_active = log.is_auto_share_active();
-        blocking(move || log.clear().map_err(|_| storage_error())).await?;
-        if was_active || controller.wipe_storage_error {
-            self.end_auto_share(&mut controller, log, store)?;
+        if device_wipe_pending(&controller, log) {
+            self.finish_device_wipe(&mut controller, log, store).await?;
+        } else {
+            let sharing = self.end_auto_share_if_present(&mut controller, log, store);
+            let retained = blocking(move || log.clear().map_err(|_| storage_error())).await;
+            sharing?;
+            retained?;
         }
         Ok(self.snapshot(&controller, log, is_hosted))
     }
@@ -522,7 +573,11 @@ impl DiagnosticsUploader {
         log: &'static DiagnosticsLog,
         category: DiagnosticCategory,
     ) -> BridgeResult<DiagnosticsReportResult> {
-        let _controller = self.controller.lock().await;
+        let gen_before = self.teardown_generation.load(Ordering::Acquire);
+        let controller = self.controller.lock().await;
+        if device_wipe_pending(&controller, log) {
+            return Err(storage_error());
+        }
         let ingest = self
             .configured_ingest
             .as_ref()
@@ -551,6 +606,9 @@ impl DiagnosticsUploader {
             return Err(BridgeError::new(UPLOAD_CODE, NO_RECORDS));
         }
         let url = format!("{}{REPORT_LOGS_PATH}", ingest.base_url);
+        if self.teardown_generation.load(Ordering::Acquire) != gen_before {
+            return Err(storage_error());
+        }
         let outcome = self
             .transport
             .post_gzip(&url, None, batch.gzip_bytes)
@@ -565,7 +623,7 @@ impl DiagnosticsUploader {
         })
     }
 
-    /// Turns Auto-share on (mints a grant, forces Verbose on) or off (wipes everything). Turning it
+    /// Turns Auto-share on (mints a grant) or off (ends it). Recording is never changed. Turning it
     /// off reports the failure outcomes documented on `end_auto_share`.
     pub(crate) async fn set_auto_share<F, Fut>(
         &self,
@@ -583,24 +641,16 @@ impl DiagnosticsUploader {
         }
         let mut controller = self.controller.lock().await;
         let gen_before = self.teardown_generation.load(Ordering::Acquire);
-        self.refresh_locked(&mut controller, log, store);
         let session = session_lookup().await;
         let is_hosted = session.as_ref().is_some_and(|session| session.is_hosted);
         if !enabled {
-            // Unreadable storage with no known grant is left alone: explicit Off writes nothing.
-            let known_active = log.is_auto_share_active()
-                || controller.grant.is_some()
-                || read_auto_share_stream(log.directory()).is_some();
-            let teardown = match stored_grant_presence(store) {
-                StoredGrantPresence::Present => true,
-                StoredGrantPresence::Unreadable => known_active,
-                StoredGrantPresence::Absent => known_active || controller.wipe_storage_error,
-            };
-            if teardown {
-                self.end_auto_share(&mut controller, log, store)?;
-            }
+            self.end_auto_share_if_present(&mut controller, log, store)?;
             return Ok(self.snapshot(&controller, log, is_hosted));
         }
+        if device_wipe_pending(&controller, log) {
+            return Err(storage_error());
+        }
+        self.refresh_locked(&mut controller, log, store, is_hosted);
         if log.is_auto_share_active() {
             return Ok(self.snapshot(&controller, log, is_hosted));
         }
@@ -657,22 +707,12 @@ impl DiagnosticsUploader {
             return Err(grant_error());
         }
         save_grant(store, &grant).map_err(|_| grant_error())?;
-        let was_enabled = log.enabled();
-        if arm_auto_share(log, &grant.stream_id, was_enabled).is_err() {
+        if write_auto_share_stream(log.directory(), &grant.stream_id).is_err() {
             let _ = remove_auto_share_stream_if_present(log.directory());
-            if !was_enabled {
-                let _ = disable_preference_if_present(log.directory());
-            }
             let _ = store.delete(GRANT_ACCOUNT);
             return Err(storage_error());
         }
-        if !was_enabled {
-            log.set_enabled(true);
-        }
         log.set_auto_share_active(true);
-        if !was_enabled {
-            record_session_start(log);
-        }
         controller.grant = Some(grant);
         reset_backoff(&mut controller);
         Ok(self.snapshot(&controller, log, true))
@@ -684,14 +724,19 @@ impl DiagnosticsUploader {
         &self,
         log: &'static DiagnosticsLog,
         store: &dyn SecretStore,
+        is_hosted: bool,
     ) {
         let _flush = self.flush_lock.lock().await;
+        let gen_before = self.teardown_generation.load(Ordering::Acquire);
         let mut controller = self.controller.lock().await;
-        self.refresh_locked(&mut controller, log, store);
+        if device_wipe_pending(&controller, log) {
+            let _ = self.finish_device_wipe(&mut controller, log, store).await;
+            return;
+        }
+        self.refresh_locked(&mut controller, log, store, is_hosted);
         if !log.is_auto_share_active() {
             return;
         }
-        let gen_before = self.teardown_generation.load(Ordering::Acquire);
         let Some((token, stream_id, grant_expires_at_ms, url)) =
             controller.grant.as_ref().map(|grant| {
                 (
@@ -714,7 +759,7 @@ impl DiagnosticsUploader {
         if batch.is_empty() {
             return;
         }
-        let Ok(serialized) = otlp::serialize_gzipped_otlp(
+        let serialized = otlp::serialize_gzipped_otlp(
             &batch,
             &self.app_version,
             self.environment,
@@ -722,11 +767,20 @@ impl DiagnosticsUploader {
                 stream_id: &stream_id,
             },
             self.now_nanos(),
-        ) else {
+        );
+        // Serialization can outlast the grant. End sharing without dispatching the batch.
+        if self.now_ms() >= grant_expires_at_ms {
+            let _ = self.end_auto_share(&mut controller, log, store);
+            return;
+        }
+        let Ok(serialized) = serialized else {
             log.acknowledge_spool_batch(1);
             reset_backoff(&mut controller);
             return;
         };
+        if self.teardown_generation.load(Ordering::Acquire) != gen_before {
+            return;
+        }
         drop(controller);
         let outcome = self
             .transport
@@ -765,7 +819,8 @@ impl DiagnosticsUploader {
         }
     }
 
-    /// Ends Auto-share for a lifecycle event such as sign-out or vault deletion. Best effort.
+    /// Ends Auto-share for sign-out or a lost session. Discards the grant and queued uploads and
+    /// keeps the retained records. Best effort.
     pub(crate) async fn wipe_on_lifecycle_end(
         &self,
         log: &'static DiagnosticsLog,
@@ -781,7 +836,7 @@ impl DiagnosticsUploader {
                 StoredGrantPresence::Present => {
                     let _ = self.end_auto_share(&mut controller, log, store);
                 }
-                StoredGrantPresence::Unreadable if log.enabled() => {
+                StoredGrantPresence::Unreadable if may_be_armed(&controller, log) => {
                     let _ = self.end_auto_share(&mut controller, log, store);
                 }
                 StoredGrantPresence::Unreadable => {}
@@ -793,16 +848,56 @@ impl DiagnosticsUploader {
         }
     }
 
+    /// Explicit device removal fences retained data durably before attempting either deletion.
+    pub(crate) async fn wipe_on_device_removal(
+        &self,
+        log: &'static DiagnosticsLog,
+        store: &dyn SecretStore,
+    ) {
+        self.teardown_generation.fetch_add(1, Ordering::AcqRel);
+        let mut controller = self.controller.lock().await;
+        controller.device_wipe_pending = true;
+        let recorded = write_pending_wipe(log);
+        let cleared = self.finish_device_wipe(&mut controller, log, store).await;
+        if cleared.is_err() && recorded.is_err() {
+            eprintln!("peppy: diagnostic device wipe fence could not be persisted");
+        }
+    }
+
+    async fn finish_device_wipe(
+        &self,
+        controller: &mut ControllerState,
+        log: &'static DiagnosticsLog,
+        store: &dyn SecretStore,
+    ) -> BridgeResult<()> {
+        controller.device_wipe_pending = true;
+        controller.hydrated = true;
+        let sharing = self.end_auto_share(controller, log, store);
+        let retained = blocking(move || log.clear().map_err(|_| storage_error())).await;
+        sharing?;
+        retained?;
+        remove_pending_wipe(log).map_err(|_| storage_error())?;
+        controller.device_wipe_pending = false;
+        Ok(())
+    }
+
     fn hydrate_locked(
         &self,
         controller: &mut ControllerState,
         log: &DiagnosticsLog,
         store: &dyn SecretStore,
+        is_hosted: bool,
     ) {
         if controller.hydrated {
             return;
         }
+        if !is_hosted {
+            let _ = self.end_auto_share_if_present(controller, log, store);
+            return;
+        }
         controller.hydrated = true;
+        // Read once and dropped. It can only trust a legacy marker, and it blocks any marker it says is off.
+        let legacy = take_legacy_preference(log.directory());
         let grant = match load_grant(store) {
             Ok(Some(grant)) => grant,
             Ok(None) => return,
@@ -815,31 +910,28 @@ impl DiagnosticsUploader {
         let now = self.now_ms();
         let revoked = FileRevocationStore::beside(log.directory()).is_revoked(&grant.stream_id);
         let armed = read_auto_share_stream(log.directory());
-        let restorable = log.enabled()
-            && now < grant.expires_at_ms
+        let marker_matches = armed.as_ref().is_some_and(|armed| {
+            armed.stream_id == grant.stream_id && preference_trusts(armed.legacy, legacy)
+        });
+        let within_policy = now < grant.expires_at_ms
             && grant.expires_at_ms
                 <= now.saturating_add(
                     (peppy_hosted_api::diagnostics::DEFAULT_GRANT_LIFETIME_SECONDS + 300) * 1_000,
                 )
             && parse_ingest_url(&grant.ingest_url)
-                .is_some_and(|ingest| self.is_configured_origin(&ingest))
-            && armed.as_deref() == Some(grant.stream_id.as_str())
-            && !revoked;
+                .is_some_and(|ingest| self.is_configured_origin(&ingest));
+        let legacy_marker = armed.as_ref().is_some_and(|armed| armed.legacy);
+        let restorable = marker_matches
+            && within_policy
+            && !revoked
+            && (!legacy_marker
+                || write_auto_share_stream(log.directory(), &grant.stream_id).is_ok());
         if restorable {
             controller.grant = Some(grant);
             log.set_auto_share_active(true);
             return;
         }
-        // Verbose with no stream marker and no revocation is the user's own preference, not
-        // Auto-share. Remove only the orphaned grant and keep Verbose on.
-        if log.enabled() && armed.is_none() && !revoked {
-            let delete_failed = store.delete(GRANT_ACCOUNT).is_err();
-            controller.grant = None;
-            reset_backoff(controller);
-            log.set_auto_share_active(false);
-            controller.wipe_storage_error |= delete_failed;
-            return;
-        }
+        // Anything else fails closed: the grant is discarded and recording keeps running.
         controller.grant = Some(grant);
         let _ = self.end_auto_share(controller, log, store);
     }
@@ -852,8 +944,22 @@ impl DiagnosticsUploader {
             .is_some_and(|configured| ingest.host.eq_ignore_ascii_case(&configured.host))
     }
 
-    /// Wipes the grant, the spool and the backoff, then turns Verbose logging off. Retained logs
-    /// stay.
+    /// Explicit teardown must never arm a stored grant while trying to remove it.
+    fn end_auto_share_if_present(
+        &self,
+        controller: &mut ControllerState,
+        log: &DiagnosticsLog,
+        store: &dyn SecretStore,
+    ) -> BridgeResult<()> {
+        controller.hydrated = true;
+        let known = may_be_armed(controller, log) || controller.wipe_storage_error;
+        if known || matches!(stored_grant_presence(store), StoredGrantPresence::Present) {
+            self.end_auto_share(controller, log, store)?;
+        }
+        Ok(())
+    }
+
+    /// Wipes the grant, the spool and the backoff. Retained logs stay, and recording never stops.
     ///
     /// Outcomes when a removal fails:
     /// - Cleanup failed, but the grant or the stream marker is gone, or the stream was revoked on
@@ -873,11 +979,10 @@ impl DiagnosticsUploader {
             .grant
             .take()
             .map(|grant| grant.stream_id.clone())
-            .or_else(|| read_auto_share_stream(log.directory()));
+            .or_else(|| read_auto_share_stream(log.directory()).map(|armed| armed.stream_id));
         reset_backoff(controller);
-        log.clear_spool();
         log.set_auto_share_active(false);
-        log.set_enabled(false);
+        log.clear_spool();
         let delete_failed = match stored_grant_presence(store) {
             StoredGrantPresence::Absent => false,
             StoredGrantPresence::Present | StoredGrantPresence::Unreadable => {
@@ -894,7 +999,7 @@ impl DiagnosticsUploader {
         } else {
             true
         };
-        let pref_failed = disable_preference_if_present(log.directory()).is_err();
+        let pref_failed = remove_legacy_preference(log.directory()).is_err();
         controller.wipe_storage_error = delete_failed || stream_failed || pref_failed;
         match (controller.wipe_storage_error, revocation_recorded) {
             (false, _) => Ok(()),
@@ -911,12 +1016,16 @@ impl DiagnosticsUploader {
         controller: &mut ControllerState,
         log: &DiagnosticsLog,
         store: &dyn SecretStore,
+        is_hosted: bool,
     ) {
-        self.hydrate_locked(controller, log, store);
+        if device_wipe_pending(controller, log) {
+            return;
+        }
+        self.hydrate_locked(controller, log, store, is_hosted);
         if controller
             .grant
             .as_ref()
-            .is_some_and(|grant| self.now_ms() >= grant.expires_at_ms)
+            .is_some_and(|grant| !is_hosted || self.now_ms() >= grant.expires_at_ms)
         {
             let _ = self.end_auto_share(controller, log, store);
         }
@@ -929,34 +1038,53 @@ impl DiagnosticsUploader {
         is_hosted: bool,
     ) -> DiagnosticsState {
         let status = log.status();
-        let auto_share_enabled = log.is_auto_share_active();
+        let pending = device_wipe_pending(controller, log);
+        let auto_share_enabled = !pending && log.is_auto_share_active();
+        let (oldest_event_at_ms, newest_event_at_ms) = (!pending)
+            .then(|| log.retained_time_range_ms())
+            .flatten()
+            .map_or((None, None), |(oldest, newest)| {
+                (Some(oldest), Some(newest))
+            });
         DiagnosticsState {
-            enabled: status.enabled,
-            retained_bytes: status.retained_bytes,
+            retained_bytes: if pending { 0 } else { status.retained_bytes },
             limit_bytes: MAX_TOTAL_BYTES,
             dropped_events: status.dropped,
-            storage_error: status.storage_error || controller.wipe_storage_error,
-            can_send_report: self.configured_ingest.is_some(),
+            storage_error: pending || status.storage_error || controller.wipe_storage_error,
+            can_send_report: !pending && self.configured_ingest.is_some(),
             ingest_host: self
                 .configured_ingest
                 .as_ref()
                 .map(|ingest| ingest.host.clone()),
-            can_auto_share: self.configured_ingest.is_some() && is_hosted,
+            can_auto_share: !pending && self.configured_ingest.is_some() && is_hosted,
             auto_share_enabled,
             auto_share_expires_at_ms: controller
                 .grant
                 .as_ref()
                 .filter(|_| auto_share_enabled)
                 .map(|grant| grant.expires_at_ms),
+            oldest_event_at_ms,
+            newest_event_at_ms,
         }
     }
 }
 
-fn arm_auto_share(log: &DiagnosticsLog, stream_id: &str, was_enabled: bool) -> io::Result<()> {
-    if !was_enabled {
-        write_preference(log.directory(), true)?;
+/// Whether any Auto-share state may exist in memory or on disk. A teardown must then try to remove it.
+fn may_be_armed(controller: &ControllerState, log: &DiagnosticsLog) -> bool {
+    log.is_auto_share_active()
+        || controller.grant.is_some()
+        || read_auto_share_stream(log.directory()).is_some()
+        || legacy_preference_present(log.directory())
+}
+
+/// Whether the legacy preference lets a marker count. A legacy marker needs the preference on, and
+/// any marker is refused while the preference says off.
+fn preference_trusts(legacy_marker: bool, preference: Option<bool>) -> bool {
+    if legacy_marker {
+        preference == Some(true)
+    } else {
+        preference != Some(false)
     }
-    write_auto_share_stream(log.directory(), stream_id)
 }
 
 fn reset_backoff(controller: &mut ControllerState) {
@@ -1029,7 +1157,7 @@ fn report_error() -> BridgeError {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{read_preference, AUTO_SHARE_STREAM_FILE};
+    use super::super::{start_recording, AUTO_SHARE_STREAM_FILE, LEGACY_PREFERENCE_FILE};
     use super::*;
     use std::cell::Cell;
     use std::collections::{HashMap, VecDeque};
@@ -1344,6 +1472,7 @@ mod tests {
                 root.path().join("diagnostics"),
                 "header".into(),
             )));
+            start_recording(log);
             let transport = Arc::new(MockTransport::default());
             let uploader = uploader_with(transport.clone(), ingest());
             Self {
@@ -1375,22 +1504,35 @@ mod tests {
             self.log.process_pending();
         }
 
+        /// Sharing ended; recording continues and the discarded uploads are gone.
         fn assert_ended(&self) {
             assert!(!self.store.contains_grant());
             assert!(!self.log.is_auto_share_active());
-            assert!(!self.log.enabled());
+            assert!(self.log.enabled(), "recording continues after sharing ends");
             assert!(self.log.peek_spool_batch().is_empty());
             let directory = self.root.path().join("diagnostics");
             assert!(!directory.join(AUTO_SHARE_STREAM_FILE).exists());
-            assert!(!directory.join("enabled").exists());
+            assert!(!directory.join(LEGACY_PREFERENCE_FILE).exists());
         }
 
-        /// A log over the same directory, as a fresh process would open it. Its preference comes
-        /// from disk, exactly as `install` reads it.
+        /// A log over the same directory, as a fresh process would open it. Recording starts on,
+        /// exactly as `install` starts it.
         fn restarted_log(&self) -> &'static DiagnosticsLog {
             let log = DiagnosticsLog::new(self.root.path().join("diagnostics"), "header".into());
-            log.set_enabled(read_preference(log.directory()));
+            start_recording(&log);
             Box::leak(Box::new(log))
+        }
+
+        fn stream_id(&self) -> String {
+            read_auto_share_stream(&self.root.path().join("diagnostics"))
+                .unwrap()
+                .stream_id
+        }
+
+        /// Rewrites the marker in the form earlier versions wrote, a bare stream ID.
+        fn write_legacy_marker(&self) {
+            let directory = self.root.path().join("diagnostics");
+            fs::write(directory.join(AUTO_SHARE_STREAM_FILE), self.stream_id()).unwrap();
         }
     }
 
@@ -1462,15 +1604,283 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verbose_off_without_preference_has_no_footprint() {
+    async fn legacy_preference_is_dropped_without_affecting_recording() {
+        for legacy in [&b"0"[..], &b"1"[..]] {
+            let harness = Harness::new();
+            let directory = harness.root.path().join("diagnostics");
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join(LEGACY_PREFERENCE_FILE), legacy).unwrap();
+            harness
+                .uploader
+                .hydrate(harness.log, &harness.store, true)
+                .await;
+            assert!(!directory.join(LEGACY_PREFERENCE_FILE).exists());
+            assert!(harness.log.enabled());
+            assert!(!harness.log.is_auto_share_active());
+            assert!(!harness.store.contains_grant());
+            assert_eq!(harness.store.writes(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_share_on_keeps_recording_and_writes_no_legacy_preference() {
         let harness = Harness::new();
+        harness.mint().await;
+        let directory = harness.root.path().join("diagnostics");
+        assert!(harness.log.enabled());
+        assert!(!directory.join(LEGACY_PREFERENCE_FILE).exists());
+        let marker = fs::read_to_string(directory.join(AUTO_SHARE_STREAM_FILE)).unwrap();
+        assert!(marker.starts_with("v2:"));
+    }
+
+    #[tokio::test]
+    async fn legacy_enabled_marker_migrates_once_and_keeps_a_valid_grant() {
+        let harness = Harness::new();
+        harness.mint().await;
+        harness.write_legacy_marker();
+        let directory = harness.root.path().join("diagnostics");
+        fs::write(directory.join(LEGACY_PREFERENCE_FILE), b"1").unwrap();
+
+        let first = harness.restarted_log();
+        uploader_with(harness.transport.clone(), ingest())
+            .hydrate(first, &harness.store, true)
+            .await;
+        assert!(first.is_auto_share_active());
+        assert!(!directory.join(LEGACY_PREFERENCE_FILE).exists());
+        assert!(!read_auto_share_stream(&directory).unwrap().legacy);
+
+        let second = harness.restarted_log();
+        uploader_with(harness.transport.clone(), ingest())
+            .hydrate(second, &harness.store, true)
+            .await;
+        assert!(
+            second.is_auto_share_active(),
+            "the migrated marker restores the grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_legacy_marker_fails_closed_and_keeps_recording() {
+        for preference in [None, Some(&b"0"[..])] {
+            let harness = Harness::new();
+            harness.mint().await;
+            harness.write_legacy_marker();
+            let directory = harness.root.path().join("diagnostics");
+            if let Some(bytes) = preference {
+                fs::write(directory.join(LEGACY_PREFERENCE_FILE), bytes).unwrap();
+            }
+            let restarted = harness.restarted_log();
+            uploader_with(harness.transport.clone(), ingest())
+                .hydrate(restarted, &harness.store, true)
+                .await;
+            assert!(!restarted.is_auto_share_active());
+            assert!(!harness.store.contains_grant());
+            assert!(!directory.join(AUTO_SHARE_STREAM_FILE).exists());
+            assert!(!directory.join(LEGACY_PREFERENCE_FILE).exists());
+            assert!(restarted.enabled());
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_off_preference_fails_closed_even_with_a_current_marker() {
+        let harness = Harness::new();
+        harness.mint().await;
+        let directory = harness.root.path().join("diagnostics");
+        fs::write(directory.join(LEGACY_PREFERENCE_FILE), b"0").unwrap();
+        let restarted = harness.restarted_log();
+        uploader_with(harness.transport.clone(), ingest())
+            .hydrate(restarted, &harness.store, true)
+            .await;
+        assert!(!restarted.is_auto_share_active());
+        assert!(!harness.store.contains_grant());
+        assert!(restarted.enabled());
+    }
+
+    #[tokio::test]
+    async fn revoked_legacy_stream_is_not_restored_even_when_enabled() {
+        let harness = Harness::new();
+        harness.mint().await;
+        harness.write_legacy_marker();
+        let directory = harness.root.path().join("diagnostics");
+        fs::write(directory.join(LEGACY_PREFERENCE_FILE), b"1").unwrap();
+        FileRevocationStore::beside(&directory)
+            .mark_revoked(&harness.stream_id())
+            .unwrap();
+        let restarted = harness.restarted_log();
+        uploader_with(harness.transport.clone(), ingest())
+            .hydrate(restarted, &harness.store, true)
+            .await;
+        assert!(!restarted.is_auto_share_active());
+        assert!(!harness.store.contains_grant());
+    }
+
+    #[tokio::test]
+    async fn clear_disarms_and_removes_consent_even_when_a_log_cannot_be_deleted() {
+        let harness = Harness::new();
+        harness.mint().await;
+        harness.spool(3);
+        let obstruction = harness.log.directory().join("previous.log");
+        fs::create_dir(&obstruction).unwrap();
+
+        let result = harness
+            .uploader
+            .clear_logs(harness.log, &harness.store, true)
+            .await;
+        assert_eq!(error_of(result).code, "diagnostics-storage");
+        assert!(obstruction.is_dir());
+        assert!(!harness.log.directory().join("current.log").exists());
+        harness.assert_ended();
+    }
+
+    #[tokio::test]
+    async fn clear_deletes_retained_logs_even_when_grant_cleanup_fails() {
+        let harness = Harness::new();
+        harness.mint().await;
+        harness.spool(3);
+        let failing = FailingDeleteStore(&harness.store);
+
+        let result = harness
+            .uploader
+            .clear_logs(harness.log, &failing, true)
+            .await;
+        assert_eq!(error_of(result).message, CLEANUP_RECORDED_MESSAGE);
+        assert!(harness.store.contains_grant());
+        assert!(!harness
+            .log
+            .directory()
+            .join(AUTO_SHARE_STREAM_FILE)
+            .exists());
+        assert!(harness.log.peek_spool_batch().is_empty());
+        assert!(!harness.log.is_auto_share_active());
+        assert_eq!(harness.log.status().retained_bytes, 0);
+        assert!(harness.log.enabled());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_device_wipe_blocks_report_and_export_across_restart_until_retry() {
+        let harness = Harness::new();
+        harness.mint().await;
+        harness.spool(3);
+        let directory = harness.log.directory();
+        let locked = ReadOnlyDirectory::lock(directory.to_path_buf());
         harness
             .uploader
-            .set_verbose_enabled(harness.log, &harness.store, true, false)
-            .await
-            .unwrap();
-        assert!(!harness.root.path().join("diagnostics").exists());
-        assert_eq!(harness.store.writes(), 0);
+            .wipe_on_device_removal(harness.log, &harness.store)
+            .await;
+        assert!(directory.join("current.log").is_file());
+        assert!(!harness.log.is_auto_share_active());
+        assert!(harness.log.enabled());
+        assert!(!harness.store.contains_grant());
+
+        let log = harness.restarted_log();
+        let uploader = uploader_with(harness.transport.clone(), ingest());
+        let report = uploader.send_report(log, DiagnosticCategory::Other).await;
+        assert_eq!(error_of(report).code, "diagnostics-storage");
+        uploader.hydrate(log, &harness.store, true).await;
+        let export = uploader
+            .with_retained_access(log, || async {
+                log.stage_export().map_err(|_| storage_error())
+            })
+            .await;
+        assert_eq!(error_of(export).code, "diagnostics-storage");
+        let blocked = uploader.state(log, &harness.store, true).await;
+        assert!(blocked.storage_error);
+        assert!(!blocked.can_send_report);
+        assert!(!blocked.can_auto_share);
+        assert!(!blocked.auto_share_enabled);
+        assert!(harness.transport.gzip_calls().is_empty());
+
+        drop(locked);
+        uploader.hydrate(log, &harness.store, true).await;
+        assert!(log
+            .read_report_lines(REPORT_MAX_BYTES, REPORT_MAX_LINES)
+            .unwrap()
+            .is_empty());
+        assert!(!pending_wipe_path(log).exists());
+        assert!(log.enabled());
+        assert!(
+            uploader
+                .state(log, &harness.store, true)
+                .await
+                .can_send_report
+        );
+        log.accept("event=29 session=1 timestamp_ms=123 trace=0".into());
+        assert_eq!(
+            log.read_report_lines(REPORT_MAX_BYTES, REPORT_MAX_LINES)
+                .unwrap(),
+            ["event=29 session=1 timestamp_ms=123 trace=0"]
+        );
+    }
+
+    #[tokio::test]
+    async fn background_restore_requires_a_current_hosted_device_credential() {
+        let hosted_origin = "https://hosted.example.test";
+        for (origin, install_binding, install_credential, expected) in [
+            (hosted_origin, false, true, false),
+            ("https://community.example.test", true, true, false),
+            (hosted_origin, true, false, false),
+            (hosted_origin, true, true, true),
+        ] {
+            let fixture = crate::tests::fixture_at(origin);
+            if !install_credential {
+                fixture
+                    .store
+                    .delete(&fixture.binding.credential_account())
+                    .unwrap();
+            }
+            let state = crate::AppState::new(
+                fixture.dir.path().to_path_buf(),
+                Arc::new(fixture.store),
+                crate::tests::noop(),
+            );
+            if install_binding {
+                state
+                    .update_config(|config| {
+                        config.origin = Some(origin.into());
+                        config.active = Some(fixture.binding.clone());
+                    })
+                    .unwrap();
+            }
+            let harness = Harness::new();
+            harness.mint().await;
+            harness.spool(3);
+            let log = harness.restarted_log();
+            let uploader = uploader_with(harness.transport.clone(), ingest());
+            let eligible = has_hosted_enrollment(&state, hosted_origin);
+            uploader.hydrate(log, &harness.store, eligible).await;
+            assert_eq!(log.is_auto_share_active(), expected);
+            assert_eq!(harness.store.contains_grant(), expected);
+            if !expected {
+                assert!(log.peek_spool_batch().is_empty());
+                uploader
+                    .flush_spool_if_due(log, &harness.store, eligible)
+                    .await;
+                assert!(harness.transport.gzip_calls().is_empty());
+            }
+            assert!(log.enabled());
+        }
+    }
+
+    #[tokio::test]
+    async fn device_removal_clears_records_and_sharing_but_keeps_recording() {
+        let harness = Harness::new();
+        harness.mint().await;
+        harness.spool(3);
+        assert!(harness.log.status().retained_bytes > 0);
+        harness
+            .uploader
+            .wipe_on_device_removal(harness.log, &harness.store)
+            .await;
+        assert_eq!(harness.log.status().retained_bytes, 0);
+        harness.assert_ended();
+        assert!(
+            !harness
+                .uploader
+                .state(harness.log, &harness.store, true)
+                .await
+                .storage_error
+        );
     }
 
     #[tokio::test]
@@ -1538,7 +1948,7 @@ mod tests {
             .wipe_on_lifecycle_end(harness.log, &harness.store)
             .await;
         harness.assert_ended();
-        restarted.hydrate(harness.log, &harness.store).await;
+        restarted.hydrate(harness.log, &harness.store, true).await;
         assert!(!harness.log.is_auto_share_active());
     }
 
@@ -1552,7 +1962,10 @@ mod tests {
             .set_auto_share(harness.log, &failing, || async { None }, false)
             .await
             .is_err());
-        assert!(!harness.log.enabled());
+        assert!(
+            harness.log.enabled(),
+            "recording continues after the failed wipe"
+        );
         assert!(
             harness
                 .uploader
@@ -1561,20 +1974,20 @@ mod tests {
                 .storage_error
         );
         let restarted = uploader_with(harness.transport.clone(), ingest());
-        restarted.hydrate(harness.log, &harness.store).await;
+        restarted.hydrate(harness.log, &harness.store, true).await;
         assert!(!harness.store.contains_grant());
         assert!(!harness.log.is_auto_share_active());
     }
 
     #[tokio::test]
-    async fn unreadable_store_is_not_wiped_when_disabled_at_startup_or_teardown() {
+    async fn unreadable_store_is_not_wiped_without_armed_state() {
         let harness = Harness::new();
         let store = UnreadableStore::default();
         assert!(matches!(
             stored_grant_presence(&store),
             StoredGrantPresence::Unreadable
         ));
-        harness.uploader.hydrate(harness.log, &store).await;
+        harness.uploader.hydrate(harness.log, &store, true).await;
         harness
             .uploader
             .wipe_on_lifecycle_end(harness.log, &store)
@@ -1591,17 +2004,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreadable_store_with_enabled_logging_attempts_lifecycle_wipe() {
+    async fn unreadable_store_with_armed_marker_attempts_lifecycle_wipe() {
         let harness = Harness::new();
         let store = UnreadableStore::default();
-        write_preference(harness.log.directory(), true).unwrap();
-        harness.log.set_enabled(true);
+        write_auto_share_stream(harness.log.directory(), "stream").unwrap();
         harness
             .uploader
             .wipe_on_lifecycle_end(harness.log, &store)
             .await;
         assert_eq!(store.deletes.load(AtomicOrdering::SeqCst), 1);
-        assert!(!harness.log.enabled());
+        assert!(harness.log.enabled());
         assert!(
             harness
                 .uploader
@@ -1618,8 +2030,6 @@ mod tests {
             (INGEST_BASE, GRANT_EXPIRES_MS + 301_000),
         ] {
             let harness = Harness::new();
-            write_preference(harness.log.directory(), true).unwrap();
-            harness.log.set_enabled(true);
             harness.store.put_raw(
                 &serde_json::to_vec(&StoredGrant {
                     grant_token: "grant".into(),
@@ -1630,7 +2040,10 @@ mod tests {
                 .unwrap(),
             );
             write_auto_share_stream(harness.log.directory(), "stream").unwrap();
-            harness.uploader.hydrate(harness.log, &harness.store).await;
+            harness
+                .uploader
+                .hydrate(harness.log, &harness.store, true)
+                .await;
             harness.assert_ended();
         }
     }
@@ -1664,14 +2077,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hydrate_and_state_leave_no_footprint_when_off() {
+    async fn hydrate_and_state_leave_no_footprint_without_sharing() {
         let harness = Harness::new();
-        harness.uploader.hydrate(harness.log, &harness.store).await;
+        harness
+            .uploader
+            .hydrate(harness.log, &harness.store, true)
+            .await;
         let state = harness
             .uploader
             .state(harness.log, &harness.store, true)
             .await;
-        assert!(!state.enabled);
         assert!(state.can_send_report);
         assert_eq!(state.ingest_host.as_deref(), Some("ingest.example.test"));
         assert!(state.can_auto_share);
@@ -1686,13 +2101,16 @@ mod tests {
     async fn hydrate_deletes_unusable_grant_bytes_but_leaves_empty_tombstones() {
         let harness = Harness::new();
         harness.store.put_raw(b"");
-        harness.uploader.hydrate(harness.log, &harness.store).await;
+        harness
+            .uploader
+            .hydrate(harness.log, &harness.store, true)
+            .await;
         assert_eq!(harness.store.writes(), 0);
         assert!(harness.store.contains_grant());
 
         harness.store.put_raw(b"not json");
         let restarted = uploader_with(harness.transport.clone(), ingest());
-        restarted.hydrate(harness.log, &harness.store).await;
+        restarted.hydrate(harness.log, &harness.store, true).await;
         assert_eq!(harness.store.writes(), 1);
         assert!(!harness.store.contains_grant());
     }
@@ -1747,13 +2165,16 @@ mod tests {
     #[tokio::test]
     async fn send_report_fails_cleanly_for_empty_log_and_server_error() {
         let harness = Harness::new();
+        harness.log.clear().unwrap();
         let empty = harness
             .uploader
             .send_report(harness.log, DiagnosticCategory::Other)
             .await;
-        assert_eq!(error_of(empty).code, UPLOAD_CODE);
+        let error = error_of(empty);
+        assert_eq!(error.code, UPLOAD_CODE);
+        assert_eq!(error.message, NO_RECORDS);
+        assert!(harness.transport.gzip_calls().is_empty());
 
-        harness.log.set_enabled(true);
         harness.spool(3);
         harness.transport.reply_gzip(500);
         let failed = harness
@@ -1767,7 +2188,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_share_mints_grant_forces_verbose_and_refuses_non_hosted() {
+    async fn auto_share_mints_grant_keeps_recording_and_refuses_non_hosted() {
         let harness = Harness::new();
         harness
             .transport
@@ -1782,7 +2203,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(state.enabled);
         assert!(state.auto_share_enabled);
         assert!(state.can_auto_share);
         assert_eq!(state.auto_share_expires_at_ms, Some(GRANT_EXPIRES_MS));
@@ -1794,17 +2214,17 @@ mod tests {
         assert_eq!(calls[0].project.as_deref(), Some("peppy"));
         assert!(harness.store.contains_grant());
 
-        let locked = harness
-            .uploader
-            .set_verbose_enabled(harness.log, &harness.store, true, false)
-            .await;
-        let error = error_of(locked);
-        assert_eq!(error.code, AUTO_SHARE_CODE);
-        assert_eq!(error.message, VERBOSE_LOCKED);
-
-        harness.log.process_pending();
-        let spool = harness.log.peek_spool_batch();
-        assert!(spool
+        // Drain after consent so this also checks the queued startup anchor cannot backfill.
+        harness.spool(1);
+        assert_eq!(
+            harness.log.peek_spool_batch(),
+            ["event=29 session=1 timestamp_ms=0 trace=0"]
+        );
+        let retained = harness
+            .log
+            .read_report_lines(REPORT_MAX_BYTES, REPORT_MAX_LINES)
+            .unwrap();
+        assert!(retained
             .first()
             .is_some_and(|line| line.starts_with("event=38 ")));
 
@@ -1833,17 +2253,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turning_auto_share_off_wipes_grant_spool_and_verbose() {
+    async fn turning_auto_share_off_wipes_grant_and_spool_but_keeps_records() {
         let harness = Harness::new();
         harness.mint().await;
         harness.spool(3);
+        let retained = harness.log.status().retained_bytes;
+        assert!(retained > 0);
         let state = harness
             .uploader
             .set_auto_share(harness.log, &harness.store, || async { None }, false)
             .await
             .unwrap();
-        assert!(!state.enabled);
         assert!(!state.auto_share_enabled);
+        assert_eq!(state.retained_bytes, retained);
         harness.assert_ended();
         assert!(harness.transport.gzip_calls().is_empty());
     }
@@ -1855,7 +2277,7 @@ mod tests {
         harness.spool(3);
         set_now(GRANT_EXPIRES_MS);
         let restarted = uploader_with(harness.transport.clone(), ingest());
-        restarted.hydrate(harness.log, &harness.store).await;
+        restarted.hydrate(harness.log, &harness.store, true).await;
         harness.assert_ended();
         set_now(T0);
 
@@ -1863,7 +2285,6 @@ mod tests {
         live.mint().await;
         set_now(GRANT_EXPIRES_MS);
         let state = live.uploader.state(live.log, &live.store, true).await;
-        assert!(!state.enabled);
         assert!(!state.auto_share_enabled);
         live.assert_ended();
         set_now(T0);
@@ -1877,11 +2298,40 @@ mod tests {
         set_now(GRANT_EXPIRES_MS);
         harness
             .uploader
-            .flush_spool_if_due(harness.log, &harness.store)
+            .flush_spool_if_due(harness.log, &harness.store, true)
             .await;
         harness.assert_ended();
         assert!(harness.transport.gzip_calls().is_empty());
         set_now(T0);
+    }
+
+    #[tokio::test]
+    async fn expiry_during_batch_build_ends_auto_share_before_posting() {
+        fn advancing_clock() -> i64 {
+            NOW.with(|clock| {
+                let current = clock.get();
+                clock.set(current + 1);
+                current
+            })
+        }
+
+        let mut harness = Harness::new();
+        harness.mint().await;
+        harness.spool(3);
+        assert!(!harness.log.peek_spool_batch().is_empty());
+        let retained = harness.log.status().retained_bytes;
+        harness.transport.reply_gzip(200);
+        harness.uploader.clock = advancing_clock;
+        // Refresh and serialization's timestamp are both before expiry; dispatch is at expiry.
+        set_now(GRANT_EXPIRES_MS - 2);
+        harness
+            .uploader
+            .flush_spool_if_due(harness.log, &harness.store, true)
+            .await;
+        set_now(T0);
+        harness.assert_ended();
+        assert!(harness.transport.gzip_calls().is_empty());
+        assert_eq!(harness.log.status().retained_bytes, retained);
     }
 
     #[tokio::test]
@@ -1900,7 +2350,7 @@ mod tests {
             .await
             .unwrap();
         harness.spool(3);
-        let flush = uploader.flush_spool_if_due(harness.log, &harness.store);
+        let flush = uploader.flush_spool_if_due(harness.log, &harness.store, true);
         let expire = async {
             transport.started.notified().await;
             set_now(GRANT_EXPIRES_MS);
@@ -1927,7 +2377,7 @@ mod tests {
             .await
             .unwrap();
         harness.spool(3);
-        let flush = uploader.flush_spool_if_due(harness.log, &harness.store);
+        let flush = uploader.flush_spool_if_due(harness.log, &harness.store, true);
         let wipe = async {
             transport.started.notified().await;
             let state = tokio::time::timeout(
@@ -1951,18 +2401,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoked_credentials_wipe_on_flush() {
+    async fn revoked_credentials_wipe_on_flush_and_keep_records() {
         for status in [401u16, 403] {
             let harness = Harness::new();
             harness.mint().await;
             harness.spool(3);
+            let retained = harness.log.status().retained_bytes;
             harness.transport.reply_gzip(status);
             harness
                 .uploader
-                .flush_spool_if_due(harness.log, &harness.store)
+                .flush_spool_if_due(harness.log, &harness.store, true)
                 .await;
             assert_eq!(harness.transport.gzip_calls().len(), 1);
             harness.assert_ended();
+            assert_eq!(harness.log.status().retained_bytes, retained);
         }
     }
 
@@ -1982,11 +2434,13 @@ mod tests {
         let signed_out = Harness::new();
         signed_out.mint().await;
         signed_out.spool(3);
+        let retained = signed_out.log.status().retained_bytes;
         signed_out
             .uploader
             .wipe_on_lifecycle_end(signed_out.log, &signed_out.store)
             .await;
         signed_out.assert_ended();
+        assert_eq!(signed_out.log.status().retained_bytes, retained);
     }
 
     #[tokio::test]
@@ -1998,7 +2452,7 @@ mod tests {
             harness.transport.reply_gzip(status);
             harness
                 .uploader
-                .flush_spool_if_due(harness.log, &harness.store)
+                .flush_spool_if_due(harness.log, &harness.store, true)
                 .await;
             assert_eq!(harness.transport.gzip_calls().len(), 1);
             assert!(harness.log.is_auto_share_active());
@@ -2018,7 +2472,7 @@ mod tests {
         harness.transport.reply_gzip(503);
         harness
             .uploader
-            .flush_spool_if_due(harness.log, &harness.store)
+            .flush_spool_if_due(harness.log, &harness.store, true)
             .await;
         assert_eq!(harness.log.peek_spool_batch().len(), retained);
         assert!(harness.log.is_auto_share_active());
@@ -2026,7 +2480,7 @@ mod tests {
 
         harness
             .uploader
-            .flush_spool_if_due(harness.log, &harness.store)
+            .flush_spool_if_due(harness.log, &harness.store, true)
             .await;
         assert_eq!(harness.transport.gzip_calls().len(), 1);
     }
@@ -2050,7 +2504,7 @@ mod tests {
         harness.transport.reply_gzip(200);
         harness
             .uploader
-            .flush_spool_if_due(harness.log, &harness.store)
+            .flush_spool_if_due(harness.log, &harness.store, true)
             .await;
         let calls = harness.transport.gzip_calls();
         assert_eq!(calls.len(), 1);
@@ -2069,7 +2523,7 @@ mod tests {
         harness.mint().await;
         let marked_log = harness.restarted_log();
         let marked = uploader_with(harness.transport.clone(), ingest());
-        marked.hydrate(marked_log, &harness.store).await;
+        marked.hydrate(marked_log, &harness.store, true).await;
         assert!(marked_log.is_auto_share_active());
 
         let marker = harness
@@ -2080,7 +2534,7 @@ mod tests {
         fs::remove_file(&marker).unwrap();
         let unmarked_log = harness.restarted_log();
         let unmarked = uploader_with(harness.transport.clone(), ingest());
-        unmarked.hydrate(unmarked_log, &harness.store).await;
+        unmarked.hydrate(unmarked_log, &harness.store, true).await;
         assert!(!unmarked_log.is_auto_share_active());
         assert!(!harness.store.contains_grant());
     }
@@ -2106,7 +2560,7 @@ mod tests {
         harness.transport.reply_gzip(200);
         harness
             .uploader
-            .flush_spool_if_due(harness.log, &harness.store)
+            .flush_spool_if_due(harness.log, &harness.store, true)
             .await;
         let calls = harness.transport.gzip_calls();
         assert_eq!(calls.len(), 1);
@@ -2117,7 +2571,7 @@ mod tests {
 
         let restarted_log = harness.restarted_log();
         let restarted = uploader_with(harness.transport.clone(), ingest());
-        restarted.hydrate(restarted_log, &harness.store).await;
+        restarted.hydrate(restarted_log, &harness.store, true).await;
         assert!(restarted_log.is_auto_share_active());
 
         for url in [
@@ -2177,7 +2631,8 @@ mod tests {
         harness.mint().await;
         let directory = harness.root.path().join("diagnostics");
         let marker = directory.join(AUTO_SHARE_STREAM_FILE);
-        let stream_id = fs::read_to_string(&marker).unwrap();
+        let marker_contents = fs::read_to_string(&marker).unwrap();
+        let stream_id = harness.stream_id();
         let _locked = ReadOnlyDirectory::lock(directory.clone());
 
         let failing = FailingDeleteStore(&harness.store);
@@ -2190,16 +2645,16 @@ mod tests {
         assert_eq!(error.code, "diagnostics-storage");
         assert_eq!(error.message, CLEANUP_RECORDED_MESSAGE);
         assert!(harness.store.contains_grant());
-        assert_eq!(fs::read_to_string(&marker).unwrap(), stream_id);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), marker_contents);
         let revoked = fs::read_to_string(harness.root.path().join(REVOKED_STREAMS_FILE)).unwrap();
         assert!(revoked.lines().any(|line| line == stream_id));
 
-        // The preference could not be removed either, so a restart still reads it as on. Only the
-        // revocation keeps the stored grant from being restored.
+        // Recording still starts on restart. Only the revocation keeps the stored grant from being
+        // restored.
         let restarted_log = harness.restarted_log();
         assert!(restarted_log.enabled());
         let restarted = uploader_with(harness.transport.clone(), ingest());
-        restarted.hydrate(restarted_log, &failing).await;
+        restarted.hydrate(restarted_log, &failing, true).await;
         assert!(!restarted_log.is_auto_share_active());
         assert!(
             !restarted
@@ -2243,7 +2698,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verbose_on_after_failed_grant_delete_does_not_resurrect_auto_share() {
+    async fn recording_after_failed_grant_delete_does_not_resurrect_auto_share() {
         let harness = Harness::new();
         harness.mint().await;
         let marker = harness
@@ -2260,22 +2715,27 @@ mod tests {
         assert!(harness.store.contains_grant());
         assert!(!marker.exists());
 
-        harness
-            .uploader
-            .set_verbose_enabled(harness.log, &failing, true, true)
-            .await
-            .unwrap();
-        assert!(!marker.exists());
-
         let restarted_log = harness.restarted_log();
-        assert!(restarted_log.enabled());
+        assert!(restarted_log.enabled(), "recording starts without settings");
         let restarted = uploader_with(harness.transport.clone(), ingest());
-        restarted.hydrate(restarted_log, &failing).await;
+        restarted.hydrate(restarted_log, &failing, true).await;
         assert!(!restarted_log.is_auto_share_active());
         assert!(!marker.exists());
         let state = restarted.state(restarted_log, &failing, true).await;
         assert!(!state.auto_share_enabled);
-        assert!(state.enabled, "manual Verbose stays on after restart");
+    }
+
+    #[tokio::test]
+    async fn expiry_on_restart_ends_sharing_and_keeps_recording() {
+        let harness = Harness::new();
+        harness.mint().await;
+        set_now(GRANT_EXPIRES_MS);
+        let restarted = harness.restarted_log();
+        let expired = uploader_with(harness.transport.clone(), ingest());
+        expired.hydrate(restarted, &harness.store, true).await;
+        assert!(restarted.enabled());
+        assert!(!restarted.is_auto_share_active());
+        set_now(T0);
     }
 
     #[test]

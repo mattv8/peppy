@@ -958,6 +958,7 @@ mod tests {
             )
             .route("/v1/compaction/capability", post(fixture_no_content))
             .route("/v1/attachments/{id}", get(fixture_download))
+            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
             .with_state(fixture.clone());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         (runtime, fixture, server)
@@ -1083,6 +1084,125 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// A remote original, uploaded by a gateway phone and captured as a held-back download.
+    async fn queue_large_remote(
+        runtime: &Runtime,
+        bytes: &[u8],
+        media_type: &str,
+        name: &str,
+    ) -> peppy_client_core::AttachmentId {
+        let gateway = fixture_gateway(&runtime.state_dir, runtime);
+        let source = runtime.state_dir.join(name);
+        fs::write(&source, bytes).unwrap();
+        let attachment = gateway
+            .prepare_attachment(&source, media_type, name)
+            .unwrap();
+        gateway
+            .capture_incoming_mms(IncomingMms {
+                conversation_id: None,
+                sender_address: "+15555550106".into(),
+                body: "large attachment".into(),
+                recipients: Vec::new(),
+                subject: None,
+                provider_message_id: Some(format!("fixture-{name}")),
+                imported: false,
+                attachment_ids: vec![attachment.attachment_id],
+            })
+            .unwrap();
+        peppy_gateway_simulator::upload_media_with_transport(
+            &gateway,
+            &runtime.transport,
+            &runtime.credential,
+        )
+        .await
+        .unwrap();
+        peppy_gateway_simulator::upload_pending_with_transport(
+            &gateway,
+            &runtime.transport,
+            &runtime.credential,
+        )
+        .await
+        .unwrap();
+        attachment.attachment_id
+    }
+
+    /// A PNG of deterministic noise, so it stays above the eager-download size.
+    fn noise_png(side: u32) -> Vec<u8> {
+        let mut state = 0x2545_f491_u32;
+        let image = image::RgbImage::from_fn(side, side, |_, _| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let [r, g, b, _] = state.to_le_bytes();
+            image::Rgb([r, g, b])
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    fn tool_payload(result: &serde_json::Value) -> serde_json::Value {
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_attachment_demands_a_remote_original_and_serves_it_after_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runtime, _fixture, server) = sync_fixture(temp.path()).await;
+        let png = noise_png(1024);
+        assert!(png.len() as u64 > peppy_client_core::EAGER_MEDIA_PLAINTEXT_BYTES);
+        let id = queue_large_remote(&runtime, &png, "image/png", "large.png").await;
+        runtime.sync_once().await.unwrap();
+        assert!(!runtime.client.attachment_download_requested(id).unwrap());
+        let args = serde_json::json!({"attachment_id": id});
+        let woken = std::sync::atomic::AtomicBool::new(false);
+        let wake = || woken.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let first = crate::tools::fetch_attachment(&runtime.client, &args, &wake)
+            .await
+            .unwrap();
+        assert_eq!(first["status"], "downloading");
+        assert!(runtime.client.attachment_download_requested(id).unwrap());
+        assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+
+        runtime.sync_once().await.unwrap();
+        let ready = crate::tools::fetch_attachment(&runtime.client, &args, &|| {})
+            .await
+            .unwrap();
+        let meta = tool_payload(&ready);
+        assert_eq!(meta["status"], "ready");
+        assert_eq!(meta["downscaled_from"]["bytes"], png.len());
+        assert_eq!(ready["content"][1]["type"], "image");
+        assert_eq!(ready["content"][1]["mimeType"], "image/jpeg");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn get_attachment_refuses_an_oversize_remote_original_without_demand() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runtime, _fixture, server) = sync_fixture(temp.path()).await;
+        let archive = vec![7_u8; 3 * 1024 * 1024];
+        let id = queue_large_remote(&runtime, &archive, "application/zip", "large.zip").await;
+        runtime.sync_once().await.unwrap();
+        let woken = std::sync::atomic::AtomicBool::new(false);
+        let wake = || woken.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let result = crate::tools::fetch_attachment(
+            &runtime.client,
+            &serde_json::json!({"attachment_id": id}),
+            &wake,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["isError"], true);
+        assert_eq!(tool_payload(&result)["code"], "attachment_too_large");
+        assert!(!runtime.client.attachment_download_requested(id).unwrap());
+        assert!(!woken.load(std::sync::atomic::Ordering::SeqCst));
+        server.abort();
     }
 
     fn queue_dependent_mms(runtime: &Runtime) {

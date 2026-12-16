@@ -99,8 +99,11 @@ internal class DiagnosticsGrantWireResponse(
 }
 
 internal interface DiagnosticsTransport {
-    /** Anonymous one-click report upload. Returns the HTTP status code. */
-    fun uploadReport(ingestBaseUrl: String, gzippedPayload: ByteArray): Int
+    /** Anonymous report upload, guarded immediately before sending. */
+    fun uploadReport(ingestBaseUrl: String, gzippedPayload: ByteArray, canProceed: () -> Boolean): Int
+
+    /** Cancels in-flight report uploads. */
+    fun cancelReportUploads() {}
 
     /** Mints a 7-day continuous-upload grant with the device bearer. Returns null unless HTTP 200 with a valid payload. */
     fun mintGrant(deviceBearer: String, hostedOrigin: String = "https://peppy.pro"): DiagnosticsGrantWireResponse?
@@ -127,9 +130,23 @@ internal interface DiagnosticsTransport {
 internal class OkHttpDiagnosticsTransport(private val client: OkHttpClient = defaultClient()) : DiagnosticsTransport {
     /** Guards its own contents: calls are added after the caller's check and removed when they finish. */
     private val activeContinuousCalls = HashSet<Call>()
+    private val activeReportCalls = HashSet<Call>()
 
-    override fun uploadReport(ingestBaseUrl: String, gzippedPayload: ByteArray): Int =
-        send(logsRequest(ingestBaseUrl, REPORT_LOGS_PATH, gzippedPayload, authorization = null)).first
+    override fun uploadReport(ingestBaseUrl: String, gzippedPayload: ByteArray, canProceed: () -> Boolean): Int {
+        val call = client.newCall(logsRequest(ingestBaseUrl, REPORT_LOGS_PATH, gzippedPayload, authorization = null))
+        synchronized(activeReportCalls) { activeReportCalls += call }
+        try {
+            if (!canProceed()) throw CancellationException("diagnostics report aborted before send")
+            return call.execute().use { response -> response.code }
+        } finally {
+            synchronized(activeReportCalls) { activeReportCalls -= call }
+        }
+    }
+
+    override fun cancelReportUploads() {
+        val calls = synchronized(activeReportCalls) { activeReportCalls.toList() }
+        calls.forEach(Call::cancel)
+    }
 
     override fun mintGrant(deviceBearer: String, hostedOrigin: String): DiagnosticsGrantWireResponse? {
         val body = JSONObject().put("project", GRANT_PROJECT).toString().toRequestBody(JSON_MEDIA_TYPE)

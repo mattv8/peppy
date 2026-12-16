@@ -18,7 +18,7 @@ function decimalCursor(value: string): bigint | undefined {
 }
 
 const DATABASE_FAULT_OTHER = 4;
-const DIAGNOSTICS_COMMANDS = new Set(["get_diagnostics_state", "set_diagnostics_enabled", "clear_diagnostics_log", "export_diagnostics_log", "send_diagnostics_report", "set_diagnostics_auto_share"]);
+const DIAGNOSTICS_COMMANDS = new Set(["get_diagnostics_state", "clear_diagnostics_log", "export_diagnostics_log", "send_diagnostics_report", "set_diagnostics_auto_share"]);
 const DIAGNOSTIC_CATEGORIES = new Set(["sending", "receiving", "rcs_link", "typing", "contacts", "notifications", "sync_performance", "other"]);
 function isPossibleCommittedRevokeError(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "revoke-refresh-failed";
@@ -59,13 +59,17 @@ export class BrowserWorkerHost {
   private producerAdmissionReady = false;
   private networkStarted = false;
   private networkStarting?: Promise<void>;
-  private readonly memoryDiagnostics = new BrowserDiagnosticsController();
+  // Created only when no real controller is supplied, so an unused host holds no diagnostics state or timers.
+  private memoryDiagnostics?: BrowserDiagnosticsController;
 
   public constructor(private readonly dependencies: BrowserHostDependencies) {}
 
   private diagnostics(): BrowserDiagnosticsController {
     const source = this.dependencies.diagnostics;
-    return (typeof source === "function" ? source() : source) ?? this.memoryDiagnostics;
+    const supplied = typeof source === "function" ? source() : source;
+    if (supplied) return supplied;
+    this.memoryDiagnostics ??= new BrowserDiagnosticsController();
+    return this.memoryDiagnostics;
   }
 
   public async attach(port: BrowserPort): Promise<void> {
@@ -101,7 +105,7 @@ export class BrowserWorkerHost {
         try { await this.owner?.owner.clearRememberedUnlock?.(); } catch {}
       }
       await this.finishStop(reason, async () => {
-        if (reason === "revoked") await this.diagnostics().wipeOnLifecycleEnd().catch(() => undefined);
+        if (reason === "revoked") await this.diagnostics().wipeOnDeviceRemoval().catch(() => undefined);
         acknowledge?.();
       });
     } catch {
@@ -130,6 +134,8 @@ export class BrowserWorkerHost {
       this.unsubscribeTyping?.();
       this.searchIndex.cancel();
       this.diagnostics().stopTimer();
+      // Shutdown is the last point where unsaved recorded lines can be written before the worker is terminated.
+      await this.diagnostics().flushPersistence().catch(() => undefined);
       try { await this.owner?.owner.shutdown(); } catch {}
       try { await this.owner?.owner.drain?.(); } catch {}
       await acknowledge?.();
@@ -156,6 +162,8 @@ export class BrowserWorkerHost {
     const owner = await acquireWorkerOwner({ locks: this.dependencies.locks, name: OWNER_NAME, start: signal => this.dependencies.boot(signal, error => { void this.fatal(error); }), stop: async session => { await session.shutdown(); await session.drain?.(); } });
     this.owner = owner;
     try {
+      // Recording is always on: attaching starts it, and a locked session also ends any Auto-share it inherited.
+      await this.diagnostics().hydrate().catch(() => undefined);
       if (owner.owner.phase !== "ready") await this.diagnostics().wipeOnLifecycleEnd().catch(() => undefined);
       this.presenter = new BannerPresenter(owner.owner, new MigratingCoreNotificationSettings(owner.owner, this.dependencies.legacySettings, () => { this.changed(); this.dependencies.network?.wake?.(); }), this.dependencies.notification ?? new BrowserNotificationAdapter(), () => {
         const recipient = this.selectedPresentationPort();
@@ -214,6 +222,8 @@ export class BrowserWorkerHost {
     }
     if (request.command === "disconnect") {
       this.ports.delete(port);
+      // Losing the last port is a lifecycle boundary: persist what was recorded while it was open.
+      if (this.ports.size === 0) void this.diagnostics().flushPersistence().catch(() => undefined);
       try { await this.dependencies.network?.disconnectTyping?.(port); } catch {}
       try { await this.releasePortMedia(port); } catch {} finally {
         this.mediaLeases.delete(port);
@@ -429,9 +439,6 @@ export class BrowserWorkerHost {
         case "get_diagnostics_state":
           if (argCount !== 0) return invalid;
           return { id: request.id, ok: true, value: await this.diagnostics().getState() };
-        case "set_diagnostics_enabled":
-          if (argCount !== 1 || typeof args.enabled !== "boolean") return invalid;
-          return { id: request.id, ok: true, value: await this.diagnostics().setEnabled(args.enabled) };
         case "clear_diagnostics_log":
           if (argCount !== 0) return invalid;
           return { id: request.id, ok: true, value: await this.diagnostics().clear() };
@@ -640,10 +647,9 @@ export class BrowserWorkerHost {
           if (typeof request.args.deviceId === "string") {
             const deviceId = request.args.deviceId;
             const wipeSelfIfNeeded = async () => {
-              if (!(await this.diagnostics().hasActiveOrPendingAutoShare().catch(() => true))) return;
               let currentDeviceId: string | undefined;
               try { if (this.owner) currentDeviceId = requiredDeviceId(object(await this.owner.owner.query("_worker_identity_metadata", {})).deviceId); } catch {}
-              if (deviceId === currentDeviceId) await this.diagnostics().wipeOnLifecycleEnd().catch(() => undefined);
+              if (deviceId === currentDeviceId) await this.diagnostics().wipeOnDeviceRemoval().catch(() => undefined);
             };
             try {
               value = await network.enrollmentRevokeDevice(deviceId);
@@ -694,13 +700,13 @@ export class BrowserWorkerHost {
       await network.revokeDevice(deviceId);
       if (deviceId === currentDeviceId) {
         try { await this.owner?.owner.clearRememberedUnlock?.(); } catch {}
-        await this.diagnostics().wipeOnLifecycleEnd().catch(() => undefined);
+        await this.diagnostics().wipeOnDeviceRemoval().catch(() => undefined);
       }
       return { id: request.id, ok: true, value: undefined };
     } catch (error: unknown) {
       if (shouldForgetRememberedUnlock(error, request, currentDeviceId)) {
         try { await this.owner?.owner.clearRememberedUnlock?.(); } catch {}
-        await this.diagnostics().wipeOnLifecycleEnd().catch(() => undefined);
+        await this.diagnostics().wipeOnDeviceRemoval().catch(() => undefined);
       }
       return { id: request.id, ok: false, error: deviceManagementError(error) };
     }

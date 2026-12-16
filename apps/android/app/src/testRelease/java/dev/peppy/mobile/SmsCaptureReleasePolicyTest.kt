@@ -9,6 +9,7 @@ import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -25,7 +26,7 @@ class SmsCaptureReleasePolicyTest {
         var dispatches = 0
         val observer = SmsCaptureLifecycle.observer(context) { dispatches++ }
 
-        assertFalse(SyncDiagnostics.enabled)
+        assertTrue(SyncDiagnostics.enabled)
         observer.onChange(false)
         ShadowLooper.idleMainLooper(999, TimeUnit.MILLISECONDS)
         assertEquals(0, dispatches)

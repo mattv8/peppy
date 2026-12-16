@@ -19,6 +19,7 @@
 //!   merged monotonically; commands learned from a snapshot are historical and never permitted.
 //!   A durable restore guard blocks all new carrier permits on a restored gateway; there is no
 //!   clear. Rolling a database back behind the application is not detectable.
+mod attachment_availability;
 mod attachment_retention;
 mod compaction;
 use compaction::*;
@@ -121,6 +122,7 @@ mod sender_blocklist;
 mod stranded_command_tests;
 #[cfg(feature = "test-support")]
 mod test_support;
+pub use attachment_availability::{AttachmentAvailability, AttachmentAvailabilityInfo};
 pub use deferred_media::{DeferredMediaRequestReport, DeferredMediaStatus, DeferredOriginal};
 pub use ephemeral::{
     MAX_TYPING_ROSTER, TYPING_START_INTERVAL_MS, TYPING_STARTS_PER_MINUTE, TypingOrigin,

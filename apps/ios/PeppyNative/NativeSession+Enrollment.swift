@@ -666,7 +666,7 @@ extension NativeSession {
             try? self.retireRelayWakeContexts()
             self.close()
             try self.store.deactivate()
-            await self.diagnosticsController?.wipeOnLifecycleEnd()
+            await self.diagnosticsController?.wipeOnDeviceRemoval()
             return self.status
         }
     }
@@ -681,7 +681,7 @@ extension NativeSession {
             try? self.retireRelayWakeContexts()
             self.close()
             try self.store.deactivate()
-            await self.diagnosticsController?.wipeOnLifecycleEnd()
+            await self.diagnosticsController?.wipeOnDeviceRemoval()
             return self.status
         }
     }
@@ -749,10 +749,10 @@ extension NativeSession {
                     try self.store.deactivate()
                 } catch {
                     // The server confirmed the revocation, so diagnostics are wiped even when the local pointer cannot be removed.
-                    await self.diagnosticsController?.wipeOnLifecycleEnd()
+                    await self.diagnosticsController?.wipeOnDeviceRemoval()
                     throw error
                 }
-                await self.diagnosticsController?.wipeOnLifecycleEnd()
+                await self.diagnosticsController?.wipeOnDeviceRemoval()
             }
             return self.status
         }
@@ -788,7 +788,7 @@ extension NativeSession {
             }
             self.close()
             try self.store.deactivate()
-            await self.diagnosticsController?.wipeOnLifecycleEnd()
+            await self.diagnosticsController?.wipeOnDeviceRemoval()
             if let cleanupError { throw cleanupError }
             return self.status
         }

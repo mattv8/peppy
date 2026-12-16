@@ -3,12 +3,17 @@ import Testing
 @testable import PeppyNative
 
 @Suite struct DiagnosticsTests {
-    @Test func recordingIsOffByDefault() async throws {
+    @Test func recordingIsAlwaysOnWithoutAnySettingsVisit() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
         let log = DiagnosticsLog(directory: directory)
         try await log.record(event: 40)
-        #expect(!FileManager.default.fileExists(atPath: directory.path))
+        let lines = await log.retainedLines()
+        #expect(lines.contains { $0.hasPrefix("event=31 ") })
+        #expect(lines.contains { $0.hasPrefix("event=40 ") })
+        #expect(FileManager.default.fileExists(atPath: directory.appendingPathComponent("current.log").path))
     }
+
 
     @Test func gzipAndReportIdentifiers() throws {
         let id = DiagnosticsOtlpSerializer.generateReportId()
@@ -258,7 +263,7 @@ import Testing
 
         // A newer generation armed recording: an older stop is refused and recording stays on.
         try await log.setEnabled(true, generation: 7)
-        #expect(await log.deactivateAutoShare(forGenerationAtMost: 6, stopRecording: true) == false)
+        #expect(await log.deactivateAutoShare(forGenerationAtMost: 6) == false)
         #expect(await log.isEnabled())
     }
 
@@ -310,7 +315,7 @@ import Testing
         #expect(try String(contentsOf: current, encoding: .utf8) == "event=40 session=999 timestamp_ms=86400350 trace=1\n")
         #expect(FileManager.default.fileExists(atPath: journal.path))
 
-        // Verbose off: a fresh recorder rebases the legacy line against the journaled origin, not its own minimum.
+        // A fresh recorder rebases the legacy line against the journaled origin, not its own minimum.
         let fresh = DiagnosticsLog(directory: directory, uptime: { 86_400.0 })
         let lines = await fresh.retainedLines()
         #expect(lines == [
@@ -323,6 +328,26 @@ import Testing
         #expect(try String(contentsOf: current, encoding: .utf8).hasPrefix("# base=elapsed\n"))
         #expect(try String(contentsOf: current, encoding: .utf8).contains("event=40 session=999 timestamp_ms=250 trace=1\n"))
         #expect(!FileManager.default.fileExists(atPath: journal.path))
+    }
+
+    @Test func reportFeedbackLinkCarriesOnlyWellFormedReference() {
+        let linked = DiagnosticsReportOutcome(reportId: "PEPPY-23456789", receivedEvents: 1)
+        #expect(linked.feedbackURL.absoluteString == "https://peppy.pro/feedback#report=PEPPY-23456789")
+        #expect(URLComponents(url: linked.feedbackURL, resolvingAgainstBaseURL: false)?.query == nil)
+
+        // Anything outside the id alphabet or length falls back to the bare feedback form, with no fragment at all.
+        let malformed = [
+            "PEPPY-2345678",
+            "PEPPY-234567890",
+            "PEPPY-0ABCDEFG",
+            "PEPPY-IIIIIIII",
+            "PEPPY-23456789&category=other",
+        ]
+        for reportId in malformed {
+            let outcome = DiagnosticsReportOutcome(reportId: reportId, receivedEvents: 1)
+            #expect(outcome.feedbackURL.absoluteString == "https://peppy.pro/feedback", "\(reportId)")
+            #expect(outcome.feedbackURL.fragment == nil, "\(reportId)")
+        }
     }
 }
 

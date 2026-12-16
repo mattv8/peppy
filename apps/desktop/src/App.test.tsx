@@ -6856,11 +6856,11 @@ describe("host state display", () => {
       return element!;
     });
     if (expected) {
-      const link = screen.getByRole("link", { name: /send feedback/i });
+      const link = within(section).getByRole("link", { name: /send feedback/i });
       expect(section).toContainElement(link);
       expect(link).toHaveAttribute("href", "https://account.example.com/feedback");
     } else {
-      expect(screen.queryByRole("link", { name: /send feedback/i })).not.toBeInTheDocument();
+      expect(within(section).queryByRole("link", { name: /send feedback/i })).not.toBeInTheDocument();
     }
   });
 
