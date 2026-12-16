@@ -192,9 +192,14 @@ configured with an ingest origin; without one, the UI hides both controls.
   proxy. Exempt only the four POST paths from sign-in, and route everything
   under `/v1/` and `/report/` to HAProxy, so a path that skips sign-in can
   never reach the UI.
-- SigNoz keeps logs for 15 days by default (a ClickHouse TTL on
-  `signoz_logs.logs_v2`). The Hosted privacy policy must state the configured
-  retention; change both together.
+- The central SigNoz copy keeps logs for 30 days through a shared TTL on
+  `signoz_logs.logs_v2` and `signoz_logs.logs_v2_resource` (the resource table adds
+  1800 s). [`ensure-log-retention.sh`](../infra/observability/signoz/ensure-log-retention.sh)
+  sets it after the migrators finish and is safe to repeat. SigNoz's default is 15 days, and a
+  rebuilt ClickHouse volume reverts to it, so reapply after any rebuild. The expiry is logical:
+  rows become eligible at 30 days, and merges remove them without a physical deadline. It does
+  not reach host journals, container logs, backups, or UI exports. The Hosted privacy policy must
+  state the configured retention; change both together.
 - Pin the SigNoz collector and both schema migrators to the versions the SigNoz
   release ships with, and run the async migrator. An older migrator leaves the
   metrics schema behind what the UI queries, and a database that skipped async
@@ -207,6 +212,29 @@ configured with an ingest origin; without one, the UI hides both controls.
   compose service can send traffic to the wildcard target. The validator
   passes `--dns-search .`; prefer a collector host without such a search
   domain.
+- Hosted server operational logs (`hosted`, `relay`, `hosted-mcp`) are a separate,
+  optional path into the same stack. They are not diagnostics and carry no grant:
+  each host's native journal shipper authenticates with its own mTLS client
+  certificate to a private HAProxy listener, and the edge keeps only exact event
+  names from the contract in the
+  [README](../infra/observability/signoz/README.md#server-log-ingest-private-overlay).
+  The listener is published only on a DOCKER-USER-restricted address; never
+  expose it on the public front door.
+- The server-log overlay requires an internal `SERVER_LOGS_HOP_TOKEN` shared only by HAProxy and
+  the edge receivers. Shippers never receive it, and no token value is printed or committed.
+- Server-log identities are the exact certificate CNs `replica-a` and `replica-b`
+  from a dedicated client CA. Routing and replica stamping happen at HAProxy and
+  the edge receiver, so a client cannot choose its replica.
+- The shipper selects Hosted services started with `--log-driver journald`
+  and an exact `peppy:<service>:<revision>:<slot>` tag. API and relay use the
+  Hosted release SHA; the singleton MCP worker uses the public source revision.
+  Read them through the native journal, never the Docker socket or json-file logs.
+- The central copy of server logs expires 30 days after its timestamp, by the
+  shared TTL in [`ensure-log-retention.sh`](../infra/observability/signoz/ensure-log-retention.sh).
+  That expiry is logical; host journals, container logs, backups, and UI exports
+  keep their own retention. Changing either window, or adding server-log fields,
+  needs the Hosted privacy policy update through a
+  [platform companion pull request](#platform-companion-pull-requests).
 - Diagnostics changes that alter collected or shared data need the Hosted
   privacy policy update through a
   [platform companion pull request](#platform-companion-pull-requests).
