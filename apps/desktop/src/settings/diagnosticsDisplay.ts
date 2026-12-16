@@ -21,3 +21,9 @@ export function diagnosticsUsagePercent(retainedBytes: number, limitBytes: numbe
   if (limitBytes <= 0) return 0;
   return Math.min(100, Math.max(0, (retainedBytes / limitBytes) * 100));
 }
+
+export function diagnosticsCapacityLevel(retainedBytes: number, limitBytes: number): "normal" | "near-full" | "full" {
+  if (limitBytes <= 0) return "normal";
+  if (retainedBytes >= limitBytes) return "full";
+  return retainedBytes * 100 >= limitBytes * 90 ? "near-full" : "normal";
+}
