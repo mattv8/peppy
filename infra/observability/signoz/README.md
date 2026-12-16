@@ -35,7 +35,7 @@ HAProxy also enforces:
 - Host must equal `DIAGNOSTICS_HOST`, otherwise `421`.
 - Any `Transfer-Encoding` is refused with `411`. A POST without `Content-Length` also gets `411`.
 - `Content-Length` over 1,572,864 bytes (1.5 MiB) gets `413`.
-- Malformed, negative, or conflicting repeated `Content-Length` headers get `400`. HAProxy's HTTP/1 parser rejects them before routing. Identical duplicates are accepted as one length, as RFC 9112 allows, and are quota-charged normally.
+- Malformed or negative `Content-Length` gets `400`, and so do conflicting repeated `Content-Length` headers. HAProxy's HTTP/1 parser rejects them before routing. Identical duplicate `Content-Length` headers are collapsed by that parser into one value: they are accepted and counted once, as RFC 9112 allows, and are quota-charged normally.
 - Authenticated routes need exactly one `Authorization: Bearer` header with a well-formed grant, otherwise `401`.
 - Byte budgets are prospective 24-hour reservations. HAProxy's `gpc_rate(1,86400s)` estimates the bytes reserved in the last 24 hours from two buckets, with the previous bucket's weight decaying linearly over 86,400 seconds. It is a bounded estimate with O(1) memory per key, not an exact per-request log. A request's `Content-Length` is reserved when the request is admitted, before it is forwarded. Admission runs on one thread (`nbthread 1`), so the check and reservation are atomic. A `429` reserves nothing. The projected total must stay within the cap:
   - authenticated routes: 128 MiB per grant digest per day, plus 120 requests per minute;
@@ -66,10 +66,9 @@ The report firewall in `otelcol-edge.yaml` never truncates. A value outside the 
 | `clickhouse-lxc-limits.xml` | Server memory cap (3 GiB), caches, 3-day TTL on system logs. |
 | `clickhouse-users-limits.xml` | Per-query memory cap (1 GiB) and external group-by spill (512 MiB). |
 | `clickhouse-cluster.xml` | ZooKeeper and single-node cluster definition. |
-| `docker-compose.server-logs.yml` | Optional private overlay: server-log listener on HAProxy and two internal edge receivers. Use with the base file only. |
-| `haproxy-server.cfg.template` | Second HAProxy file for the private listener: mTLS, routes by client certificate CN. Read from the checkout, no placeholders. |
-| `otelcol-server-logs.yaml` | Second edge collector file: per-identity receivers, the log contract filter, and the `peppy.replica` stamp. Merged after `otelcol-edge.yaml`. |
-| `otelcol-shipper.example.yaml` | Host collector, run natively (not in a container). Reads the systemd journal of Docker containers with a deployment tag, classifies exact events, and sends them over mTLS to the private listener. |
+| `docker-compose.private-ingest.yml`, `haproxy-private-ingest.cfg`, `otelcol-private-ingest.yaml` | Generic private mTLS listener and edge overlay. |
+| `profiles/peppy/` | Peppy tenant compose and edge profile, native journal shipper and systemd unit. |
+| `host-agent/` | Host metrics collector, systemd unit, Docker socket proxy and journal drop-ins. |
 | `ensure-log-retention.sh` | Sets the 30-day shared TTL on the two SigNoz log tables. Idempotent. Run after the stack is up. |
 | `tests/retention/run-tests.sh` | Focused tests for the retention hook, against a fake ClickHouse client and fake compose. No Docker needed. |
 | `validate-config.sh` | Offline and Docker-backed validation. Run it before every change. |
@@ -172,8 +171,9 @@ SIGNOZ_ENV_FILE=/etc/peppy-signoz/.env ./ensure-log-retention.sh
   call there. The wrapper's interface is kept outside this repository; the hook assumes it accepts compose
   subcommands, as `exec -T clickhouse clickhouse-client --query` shows. Elsewhere the hook calls
   `docker compose` directly with `SIGNOZ_ENV_FILE` (default `/etc/peppy-signoz/.env`).
-- If the stack uses the server-logs overlay, set `SIGNOZ_COMPOSE_OVERLAY` to its path on the direct path. The
-  overlay must not rename the `clickhouse` service.
+- Select private ingest and tenant files using `COMPOSE_FILE` in the operator environment; see
+  [Private mTLS ingest](#private-mtls-ingest). On the direct path the hook explicitly selects the base
+  compose file; its optional `SIGNOZ_COMPOSE_OVERLAY` adds one file. Overlays must not rename `clickhouse`.
 - The script takes no arguments and always sets 30 days. Shortening the shared log retention is not supported here.
 - Table TTLs are matched as text, after whitespace is removed. Both the parenthesized form ClickHouse 24.1 prints
   for `logs_v2_resource` and the unparenthesized equivalent are accepted. Any other text stops the run before
@@ -196,216 +196,209 @@ them asynchronously during merges, so there is no physical deletion deadline. Th
 
 Those follow their own retention.
 
-## Server-log ingest (private overlay)
+## Private mTLS ingest
 
-Hosted servers (the API, the relay, and the single MCP worker) send operational events to this stack
-through a private listener. It is optional and separate from the public diagnostics front door, and it
-needs its own client certificates. Use it only on an LXC whose published port is restricted as below.
+The optional private listener accepts logs and metrics separately from the public diagnostics front door. It
+requires client certificates and a firewall restricted to shipping hosts. The generic overlay provides the
+listener and shared edge processors; tenant profiles provide the pipelines. It does not accept private traces.
 
-```sh
-docker compose --env-file /etc/peppy-signoz/.env -p peppy-diagnostics -f docker-compose.yml -f docker-compose.server-logs.yml up -d
-```
-
-What the overlay adds:
-
-- **HAProxy:** a second configuration file, `haproxy-server.cfg.template`, passed with `-f`. It listens
-  inside the container on `:4320`, published only at `SERVER_LOGS_BIND_IP:SERVER_LOGS_PORT`. The public
-  front door is unchanged.
-- **Identity:** every request needs a client certificate from the dedicated client CA. HAProxy routes by
-  exact CN: `replica-a` goes to edge receiver `:4331`, `replica-b` to `:4332`. Any other verified certificate,
-  or no route, gets `403`. The replica name is stamped by the receiver, never taken from the client.
-- **Edge:** a second collector file, `otelcol-server-logs.yaml`, merged after `otelcol-edge.yaml`. It keeps
-  only the contract below and stamps `peppy.replica` and `diagnostics.ingest_kind=hosted-server`. Each replica
-  has its own logs-only pipeline and its own exporter, `otlp/server_logs_signoz_replica_a` or `_b`. Each
-  exporter has a 2 MiB byte-bounded queue, two consumers, and a 60-second retry window. Both send to the same
-  SigNoz collector destination. Neither can fill the base `otlp/signoz` queue, but all pipelines share
-  collector CPU, memory and storage. Nothing else is published.
-
-Accepted requests and limits (HAProxy and edge): `POST /v1/logs` only; exactly one `Content-Length`; no
-chunked upload; at most 256 KiB transmitted and 512 KiB decompressed; gzip or identity; protobuf or JSON OTLP.
-Each identity is limited to 60 requests per minute. The private listener accepts up to 16 concurrent
-connections in total. HAProxy limits each receiver to 8 active and 8 queued connections.
-
-Accepted record (the only shape that reaches SigNoz):
-
-- resource: `service.name` (`hosted`, `relay`, or `hosted-mcp`), `service.version` (40 lowercase hex, the
-  Hosted release SHA for API and relay or public source revision for MCP), `deployment.environment=production`,
-  `peppy.slot` (`blue`, `green`, or `singleton`; the MCP
-  worker is always `singleton`), plus `peppy.replica` and `diagnostics.ingest_kind`.
-- log: empty body; `INFO` for startup and `WARN` for failures, with the number matching the text; time from the
-  journal and no more than 15 minutes old or 1 minute ahead; one attribute, `event.name`, from the enum:
-  `service.started`, `wake.delivery_failed`, `database.failed`, `mcp.sync_failed`, `mcp.webhook_failed`,
-  `server.wake_failed`, `hosted.scheduler_failed`.
-
-Each event may come only from its own service (for example `mcp.sync_failed` only from `hosted-mcp`).
-The filter counts rejected records. The transform strips extra resource attributes, scope data and trace IDs.
-
-### Operator environment
-
-Set these in `/etc/peppy-signoz/.env` (outside the checkout; see `.env.example`):
+Set `COMPOSE_FILE=docker-compose.yml:docker-compose.private-ingest.yml:profiles/peppy/docker-compose.yml` in
+`/etc/peppy-signoz/.env` to select the base stack, private overlay and Peppy profile. Use the operator wrapper
+for compose commands on the LXC. Keep all operator files and secrets outside the checkout.
 
 | Variable | Meaning |
 | --- | --- |
-| `SERVER_LOGS_BIND_IP` | Address the private port is published on. Keep it restricted (see Firewall) before starting. |
-| `SERVER_LOGS_PORT` | Published port. Default `4320`. |
-| `SERVER_LOGS_TLS_DIR` | Directory mounted read-only as `/usr/local/etc/haproxy/tls`. |
-| `SERVER_LOGS_HOP_TOKEN` | Required. Internal shared secret between HAProxy and the overlay's edge receivers only. |
+| `PRIVATE_INGEST_BIND_IP` | Published address, default `127.0.0.1`. Restrict access before binding. |
+| `PRIVATE_INGEST_PORT` | Published port, default `4320`. |
+| `PRIVATE_INGEST_TLS_DIR` | Directory with `server.pem` (listener certificate and key) and `clients.pem` (client CA). |
+| `PRIVATE_INGEST_IDENTITIES_FILE` | Operator-owned identity map, mounted read-only. |
+| `PRIVATE_INGEST_HOP_TOKEN` | Required internal secret shared only by HAProxy and the edge. |
 
-`SERVER_LOGS_HOP_TOKEN` is a random 32-byte value encoded as hex, generated directly into the host's secret file.
-It authenticates the internal hop from HAProxy to the edge receivers. It is never given to shippers, never
-written to the checkout, and never printed in logs, CI output, or chat. Set it in `.env` before the first start,
-and rotate it by changing `.env` and recreating `haproxy` and `otelcol-edge` together. A `.env` value that is
-missing makes compose refuse to start the overlay.
+Generate a random 32-byte hex hop token directly into the secret environment file without printing it; never
+send it to agents or commit it. Rotate it by changing the file and recreating HAProxy and edge together. Grant
+the HAProxy image user (UID/GID 99, accounting for user namespaces) traversal and read access to the TLS files
+and map. Never mount a CA signing key or client private key in HAProxy.
 
-`SERVER_LOGS_TLS_DIR` must contain:
+The map has one `<cn> <tenant>` per line; both values must match `^[a-z0-9-]{1,63}$`. Example:
 
-- `server.pem`: the listener certificate and its key, combined in one file;
-- `clients.pem`: the dedicated client CA that issued the replica certificates.
-
-Replica certificates are issued from that CA with the exact CNs `replica-a` and `replica-b`. Keep the
-directory outside the checkout. Grant the pinned HAProxy image's user (UID/GID 99) directory traversal
-and read access to these files only, accounting for user namespace mappings. Never mount a CA signing key
-or client private key in HAProxy. Rotate by issuing new files, reloading HAProxy, and
-checking both identities before removing the old certificates.
-
-### Firewall before binding
-
-Docker publishes the port ahead of the host `INPUT` chain, so restrict it in `DOCKER-USER` before
-`up -d`. Match the original destination port with conntrack, as in [Firewall](#firewall). Allow only the
-hosted servers' source addresses, with `203.0.113.0/24` as a documentation placeholder:
-
-```sh
-iptables -I DOCKER-USER -p tcp -m conntrack --ctdir ORIGINAL --ctorigdstport 4320 -j DROP
-iptables -I DOCKER-USER -p tcp -s 203.0.113.0/24 -m conntrack --ctdir ORIGINAL --ctorigdstport 4320 -j ACCEPT
+```text
+replica-a peppy
+replica-b peppy
 ```
 
-Insert the `DROP` first so the `ACCEPT` lands above it. Persist the rules across reboots. Verify with
-`iptables -S DOCKER-USER` before starting the overlay.
+HAProxy requires a trusted client certificate with exactly one valid CN and a valid mapped tenant. Missing,
+unmapped or invalid identities fail closed. It removes all client `X-Ingest-*` headers and `Cookie`, stamps
+`X-Ingest-Identity` and `X-Ingest-Tenant`, and replaces authorization with the hop token. The edge verifies that
+token and replaces client identity resource attributes before batching. It drops invalid or missing identity;
+a mapped tenant without a profile is dropped, not sent to a default tenant.
 
-## Host shipper (journal, on each Hosted node)
+Only `POST /v1/logs` and `POST /v1/metrics` are routed. Requests need one numeric `Content-Length`, no
+`Transfer-Encoding`, gzip or identity encoding, and OTLP protobuf or JSON content. Identical duplicate
+`Content-Length` headers are collapsed by HAProxy into one value; conflicting ones get `400`. Wire limits are 256 KiB
+for logs and 512 KiB for metrics; edge decompressed limits are 512 KiB and 2 MiB respectively. Each CN is
+limited per signal to 60 log and 120 metric requests per minute. The listener allows 32 concurrent connections;
+each backend allows 8 active and 8 queued. Private request logging is disabled.
 
-Each hosted-server node runs one independent collector. It reads the systemd journal, so it does not read the
-Docker socket, json-file logs, or the environment.
+Each tenant profile must gate both pipelines on its tenant, apply appropriate fail-closed filters and
+sanitizers, and use separate bounded exporters and queues. Peppy's logs and metrics queues are 2 MiB and
+4 MiB, with two consumers and a 60-second retry window. They are separate from the public diagnostics queue,
+but share collector CPU, memory and storage. To add a tenant, create and validate a profile with its own
+pipelines, tenant filter and bounded exporters, add its compose overlay to `COMPOSE_FILE`, and add its CNs to
+the operator map. Review the data and privacy contract before enabling it.
 
-**Prerequisites**
+Private metrics take their own path inside the SigNoz collector. The collector's `otlp/private_metrics` receiver
+listens on `:4327` on the internal compose network only; nothing publishes that port. Its `metrics/private`
+pipeline writes through `clickhousemetricswrite/private_metrics`, the only exporter with
+`resource_to_telemetry_conversion` enabled, so resource attributes such as `host.name` and `os.type` become the
+labels `host_name` and `os_type`. The default `clickhousemetricswrite` exporter does not convert resource
+attributes. The edge sends private metrics to `signoz-otel-collector:4327`; private logs keep `:4317`. If a
+profile is removed from `COMPOSE_FILE`, the `:4327` receiver stays in the SigNoz collector config and is harmless
+while unused.
 
-- A native `otelcol-contrib` 0.167.0 binary, not the stock container image: the journald receiver calls a
-  native `journalctl`.
-- Containers started with the Docker journald driver and an exact deployment tag. The tag is
-  `peppy:<service>:<release_sha>:<slot>` with `service` one of `hosted`, `relay`, or `hosted-mcp`, and `slot`
-  `blue` or `green` (or `singleton` for `hosted-mcp`):
+The private metrics processors are strict:
 
-  ```sh
-  docker run --log-driver journald --log-opt tag=peppy:hosted:<40-hex-release-sha>:blue ...
-  ```
+- Only the metric names in the allowlist pass: the `system.*` set the Hosts view needs and the `container.*`
+  set from `docker_stats`.
+- Only `Sum` and `Gauge` metrics pass. Histograms, summaries and exponential histograms are dropped.
+- The description is cleared to an empty string.
+- The unit must match `^[A-Za-z0-9{}/%._-]{0,24}$`; any other unit drops the metric.
+- A datapoint carrying an attribute key outside the allowlist is dropped. Datapoint keys are never stripped.
+- Resource keys outside the allowed set drop the record, and `os.type` must be `linux`, `windows` or `darwin`.
 
-  Other tags are dropped. Remove the json-file `max-size` and `max-file` options from the services you switch.
-- Journal disk and rate limits, set on each Hosted node before cutover. The journal is written on the Hosted node,
-  not on the SigNoz LXC, so these limits are part of that node's disk budget. The values are operator choices;
-  this repository sets no default. Put them in `journald.conf` and confirm the node's journal stays inside its
-  disk budget under the expected event rate:
+The public authenticated metrics path (`/v1/metrics`, through `otelcol-edge` on `:4318`) does not get
+resource-to-label conversion. Its `otelcol-edge.yaml` filter drops any metric whose name starts with `system.`
+or `container.`, and any datapoint carrying `host.name`, `host_name`, `os.type`, `os_type`, `ingest.tenant`,
+or any `container.*` key. Those names belong to the private path only.
 
-  ```ini
-  [Journal]
-  SystemMaxUse=<operator value>
-  RateLimitIntervalSec=<operator value>
-  RateLimitBurst=<operator value>
-  ```
+### Peppy profile
 
-**Batching and bounds.** Each shipper sends at most 64 records per outbound batch and holds a byte-bounded queue
-with retry for 60 seconds. Intake is bounded by bytes: HAProxy accepts at most 256 KiB per request, and the edge
-receivers at most 512 KiB decompressed. A batch over either bound is refused, never truncated.
+The profile accepts `replica-a` and `replica-b` for server logs and stamps `peppy.replica` from the verified
+identity and `diagnostics.ingest_kind=hosted-server`. The stored log contract is unchanged:
 
-**Configuration.** Start from [`otelcol-shipper.example.yaml`](otelcol-shipper.example.yaml). It reads only
-trusted units (`_SYSTEMD_UNIT=docker.service`), starts at the end of the journal with a persistent cursor, and
-drops partial container lines. It rebuilds each record from the exact event pattern and keeps only the
-event name and the tag-derived resource fields. The exporter uses the listener's CA and the host's client
-certificate, gzip, a bounded byte queue, and a 60-second retry window. Its metrics listen on `127.0.0.1:8888`.
+- Resource: `service.name` (`hosted`, `relay`, or `hosted-mcp`), `service.version` (40 lowercase hex),
+  `deployment.environment=production`, `peppy.slot` (`blue`, `green`, or `singleton`), `peppy.replica`,
+  and `diagnostics.ingest_kind`. MCP uses `singleton`; API and relay use blue or green.
+- Log: empty body, matching severity text and number (`INFO` for startup, `WARN` for failures), journal time
+  no more than 15 minutes old or 1 minute ahead, and only `event.name`: `service.started`,
+  `wake.delivery_failed`, `database.failed`, `mcp.sync_failed`, `mcp.webhook_failed`, `server.wake_failed`,
+  or `hosted.scheduler_failed`. Each event is restricted to its emitting service.
 
-**Environment** (read by the collector; never commit values):
+The host agent's metrics go to the same profile's `otlp/private_peppy_metrics` exporter, which targets
+`signoz-otel-collector:4327` (private metrics), not the logs port `4317`. Its logs exporter is unchanged.
 
-| Variable | Meaning |
+The platform release uses `peppy:<hosted|relay>:<40-hex Hosted release SHA>:<blue|green>` or
+`peppy:hosted-mcp:<40-hex public source revision>:singleton`. The shipper drops other tags and partial lines,
+reads trusted `docker.service` journal entries, and classifies exact events before export. It never reads the
+Docker socket or json-file logs. Its cursor starts at the journal end and persists in its state directory.
+
+## Host agent and journal shipper
+
+Install native `otelcol-contrib` 0.167.0 on each shipping host; the journal receiver needs native `journalctl`.
+Use the examples in [`host-agent/`](host-agent/) and [`profiles/peppy/`](profiles/peppy/). The metrics agent
+collects host and container metrics every 30 seconds, aggregates CPU by state, and uses only the root filesystem.
+Its metrics endpoint is `127.0.0.1:8889`; the log shipper's is `127.0.0.1:8888`.
+
+Docker access is limited by the socket proxy because direct Docker socket access grants broad control. The
+proxy accepts only GET requests for version, ping, events, container listing, inspect and stats paths; all other
+methods and paths are denied. HEAD is denied too; the Docker client falls back from `HEAD /_ping` to GET. The proxy
+also denies any path containing `..` or `%` (encoded traversal), and any request with an `Upgrade` header or
+`Connection: upgrade`. Stats requests must use the exact query `docker_stats` 0.167.0 sends,
+`one-shot=true&stream=false` (or plain `stream=false`); any other query is denied. The events stream stays allowed. Create `/run/otelcol-docker` and a dedicated `otelcol-docker`
+group, set the numeric `OTELCOL_DOCKER_GID` and `DOCKER_SOCKET_GID` for the proxy compose file, and grant the metrics
+user only the dedicated group.
+
+Any member of the `otelcol-docker` group can read every container's inspect output, including environment
+variables and mounts. Treat each member as a reader of production secrets. The group must contain only the metrics
+service account (`otelcol-metrics`). Before starting the metrics unit, confirm both kinds of membership against the
+socket's actual group: `stat -c %g /run/otelcol-docker/docker.sock` must equal `getent group otelcol-docker | cut -d: -f3`;
+`getent group otelcol-docker` must list only `otelcol-metrics`; and `getent passwd | awk -F: -v g=<gid> '$4 == g'`
+(primary group) must print nothing else. Record the operator's acceptance of this secret-read access with the host's
+change notes before the first start. Docker inspect reads container environment into collector memory; empty mappings
+ensure environment variables and container labels are never exported.
+
+Install `journald-host-agent.conf` as `/etc/systemd/journald.conf.d/host-agent.conf` and
+`docker-service-log-rate.conf` as `/etc/systemd/system/docker.service.d/log-rate.conf`. The journal is capped
+at `SystemMaxUse=2G` and `MaxRetentionSec=14day`, with 10,000 messages per 30 seconds; the Docker unit has
+the same rate limit. Apply the drop-ins using the host's systemd procedures before switching logging drivers.
+
+Both supplied systemd units use `/etc/otelcol-ingest/agent.env` and hardened service settings. The metrics
+unit runs as `otelcol-metrics` with `MemoryMax=128M` and `GOMEMLIMIT=100MiB`; the Peppy shipper runs as
+`peppy-otelcol` in `systemd-journal` with `MemoryMax=96M` and `GOMEMLIMIT=80MiB`. Install the configs at the
+paths in the units and ensure both users can read the credentials. Never commit the environment file.
+
+| `agent.env` variable | Meaning |
 | --- | --- |
-| `PEPPY_OTLP_ENDPOINT` | Origin of the private listener, `https://<host>:<SERVER_LOGS_PORT>`. |
-| `PEPPY_OTLP_CA_FILE` | CA that signed `server.pem`. |
-| `PEPPY_OTLP_CERT_FILE` | This host's client certificate. Its CN (`replica-a` or `replica-b`) is the replica identity. |
-| `PEPPY_OTLP_KEY_FILE` | Private key for that certificate. |
-| `PEPPY_OTLP_STATE_DIR` | Writable cursor directory, for example `/var/lib/peppy-otelcol`. |
+| `OTLP_INGEST_ENDPOINT` | HTTPS origin of the private listener. |
+| `OTLP_INGEST_CA_FILE` | CA that signed the listener certificate. |
+| `OTLP_INGEST_CERT_FILE` | Client certificate, with this host's mapped CN. |
+| `OTLP_INGEST_KEY_FILE` | Client private key. |
+| `OTLP_INGEST_STATE_DIR` | Journal shipper cursor directory, `/var/lib/peppy-otelcol`. |
 
-**systemd unit** (example; adjust paths and the user):
-
-```ini
-[Unit]
-Description=Peppy server log shipper
-After=docker.service network-online.target
-Wants=network-online.target
-
-[Service]
-User=peppy-otelcol
-SupplementaryGroups=systemd-journal
-StateDirectory=peppy-otelcol
-EnvironmentFile=/etc/peppy-otelcol/shipper.env
-ExecStart=/usr/local/bin/otelcol-contrib --config /etc/peppy-otelcol/otelcol-shipper.yaml
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-`SupplementaryGroups=systemd-journal` lets the unprivileged user read the journal. `/etc/peppy-otelcol/shipper.env`
-holds the five variables above; it is not part of the checkout.
+The SigNoz Hosts view reads host labels from the private metrics exporter. `clickhousemetricswrite/private_metrics`
+in `otelcol-signoz.yaml` has `resource_to_telemetry_conversion` enabled, so resource attributes such as `host.name`
+and `os.type` become the labels `host_name` and `os_type`. The default `clickhousemetricswrite` exporter has no
+conversion, so authenticated diagnostics metrics keep their resource attributes out of labels. Do not enable
+conversion on the default exporter without reviewing the public diagnostics label set first.
 
 ## Safe deploy and cutover
 
-Run these in order. Stop at any failed check.
+Stop at any failed check. On the LXC:
 
-1. Confirm the base stack is healthy and the retention hook has run (see Retention).
-2. Issue certificates into `SERVER_LOGS_TLS_DIR`, and confirm the DOCKER-USER rules are in place.
-3. Run `validate-config.sh` in a clean checkout with Docker available. Require both runtime suites to
-   pass; a skipped Docker section is not sufficient.
-4. Start the overlay with the same project name and both compose files. Confirm the edge answers only on its
-   private receivers, and that the public front door still answers on its own port.
-5. Start one shipper on one host. Check its metrics and the SigNoz UI before starting others.
-6. Count events in SigNoz by marker, service, environment, release, slot, and replica before and after each
-   host. Confirm the canaries from the verification run are absent. Confirm the API, relay, and MCP worker keep
-   serving during the cutover, and that the single MCP worker is not restarted by a telemetry change.
-7. Only then enable the other hosts.
+1. Confirm the base stack is healthy; run `validate-config.sh` and require the Docker runtime suites, not a skip.
+2. Move the checkout to the reviewed commit. Keep `COMPOSE_FILE` base-only for now; write down the final value
+   (base, private ingest and Peppy profile files) for step 6. Generate the hop token directly into
+   `/etc/peppy-signoz/.env`. Provision the TLS files and `identities.map` outside the checkout.
+3. Before `up -d`, install and verify persistent `DOCKER-USER` rules matching the original
+   `PRIVATE_INGEST_PORT` with conntrack. Admit only shipping hosts, then drop all other sources; insert the
+   drop before the accepts so accepts are above it. See [Firewall](#firewall).
+4. Preflight the private listener with the real operator environment:
+   - `PRIVATE_INGEST_BIND_IP` is a local address on this host (`ip -br addr`), the port is free
+     (`ss -ltnH "sport = :<PRIVATE_INGEST_PORT>"` prints nothing), and no container already publishes it
+     (`docker ps --format '{{.Ports}}' | grep ':<PRIVATE_INGEST_PORT>->'` prints nothing).
+   - Every bind source exists: `test -d "$PRIVATE_INGEST_TLS_DIR"`, `test -f` on its `server.pem` and
+     `clients.pem`, and `test -f "$PRIVATE_INGEST_IDENTITIES_FILE"`. Then `docker compose config` with the real
+     `/etc/peppy-signoz/.env` must render those same paths.
+   - `haproxy -c` on the final combined public and private configuration, with the final map and certificates
+     mounted. A missing map or certificate prevents HAProxy starting and takes down the public front door too.
+   - `otelcol-contrib validate` on the edge with the real private-ingest and Peppy profile files.
+   - Stage the base-only rollback below before the first `up -d`, so it can run without a lookup.
+5. Load the new SigNoz collector configuration before enabling the overlay. Compose does not recreate a
+   service when only its bind-mounted file changed, so with `COMPOSE_FILE` still base-only run
+   `up -d --force-recreate --no-deps signoz-otel-collector` through the wrapper, then confirm its log reports a
+   gRPC server on `0.0.0.0:4327` before continuing. The public front door does not depend on this service.
+6. Set the final `COMPOSE_FILE`, reconcile with `up -d` through the LXC wrapper, run the
+   [retention hook](#retention) after migrations, and check that the public front door still answers.
 
-**Rollback.** Stop the shippers first, one host at a time, and confirm each one has stopped. Then reconcile the
-base stack with the same project name and the same volumes, using the base compose file only:
+On each host, one at a time, install and apply the journald drop-ins, start the socket proxy, then start the
+metrics unit. Check the host appears in the SigNoz Hosts view before starting the log shipper. Only then switch
+containers to journald through the platform release. Check metrics, expected events and service health before
+moving to the next host; do not restart the singleton worker merely for telemetry.
 
-```sh
-docker compose --env-file /etc/peppy-signoz/.env -p peppy-diagnostics -f docker-compose.yml up -d
-```
-
-On the operator LXC, run the same reconcile through `/usr/local/sbin/peppy-signoz-compose` instead. Compose
-recreates the services whose configuration changed, which removes the overlay's private port and edge
-receivers. That recreation restarts `haproxy` once, so the public listener is briefly interrupted. Do not stop,
-restart, or remove `haproxy` by hand, and do not run `down`. Afterwards, confirm the public front door answers
-on its own port, then remove the DOCKER-USER rules for the private port. Volumes are kept: they hold the
-central copy and the retention setting. Journal contents on hosts are not affected.
+**Rollback.** Stop the agents one host at a time and use the platform release to restore container logging as
+needed. On the LXC, set `COMPOSE_FILE=docker-compose.yml` in `/etc/peppy-signoz/.env` and reconcile with `up -d`
+through the wrapper. This recreates HAProxy and edge, briefly interrupting the public listener; check the front
+door afterwards, then remove the private-port firewall rules. The base-only selection does not revert
+`otelcol-signoz.yaml`, which is a base file too, so the `:4327` private metrics receiver stays configured. It is
+harmless while no edge sends to it. Do not run `down` or remove volumes. Central data and host journals retain
+their separate retention.
 
 ## Privacy and verification
 
-Automatic service events are operational records, not user content. The central copy stores:
+Peppy server events contain only the contract fields above, not message text, URLs, IP addresses, account,
+vault, device, user or trace identifiers. The host agent also exports allowlisted host and container metrics.
+Inspect and label behavior is described in [Host agent and journal shipper](#host-agent-and-journal-shipper).
 
-- only the fields and the event enum above, plus the replica and ingest kind;
-- no message text, URL, IP address, account, vault, device, user, or trace identifier.
+The central log copy expires logically after 30 days via the [retention hook](#retention). The `signoz_metrics`
+tables were observed at 2592000 seconds (30 days) on the operator LXC, the SigNoz default. Unlike the logs, that
+TTL is not enforced by the hook: `ensure-log-retention.sh` neither sets nor checks it, so a change to the metrics
+TTL is a separate, manual step. ClickHouse removes eligible data asynchronously.
+Host journals, container logs, backups and UI exports have separate retention. Changes to Hosted data fields,
+tenants or retention require the Hosted privacy policy update in a platform companion pull request.
 
-Records that fail the contract are dropped at the listener, the edge, or the shipper, and never stored.
-
-Retention for the central copy is the 30-day logical expiry set by [Retention](#retention). It does not reach
-host journals, container logs, backups, or exports from the UI.
-
-Verification to run after each change:
-
-- Edge drop and queue counters, from the collector's metrics on port `8888` (overlay drops are counted, not logged).
-- Shipper metrics on `127.0.0.1:8888`: export failures and queue size.
-- Canary events from a dedicated synthetic run, present in SigNoz under the expected marker, and absent from
-  other environments. Do not use real user data in canaries.
-- Certificate checks: a request with a wrong CN gets `403`, a request without a client certificate is refused
-  during the TLS handshake, and each valid CN reaches its own receiver.
+After each change, check edge drops and queue counters, agent export failures and queues, and the Hosts view.
+Use synthetic canaries without real user data. Verify absent or untrusted certificates fail TLS, invalid or
+unmapped CNs fail authorization, spoofed identity headers cannot override the certificate, and valid identities
+reach only their tenant profile. Confirm rejected records and canary secrets do not reach SigNoz.
 
 ## Container and proxy logs
 
@@ -427,7 +420,7 @@ When the Docker daemon is reachable, it also runs:
 
 - `docker compose config`
 - `haproxy -c` on the rendered config
-- `otelcol-contrib validate` on `otelcol-edge.yaml` and the shipper example
+- `otelcol-contrib validate` on the edge, private ingest and profile configurations and the host agent examples
 - a start check of `otelcol-signoz.yaml`. The collector has no `validate` command, so the script starts it and treats a ClickHouse DNS failure as expected.
 - a check that `signoz/signoz:v0.76.2` reads `SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN`
 - a runtime regression suite on a throwaway Docker network. It uses the real `otelcol-edge` and HAProxy, a stand-in collector that prints what it receives, and an echo backend behind a second HAProxy. It checks:
@@ -439,9 +432,12 @@ When the Docker daemon is reachable, it also runs:
   - every HAProxy-generated `401`, `411`, `413`, and `429` answer to the allowed origin carries the status, `Access-Control-Allow-Origin`, and `Vary: Origin` together;
   - a valid `X-Real-IP` from the edge is used, a malformed one is ignored, and no backend receives `X-Real-IP`, `Cookie`, `X-Forwarded-For`, or the report's `Authorization`;
   - the authenticated quota fires at its 86th 1.5 MiB request, and the report quota at its 43rd.
-- a private listener suite with temporary CAs and certificates. It checks both replicas, refusal of direct
-  submissions without internal authentication, allowed events, metadata scrubbing, rate limits, and edge
-  outage recovery. It checks the captured records, logs and metrics for synthetic canaries.
+- a private-ingest runtime suite with temporary certificates, including identity and header spoofing, tenant
+  isolation, log and metrics cases, rate limits and recovery. Its stand-in collector listens on gRPC `4317` for logs
+  and `4327` for private metrics, and the suite checks which port received each signal. It also covers dropped
+  histograms and summaries, a blanked description, a bad unit, and the socket proxy's traversal, encoding, upgrade
+  and HEAD denials.
+- a `docker_stats` check through the restricted Docker socket proxy.
 
 The suites create and remove their own containers and networks. They do not read the host journal.
 To exercise the native shipper separately, use a disposable Linux VM with Docker and systemd. Point the
