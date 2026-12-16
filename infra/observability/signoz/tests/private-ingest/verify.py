@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Checks the server-log listener suite's output.
+"""Checks the private ingest suite's output.
 
 Usage:
-  verify.py sink SINK_LOG EXPECT_JSON   records that reached the stand-in SigNoz collector
-  verify.py metrics METRICS_TXT         edge metrics: drop counters, and no canary
-  verify.py canaries FILE...            no canary text in any storage surface
+  verify.py sink SINK_LOG EXPECT_JSON          log records that reached the stand-in SigNoz collector
+  verify.py sink-metrics SINK_LOG EXPECT_JSON  metric datapoints that reached it, exactly
+                                               (each must arrive on the metrics port 4327)
+  verify.py metrics EDGE_METRICS_TXT           edge filter drop counters, and no canary
+  verify.py canaries FILE...                   no canary text in any storage surface
 """
 import collections
 import json
@@ -15,6 +17,11 @@ RESOURCE_KEYS = {"service.name", "service.version", "deployment.environment", "p
                  "peppy.replica", "diagnostics.ingest_kind"}
 ZERO_TRACE = {"", "0" * 32}
 ZERO_SPAN = {"", "0" * 16}
+# The stand-in tags every record with the receiver port it arrived on (see write_sink_config).
+PORT_KEY = "stand_in.receiver_port"
+LOG_PORT = "4317"
+METRIC_PORT = "4327"
+METRIC_TYPES = ("sum", "gauge", "histogram", "summary", "exponentialHistogram")
 
 
 def fail(message):
@@ -26,19 +33,30 @@ def value_of(any_value):
     return next(iter(any_value.values())) if any_value else None
 
 
+def read(path):
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        return handle.read()
+
+
+def json_lines(text):
+    for line in text.splitlines():
+        if line.startswith("{"):
+            yield json.loads(line)
+
+
 def load_records(text):
     records = []
-    for line in text.splitlines():
-        if not line.startswith("{"):
-            continue
-        for resource_log in json.loads(line).get("resourceLogs", []):
+    for payload in json_lines(text):
+        for resource_log in payload.get("resourceLogs", []):
             resource = {a["key"]: value_of(a["value"])
                         for a in resource_log.get("resource", {}).get("attributes", [])}
+            port = resource.pop(PORT_KEY, None)
             for scope_log in resource_log.get("scopeLogs", []):
                 scope = scope_log.get("scope", {})
                 for rec in scope_log.get("logRecords", []):
                     records.append({
                         "resource": resource,
+                        "port": port,
                         "resource_schema": resource_log.get("schemaUrl", ""),
                         "scope_name": scope.get("name"),
                         "scope_schema": scope_log.get("schemaUrl", ""),
@@ -49,8 +67,37 @@ def load_records(text):
     return records
 
 
+def metric_datapoints(text):
+    """Every datapoint of every metric type, so a histogram or summary that slips through is seen."""
+    points = []
+    for payload in json_lines(text):
+        for resource_metrics in payload.get("resourceMetrics", []):
+            resource = {a["key"]: value_of(a["value"])
+                        for a in resource_metrics.get("resource", {}).get("attributes", [])}
+            port = resource.pop(PORT_KEY, None)
+            for scope_metrics in resource_metrics.get("scopeMetrics", []):
+                for metric in scope_metrics.get("metrics", []):
+                    kind = next((k for k in METRIC_TYPES if k in metric), "unknown")
+                    body = metric.get(kind) or {}
+                    for dp in body.get("dataPoints", []):
+                        value = dp.get("asDouble", dp.get("asInt")) if kind in ("sum", "gauge") else None
+                        points.append({
+                            "metric": metric.get("name"),
+                            "type": kind,
+                            "description": metric.get("description", ""),
+                            "port": port,
+                            "value": float(value) if value is not None else None,
+                            "attributes": {a["key"]: value_of(a["value"])
+                                           for a in dp.get("attributes", [])},
+                            "resource": resource,
+                        })
+    return points
+
+
 def check_record(record):
     resource, rec, attrs = record["resource"], record["rec"], record["attrs"]
+    if record["port"] != LOG_PORT:
+        fail(f"log record arrived on port {record['port']!r}, expected the logs port {LOG_PORT}")
     if set(resource) != RESOURCE_KEYS:
         fail(f"resource attributes are not exactly the contract: {sorted(resource)}")
     if resource["diagnostics.ingest_kind"] != "hosted-server":
@@ -79,10 +126,8 @@ def check_record(record):
 
 
 def check_sink(sink_path, expect_path):
-    with open(sink_path, encoding="utf-8") as handle:
-        raw = handle.read()
-    with open(expect_path, encoding="utf-8") as handle:
-        expect = json.load(handle)
+    raw = read(sink_path)
+    expect = json.loads(read(expect_path))
 
     if CANARY in raw:
         fail("canary text reached the stand-in collector")
@@ -125,33 +170,74 @@ def check_sink(sink_path, expect_path):
           f"rejected cases absent: {len(expect['rejected'])}, canaries: 0")
 
 
+def freeze(datapoint):
+    return (datapoint["metric"], datapoint["type"], datapoint["value"],
+            tuple(sorted(datapoint["attributes"].items())),
+            tuple(sorted(datapoint["resource"].items())))
+
+
+def check_sink_metrics(sink_path, expect_path):
+    raw = read(sink_path)
+    if CANARY in raw:
+        fail("canary text reached the stand-in collector through metrics")
+    stored = metric_datapoints(raw)
+    for datapoint in stored:
+        if datapoint["port"] != METRIC_PORT:
+            fail(f"metric {datapoint['metric']} arrived on port {datapoint['port']!r}, "
+                 f"expected the metrics port {METRIC_PORT}")
+        if datapoint["description"]:
+            fail(f"metric {datapoint['metric']} kept a description; the sanitizer must blank it")
+    want = collections.Counter(freeze(d) for d in json.loads(read(expect_path))["datapoints"])
+    got = collections.Counter(freeze(d) for d in stored)
+    if got != want:
+        fail("delivered datapoints differ from the approved set: "
+             f"missing {list((want - got).elements())}, extra {list((got - want).elements())}")
+    print(f"approved metric datapoints verified: {sum(got.values())} (exact resource and attributes), "
+          "dropped metric cases absent, canaries: 0")
+
+
+def drop_totals(text):
+    """Sums the filter processor's drop counters for log records and metric records."""
+    logs = metrics = 0.0
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        name = line.split("{", 1)[0].split(" ", 1)[0]
+        if "processor_filter" not in name or not name.endswith("_filtered"):
+            continue
+        value = float(line.rsplit(" ", 1)[1])
+        if "log" in name:
+            logs += value
+        elif "metric" in name or "datapoint" in name:
+            metrics += value
+    return logs, metrics
+
+
 def check_metrics(path):
-    with open(path, encoding="utf-8") as handle:
-        text = handle.read()
+    text = read(path)
     if CANARY in text:
         fail("canary text appears in edge metrics")
-    drops = [line for line in text.splitlines()
-             if line and not line.startswith("#") and "filter" in line and "log" in line]
-    dropped = 0.0
-    for line in drops:
-        if "refused" in line or "filtered" in line or "dropped" in line:
-            dropped += float(line.rsplit(" ", 1)[1])
-    if dropped <= 0:
-        fail("no filter drop counter is non-zero; rejected records were not counted")
-    print(f"edge drop counters: {dropped:g} log records counted as filtered, no canary in metrics")
+    logs, metric_drops = drop_totals(text)
+    if logs <= 0:
+        fail("no log filter drop counter is non-zero; rejected log records were not counted")
+    if metric_drops <= 0:
+        fail("no metric filter drop counter is non-zero; rejected metric records were not counted")
+    print(f"edge drop counters: {logs:g} log records and {metric_drops:g} metric records counted as "
+          "filtered, no canary in metrics")
 
 
 def check_canaries(paths):
     for path in paths:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            if CANARY in handle.read():
-                fail(f"canary text found in {path}")
+        if CANARY in read(path):
+            fail(f"canary text found in {path}")
     print(f"canary check: none in {len(paths)} storage surfaces")
 
 
 def main(argv):
-    if len(argv) >= 4 and argv[1] == "sink":
+    if len(argv) == 4 and argv[1] == "sink":
         check_sink(argv[2], argv[3])
+    elif len(argv) == 4 and argv[1] == "sink-metrics":
+        check_sink_metrics(argv[2], argv[3])
     elif len(argv) == 3 and argv[1] == "metrics":
         check_metrics(argv[2])
     elif len(argv) >= 3 and argv[1] == "canaries":
