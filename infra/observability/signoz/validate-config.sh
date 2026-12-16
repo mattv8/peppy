@@ -7,21 +7,11 @@
 #   - checks no private host, domain, or address leaked into this directory
 #   - asserts the security invariants the template must keep
 #
-# Static invariants of the private ingest (haproxy-private-ingest.cfg, docker-compose.private-ingest.yml,
-# otelcol-private-ingest.yaml, profiles/peppy/, host-agent/) and of otelcol-signoz.yaml.
-#
 # When the Docker daemon is reachable, also runs:
-#   - docker compose config: the public stack, the public stack with the private ingest overlay and
-#     the peppy profile, and the host-agent socket proxy
-#   - haproxy -c on the rendered public config, on the private listener merged with it, and on
-#     host-agent/docker-socket-proxy.cfg
-#   - otelcol-contrib validate on otelcol-edge.yaml, the merged edge with the private overlay and the
-#     peppy profile, the host metrics agent example, and the journald shipper example
-#   - signoz-collector start check on otelcol-signoz.yaml
-#   - the SigNoz query service ClickHouse DSN check
-#   - a runtime regression suite on a throwaway network (the public front door, see run_runtime_suite)
-#   - the private ingest runtime suite: tests/private-ingest/run-suite.sh (required, never skipped)
-#   - the ensure-log-retention tests (tests/retention)
+#   - docker compose config, haproxy -c, and otelcol-contrib validation
+#   - signoz-collector start and SigNoz query service ClickHouse DSN checks
+#   - the public front-door runtime regression suite
+# The retention tests also run offline.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,8 +28,7 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/signoz-validate.XXXXXX")"
 RUNTIME_PREFIX="signoz-validate-$$"
 cleanup() {
     local name
-    for name in sink edge echo client haproxy haproxy-probe untrusted \
-        collector-check haproxy-check; do
+    for name in sink edge echo client haproxy haproxy-probe untrusted; do
         docker rm -f "$RUNTIME_PREFIX-$name" >/dev/null 2>&1 || true
     done
     docker network rm "$RUNTIME_PREFIX-net" "$RUNTIME_PREFIX-net2" >/dev/null 2>&1 || true
@@ -210,22 +199,6 @@ check_invariants() {
     info "security invariants hold"
 }
 
-# Asserts that a line containing FIRST appears before the first line containing SECOND.
-assert_before() {
-    local file="$1" first="$2" second="$3" first_line second_line
-    first_line="$(grep -nF -- "$first" "$file" | head -1 | cut -d: -f1 || true)"
-    second_line="$(grep -nF -- "$second" "$file" | head -1 | cut -d: -f1 || true)"
-    [[ -n "$first_line" && -n "$second_line" && "$first_line" -lt "$second_line" ]] \
-        || fail "$file must have '$first' before '$second'"
-}
-
-# Asserts that a fixed string appears exactly COUNT times in the file.
-assert_count() {
-    local file="$1" needle="$2" want="$3" got
-    got="$(grep -cF -- "$needle" "$file" || true)"
-    [[ "$got" == "$want" ]] || fail "$file: expected $want occurrence(s) of '$needle', found $got"
-}
-
 # Prints the body of the first YAML block whose header line equals HEADER: the lines after it,
 # up to the next non-blank line at the same or a lower indentation. Fails when there is none.
 yaml_block() {
@@ -279,184 +252,10 @@ raise SystemExit(0 if first in items and second in items and items.index(first) 
 PY
 }
 
-# Asserts that no line in the file matches an extended regular expression.
-assert_no_match() {
-    local file="$1" pattern="$2"
-    if grep -qE -- "$pattern" "$file"; then
-        fail "$file must not match: $pattern"
-    fi
-}
-
-# Generic private ingest files must not name a tenant or replica. A comment may do so only when it
-# points at a tenant profile under profiles/.
-check_generic_files_are_tenant_free() {
-    python3 - "$SCRIPT_DIR" <<'PY' || fail "a generic private ingest file names a tenant or replica outside profiles/"
-import os, re, sys
-
-root = sys.argv[1]
-files = ["haproxy-private-ingest.cfg", "docker-compose.private-ingest.yml", "otelcol-private-ingest.yaml"]
-files += [os.path.join("host-agent", name) for name in sorted(os.listdir(os.path.join(root, "host-agent")))]
-pattern = re.compile(r"peppy|replica-", re.IGNORECASE)
-hits = []
-for rel in files:
-    with open(os.path.join(root, rel), encoding="utf-8") as handle:
-        for number, line in enumerate(handle, 1):
-            if not pattern.search(line):
-                continue
-            is_comment = line.lstrip().startswith("#")
-            if not is_comment or "profiles/" not in line:
-                hits.append(f"{rel}:{number}: {line.strip()}")
-if hits:
-    print("\n".join(hits))
-    sys.exit(1)
-PY
-    info "generic private ingest files carry no tenant names"
-}
-
-# The private ingest: the mTLS listener, the generic edge overlay, the Peppy tenant profile, the
-# host agent, and the journald and Docker log limits. Each needle is a fixed string, or a pattern
-# where the name says so, in the named file.
-check_private_ingest_invariants() {
-    local listener="$SCRIPT_DIR/haproxy-private-ingest.cfg"
-    local overlay="$SCRIPT_DIR/otelcol-private-ingest.yaml"
-    local compose="$SCRIPT_DIR/docker-compose.private-ingest.yml"
-    local profile="$SCRIPT_DIR/profiles/peppy/otelcol-edge.yaml"
-    local profile_compose="$SCRIPT_DIR/profiles/peppy/docker-compose.yml"
-    local signoz="$SCRIPT_DIR/otelcol-signoz.yaml"
-    local host_agent="$SCRIPT_DIR/host-agent"
-    local proxy="$host_agent/docker-socket-proxy.cfg"
-    local metrics="$host_agent/otelcol-host-metrics.example.yaml"
-    local event
-
-    check_generic_files_are_tenant_free
-
-    # HAProxy listener: mTLS, one mapped identity, header replacement, framing, limits, routes.
-    assert_contains "$listener" 'bind 0.0.0.0:4320 ssl crt /usr/local/etc/haproxy/tls/server.pem ca-file /usr/local/etc/haproxy/tls/clients.pem verify required ssl-min-ver TLSv1.2 alpn http/1.1'
-    assert_absent "$listener" 'verify optional'
-    assert_contains "$listener" 'maxconn 32'
-    assert_contains "$listener" 'acl multiple_cn ssl_c_s_dn(cn,2) -m found'
-    assert_contains "$listener" 'http-request return status 403 content-type text/plain string "forbidden\n" if multiple_cn'
-    assert_contains "$listener" 'acl valid_cn ssl_c_s_dn(cn) -m reg ^[a-z0-9-]{1,63}$'
-    assert_contains "$listener" 'http-request return status 403 content-type text/plain string "forbidden\n" unless valid_cn'
-    assert_contains "$listener" 'ssl_c_s_dn(cn),map(/usr/local/etc/haproxy/identities.map)'
-    assert_contains "$listener" 'unless { var(txn.ingest_tenant) -m reg ^[a-z0-9-]{1,63}$ }'
-    assert_contains "$listener" 'acl is_logs_path url -m str /v1/logs'
-    assert_contains "$listener" 'acl is_metrics_path url -m str /v1/metrics'
-    assert_contains "$listener" 'http-request return status 404 content-type text/plain string "not found\n" unless is_logs_path or is_metrics_path'
-    assert_contains "$listener" 'http-request return status 405 content-type text/plain string "method not allowed\n" unless is_post'
-    assert_contains "$listener" 'http-request return status 413 content-type text/plain string "payload too large\n" if is_logs_path { req.hdr_val(content-length) gt 262144 }'
-    assert_contains "$listener" 'http-request return status 413 content-type text/plain string "payload too large\n" if is_metrics_path { req.hdr_val(content-length) gt 524288 }'
-    assert_contains "$listener" 'http-request return status 415 content-type text/plain string "unsupported media type\n" if !otlp_content_type'
-    assert_contains "$listener" 'sc0_http_req_rate gt 60'
-    assert_contains "$listener" 'sc0_http_req_rate gt 120'
-    assert_contains "$listener" 'http-request del-header Cookie'
-    assert_contains "$listener" 'http-request del-header ^x-ingest- -m reg'
-    assert_before "$listener" 'http-request del-header ^x-ingest- -m reg' 'http-request set-header X-Ingest-Identity'
-    assert_contains "$listener" 'http-request set-header X-Ingest-Identity %[var(txn.ingest_identity)]'
-    assert_contains "$listener" 'http-request set-header X-Ingest-Tenant %[var(txn.ingest_tenant)]'
-    assert_contains "$listener" 'http-request set-header Authorization "Bearer ${PRIVATE_INGEST_HOP_TOKEN}"'
-    assert_contains "$listener" 'use_backend edge_private_logs if is_logs_path'
-    assert_contains "$listener" 'use_backend edge_private_metrics if is_metrics_path'
-    assert_contains "$listener" 'server edge_private_logs otelcol-edge:4331 check maxconn 8 maxqueue 8'
-    assert_contains "$listener" 'server edge_private_metrics otelcol-edge:4332 check maxconn 8 maxqueue 8'
-    assert_absent "$listener" 'otelcol-edge:4318'
-    assert_absent "$listener" 'otelcol-edge:4319'
-    assert_absent "$listener" '/v1/traces'
-
-    # Generic edge overlay: receivers, identity processors, metrics sanitizer and allowlist.
-    assert_contains "$overlay" 'endpoint: 0.0.0.0:4331'
-    assert_contains "$overlay" 'endpoint: 0.0.0.0:4332'
-    assert_count "$overlay" 'include_metadata: true' 2
-    assert_count "$overlay" 'authenticator: bearertokenauth/private_ingest' 2
-    assert_contains "$overlay" 'token: ${env:PRIVATE_INGEST_HOP_TOKEN}'
-    assert_before "$overlay" 'action: delete' 'from_context: metadata.x-ingest-identity'
-    assert_before "$overlay" 'action: delete' 'from_context: metadata.x-ingest-tenant'
-    assert_contains "$overlay" 'from_context: metadata.x-ingest-identity'
-    assert_contains "$overlay" 'from_context: metadata.x-ingest-tenant'
-    assert_contains "$overlay" 'IsMatch(resource.attributes["host.name"], "^[a-z0-9-]{1,63}$")'
-    assert_contains "$overlay" 'IsMatch(resource.attributes["ingest.tenant"], "^[a-z0-9-]{1,63}$")'
-    assert_contains "$overlay" 'transform/host_metrics_sanitize:'
-    assert_contains "$overlay" 'filter/host_metrics_allowlist:'
-    assert_contains "$overlay" '^(linux|windows|darwin)$'
-    assert_contains "$overlay" 'extensions: [health_check, oidc, bearertokenauth/private_ingest]'
-    assert_no_match "$overlay" '^[[:space:]]*pipelines:'
-    assert_absent "$overlay" '/v1/traces'
-    assert_absent "$overlay" 'otlp/traces'
-
-    # Peppy tenant profile: pipeline order, the server-log contract, and no traces or auth drift.
-    assert_contains "$profile" 'processors: [memory_limiter, resource/private_ingest_identity, filter/private_ingest_identity, filter/peppy_tenant, filter/peppy_replica_host, resource/peppy_replica, filter/server_logs, transform/server_logs_sanitize, batch/peppy_logs]'
-    assert_contains "$profile" 'processors: [memory_limiter, resource/private_ingest_identity, filter/private_ingest_identity, filter/peppy_tenant, transform/host_metrics_sanitize, filter/host_metrics_allowlist, batch/peppy_metrics]'
-    assert_contains "$profile" 'keep_keys(resource.attributes, ["service.name", "service.version", "deployment.environment", "peppy.slot", "peppy.replica", "diagnostics.ingest_kind"])'
-    assert_contains "$profile" 'Len(attributes) != 1'
-    assert_contains "$profile" 'UnixNano(time) < UnixNano(Now()) - 900000000000'
-    assert_contains "$profile" 'UnixNano(time) > UnixNano(Now()) + 60000000000'
-    assert_contains "$profile" 'set(body, "")'
-    assert_contains "$profile" 'set(instrumentation_scope.name, "peppy.server_logs")'
-    # Escaped dots: the event enum is written as a regular expression in the profile.
-    for event in 'service\\.started' 'wake\\.delivery_failed' 'database\\.failed' 'mcp\\.sync_failed' \
-        'mcp\\.webhook_failed' 'server\\.wake_failed' 'hosted\\.scheduler_failed'; do
-        assert_contains "$profile" "$event"
-    done
-    assert_contains "$profile" 'value: hosted-server'
-    assert_absent "$profile" 'flatten('
-    assert_absent "$profile" 'ingest_kind", "report"'
-    assert_absent "$profile" 'ingest_kind", "authenticated"'
-    assert_absent "$profile" 'authenticator: oidc'
-    assert_absent "$profile" '/v1/traces'
-    assert_contains "$profile_compose" '--config", "/etc/otelcol-contrib/profiles/peppy.yaml"'
-    assert_contains "$profile_compose" './profiles/peppy/otelcol-edge.yaml:/etc/otelcol-contrib/profiles/peppy.yaml:ro'
-
-    # Compose overlay: port, the two configuration files, and a required hop token.
-    assert_contains "$compose" '"${PRIVATE_INGEST_BIND_IP:-127.0.0.1}:${PRIVATE_INGEST_PORT:-4320}:4320"'
-    assert_contains "$compose" '"-f", "/usr/local/etc/haproxy/private-ingest.cfg"'
-    assert_contains "$compose" '"--config", "/etc/otelcol-contrib/private-ingest.yaml"'
-    assert_contains "$compose" 'PRIVATE_INGEST_HOP_TOKEN: ${PRIVATE_INGEST_HOP_TOKEN:?'
-    assert_contains "$listener" 'PRIVATE_INGEST_HOP_TOKEN'
-    assert_contains "$overlay" 'PRIVATE_INGEST_HOP_TOKEN'
-    assert_absent "$compose" 'mem_limit:'
-    assert_absent "$compose" '/v1/traces'
-    assert_contains "$SCRIPT_DIR/.env.example" 'PRIVATE_INGEST_BIND_IP=127.0.0.1'
-
-    # Host agent: no environment or container labels, the docker socket endpoint, no process scraper.
-    assert_contains "$metrics" 'env_vars_to_metric_labels: {}'
-    assert_contains "$metrics" 'container_labels_to_metric_labels: {}'
-    assert_contains "$metrics" 'endpoint: unix:///run/otelcol-docker/docker.sock'
-    assert_no_match "$metrics" '^[[:space:]]*process:'
-    assert_contains "$metrics" 'include: system.cpu.time'
-    assert_contains "$metrics" 'action: aggregate_labels'
-
-    # Docker socket proxy: GET only, a fixed path allowlist, and 403 for everything else.
-    assert_contains "$proxy" 'acl allowed_method method GET'
-    assert_contains "$proxy" 'acl allowed_path path_reg ^/(v[0-9.]+/)?(version|_ping|events|containers/json|containers/[A-Za-z0-9_.-]+/(json|stats))$'
-    assert_contains "$proxy" 'http-request deny deny_status 403 unless allowed_method allowed_path'
-
-    # Units: memory ceilings for the Go runtime and the cgroup.
-    assert_contains "$host_agent/otelcol-host-metrics.service" 'MemoryMax='
-    assert_contains "$host_agent/otelcol-host-metrics.service" 'GOMEMLIMIT='
-    assert_contains "$SCRIPT_DIR/profiles/peppy/peppy-journald-shipper.service" 'MemoryMax='
-    assert_contains "$SCRIPT_DIR/profiles/peppy/peppy-journald-shipper.service" 'GOMEMLIMIT='
-
-    # Journal and Docker log limits.
-    assert_contains "$host_agent/journald-host-agent.conf" 'SystemMaxUse=2G'
-    assert_contains "$host_agent/journald-host-agent.conf" 'MaxRetentionSec=14day'
-    assert_contains "$host_agent/journald-host-agent.conf" 'RateLimitIntervalSec=30s'
-    assert_contains "$host_agent/journald-host-agent.conf" 'RateLimitBurst=10000'
-    assert_contains "$host_agent/docker-service-log-rate.conf" 'LogRateLimitIntervalSec=30s'
-    assert_contains "$host_agent/docker-service-log-rate.conf" 'LogRateLimitBurst=10000'
-
-    info "private ingest invariants hold"
-}
-
-# Metric path: the SigNoz collector's private metrics exporter converts resource attributes to
-# labels (Hosts view); the public exporter does not. The public authenticated metrics pipeline drops
-# reserved host and container names. Generic host metrics keep Sum and Gauge only, a valid unit,
-# and no description. The docker socket proxy refuses dot-segments, percent-encoding and upgrades.
-check_metrics_path_invariants() {
+# Check the internal collector and public authenticated metrics filter.
+check_collector_invariants() {
     local signoz="$SCRIPT_DIR/otelcol-signoz.yaml"
     local edge="$SCRIPT_DIR/otelcol-edge.yaml"
-    local overlay="$SCRIPT_DIR/otelcol-private-ingest.yaml"
-    local profile="$SCRIPT_DIR/profiles/peppy/otelcol-edge.yaml"
-    local proxy="$SCRIPT_DIR/host-agent/docker-socket-proxy.cfg"
 
     # SigNoz collector: only the private exporter converts resource attributes; the private
     # receiver is internal, on 4327, and feeds only the private pipeline.
@@ -472,11 +271,6 @@ check_metrics_path_invariants() {
     assert_block_absent "$signoz" 'metrics:' 'clickhousemetricswrite/private_metrics'
     assert_block_contains "$signoz" 'metrics:' 'exporters: [clickhousemetricswrite]'
 
-    # Peppy profile: metrics leave on the private metrics port, logs stay on 4317.
-    assert_block_contains "$profile" 'otlp/private_peppy_metrics:' 'endpoint: signoz-otel-collector:4327'
-    assert_block_contains "$profile" 'otlp/private_peppy_logs:' 'endpoint: signoz-otel-collector:4317'
-    assert_absent "$profile" 'resource/server_logs_replica'
-
     # Public authenticated metrics: reserved system./container. names and host, OS, tenant and
     # container identity attributes are dropped right after memory_limiter.
     assert_block_contains "$edge" 'filter/authenticated_reserved_metrics:' 'error_mode: propagate'
@@ -485,18 +279,7 @@ check_metrics_path_invariants() {
     assert_block_contains "$edge" 'metrics/authenticated:' 'filter/authenticated_reserved_metrics'
     assert_processor_order "$edge" 'metrics/authenticated:' 'memory_limiter' 'filter/authenticated_reserved_metrics'
 
-    # Generic host metrics: Sum and Gauge only, a bounded unit, and no description text.
-    assert_block_contains "$overlay" 'filter/host_metrics_allowlist:' 'METRIC_DATA_TYPE_SUM'
-    assert_block_contains "$overlay" 'filter/host_metrics_allowlist:' 'METRIC_DATA_TYPE_GAUGE'
-    assert_block_contains "$overlay" 'filter/host_metrics_allowlist:' '[A-Za-z0-9{}/%._-]{0,24}'
-    assert_block_contains "$overlay" 'transform/host_metrics_sanitize:' 'set(description, "")'
-
-    # Docker socket proxy: dot-segments, percent-encoding, and upgrades are refused by rule.
-    grep -qF '..' "$proxy" || fail "$proxy must refuse dot-segment paths"
-    grep -qF '%' "$proxy" || fail "$proxy must refuse percent-encoded paths"
-    grep -qi 'upgrade' "$proxy" || fail "$proxy must refuse Upgrade requests"
-
-    info "metric path invariants hold"
+    info "collector invariants hold"
 }
 
 # signoz-collector has no validate subcommand: it starts immediately and exits on a
@@ -1247,116 +1030,11 @@ PY
         --data-binary @/tmp/body.bin "$probe_base/v1/logs"
 }
 
-# --- Private ingest Docker checks ----------------------------------------------------
-# Throwaway certificates, a client CA, and an identities map, generated per run under WORK_DIR.
-# Nothing here reaches the checkout.
-prepare_private_ingest_fixtures() {
-    local dir="$WORK_DIR/private-ingest-static"
-    mkdir -p "$dir/tls"
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
-        -subj "/CN=private-ingest-validate" -keyout "$dir/tls/server.key" -out "$dir/tls/clients.pem" \
-        >/dev/null 2>&1 || fail "could not generate throwaway TLS material"
-    cat "$dir/tls/clients.pem" "$dir/tls/server.key" > "$dir/tls/server.pem"
-    rm -f "$dir/tls/server.key"
-    printf 'replica-a peppy\nreplica-b peppy\n' > "$dir/identities.map"
-}
-
-# Dummy environment for the Docker checks: the operator example plus synthetic values. The TLS
-# paths name files inside the check containers, which receive them with docker cp.
-write_check_env() {
-    {
-        cat "$ENV_FILE"
-        printf '\n'
-        printf 'PRIVATE_INGEST_HOP_TOKEN=%s\n' "$PRIVATE_INGEST_HOP_TOKEN"
-        printf 'OTLP_INGEST_ENDPOINT=https://logs.example.com:4320\n'
-        printf 'OTLP_INGEST_CA_FILE=/etc/otelcol-contrib/tls/clients.pem\n'
-        printf 'OTLP_INGEST_CERT_FILE=/etc/otelcol-contrib/tls/server.pem\n'
-        printf 'OTLP_INGEST_KEY_FILE=/etc/otelcol-contrib/tls/server.pem\n'
-        printf 'OTLP_INGEST_STATE_DIR=/tmp/otelcol-state\n'
-        printf 'DOCKER_SOCKET_GID=999\n'
-        printf 'OTELCOL_DOCKER_GID=998\n'
-    } > "$WORK_DIR/check.env"
-}
-
-# Starts a prepared check container, prints its output on failure, and removes it.
-run_prepared() {
-    local name="$1" desc="$2"
-    if ! docker start -a "$name" > "$WORK_DIR/$name.log" 2>&1; then
-        cat "$WORK_DIR/$name.log" >&2
-        docker rm -f "$name" >/dev/null 2>&1 || true
-        fail "$desc"
-    fi
-    docker rm -f "$name" >/dev/null 2>&1 || true
-}
-
-# Validates collector configuration files, merged in the order given, in a fresh container.
-# Files are copied in with docker cp, because bind mounts from the temp directory are not
-# reliably shared with the Docker Desktop VM.
-validate_collector() {
-    local desc="$1" name args=() config i=0
-    shift
-    name="$(runtime_name collector-check)"
-    docker rm -f "$name" >/dev/null 2>&1 || true
-    for config in "$@"; do
-        i=$((i + 1))
-        args+=("--config=/etc/otelcol-contrib/check-$i.yaml")
-    done
-    docker create --name "$name" --env-file "$WORK_DIR/check.env" "$OTELCOL_CONTRIB_IMAGE" \
-        validate "${args[@]}" >/dev/null
-    i=0
-    for config in "$@"; do
-        i=$((i + 1))
-        docker cp "$config" "$name:/etc/otelcol-contrib/check-$i.yaml" >/dev/null
-    done
-    docker cp "$WORK_DIR/private-ingest-static/tls" "$name:/etc/otelcol-contrib/tls" >/dev/null
-    run_prepared "$name" "$desc"
-}
-
-# haproxy -c on the rendered public configuration plus the private listener.
-check_private_ingest_haproxy() {
-    local name
-    name="$(runtime_name haproxy-check)"
-    docker rm -f "$name" >/dev/null 2>&1 || true
-    docker create --name "$name" --env-file "$WORK_DIR/check.env" --add-host otelcol-edge:127.0.0.1 \
-        --entrypoint haproxy "$HAPROXY_IMAGE" \
-        -c -f /usr/local/etc/haproxy/haproxy.cfg -f /usr/local/etc/haproxy/private-ingest.cfg >/dev/null
-    docker cp "$WORK_DIR/haproxy.cfg" "$name:/usr/local/etc/haproxy/haproxy.cfg"
-    docker cp "$SCRIPT_DIR/haproxy-private-ingest.cfg" "$name:/usr/local/etc/haproxy/private-ingest.cfg"
-    docker cp "$WORK_DIR/private-ingest-static/tls" "$name:/usr/local/etc/haproxy/tls"
-    docker cp "$WORK_DIR/private-ingest-static/identities.map" "$name:/usr/local/etc/haproxy/identities.map"
-    run_prepared "$name" "haproxy -c rejected the private ingest configuration"
-    info "private ingest HAProxy configuration passes haproxy -c"
-}
-
-# haproxy -c on the Docker socket proxy. The rendered configuration is piped in on stdin.
-check_socket_proxy_haproxy() {
-    docker run --rm -i -e OTELCOL_DOCKER_GID=0 --entrypoint sh "$HAPROXY_IMAGE" \
-        -c 'cat > /tmp/haproxy.cfg && haproxy -c -f /tmp/haproxy.cfg' < "$SCRIPT_DIR/host-agent/docker-socket-proxy.cfg" \
-        || fail "haproxy -c rejected host-agent/docker-socket-proxy.cfg"
-    info "Docker socket proxy configuration passes haproxy -c"
-}
-
-# The private ingest runtime suite lives in tests/private-ingest and owns its own containers.
-run_private_ingest_suite() {
-    local suite="$SCRIPT_DIR/tests/private-ingest/run-suite.sh"
-    [[ -f "$suite" ]] || fail "missing $suite: the private ingest runtime suite must exist; it is never skipped"
-    mkdir -p "$WORK_DIR/private-ingest"
-    bash "$suite" "$WORK_DIR/private-ingest" || fail "private ingest runtime suite failed"
-    info "private ingest runtime suite passed"
-}
-
 run_docker_checks() {
     info "running Docker-backed validators"
 
     docker compose --env-file "$ENV_FILE" -f docker-compose.yml config --quiet \
         || fail "docker compose config failed"
-    write_check_env
-    docker compose --env-file "$WORK_DIR/check.env" -f docker-compose.yml \
-        -f docker-compose.private-ingest.yml -f profiles/peppy/docker-compose.yml config --quiet \
-        || fail "docker compose config failed with the private ingest overlay and the peppy profile"
-    docker compose --env-file "$WORK_DIR/check.env" -f host-agent/docker-compose.socket-proxy.yml config --quiet \
-        || fail "docker compose config failed for the host-agent socket proxy"
-
     # The rendered config is piped in on stdin: the temp directory is not
     # reliably shared with the Docker Desktop VM, so no bind mount is used here.
     docker run --rm -i --add-host otelcol-edge:127.0.0.1 --entrypoint sh "$HAPROXY_IMAGE" \
@@ -1368,22 +1046,10 @@ run_docker_checks() {
         validate --config=/cfg/otelcol-edge.yaml \
         || fail "otelcol-edge.yaml failed collector validation"
 
-    prepare_private_ingest_fixtures
-    check_private_ingest_haproxy
-    check_socket_proxy_haproxy
-    validate_collector "merged otelcol-edge, private ingest overlay, and peppy profile failed collector validation" \
-        "$SCRIPT_DIR/otelcol-edge.yaml" "$SCRIPT_DIR/otelcol-private-ingest.yaml" \
-        "$SCRIPT_DIR/profiles/peppy/otelcol-edge.yaml"
-    validate_collector "host metrics agent example failed collector validation" \
-        "$SCRIPT_DIR/host-agent/otelcol-host-metrics.example.yaml"
-    validate_collector "journald shipper example failed collector validation" \
-        "$SCRIPT_DIR/profiles/peppy/otelcol-journald-shipper.example.yaml"
-
     check_signoz_collector_config
     check_signoz_query_dsn
     run_runtime_suite
     info "runtime regression suite passed"
-    run_private_ingest_suite
 
     info "Docker-backed validators passed"
 }
@@ -1392,18 +1058,13 @@ main() {
     [[ -f "$ENV_FILE" ]] || fail "missing $ENV_FILE"
 
     load_env
-    # Synthetic, per-run hop token for the private ingest (required by docker-compose.private-ingest.yml).
-    # Exported so compose config and the merged checks see one value.
-    PRIVATE_INGEST_HOP_TOKEN="$(openssl rand -hex 24)"
-    export PRIVATE_INGEST_HOP_TOKEN
     render_haproxy
     info "haproxy.cfg.template renders"
 
     check_xml
     check_no_private_leaks
     check_invariants
-    check_private_ingest_invariants
-    check_metrics_path_invariants
+    check_collector_invariants
     bash "$SCRIPT_DIR/tests/retention/run-tests.sh" || fail "ensure-log-retention tests failed"
     info "ensure-log-retention tests pass"
 

@@ -24,8 +24,8 @@
 #
 # Environment:
 #   SIGNOZ_ENV_FILE          Compose env file for path 3 (default /etc/peppy-signoz/.env).
-#   SIGNOZ_COMPOSE_OVERLAY   Optional extra compose file for path 3, such as the server-logs
-#                            overlay. It must not rename the clickhouse service.
+#   SIGNOZ_COMPOSE_OVERLAY   Optional extra compose file for path 3, such as a private
+#                            ingest overlay. It must not rename the clickhouse service.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
