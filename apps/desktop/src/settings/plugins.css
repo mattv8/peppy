@@ -9,7 +9,10 @@
 #settings-view .settings-intro-row > p { flex: 1 1 240px; min-width: 0; margin: 0; color: var(--peppy-text-secondary); font-size: 12px; }
 #settings-view .settings-intro-row > button { display: inline-flex; flex: none; align-items: center; gap: 6px; }
 #settings-view .settings-section-status { margin: 0; color: var(--peppy-text-secondary); font-size: 12px; }
-#settings-view .settings-section-status:empty { display: none; }
+#settings-view .settings-card[data-plugin-surface="settings"] .plugin-ui-field select {
+  width: 100%;
+  max-width: 320px;
+}
 
 /* ---------- Settings > Plugins ---------- */
 #plugin-list { display: grid; width: 100%; margin: 0; padding: 0; overflow: hidden; list-style: none; border: 1px solid var(--peppy-border); border-radius: var(--peppy-radius-md); }
