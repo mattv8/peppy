@@ -180,13 +180,15 @@ export function DevicesSettings({ serverOffline = false, accountReadOnly = false
 
   return <section id="settings-devices" className="settings-card" data-settings-section="devices" aria-labelledby="settings-devices-title" aria-busy={loading}>
     <h2 id="settings-devices-title" ref={titleHeading} tabIndex={-1}>Devices</h2>
-    {onAddDevice ? <div id="devices-intro-row">
-      <div data-devices-intro-copy>
-        <p>{DEVICES_DESCRIPTION}</p>
+    {onAddDevice ? <div id="devices-intro-row" className="settings-action-row">
+      <div data-devices-intro-copy className="settings-action-row-copy">
+        <p className="settings-note">{DEVICES_DESCRIPTION}</p>
         {addDeviceNote && <span id="devices-add-device-note" className="settings-note">{addDeviceNote}</span>}
       </div>
-      <button id="devices-add-device" type="button" className="secondary-button" disabled={Boolean(addDeviceNote)} aria-describedby={addDeviceNote ? "devices-add-device-note" : undefined} onClick={onAddDevice}><Plus size={14} strokeWidth={1.75} aria-hidden />Add new device</button>
-    </div> : <p>{DEVICES_DESCRIPTION}</p>}
+      <div className="settings-action-row-actions">
+        <button id="devices-add-device" type="button" className="secondary-button" disabled={Boolean(addDeviceNote)} aria-describedby={addDeviceNote ? "devices-add-device-note" : undefined} onClick={onAddDevice}><Plus size={14} strokeWidth={1.75} aria-hidden />Add new device</button>
+      </div>
+    </div> : <p className="settings-note">{DEVICES_DESCRIPTION}</p>}
     {offline && <p id="devices-offline-notice" data-devices-offline-notice role="status" className="settings-note">{roster ? "Server offline. Showing the last loaded list; removing devices is unavailable." : "Server offline. The device list will load when the server is back."}</p>}
     {error && <p id="devices-error" role="alert" className="settings-error" data-devices-remove-error={error === OFFLINE_REMOVE_ERROR || undefined}>{error}</p>}
     {error && connectorManaged && <button id="devices-connector-managed-link" type="button" className="link-button" onClick={() => onOpenConnectedApps?.()}>Open Connected apps</button>}
