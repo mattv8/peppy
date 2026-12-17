@@ -144,6 +144,8 @@ check_invariants() {
     assert_contains "$SCRIPT_DIR/clickhouse-lxc-limits.xml" "<max_server_memory_usage>3221225472</max_server_memory_usage>"
     assert_contains "$SCRIPT_DIR/clickhouse-users-limits.xml" "<max_memory_usage>1073741824</max_memory_usage>"
     assert_contains "$SCRIPT_DIR/docker-compose.yml" "SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN: tcp://clickhouse:9000"
+    # The waterfall and flamegraph readers use v3 columns even on the legacy index.
+    assert_contains "$SCRIPT_DIR/docker-compose.yml" '"--use-trace-new-schema=true"'
     assert_contains "$SCRIPT_DIR/docker-compose.yml" '"${SIGNOZ_UI_BIND_IP:-127.0.0.1}:${SIGNOZ_UI_PORT:-3301}:8080"'
     assert_contains "$SCRIPT_DIR/.env.example" 'SIGNOZ_UI_BIND_IP=127.0.0.1'
     assert_absent "$SCRIPT_DIR/docker-compose.yml" "ClickHouseUrl"
