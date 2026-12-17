@@ -353,15 +353,15 @@ export function NotificationSettings({ notifications, filters, sources, preferen
           </div>
           <span id="notification-persistence-hint" className="sr-only">macOS decides how long banners stay. Change it under Notifications in System Settings.</span>
         </>}
-        {hasDesktopBanners && persistenceSettings && persistenceSupported && persistence && persistencePlatform === "browser" && <>
+        {hasDesktopBanners && persistenceSettings && persistenceSupported && persistence && persistencePlatform === "browser" && <div className="settings-setting-group">
           <div id="notification-persistence-row" className="settings-control-row" data-persistence-platform="browser" data-persistence-mode={persistenceMode}>
             <span className="notification-setting-label"><label htmlFor="notification-persistence-keep">Keep banners until dismissed</label></span>
             <span className="settings-switch"><input id="notification-persistence-keep" type="checkbox" role="switch" checked={persistence.seconds === null} aria-checked={persistence.seconds === null} disabled={locked} aria-describedby={persistenceDescribedBy}
               onChange={event => selectPersistence(event.target.checked ? "indefinite" : String(lastFinitePersistence.current))} /><span aria-hidden /></span>
           </div>
           <p id="notification-persistence-hint" className="settings-note">Off: your browser decides how long banners stay. Some browsers ignore this.</p>
-        </>}
-        {hasDesktopBanners && persistenceSettings && persistenceSupported && persistence && persistencePlatform === "windows" && <>
+        </div>}
+        {hasDesktopBanners && persistenceSettings && persistenceSupported && persistence && persistencePlatform === "windows" && <div className="settings-setting-group">
           <div id="notification-persistence-row" className="settings-control-row" data-persistence-platform={persistencePlatform} data-persistence-mode={persistenceMode}>
             <fieldset id="notification-persistence-options" className="settings-option-cards" disabled={locked} aria-labelledby="notification-persistence-label" aria-describedby={persistenceDescribedBy}>
               <legend id="notification-persistence-label">Banner duration</legend>
@@ -374,8 +374,8 @@ export function NotificationSettings({ notifications, filters, sources, preferen
             </fieldset>
           </div>
           <p id="notification-persistence-hint" className="settings-note">Windows may still hide a banner set to stay until dismissed.</p>
-        </>}
-        {hasDesktopBanners && persistenceSettings && persistenceSupported && persistence && persistencePlatform === "linux" && <>
+        </div>}
+        {hasDesktopBanners && persistenceSettings && persistenceSupported && persistence && persistencePlatform === "linux" && <div className="settings-setting-group">
           <div id="notification-persistence-row" className="settings-control-row" data-persistence-platform={persistencePlatform} data-persistence-mode={persistenceMode}>
             <span className="notification-setting-label"><label htmlFor="notification-persistence">Banner duration</label></span>
             <select id="notification-persistence" value={persistenceSelection} disabled={locked} aria-describedby={persistenceDescribedBy} onChange={event => selectPersistence(event.target.value)}>
@@ -384,7 +384,7 @@ export function NotificationSettings({ notifications, filters, sources, preferen
             </select>
           </div>
           <p id="notification-persistence-hint" className="settings-note">Your desktop may ignore this and use its own timing.</p>
-        </>}
+        </div>}
         {hasDesktopBanners && persistenceError && <p id="notification-persistence-error" role="alert" aria-label="Notification settings action failed">{persistenceError}</p>}
         {/* Test notifications are useful whenever banners are enabled, even without local settings adapters. */}
         {hasDesktopBanners && <section id="notification-test-group">

@@ -46,7 +46,7 @@
 
 #settings-navigation {
   min-width: 0;
-  padding: 4px 0;
+  padding: 4px 2px;
 }
 
 .settings-category-links {
@@ -121,6 +121,11 @@
   width: 100%;
 }
 
+#notification-settings {
+  container-type: inline-size;
+  container-name: notification-settings;
+}
+
 #notification-settings .notification-settings-group {
   display: grid;
   min-width: 0;
@@ -151,15 +156,22 @@
 }
 
 #notification-settings .notification-settings-group > .settings-control-row,
+#notification-settings .notification-settings-group > .settings-setting-group,
+#notification-settings .notification-settings-group > .settings-setting-group > .settings-control-row,
 #notification-settings .notification-settings-group > .settings-disclosure {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
 }
 
-#notification-settings .notification-settings-group > .settings-control-row {
+#notification-settings .notification-settings-group > .settings-control-row,
+#notification-settings .notification-settings-group > .settings-setting-group > .settings-control-row {
   min-height: 28px;
   align-items: center;
+}
+
+#notification-settings #notification-persistence-options {
+  flex: 1;
 }
 
 #notification-settings .notification-setting-label {
@@ -214,6 +226,7 @@
 #notification-settings #notification-test-group {
   display: grid;
   gap: 8px;
+  margin-top: 4px;
 }
 
 #notification-settings #notification-test-row > button,
@@ -221,19 +234,10 @@
 #notification-settings #notification-persistence-open-settings {
   flex: 0 1 auto;
   width: auto;
+  height: auto;
   min-height: 28px;
   padding: 4px 10px;
-}
-
-#notification-settings #notification-muted-app-list,
-#notification-settings #notification-muted-app-list > ul,
-#notification-settings #notification-app-filter-list,
-#notification-settings .notification-app-phone-group > ul {
-  display: grid;
-  gap: 4px;
-  padding: 0;
-  margin: 0;
-  list-style: none;
+  line-height: 1.4;
 }
 
 #notification-settings #notification-muted-app-list,
@@ -242,28 +246,62 @@
   gap: 8px;
 }
 
-#notification-settings #notification-muted-apps,
-#notification-settings #notification-app-filter-list,
-#notification-settings .notification-app-phone-group > ul {
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
-  column-gap: 16px;
+#notification-settings #notification-muted-app-list {
+  justify-items: stretch;
 }
 
 #notification-settings #notification-app-filter-list:has(> .notification-app-phone-group) {
+  display: grid;
   grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+#notification-settings .notification-app-phone-group > ul,
+#notification-settings #notification-app-filter-list:not(:has(> .notification-app-phone-group)),
+#notification-settings #notification-muted-apps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  list-style: none;
+  box-sizing: border-box;
+  border: 1px solid var(--peppy-border);
+  border-radius: var(--peppy-radius-md);
+  background: var(--peppy-surface-widget);
+}
+
+#notification-settings .notification-app-phone-group > ul:empty,
+#notification-settings #notification-app-filter-list:not(:has(> .notification-app-phone-group)):empty,
+#notification-settings #notification-muted-apps:empty {
+  display: none;
 }
 
 #notification-settings #notification-muted-app-list > h4,
 #notification-settings .notification-app-phone-group > h4 {
-  margin: 0;
+  margin: 12px 0 0;
   color: var(--peppy-text-secondary);
   font-size: 12px;
-  font-weight: 400;
+  font-weight: 600;
 }
 
 #notification-settings .notification-app-phone-group {
   display: grid;
-  gap: 4px;
+  gap: 6px;
+  min-width: 0;
+}
+
+@container notification-settings (min-width: 720px) {
+  #notification-settings #notification-app-filter-list:has(> .notification-app-phone-group) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+  }
 }
 
 #notification-settings .notif-app-icon,
@@ -277,7 +315,7 @@
 #notification-settings .notif-app-letter-avatar {
   display: grid;
   place-items: center;
-  background: var(--peppy-surface-widget);
+  background: var(--peppy-surface-active);
   color: var(--peppy-text-secondary);
   font-size: 12px;
 }
@@ -290,10 +328,15 @@
   display: flex;
   width: 100%;
   min-width: 0;
-  min-height: 28px;
+  min-height: 44px;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  padding: 8px 12px;
   box-sizing: border-box;
+}
+
+#notification-settings .notif-app-filter-row + .notif-app-filter-row {
+  border-top: 1px solid var(--peppy-border);
 }
 
 #notification-settings .notif-app-filter-label {
@@ -321,9 +364,22 @@
 }
 
 #notification-settings #notification-app-filter-input {
+  box-sizing: border-box;
   width: 100%;
   max-width: 320px;
-  box-sizing: border-box;
+  height: var(--peppy-control-height);
+  margin-bottom: 0;
+  padding: 0 8px;
+  border: 1px solid var(--peppy-border-strong);
+  border-radius: var(--peppy-control-radius);
+  background: var(--peppy-surface-input);
+  color: var(--peppy-text-primary);
+  font-size: 12px;
+}
+
+#notification-settings #notification-app-filter-input:focus-visible {
+  outline: 2px solid var(--peppy-focus);
+  outline-offset: 1px;
 }
 
 .notification-settings-help-body {
@@ -348,11 +404,32 @@
   #notification-settings select {
     min-height: 44px;
   }
+
+  #notification-settings #notification-app-filter-input {
+    height: auto;
+    min-height: 44px;
+  }
 }
 
 @media (forced-colors: active) {
   #notification-settings .notification-settings-group {
     border-top-color: CanvasText;
+  }
+
+  #notification-settings .notification-app-phone-group > ul,
+  #notification-settings #notification-app-filter-list:not(:has(> .notification-app-phone-group)),
+  #notification-settings #notification-muted-apps {
+    border-color: CanvasText;
+  }
+
+  #notification-settings .notif-app-filter-row + .notif-app-filter-row {
+    border-top-color: CanvasText;
+  }
+
+  #notification-settings #notification-app-filter-input {
+    border-color: ButtonText;
+    background: Field;
+    color: FieldText;
   }
 
   .notification-settings-help-body {
@@ -376,8 +453,8 @@
     width: 100%;
   }
 
-  #notification-preview-row select,
-  #notification-persistence {
+  #settings-view #notification-preview-row select,
+  #settings-view #notification-persistence {
     width: 100%;
     max-width: 100%;
   }
@@ -428,10 +505,10 @@
 #settings-feedback { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 16px 0 0; margin-top: 8px; border: 0; border-top: 1px solid var(--peppy-border); border-radius: 0; }
 #settings-feedback > p { margin: 0; }
 #settings-feedback-error { flex-basis: 100%; }
-#settings-feedback-title { margin: 0; color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; line-height: 1.4; }
+#settings-view #settings-feedback-title { margin: 0; color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; line-height: 1.4; }
 #hosted-account-sign-out,
 #hosted-account-delete-cancel,
-#hosted-account-delete-open { flex: 0 0 auto; width: auto; min-height: 28px; padding: 4px 10px; font-size: 13px; line-height: 1.4; white-space: normal; }
+#hosted-account-delete-open { flex: 0 0 auto; width: auto; height: auto; min-height: 28px; padding: 4px 10px; font-size: 13px; line-height: 1.4; white-space: normal; }
 #hosted-account-delete-open:hover:not(:disabled) { background: color-mix(in srgb, var(--peppy-danger-hover) 85%, black); }
 #settings-account-portal-link { justify-self: start; }
 
@@ -441,14 +518,28 @@
   accent-color: var(--peppy-accent);
 }
 
-#settings-updates [data-update-actions] {
+#settings-updates .settings-update-version {
   display: flex;
-  justify-self: start;
-  gap: 8px;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--peppy-text-strong);
+  font-size: 13px;
+  line-height: 1.4;
 }
 
-#settings-view .settings-disclosure > div {
+#settings-updates .settings-update-version > strong {
+  font-weight: 600;
+}
+
+#settings-updates #update-status {
+  margin: 0;
+  color: var(--peppy-text-secondary);
+  font-size: 12px;
+}
+
+#settings-view .settings-disclosure > div:not(.settings-control-row) {
   display: grid;
   gap: 8px;
   margin: 0 0 8px;
@@ -461,7 +552,7 @@
   }
 
   #settings-navigation {
-    padding: 0;
+    padding: 2px;
   }
 
   .settings-category-links {
@@ -472,7 +563,7 @@
     display: block;
   }
 
-  .settings-category-selector select {
+  #settings-view .settings-category-selector select {
     width: 100%;
   }
 }
@@ -497,6 +588,7 @@
 #settings-account-billing #hosted-account-delete-title { margin: 0; }
 #settings-account-billing #attachment-storage > h3,
 #settings-account-billing #attachment-storage-heading-row > h3 { margin: 0; color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; line-height: 1.4; }
+#settings-account-billing #attachment-storage-actions > p { margin: 0; }
 #settings-account-billing #billing-elsewhere-notice { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 0; align-items: start; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 #settings-account-billing #attachment-storage > #billing-elsewhere-notice { padding-top: 16px; margin-top: 8px; border-top: 1px solid var(--peppy-border); }
 #settings-account-billing #billing-elsewhere-notice > :not(#billing-elsewhere-manage) { grid-column: 1; min-width: 0; margin: 0; }
@@ -532,14 +624,18 @@
 #settings-account-billing #attachment-storage-addon-error:empty { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
 
 @container account-billing (min-width: 560px) {
-  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "heading heading" "stale stale" "meter actions" "allowance actions" "policy actions"; column-gap: 16px; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "heading heading" "meter actions" "allowance actions" "policy actions"; column-gap: 16px; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions):has(> #attachment-storage-stale-usage) { grid-template-areas: "heading heading" "stale stale" "meter actions" "allowance actions" "policy actions"; }
   #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > * { grid-column: 1 / -1; }
   #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-heading-row { grid-area: heading; }
   #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-stale-usage { grid-area: stale; }
   #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-meter { grid-area: meter; }
   #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-allowance { grid-area: allowance; }
   #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-policy-state { grid-area: policy; }
-  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-actions { grid-area: actions; align-self: center; justify-self: end; text-align: end; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-actions { grid-area: actions; display: grid; align-self: center; justify-self: end; justify-items: end; max-width: 200px; text-align: end; }
+  #settings-account-billing #attachment-storage:has(> #attachment-storage-meter):has(> #attachment-storage-actions) > #attachment-storage-actions > #attachment-storage-manage { justify-self: end; text-align: end; }
+  #settings-account-billing #hosted-account-sign-in-options:has(.provider-button + .provider-button) { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  #settings-account-billing #hosted-account-sign-in-status { grid-column: 1 / -1; }
 }
 
 @container account-billing (max-width: 440px) {
@@ -554,6 +650,12 @@
 #hosted-account-sign-in-options {
   display: grid;
   gap: 0.5rem;
+}
+
+#hosted-account-sign-in-status {
+  margin: 0;
+  color: var(--peppy-text-secondary);
+  font-size: 12px;
 }
 
 .provider-button {
@@ -594,13 +696,16 @@
 #settings-diagnostics { container-type: inline-size; container-name: diagnostics; }
 #settings-diagnostics > h2 { display: flex; align-items: center; gap: 4px; margin: 0; }
 #settings-diagnostics #diagnostics-overview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px 24px; align-items: start; border-top: 1px solid var(--peppy-border); padding-top: 16px; }
-#settings-diagnostics #diagnostics-controls, #settings-diagnostics #diagnostics-local-log { display: grid; gap: 8px; }
+#settings-diagnostics #diagnostics-controls { display: grid; gap: 8px; min-width: 0; }
+#settings-diagnostics #diagnostics-local-log { container-type: inline-size; container-name: diagnostics-local-log; display: grid; gap: 8px; min-width: 0; }
 #settings-diagnostics #diagnostics-auto-share-group, #settings-diagnostics #diagnostics-feedback-actions { display: grid; gap: 4px; }
 #settings-diagnostics #diagnostics-feedback-actions { justify-items: start; }
-#settings-diagnostics #diagnostics-local-log-title { margin: 0; }
-#settings-diagnostics dl#diagnostics-status { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; margin: 0; }
+#settings-diagnostics #diagnostics-feedback-eligibility { margin: 0; }
+#settings-diagnostics #diagnostics-report-title,
+#settings-diagnostics #diagnostics-local-log-title { margin: 0; color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; line-height: 1.4; }
+#settings-diagnostics .settings-error { margin: 0; }
+#settings-diagnostics dl#diagnostics-status { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px 16px; margin: 0; }
 #settings-diagnostics dl#diagnostics-status > div { display: grid; gap: 2px; align-content: start; }
-#settings-diagnostics #diagnostics-size-row { grid-column: 1 / -1; }
 #settings-diagnostics dl#diagnostics-status dt { margin: 0; color: var(--peppy-text-secondary); font-size: 12px; line-height: 1.4; }
 #settings-diagnostics dl#diagnostics-status dd { margin: 0; color: var(--peppy-text-primary); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 #settings-diagnostics #diagnostics-size-bar { height: 8px; margin-top: 4px; overflow: hidden; border: 1px solid var(--peppy-border-strong); border-radius: var(--peppy-radius-pill); background: var(--peppy-surface-active); }
@@ -610,12 +715,15 @@
 #settings-diagnostics #diagnostics-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-self: start; }
 #settings-diagnostics #diagnostics-actions button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
 #settings-diagnostics #diagnostics-actions button[aria-disabled="true"]:hover:not(:disabled) { background: transparent; }
-#settings-diagnostics #diagnostics-status-message { margin: 0 0 0 4px; color: var(--peppy-text-secondary); font-size: 12px; line-height: 1.4; }
+#settings-diagnostics #diagnostics-status-message { flex-basis: 100%; margin: 0; color: var(--peppy-text-secondary); font-size: 12px; line-height: 1.4; }
 #settings-diagnostics #diagnostics-status-message:empty { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
 #settings-diagnostics #diagnostics-report { display: grid; gap: 8px; }
 #settings-diagnostics #diagnostics-report h3, #settings-diagnostics #diagnostics-report h4 { margin: 0; }
 #settings-diagnostics #diagnostics-report-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+#settings-diagnostics #diagnostics-report-topic { width: 100%; max-width: 320px; min-width: 0; }
 #settings-diagnostics #diagnostics-report-send { justify-self: start; }
+#settings-diagnostics #diagnostics-report-topic-error,
+#settings-diagnostics #diagnostics-report-disclosure { margin: 0; }
 #settings-diagnostics #diagnostics-report-result { display: grid; gap: 8px; }
 #settings-diagnostics #diagnostics-report-reference-list { margin: 0; }
 #settings-diagnostics #diagnostics-report-reference { margin: 0; font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; user-select: all; color: var(--peppy-text-primary); }
@@ -627,6 +735,43 @@
 
 @container diagnostics (min-width: 560px) {
   #settings-diagnostics #diagnostics-overview:has(#diagnostics-auto-share-group) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #settings-diagnostics #diagnostics-report-form {
+    grid-template-columns: minmax(0, 320px) auto;
+    column-gap: 8px;
+    align-items: end;
+    justify-content: start;
+  }
+  #settings-diagnostics #diagnostics-report-topic-field { grid-column: 1; grid-row: 1; }
+  #settings-diagnostics #diagnostics-report-topic { width: 100%; }
+  #settings-diagnostics #diagnostics-report-send { grid-column: 2; grid-row: 1; }
+  #settings-diagnostics #diagnostics-report-topic-error,
+  #settings-diagnostics #diagnostics-report-disclosure { grid-column: 1 / -1; }
+  #settings-diagnostics dl#diagnostics-status { grid-template-columns: minmax(0, 1fr) auto; column-gap: 24px; }
+}
+
+@container diagnostics-local-log (min-width: 500px) {
+  #settings-diagnostics #diagnostics-local-log:has(> #diagnostics-status) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 16px;
+    align-items: center;
+  }
+  #settings-diagnostics #diagnostics-local-log:has(> #diagnostics-status) > #diagnostics-local-log-title,
+  #settings-diagnostics #diagnostics-local-log:has(> #diagnostics-status) > #diagnostics-coverage {
+    grid-column: 1 / -1;
+  }
+  #settings-diagnostics #diagnostics-local-log:has(> #diagnostics-status) > #diagnostics-status {
+    grid-column: 1;
+  }
+  #settings-diagnostics #diagnostics-local-log:has(> #diagnostics-status) > #diagnostics-actions {
+    grid-column: 2;
+    justify-self: end;
+    justify-content: flex-end;
+  }
+  #settings-diagnostics #diagnostics-local-log:has(> #diagnostics-status) > #diagnostics-error {
+    grid-column: 1 / -1;
+    order: 1;
+    margin: 0;
+  }
 }
 
 @container diagnostics (max-width: 559px) {

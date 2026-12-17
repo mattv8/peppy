@@ -160,10 +160,10 @@ export function DiagnosticsSettings({ bridge, browserHost = false, openExternalU
             <select id="diagnostics-report-topic" name="category" ref={topicRef} value={category} data-diagnostics-category={category} disabled={actionsBusy} aria-invalid={topicError || undefined} aria-describedby={topicError ? "diagnostics-report-topic-error" : undefined} onChange={event => { setCategory(event.target.value as DiagnosticCategory | ""); setTopicError(false); }}>
               <option value="">{peppyCopy.diagnostics_report_topic_placeholder}</option>{CATEGORIES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
             </select>
-            {topicError && <p id="diagnostics-report-topic-error" className="settings-error" role={alertRole("topic")}>{peppyCopy.diagnostics_report_topic_required}</p>}
           </div>
-          <p id="diagnostics-report-disclosure" className="settings-field-hint">{formatCopy(peppyCopy.diagnostics_send_report_disclosure, host!)}</p>
+          {topicError && <p id="diagnostics-report-topic-error" className="settings-error" role={alertRole("topic")}>{peppyCopy.diagnostics_report_topic_required}</p>}
           <button id="diagnostics-report-send" ref={sendRef} className="primary-button" type="submit" disabled={!hasRetained} aria-disabled={actionsBusy || undefined} aria-busy={busy === "report" || undefined} aria-describedby={!hasRetained ? "diagnostics-report-empty-hint" : undefined}>{busy === "report" ? peppyCopy.diagnostics_report_sending : peppyCopy.diagnostics_send_report}</button>
+          <p id="diagnostics-report-disclosure" className="settings-field-hint">{formatCopy(peppyCopy.diagnostics_send_report_disclosure, host!)}</p>
         </form>
         {!hasRetained && <p id="diagnostics-report-empty-hint" className="settings-field-hint">{peppyCopy.diagnostics_send_report_empty}</p>}
         {uploadMounted && <p id="diagnostics-report-error" className="settings-error" role={alertRole("upload")} data-diagnostics-error="upload">{peppyCopy.diagnostics_error_upload}</p>}
@@ -188,7 +188,7 @@ export function DiagnosticsSettings({ bridge, browserHost = false, openExternalU
       </div>}
     </div>
     <div id="diagnostics-overview">
-    {autoShare && <div id="diagnostics-controls"><div id="diagnostics-auto-share-group" data-setting="diagnostics-auto-share">
+    {autoShare && <div id="diagnostics-controls"><div id="diagnostics-auto-share-group" className="settings-setting-group" data-setting="diagnostics-auto-share">
       <div id="diagnostics-auto-share-row" className="settings-control-row">
         <label htmlFor="diagnostics-auto-share">{peppyCopy.diagnostics_auto_share}</label>
         <span className="settings-switch"><input id="diagnostics-auto-share" ref={autoShareRef} type="checkbox" role="switch"
