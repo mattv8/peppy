@@ -276,6 +276,7 @@ internal class RcsLinkBootstrap(
 
 private fun NativeRcsBootstrapResolution.shouldCooldown(): Boolean = when (this) {
     is NativeRcsBootstrapResolution.Missing,
+    is NativeRcsBootstrapResolution.Unanchored,
     is NativeRcsBootstrapResolution.Ambiguous,
     is NativeRcsBootstrapResolution.InvalidIdentity,
     is NativeRcsBootstrapResolution.AlreadyMappedElsewhere -> true

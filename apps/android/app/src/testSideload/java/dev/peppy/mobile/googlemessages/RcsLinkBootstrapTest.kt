@@ -127,6 +127,7 @@ class RcsLinkBootstrapTest {
             NativeRcsBootstrapResolution.Ambiguous to "235",
             NativeRcsBootstrapResolution.InvalidIdentity to "237",
             NativeRcsBootstrapResolution.AlreadyMappedElsewhere to "238",
+            NativeRcsBootstrapResolution.Unanchored to "478",
         )
         for ((outcome, expectedCode) in cases) {
             val fixture = Fixture(
