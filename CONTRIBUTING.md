@@ -403,7 +403,7 @@ After the `gate` and both production image publishers succeed, a production CI r
 
 ## Commit messages and versioning
 
-Use Conventional Commits (`type(scope): message`) to drive automatic version bumps. While major version is 0, the rules are: `feat` and breaking changes bump minor; `fix` and `perf` bump patch; `docs`, `ci`, `build`, `refactor`, `test`, `chore`, and `style` do not bump. Mark breaking changes with `type!:` (for example `feat!:`) or a `BREAKING CHANGE:` footer; while the version is `0.x` they bump minor. Merge commits are ignored; unconventional non-merge subjects bump patch.
+Use Conventional Commits (`type(scope): message`) to drive automatic version bumps. While major version is 0, the rules are: breaking changes bump minor; `feat`, `fix`, and `perf` bump patch; `docs`, `ci`, `build`, `refactor`, `test`, `chore`, and `style` do not bump. Mark breaking changes with `type!:` (for example `feat!:`) or a `BREAKING CHANGE:` footer; while the version is `0.x` they bump minor (from `1.0.0` onward, `feat` bumps minor and breaking changes bump major). Merge commits are ignored; unconventional non-merge subjects bump patch.
 
 Moving to `1.0.0` is explicit: set the **Release** workflow's `version` input. After changing `infra/release/` or the release workflows, run `just release-test`.
 
