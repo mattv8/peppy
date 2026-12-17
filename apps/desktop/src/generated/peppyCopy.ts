@@ -1774,6 +1774,11 @@ export const peppyCopy = {
   message_send_again_pending: "Sending…",
   message_send_again_show: "Show",
   message_send_again_show_label: "Show the new message",
+  settings_appearance_theme_system: "System",
+  settings_appearance_theme_light: "Light",
+  settings_appearance_theme_dark: "Dark",
+  settings_appearance_window: "Window",
+  settings_appearance_conversations: "Conversations",
 } as const;
 
 export type PeppyCopyKey = keyof typeof peppyCopy;
