@@ -41,6 +41,7 @@ pub enum NativeRcsBootstrapResolution {
     Uncertain,
     InvalidIdentity,
     AlreadyMappedElsewhere,
+    Unanchored,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -1014,6 +1015,7 @@ fn native_bootstrap_resolution(resolution: RcsBootstrapResolution) -> NativeRcsB
         RcsBootstrapResolution::AlreadyMappedElsewhere => {
             NativeRcsBootstrapResolution::AlreadyMappedElsewhere
         }
+        RcsBootstrapResolution::Unanchored => NativeRcsBootstrapResolution::Unanchored,
     }
 }
 

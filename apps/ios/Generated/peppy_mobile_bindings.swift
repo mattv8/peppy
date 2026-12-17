@@ -18827,6 +18827,7 @@ public enum NativeRcsBootstrapResolution: Equatable, Hashable {
     case uncertain
     case invalidIdentity
     case alreadyMappedElsewhere
+    case unanchored
 
 
 
@@ -18861,6 +18862,8 @@ public struct FfiConverterTypeNativeRcsBootstrapResolution: FfiConverterRustBuff
         
         case 6: return .alreadyMappedElsewhere
         
+        case 7: return .unanchored
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -18892,6 +18895,10 @@ public struct FfiConverterTypeNativeRcsBootstrapResolution: FfiConverterRustBuff
         
         case .alreadyMappedElsewhere:
             writeInt(&buf, Int32(6))
+        
+        
+        case .unanchored:
+            writeInt(&buf, Int32(7))
         
         }
     }

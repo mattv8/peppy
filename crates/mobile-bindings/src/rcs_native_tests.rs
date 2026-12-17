@@ -1998,9 +1998,21 @@ fn google_event_invalidation_binding_forwards_positive_history_timestamps() {
 #[test]
 fn bootstrap_batch_json_resolves_candidates_in_input_order() {
     let fixture = fixture();
+    with_client(&fixture.gateway.client, |core| {
+        core.capture_incoming(IncomingSms {
+            conversation_id: None,
+            sender_address: "2025550123".into(),
+            body: String::new(),
+            provider_message_id: Some("provider-national-unanchored".into()),
+            imported: true,
+        })?;
+        Ok(())
+    })
+    .unwrap();
     let candidates = json!([
         {"participantIdentity": "peer-local", "googleConversationId": "conversation-local"},
         {"participantIdentity": "   ", "googleConversationId": "conversation-local"},
+        {"participantIdentity": "+12025550123", "googleConversationId": "conversation-local"},
         {"participantIdentity": "unknown-peer", "googleConversationId": "conversation-local"},
     ])
     .to_string();
@@ -2011,6 +2023,7 @@ fn bootstrap_batch_json_resolves_candidates_in_input_order() {
                 conversation_id: fixture.conversation_id.clone(),
             },
             NativeRcsBootstrapResolution::InvalidIdentity,
+            NativeRcsBootstrapResolution::Unanchored,
             NativeRcsBootstrapResolution::Missing,
         ]
     );

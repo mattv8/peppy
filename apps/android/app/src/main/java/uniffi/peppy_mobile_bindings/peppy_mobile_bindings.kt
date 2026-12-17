@@ -22186,6 +22186,9 @@ sealed class NativeRcsBootstrapResolution {
     object AlreadyMappedElsewhere : NativeRcsBootstrapResolution()
     
     
+    object Unanchored : NativeRcsBootstrapResolution()
+    
+    
 
     
 
@@ -22210,6 +22213,7 @@ public object FfiConverterTypeNativeRcsBootstrapResolution : FfiConverterRustBuf
             4 -> NativeRcsBootstrapResolution.Uncertain
             5 -> NativeRcsBootstrapResolution.InvalidIdentity
             6 -> NativeRcsBootstrapResolution.AlreadyMappedElsewhere
+            7 -> NativeRcsBootstrapResolution.Unanchored
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
     }
@@ -22252,6 +22256,12 @@ public object FfiConverterTypeNativeRcsBootstrapResolution : FfiConverterRustBuf
                 4UL
             )
         }
+        is NativeRcsBootstrapResolution.Unanchored -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
     }
 
     override fun write(value: NativeRcsBootstrapResolution, buf: ByteBuffer) {
@@ -22279,6 +22289,10 @@ public object FfiConverterTypeNativeRcsBootstrapResolution : FfiConverterRustBuf
             }
             is NativeRcsBootstrapResolution.AlreadyMappedElsewhere -> {
                 buf.putInt(6)
+                Unit
+            }
+            is NativeRcsBootstrapResolution.Unanchored -> {
+                buf.putInt(7)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

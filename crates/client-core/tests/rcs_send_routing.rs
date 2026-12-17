@@ -1055,3 +1055,184 @@ fn unbootstrapped_sends_rebind_after_gateway_capture_unmerge() {
         );
     }
 }
+
+#[test]
+fn nationally_anchored_thread_routes_sends_and_keeps_national_recipient_refusal() {
+    // Part 1: mapped nationally-anchored thread routes compose drafts and updates receive guard on send.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new();
+        let sender_config = config(&dir, "sender", &vault);
+        let gateway_config = config(&dir, "gateway", &vault);
+        let sender = unlocked(&sender_config, &vault);
+        let gateway = unlocked(&gateway_config, &vault);
+
+        gateway
+            .capture_contact_book(
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "book": {
+                        "id": "book-US",
+                        "owner_device_id": gateway_config.device_id.to_string(),
+                        "generation": "1",
+                        "state": "active",
+                        "region": "US",
+                    },
+                    "contacts": [],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let nat_thread = gateway
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "2025550123".into(),
+                body: "national".into(),
+                provider_message_id: Some("national-row".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        gateway
+            .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, 1_000, 1_000)
+            .unwrap();
+        let RcsMappingOutcome::Mapped(mapping) =
+            gateway.verify_rcs_mapping(&observation(), 1_000).unwrap()
+        else {
+            panic!("expected nationally-anchored thread to map");
+        };
+        assert_eq!(mapping.conversation_id, nat_thread);
+        gateway
+            .publish_rcs_capability(
+                &RcsLinkStatusEvent {
+                    gateway_device_id: gateway_config.device_id,
+                    state: RcsCapabilityState::Linked,
+                    availability: true,
+                    health: true,
+                    phone_responsive: true,
+                    observed_at_ms: 1_000,
+                    capability_revision: 2,
+                    feature_bits: 1,
+                    linked_since_ms: Some(1_000),
+                },
+                &[RcsEligibilityProjection {
+                    conversation_id: nat_thread,
+                    gateway_device_id: gateway_config.device_id,
+                    eligibility: RcsEligibility::Eligible,
+                    feature_bits: 1,
+                    mapping_revision: 1,
+                    observed_at_ms: 1_000,
+                }],
+                1_000,
+            )
+            .unwrap();
+
+        let mut server = Server::default();
+        server.upload(&gateway);
+        server.sync(&sender);
+
+        let draft = sender
+            .save_new_compose_draft(ComposeDraftUpdate {
+                text: "orphan-to-national".into(),
+                recipients: vec![PEER.into()],
+                attachment_ids: vec![],
+                route: Some(route(&gateway_config)),
+                group_name: None,
+            })
+            .unwrap();
+        let queued = sender
+            .send_compose_draft_with_options(draft.draft_id, draft.revision, Default::default())
+            .unwrap();
+        assert_eq!(queued.conversation_id, nat_thread);
+
+        server.upload(&sender);
+        server.sync(&gateway);
+        let mut send_obs = observation();
+        send_obs.mapping_revision = 2;
+        let (outcome, retired) = gateway
+            .verify_rcs_send_mapping_with_retirement(&send_obs, queued.command_id, 1_000)
+            .unwrap();
+        assert!(!retired);
+        assert!(
+            matches!(outcome, RcsMappingOutcome::Mapped(ref m) if m.conversation_id == nat_thread),
+            "{outcome:?}"
+        );
+
+        let db = rusqlite::Connection::open(&gateway_config.database_path).unwrap();
+        let key: String = DB_KEY.iter().map(|byte| format!("{byte:02x}")).collect();
+        db.execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))
+            .unwrap();
+        let guard: String = db
+            .query_row(
+                "SELECT v FROM metadata WHERE k=?",
+                [format!("rcs_receive_guarded:{nat_thread}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(guard, "2");
+    }
+
+    // Part 2: unbootstrapped command queued with national recipient "2025550123" still refuses with RecipientMismatch.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new();
+        let sender_config = config(&dir, "sender-raw", &vault);
+        let gateway_config = config(&dir, "gateway-raw", &vault);
+        let sender = unlocked(&sender_config, &vault);
+        let gateway = unlocked(&gateway_config, &vault);
+
+        gateway
+            .capture_contact_book(
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "book": {
+                        "id": "book-US",
+                        "owner_device_id": gateway_config.device_id.to_string(),
+                        "generation": "1",
+                        "state": "active",
+                        "region": "US",
+                    },
+                    "contacts": [],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let nat_thread = gateway
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "2025550123".into(),
+                body: "national".into(),
+                provider_message_id: Some("national-row".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+
+        let queued = sender
+            .queue_send(
+                OutgoingSms {
+                    conversation_id: nat_thread,
+                    recipients: vec!["2025550123".into()],
+                    body: "national-recipient".into(),
+                },
+                GatewayRoute::RcsLink {
+                    gateway_device_id: gateway_config.device_id,
+                },
+            )
+            .unwrap();
+
+        let mut server = Server::default();
+        server.upload(&sender);
+        server.sync(&gateway);
+
+        assert_eq!(
+            gateway
+                .verify_rcs_send_mapping_with_retirement(&observation(), queued.command_id, 1_000)
+                .unwrap(),
+            (
+                RcsMappingOutcome::Refused(RcsMappingRefusal::RecipientMismatch),
+                false
+            )
+        );
+    }
+}
