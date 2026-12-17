@@ -1,8 +1,19 @@
-#settings-devices ul { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
-#settings-devices li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; border: 1px solid var(--peppy-border); border-radius: var(--peppy-radius-sm, 4px); }
+#settings-devices { container-type: inline-size; }
+#settings-devices > div { display: grid; gap: 8px; }
+#settings-devices #devices-active-list,
+#settings-devices #devices-removed-list { display: grid; gap: 0; margin: 0; padding: 0; overflow: hidden; list-style: none; border: 1px solid var(--peppy-border); border-radius: var(--peppy-radius-md); background: var(--peppy-surface-widget); }
+#settings-devices #devices-active-list:empty,
+#settings-devices #devices-removed-list:empty { display: none; }
+#settings-devices #devices-empty { margin: 0; color: var(--peppy-text-secondary); font-size: 12px; }
+#settings-devices #devices-active-list > li,
+#settings-devices #devices-removed-list > li { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 8px 12px; border: 0; border-radius: 0; }
+#settings-devices #devices-active-list > li + li,
+#settings-devices #devices-removed-list > li + li { border-top: 1px solid var(--peppy-border); }
 #settings-devices [data-device-details] { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+#settings-devices [data-device-details] > strong { color: var(--peppy-text-strong); font-size: 13px; font-weight: 600; line-height: 1.4; }
 #settings-devices [data-device-metadata] { display: flex; flex-wrap: wrap; gap: 4px; }
-#settings-devices [data-device-badge] { padding: 2px 6px; border: 1px solid var(--peppy-border); border-radius: var(--peppy-radius-pill); color: var(--peppy-text-secondary); font-size: 12px; }
+#settings-devices [data-device-details] > span:not([data-device-metadata]) { color: var(--peppy-text-secondary); font-size: 12px; }
+#settings-devices [data-device-badge] { padding: 1px 6px; border: 1px solid var(--peppy-border-strong); border-radius: var(--peppy-radius-pill); color: var(--peppy-text-secondary); font-size: 11px; line-height: 14px; }
 #settings-devices [data-device-badge="current"] { border-color: var(--peppy-accent); color: var(--peppy-accent); }
 #settings-devices [data-device-badge="presence"][data-presence-state="connected"] { color: var(--peppy-success); }
 #settings-devices [data-device-badge="presence"][data-presence-state="delayed"] { color: var(--peppy-warning-text); }
@@ -10,11 +21,13 @@
 #settings-devices [data-device-badge="presence"][data-presence-state="paused"] { color: var(--peppy-text-secondary); }
 #settings-devices [data-device-badge="account-paused"] { color: var(--peppy-text-secondary); }
 #settings-devices [data-device-badge="cleanup"] { color: var(--peppy-warning-text); }
-#settings-devices #devices-intro-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; }
-#settings-devices #devices-intro-row [data-devices-intro-copy] { display: grid; flex: 1 1 240px; min-width: 0; gap: 2px; }
-#settings-devices #devices-intro-row [data-devices-intro-copy] > p { margin: 0; }
+#settings-devices #devices-intro-row [data-devices-intro-copy] > p { margin: 0; color: var(--peppy-text-secondary); font-size: 12px; }
 #settings-devices #devices-add-device { display: inline-flex; flex: none; align-items: center; gap: 6px; }
-#settings-devices [data-mcp-actions], #settings-devices [data-device-actions] { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+#settings-devices [data-mcp-actions], #settings-devices [data-device-actions] { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 8px; justify-content: flex-end; max-width: 100%; }
+#settings-devices #mcp-custody-review { flex: none; }
+#devices-retry { justify-self: start; }
+#settings-devices #mcp-device-error { margin: 0; }
+#settings-devices #mcp-status-retry { justify-self: start; }
 #mcp-device-details [data-mcp-details] { display: grid; gap: 8px; margin: 0; }
 #mcp-device-details [data-mcp-details] > div { display: grid; gap: 2px; }
 #mcp-device-details [data-mcp-details] dd { margin: 0; overflow-wrap: anywhere; }
@@ -43,5 +56,13 @@
 #mcp-authorization-consent [data-mcp-redirect-local] { margin-left: 4px; padding: 2px 6px; border: 1px solid var(--peppy-border); border-radius: var(--peppy-radius-pill); color: var(--peppy-warning-text); font-size: 12px; }
 #mcp-device-details [role="alert"], #mcp-authorization-consent [role="alert"] { color: var(--peppy-error-text); }
 #mcp-device-details small, #mcp-device-details .settings-note, #mcp-authorization-consent small, #mcp-authorization-consent .settings-note { color: var(--peppy-text-secondary); font-size: 12px; }
-@media (forced-colors: active) { #settings-devices [data-device-badge], #mcp-authorization-consent [data-mcp-redirect-local] { border-color: CanvasText; } }
-@media (max-width: 480px) { #settings-devices li, #settings-devices #devices-intro-row, #mcp-device-details [data-mcp-grant] { align-items: flex-start; flex-wrap: wrap; } #settings-devices li button, #settings-devices #devices-add-device { margin-left: auto; } #mcp-device-details [data-mcp-grant] > button { margin-left: auto; width: auto; } #mcp-device-details [data-mcp-grant-confirm] { width: 100%; justify-content: flex-end; } #mcp-authorization-consent #mcp-authorization-identity > div { grid-template-columns: 1fr; } }
+@media (forced-colors: active) { #settings-devices #devices-active-list, #settings-devices #devices-removed-list, #settings-devices #devices-active-list > li + li, #settings-devices #devices-removed-list > li + li, #settings-devices [data-device-badge], #mcp-authorization-consent [data-mcp-redirect-local] { border-color: CanvasText; } }
+@container (max-width: 420px) {
+  #settings-devices #devices-active-list > li,
+  #settings-devices #devices-removed-list > li { align-items: flex-start; flex-wrap: wrap; }
+  #settings-devices #devices-active-list > li > [data-device-details],
+  #settings-devices #devices-removed-list > li > [data-device-details] { flex: 1 1 100%; }
+  #settings-devices [data-device-actions],
+  #settings-devices [data-mcp-actions] { width: 100%; justify-content: flex-start; }
+}
+@media (max-width: 480px) { #mcp-device-details [data-mcp-grant] { align-items: flex-start; flex-wrap: wrap; } #mcp-device-details [data-mcp-grant] > button { margin-left: auto; width: auto; } #mcp-device-details [data-mcp-grant-confirm] { width: 100%; justify-content: flex-end; } #mcp-authorization-consent #mcp-authorization-identity > div { grid-template-columns: 1fr; } }
