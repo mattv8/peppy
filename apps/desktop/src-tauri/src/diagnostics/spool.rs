@@ -3,6 +3,20 @@ use std::sync::{Mutex, PoisonError};
 
 use peppy_hosted_api::diagnostics::AUTO_SHARE_SPOOL_BYTES;
 
+use super::{live_socket_reason, EVENT_LIVE_SOCKET, FIELD_REASON};
+
+fn is_context_wake(line: &str) -> bool {
+    let mut fields = line.split_whitespace();
+    let event = fields.next().and_then(|field| field.strip_prefix("event="));
+    event.and_then(|value| value.parse::<u32>().ok()) == Some(EVENT_LIVE_SOCKET)
+        && fields.any(|field| {
+            field.split_once('=').is_some_and(|(key, value)| {
+                key.parse::<u32>().ok() == Some(FIELD_REASON)
+                    && value.parse::<i64>().ok() == Some(live_socket_reason::CONTEXT_WAKE)
+            })
+        })
+}
+
 /// Upper bound on one continuous upload's decoded record bytes, including newlines.
 pub(crate) const MAX_CONTINUOUS_BATCH_BYTES: usize = 256 * 1024;
 /// Upper bound on the records of one continuous upload.
@@ -54,6 +68,9 @@ impl AutoShareSpool {
             return;
         }
         for line in lines {
+            if is_context_wake(line) {
+                continue;
+            }
             state.bytes += line.len() + 1;
             state.lines.push_back(line.clone());
             while state.bytes > AUTO_SHARE_SPOOL_BYTES {
