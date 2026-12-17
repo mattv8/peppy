@@ -1523,8 +1523,11 @@ impl Session {
     pub fn notify(&self) {
         self.invalidate_staged_snapshots();
         self.deferred_follow_up.reset();
-        self.live_context_wake.notify_one();
         (self.notifier)();
+    }
+
+    pub(crate) fn notify_live_context_changed(&self) {
+        self.live_context_wake.notify_one();
     }
 
     pub(crate) fn repair_exhausted(&self) -> bool {
@@ -1606,7 +1609,7 @@ impl Session {
             self.plugin_fence.trip();
         }
         if changed {
-            self.live_context_wake.notify_one();
+            self.notify_live_context_changed();
         }
     }
 
@@ -1640,7 +1643,7 @@ impl Session {
             self.plugin_fence.trip();
         }
         if changed {
-            self.live_context_wake.notify_one();
+            self.notify_live_context_changed();
         }
     }
 
@@ -2451,6 +2454,7 @@ impl Session {
         };
         if activated {
             self.invalidate_staged_snapshots();
+            self.notify_live_context_changed();
         }
         Ok(())
     }
@@ -4682,7 +4686,7 @@ impl Session {
                 .unwrap_or_else(|p| p.into_inner());
             self.set_status(update);
         }
-        self.live_context_wake.notify_one();
+        self.notify_live_context_changed();
     }
 
     /// Publishes only a non-regressing authenticated server vault observation.
@@ -4706,8 +4710,8 @@ impl Session {
         }
         if updated {
             self.invalidate_staged_snapshots();
+            self.notify_live_context_changed();
         }
-        self.live_context_wake.notify_one();
     }
 
     /// A verified older profile must not clear a mismatch from a newer observation.
@@ -4738,7 +4742,7 @@ impl Session {
         };
         if changed {
             self.invalidate_staged_snapshots();
-            self.live_context_wake.notify_one();
+            self.notify_live_context_changed();
         }
     }
 }

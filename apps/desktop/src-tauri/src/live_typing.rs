@@ -1109,6 +1109,9 @@ impl TypingActor {
                 .persist_revoked_devices(&pending.refresh.revoked_device_ids);
             self.session.persist_gateways(&pending.refresh.gateways);
             self.session.notify();
+            if !self.socket_up {
+                self.session.notify_live_context_changed();
+            }
         }
         if pending.superseded {
             self.disable_core();
@@ -1519,6 +1522,7 @@ fn apply_gateway_refresh_now(session: &Session, refresh: &GatewayRefresh) {
         session.persist_revoked_devices(&refresh.revoked_device_ids);
         session.persist_gateways(&refresh.gateways);
         session.notify();
+        session.notify_live_context_changed();
     }
 }
 
@@ -1643,6 +1647,14 @@ async fn request_sharing(session: &Session, enabled: bool) -> bool {
     )
 }
 
+async fn set_typing_sharing_for_session(session: &Session, enabled: bool) -> BridgeResult<()> {
+    if !request_sharing(session, enabled).await {
+        return Err(sharing_failed());
+    }
+    session.notify_live_context_changed();
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn set_typing_sharing(
     window: tauri::WebviewWindow,
@@ -1651,11 +1663,7 @@ pub(crate) async fn set_typing_sharing(
 ) -> BridgeResult<()> {
     crate::require_main_or_composer(window.label())?;
     let session = app_state.require_session().await?;
-    if !request_sharing(&session, enabled).await {
-        return Err(sharing_failed());
-    }
-    session.live_context_wake.notify_one();
-    Ok(())
+    set_typing_sharing_for_session(&session, enabled).await
 }
 
 fn sharing_failed() -> crate::error::BridgeError {
