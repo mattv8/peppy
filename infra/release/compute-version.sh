@@ -131,16 +131,28 @@ case $channel in
     prerelease) version=$base_version-staging.$commits_since; sequence=$commits_since ;;
     dev) version=$base_version-dev.$commits_since; sequence=$commits_since ;;
 esac
+if [[ ! $base_version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || [[ ! $sequence =~ ^(0|[1-9][0-9]*)$ ]] || ((${#sequence} > 3)) || { [[ $channel != stable ]] && ((10#$sequence > 998)); }; then
+    release_die "version cannot be represented by $component" 5
+fi
 IFS=. read -r major minor patch <<EOF
 $base_version
 EOF
-if [[ ! $base_version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
-    ((${#major} > 3 || ${#minor} > 2 || ${#patch} > 2 || ${#sequence} > 3)); then
-    release_die "version cannot be represented by Android/WiX" 5
+if [[ $component == android ]]; then
+    if ! { ((${#major} <= 2 && ${#minor} <= 3 && ${#patch} <= 2)) && ((10#$major <= 20 && 10#$minor <= 999 && 10#$patch <= 99)); }; then
+        release_die "version cannot be represented by Android" 5
+    fi
+    android_version_code=$((10#$major * 100000000 + 10#$minor * 100000 + 10#$patch * 1000 + 10#$sequence))
+else
+    if ! { ((${#major} <= 3 && ${#minor} <= 3 && ${#patch} <= 3)) && ((10#$major <= 255 && 10#$minor <= 255 && 10#$patch <= 999)); }; then
+        release_die "version cannot be represented by Desktop/WiX" 5
+    fi
 fi
-if ((10#$major > 209 || 10#$minor > 99 || 10#$patch > 99)) || { [[ $channel != stable ]] && ((10#$sequence > 998)); }; then release_die "version cannot be represented by Android/WiX" 5; fi
-android_version_code=$((10#$major * 10000000 + 10#$minor * 100000 + 10#$patch * 1000 + 10#$sequence))
-printf 'version=%s\ntag=%s%s\nbase_version=%s\nchannel=%s\nbump=%s\nlast_stable=%s\ncommits_since=%s\nhead_released=%s\nandroid_version_code=%s\nwix_version=%s.%s.%s.%s\n' "$version" "$prefix" "$version" "$base_version" "$channel" "$resolved_bump" "$last_stable" "$commits_since" "$head_released" "$android_version_code" "$major" "$minor" "$patch" "$sequence"
+printf 'version=%s\ntag=%s%s\nbase_version=%s\nchannel=%s\nbump=%s\nlast_stable=%s\ncommits_since=%s\nhead_released=%s\n' "$version" "$prefix" "$version" "$base_version" "$channel" "$resolved_bump" "$last_stable" "$commits_since" "$head_released"
+if [[ $component == desktop ]]; then
+    printf 'wix_version=%s.%s.%s.%s\n' "$major" "$minor" "$patch" "$sequence"
+else
+    printf 'android_version_code=%s\n' "$android_version_code"
+fi
 if [[ $component == android ]]; then
     changed_base=$last_stable
     if [[ $channel != stable ]]; then
