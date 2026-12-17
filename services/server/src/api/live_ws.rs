@@ -360,6 +360,7 @@ pub(in crate::api) async fn live_session(
     mut readiness: tokio::sync::watch::Receiver<bool>,
     lifetime: LiveSessionLifetime,
 ) {
+    let _connection = peppy_apm::connection();
     let LiveSessionLifetime {
         lease,
         mut shutdown,
@@ -985,7 +986,11 @@ pub(in crate::api) async fn live_send(
         _ = cancellation.changed() => LiveWait::Cancelled,
         _ = wait_for_shutdown(shutdown) => LiveWait::Cancelled,
         _ = readiness.changed() => LiveWait::Unavailable,
-        result = tokio::time::timeout(remaining, socket.send(message)) => {
+        result = peppy_apm::child(
+            peppy_apm::Operation::WsMessage,
+            tokio::time::timeout(remaining, socket.send(message)),
+            |result| if matches!(result, Ok(Ok(()))) { peppy_apm::Outcome::Ok } else { peppy_apm::Outcome::Error },
+        ) => {
             if matches!(result, Ok(Ok(()))) { LiveWait::Complete } else { LiveWait::Unavailable }
         },
     }

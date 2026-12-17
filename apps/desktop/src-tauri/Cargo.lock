@@ -4196,6 +4196,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "peppy-apm"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rand 0.10.3",
+ "reqwest 0.12.28",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "peppy-client-core"
 version = "0.1.0"
 dependencies = [
@@ -4483,6 +4494,7 @@ dependencies = [
  "ipnet",
  "libc",
  "libsodium-rs",
+ "peppy-apm",
  "peppy-crypto",
  "peppy-domain",
  "peppy-egress-policy",

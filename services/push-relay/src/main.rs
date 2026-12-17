@@ -96,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         sqlx::migrate!().run(&pool).await?;
         return Ok(());
     }
+    peppy_apm::init(peppy_apm::Service::Relay);
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     let provider: Arc<dyn peppy_push_relay::PushProvider> = if selection == "unconfigured" {
         Arc::new(peppy_push_relay::UnconfiguredProvider)

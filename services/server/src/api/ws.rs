@@ -316,6 +316,7 @@ pub(in crate::api) async fn ws_session(
     lease: Option<crate::serving::ConnectionLease>,
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
+    let _connection = peppy_apm::connection();
     ws_session_inner(socket, state, principal, channels, shutdown).await;
     drop(lease);
 }
@@ -659,7 +660,19 @@ pub(in crate::api) async fn send_frame(
     frame: String,
     timeout: Duration,
 ) -> Result<(), WsStop> {
-    match tokio::time::timeout(timeout, socket.send(Message::Text(frame.into()))).await {
+    match peppy_apm::child(
+        peppy_apm::Operation::WsMessage,
+        tokio::time::timeout(timeout, socket.send(Message::Text(frame.into()))),
+        |result| {
+            if matches!(result, Ok(Ok(()))) {
+                peppy_apm::Outcome::Ok
+            } else {
+                peppy_apm::Outcome::Error
+            }
+        },
+    )
+    .await
+    {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(WsStop::Disconnected),
         Err(_) => Err(WsStop::Backpressure),

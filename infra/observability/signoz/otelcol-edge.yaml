@@ -177,6 +177,12 @@ processors:
           - set(resource.attributes["client.platform"], "server") where resource.attributes["client.platform"] == nil or not IsString(resource.attributes["client.platform"]) or not IsMatch(resource.attributes["client.platform"], "^(desktop|web|android|ios|server)$")
           - set(resource.attributes["diagnostics.ingest_kind"], "continuous")
 
+      # SigNoz persists datapoint labels independently from resource attributes.
+      # Reserve the private dashboard selector, including normalized spellings.
+      - context: datapoint
+        statements:
+          - delete_matching_keys(attributes, "^apm[^a-zA-Z0-9]source$")
+
   redaction/authenticated:
     allow_all_keys: true
     blocked_values:

@@ -278,6 +278,9 @@ check_collector_invariants() {
     assert_block_contains "$edge" 'filter/authenticated_reserved_metrics:' 'host[^a-z0-9]name|os[^a-z0-9]type|ingest[^a-z0-9]tenant|container[^a-z0-9]'
     assert_block_contains "$edge" 'metrics/authenticated:' 'filter/authenticated_reserved_metrics'
     assert_processor_order "$edge" 'metrics/authenticated:' 'memory_limiter' 'filter/authenticated_reserved_metrics'
+    assert_processor_order "$edge" 'metrics/authenticated:' 'filter/authenticated_reserved_metrics' 'transform/authenticated_metrics'
+    assert_block_contains "$edge" 'transform/authenticated_metrics:' '- context: datapoint'
+    assert_block_contains "$edge" 'transform/authenticated_metrics:' 'delete_matching_keys(attributes, "^apm[^a-zA-Z0-9]source$")'
 
     info "collector invariants hold"
 }
