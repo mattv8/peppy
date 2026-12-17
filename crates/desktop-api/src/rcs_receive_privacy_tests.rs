@@ -489,6 +489,7 @@ fn read_status_preserves_outgoing_ordering_time_without_leaking_identity() {
     message.payload.sent_at_ms = None;
     message.payload.ordered_at_ms = Some(1_700_000_000_000);
     message.status_at_ms = Some(1_700_000_001_000);
+    message.send_state = Some(peppy_client_core::SendState::Delivered);
     fixture
         .client
         .apply_rcs_projected_status(
@@ -508,5 +509,9 @@ fn read_status_preserves_outgoing_ordering_time_without_leaking_identity() {
     assert_eq!(view.status, Some(MessageStatus::Read));
     assert_eq!(view.status_at, None);
     assert_eq!(view.ordered_at.as_deref(), Some("1700000000000"));
+    assert_eq!(
+        serde_json::to_value(&view).unwrap()["timeFallback"],
+        serde_json::json!({"at": "1700000001000", "kind": "delivered"})
+    );
     assert_no_sentinels("outgoing read", &serde_json::to_value(view).unwrap());
 }

@@ -38,6 +38,20 @@ describe("RcsMessageMeta", () => {
     expect(document.querySelector('[data-message-route-hint="no-flag"]')).toHaveAttribute("data-hint", "failed");
   });
 
+  it("exposes the read tooltip and screen-reader suffix without splitting the visible label", () => {
+    const { rerender, container } = render(<RcsMessageMeta messageId="read-fallback" status="read" statusLabel="Read" readTitle="Read; sent time shown because read time is unavailable" readSrDetail=", sent time shown because read time is unavailable" />);
+    const status = container.querySelector('[data-message-read="read-fallback"]');
+    expect(status).toHaveAttribute("title", "Read; sent time shown because read time is unavailable");
+    expect(status?.querySelector(".sr-only")).toHaveTextContent(", sent time shown because read time is unavailable");
+    expect(status?.firstChild?.nodeName).toBe("svg");
+    expect(status).toHaveTextContent("Read, sent time shown because read time is unavailable");
+
+    rerender(<RcsMessageMeta messageId="read-plain" status="read" statusLabel="Read" />);
+    const plain = container.querySelector('[data-message-read="read-plain"]');
+    expect(plain).not.toHaveAttribute("title");
+    expect(plain?.querySelector(".sr-only")).toBeNull();
+  });
+
   it("renders nothing for a status it does not know", () => {
     const { container } = render(<RcsMessageMeta messageId="future" status={"future-state" as MessageStatus} statusLabel="Future" />);
     expect(container).toBeEmptyDOMElement();

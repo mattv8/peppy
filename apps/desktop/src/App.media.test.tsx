@@ -338,7 +338,7 @@ describe("App media wiring", () => {
     expect(imageRow.querySelector("[data-message-read]")).toBeNull();
     expect(imageRow.querySelector("time")).toBeNull();
     const imageArticle = document.querySelector('article[data-media-message-content="image"]');
-    expect(imageArticle).toHaveAttribute("title", "Read");
+    expect(imageArticle).toHaveAttribute("title", "Read; time unavailable");
     expect(imageArticle).not.toHaveAttribute("title", formatDateTime("1788434460000")!);
     const textRow = document.querySelector('[data-message-row="text"]')!;
     expect(textRow.querySelector("[data-message-read]")).toHaveTextContent("Read");
@@ -346,6 +346,24 @@ describe("App media wiring", () => {
     const delivered = document.querySelector('[data-message-row="delivered"]')!;
     expect(delivered.querySelector("time")).toHaveTextContent(formatDateTime("1788434520000")!);
     expect(delivered.querySelector('[aria-label="Delivery confirmed"]')).toBeInTheDocument();
+  });
+
+  it("consolidates fallback read times across image and text rows", async () => {
+    const sentImage = { ...image("sent-image"), rcsSendStatus: "sent" as const };
+    currentSnapshot = snapshot([
+      { ...message("image", sentImage), sender: "self", transport: "rcs", timestamp: "", status: "read", timeFallback: { at: "1788434460000", kind: "received-by-phone" } },
+      { ...message("text", sentImage), sender: "self", transport: "rcs", body: "Fallback text", attachments: [], timestamp: "", status: "read", timeFallback: { at: "1788434490000", kind: "delivered" } },
+    ]);
+    render(<App />);
+    await screen.findByText("Fallback text");
+    const imageRow = document.querySelector('[data-message-row="image"]')!;
+    expect(imageRow.querySelector("time")).toBeNull();
+    expect(imageRow.querySelector("[data-message-read]")).toBeNull();
+    expect(document.querySelector('article[data-media-message-content="image"]')).toHaveAttribute("title", `${formatDateTime("1788434460000")}, Read; time received by phone shown because read time is unavailable`);
+    const textRow = document.querySelector('[data-message-row="text"]')!;
+    const read = textRow.querySelector("[data-message-read]")!;
+    expect(read).toHaveAttribute("title", "Read; delivery time shown because read time is unavailable");
+    expect(textRow.querySelector("time")!.compareDocumentPosition(read) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 
   it("consolidates matching outgoing media statuses and timestamps onto the final slide", async () => {

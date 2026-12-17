@@ -278,6 +278,7 @@ pub fn network_message_view(view: &NetworkMessageView) -> MessageView {
         ordered_at: None,
         status,
         status_at: None,
+        time_fallback: None,
         group_hint: None,
         attachments: view
             .attachments

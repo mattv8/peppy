@@ -79,7 +79,7 @@ describe("RCS outgoing message states", () => {
       ]);
       expect(await meta("first")).toBeNull();
       const first = document.querySelector('[data-message-row="first"]')!;
-      expect(first.querySelector("article")).toHaveAttribute("title", "Read");
+      expect(first.querySelector("article")).toHaveAttribute("title", "Read; time unavailable");
       expect(first.querySelector("article")).not.toHaveAttribute("title", formatDateTime(SENT_AT)!);
       expect(first.querySelector("time")).toBeNull();
       expect((await meta("last"))!.querySelector("[data-message-read]")).toHaveTextContent("Read");
@@ -104,7 +104,7 @@ describe("RCS outgoing message states", () => {
         message("third", { timestamp: "", status: "delivery-confirmed", statusAt: READ_AT, orderedAt: READ_AT }),
       ]);
       expect(await meta("first")).toBeNull();
-      expect(document.querySelector('[data-message-row="first"] article')).toHaveAttribute("title", "Read");
+      expect(document.querySelector('[data-message-row="first"] article')).toHaveAttribute("title", "Read; time unavailable");
       expect((await meta("second"))!.querySelector("[data-message-read]")).toHaveTextContent("Read");
       const third = await meta("third");
       expect(third!.querySelector('[aria-label="Delivery confirmed"]')).toBeInTheDocument();
@@ -128,6 +128,7 @@ describe("RCS outgoing message states", () => {
       const meta = renderMessages([message("read", { timestamp: "", status: "read", statusAt: undefined, orderedAt: SENT_AT })]);
       const element = await meta("read");
       expect(element!.querySelector("[data-message-read]")).toHaveTextContent("Read");
+      expect(element!.querySelector("[data-message-read]")).toHaveAttribute("title", "Read; time unavailable");
       const row = document.querySelector('[data-message-row="read"]')!;
       expect(row.querySelector("time")).toBeNull();
       expect(row).not.toHaveTextContent(formatDateTime(SENT_AT)!);
@@ -141,9 +142,13 @@ describe("RCS outgoing message states", () => {
       ]);
       expect(await meta("first")).toBeNull();
       const bubble = document.querySelector('[data-message-row="first"] article');
-      expect(bubble).toHaveAttribute("title", "Read");
+      expect(bubble).toHaveAttribute("title", `${formatDateTime(SENT_AT)}, Read; sent time shown because read time is unavailable`);
       expect(bubble!.getAttribute("title")).not.toMatch(/[·✓]/);
-      expect((await meta("last"))!.querySelector("[data-message-read]")).toHaveTextContent("Read");
+      const last = (await meta("last"))!;
+      const read = last.querySelector("[data-message-read]")!;
+      expect(read).toHaveAttribute("title", "Read; sent time shown because read time is unavailable");
+      expect(last.querySelector("time")!.compareDocumentPosition(read) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(last.querySelector(".message-meta-separator")).toBeNull();
     });
 
     it("groups consecutive read labels and status times", async () => {
@@ -158,8 +163,11 @@ describe("RCS outgoing message states", () => {
       expect(row.querySelector("article")).toHaveAttribute("title", `${formatDateTime(READ_AT)}, Read`);
       const last = await meta("last");
       expect(last!.querySelector("[data-message-read]")).toHaveTextContent("Read");
-      expect(last!.querySelector(".message-meta-separator")).toBeInTheDocument();
+      expect(last!.querySelector(".message-meta-separator")).toBeNull();
       expect(last!.querySelector("time")).toHaveTextContent(formatDateTime(READ_AT)!);
+      expect(last!.querySelector("[data-message-read]")).toHaveAttribute("title", "Read");
+      expect(last!.querySelector(".sr-only")).toBeNull();
+      expect(last!.querySelector("time")!.compareDocumentPosition(last!.querySelector("[data-message-read]")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     });
 
     it("keeps delivery confirmed when followed by read", async () => {
@@ -186,6 +194,22 @@ describe("RCS outgoing message states", () => {
       expect(failed).toHaveTextContent("Failed");
       expect(failed!.querySelector('[data-rcs-media-issue-attachment="attachment"]')).toBeInTheDocument();
       expect((await meta("after"))!.querySelector('[aria-label="Delivery confirmed"]')).toBeInTheDocument();
+    });
+
+    it("explains a visible fallback time when a later timeless read hides the earlier read status", async () => {
+      const meta = renderMessages([
+        message("fallback", { status: "read", timestamp: "", statusAt: undefined, orderedAt: SENT_AT, timeFallback: { at: SENT_AT, kind: "delivered" } }),
+        message("timeless", { status: "read", timestamp: "", statusAt: undefined, orderedAt: READ_AT }),
+      ]);
+      const fallback = (await meta("fallback"))!;
+      expect(fallback.querySelector("time")).toHaveTextContent(formatDateTime(SENT_AT)!);
+      expect(fallback.querySelector("[data-message-read]")).toBeNull();
+      const article = document.querySelector('[data-message-row="fallback"] article')!;
+      expect(article).toHaveAttribute("title", "Read; delivery time shown because read time is unavailable");
+      expect(article.getAttribute("title")).not.toContain("Read; read time unavailable");
+      const timeless = (await meta("timeless"))!;
+      expect(timeless.querySelector("time")).toBeNull();
+      expect(timeless.querySelector("[data-message-read]")).toHaveAttribute("title", "Read; time unavailable");
     });
   });
 
@@ -216,22 +240,100 @@ describe("RCS outgoing message states", () => {
     }
   });
 
-  it("renders read as visible text with a separator and the formatted statusAt time", async () => {
+  it("renders read after the formatted statusAt time", async () => {
     const meta = renderMessages([message("read", { status: "read", statusAt: READ_AT })]);
     const element = await meta("read");
     expect(element).toHaveAttribute("data-status", "read");
     expect(element!.querySelector('[data-message-read="read"]')).toHaveTextContent("Read");
-    expect(element!.querySelector(".message-meta-separator")).toBeInTheDocument();
+    expect(element!.querySelector(".message-meta-separator")).toBeNull();
     expect(element!.querySelector("time")).toHaveTextContent(formatDateTime(READ_AT)!);
     expect(element!.querySelector("time")).not.toHaveTextContent(formatDateTime(SENT_AT)!);
+    expect(element!.querySelector("[data-message-read]")).toHaveAttribute("title", "Read");
+    expect(element!.querySelector(".sr-only")).toBeNull();
+    expect(element!.querySelector("time")!.compareDocumentPosition(element!.querySelector("[data-message-read]")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 
-  it("never falls back to the sent time for read without a valid statusAt", async () => {
+  it("labels the provider sent time used for read without a valid statusAt", async () => {
     const meta = renderMessages([message("read", { status: "read" })]);
     const element = await meta("read");
     expect(element).toHaveTextContent("Read");
-    expect(element!.querySelector("time")).toBeNull();
-    expect(element).not.toHaveTextContent(formatDateTime(SENT_AT)!);
+    const read = element!.querySelector("[data-message-read]")!;
+    expect(element!.querySelector("time")).toHaveTextContent(formatDateTime(SENT_AT)!);
+    expect(element!.querySelector("time")!.compareDocumentPosition(read) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(element!.querySelector(".message-meta-separator")).toBeNull();
+    expect(read).toHaveAttribute("title", "Read; sent time shown because read time is unavailable");
+    expect(read.querySelector(".sr-only")).toHaveTextContent(", sent time shown because read time is unavailable");
+  });
+
+  it.each([
+    ["sent", "sent time shown because read time is unavailable"],
+    ["delivered", "delivery time shown because read time is unavailable"],
+    ["received-by-phone", "time received by phone shown because read time is unavailable"],
+  ] as const)("labels %s fallback evidence without displaying ordering time", async (kind, clause) => {
+    const meta = renderMessages([message("read", { status: "read", timestamp: "", orderedAt: "1788441660000", timeFallback: { at: SENT_AT, kind } })]);
+    const element = (await meta("read"))!;
+    const read = element.querySelector("[data-message-read]")!;
+    expect(element.querySelector("time")).toHaveTextContent(formatDateTime(SENT_AT)!);
+    expect(element.querySelector("time")!.compareDocumentPosition(read) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(read).toHaveAttribute("title", `Read; ${clause}`);
+    expect(read.querySelector(".sr-only")).toHaveTextContent(`, ${clause}`);
+    expect(element).not.toHaveTextContent(formatDateTime("1788441660000")!);
+  });
+
+  it("keeps fallback reads hours apart separate", async () => {
+    localStorage.setItem("peppy.layout.v1", JSON.stringify({ compactTimestamps: true }));
+    const meta = renderMessages([
+      message("first", { status: "read", timestamp: "", timeFallback: { at: SENT_AT, kind: "sent" } }),
+      message("last", { status: "read", timestamp: "", timeFallback: { at: "1788441660000", kind: "sent" } }),
+    ]);
+    for (const id of ["first", "last"]) {
+      const element = (await meta(id))!;
+      expect(element.querySelector("time")).toBeInTheDocument();
+      expect(element.querySelector("[data-message-read]")).toBeInTheDocument();
+    }
+  });
+
+  it("consolidates nearby fallback reads and describes the hidden time", async () => {
+    localStorage.setItem("peppy.layout.v1", JSON.stringify({ compactTimestamps: true }));
+    const meta = renderMessages([
+      message("first", { status: "read", timestamp: "", timeFallback: { at: SENT_AT, kind: "sent" } }),
+      message("last", { status: "read", timestamp: "", timeFallback: { at: READ_AT, kind: "delivered" } }),
+    ]);
+    expect(await meta("first")).toBeNull();
+    expect(document.querySelector('[data-message-row="first"] article')).toHaveAttribute("title", `${formatDateTime(SENT_AT)}, Read; sent time shown because read time is unavailable`);
+    const last = (await meta("last"))!;
+    expect(last.querySelector("time")).toHaveTextContent(formatDateTime(READ_AT)!);
+    expect(last.querySelector("[data-message-read]")).toHaveAttribute("title", "Read; delivery time shown because read time is unavailable");
+  });
+
+  it("does not consolidate real read evidence with a fallback read", async () => {
+    localStorage.setItem("peppy.layout.v1", JSON.stringify({ compactTimestamps: true }));
+    const meta = renderMessages([
+      message("first", { status: "read", timestamp: "", statusAt: SENT_AT }),
+      message("last", { status: "read", timestamp: "", timeFallback: { at: READ_AT, kind: "sent" } }),
+    ]);
+    expect((await meta("first"))!.querySelector("[data-message-read]")).toBeInTheDocument();
+    expect((await meta("last"))!.querySelector("[data-message-read]")).toBeInTheDocument();
+  });
+
+  it("describes an unavailable read time when a later delivery hides its fallback", async () => {
+    localStorage.setItem("peppy.layout.v1", JSON.stringify({ compactTimestamps: true }));
+    const meta = renderMessages([
+      message("read", { status: "read", timestamp: "", timeFallback: { at: SENT_AT, kind: "sent" } }),
+      message("delivered", { status: "delivery-confirmed", timestamp: "", statusAt: READ_AT }),
+    ]);
+    const read = (await meta("read"))!;
+    expect(read.querySelector("time")).toBeNull();
+    expect(read.querySelector("[data-message-read]")).toHaveAttribute("title", "Read; read time unavailable");
+    expect(read.querySelector(".sr-only")).toHaveTextContent(", read time unavailable");
+  });
+
+  it("uses the provider timestamp for a phone-sent message", async () => {
+    const meta = renderMessages([message("sent", { status: "sent", statusAt: undefined })]);
+    const element = (await meta("sent"))!;
+    expect(element.querySelector("time")).toHaveTextContent(formatDateTime(SENT_AT)!);
+    expect(element.querySelector('[aria-label="Sent"]')).toHaveAttribute("title", "Sent");
+    expect(element).not.toHaveTextContent("Sent");
   });
 
   it("shows a Google-attributed hint for failed-confirmed only when Google reported it", async () => {
@@ -260,6 +362,7 @@ describe("RCS outgoing message states", () => {
   });
 
   it("sets aria-live off on RCS status lines only", async () => {
+    localStorage.setItem("peppy.layout.v1", JSON.stringify({ compactTimestamps: false }));
     const meta = renderMessages([
       message("rcs", { status: "sent" }),
       message("sms", { status: "sent", transport: "sms" }),

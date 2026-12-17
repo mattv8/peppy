@@ -208,6 +208,10 @@ mod tests {
         let mut view = super::redaction_tests::view_with_code();
         view.one_time_code = None;
         view.body = "hello".into();
+        view.time_fallback = Some(peppy_desktop_api::MessageTimeFallbackView {
+            at: "1234".into(),
+            kind: peppy_desktop_api::MessageTimeFallbackKind::Sent,
+        });
         view.sender = MessageSender::Other;
         view.attachments = vec![crate::dto::AttachmentView {
             id: "a1".into(),
@@ -234,6 +238,7 @@ mod tests {
         assert!(!text.contains("secret/"));
         assert!(!text.contains("senderName"));
         assert!(!text.contains("oneTimeCode"));
+        assert!(!text.contains("timeFallback"));
         assert!(!text.contains("gateway"));
         assert_eq!(json["attachments"][0]["name"], "photo.png");
         assert_eq!(json["attachments"][0]["available"], true);
@@ -276,6 +281,7 @@ pub(in crate::plugins) mod redaction_tests {
             ordered_at: None,
             status: None,
             status_at: None,
+            time_fallback: None,
             group_hint: None,
             attachments: Vec::new(),
             transport: None,

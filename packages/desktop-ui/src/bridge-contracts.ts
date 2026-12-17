@@ -36,7 +36,7 @@ export type { ActionResult, InstallPreview, InstallWarning, PermissionDelta, Plu
 import type { GatewayPresence, GatewayView } from "@peppy/generated/gateway";
 export type { GatewayAvailability, GatewayPresence, GatewayView } from "@peppy/generated/gateway";
 import type { AttachmentView, AttachmentState, DraftAttachmentState, MediaMetadataView, MessageStatus, MessageView, RcsAttachmentState, RcsSendStatus, ReactionActorView, ReactionRoute, MessageReactionView, OwnReactionRequestView, SendCancellationView, SendRecoveryKind, SendRecoveryView } from "@peppy/generated/message";
-export type { AttachmentState, AttachmentView, DraftAttachmentState, MediaMetadataView, MessageReactionView, MessageStatus, MessageView, OwnReactionRequestView, RcsAttachmentState, RcsSendStatus, ReactionActorView, ReactionRoute, SendCancellationView, SendRecoveryKind } from "@peppy/generated/message";
+export type { AttachmentState, AttachmentView, DraftAttachmentState, MediaMetadataView, MessageReactionView, MessageStatus, MessageTimeFallbackKind, MessageTimeFallbackView, MessageView, OwnReactionRequestView, RcsAttachmentState, RcsSendStatus, ReactionActorView, ReactionRoute, SendCancellationView, SendRecoveryKind } from "@peppy/generated/message";
 import type { DraftView } from "@peppy/generated/draft";
 export type { DraftConflictView, DraftSyncView } from "@peppy/generated/draft";
 import type { ConversationFolder, ConversationView, HistoryPage } from "@peppy/generated/conversation";

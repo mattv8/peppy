@@ -1932,7 +1932,7 @@ describe("lazy conversation history", () => {
         id: "m-sent-without-status-time",
         sender: "self",
         body: "Sent without a status time",
-        timestamp: "1788435100000",
+        timestamp: "",
         status: "sent",
         statusAt: undefined,
       },
@@ -2026,7 +2026,7 @@ describe("lazy conversation history", () => {
         id: "m-sent-without-status-time",
         sender: "self",
         body: "Sent without a status time",
-        timestamp: "1788435180000",
+        timestamp: "",
         status: "sent",
         statusAt: undefined,
         attachments: [],
@@ -2087,6 +2087,27 @@ describe("lazy conversation history", () => {
     expect(screen.queryByText(/Participants:/)).not.toBeInTheDocument();
     expect(incomingBubble.querySelector('[data-attachment-id="photo-1"]')).toBeInTheDocument();
     expect(document.querySelector('[data-message-id="m-attachment-only"] p')).not.toBeInTheDocument();
+  });
+
+  it("uses the provider timestamp for an outgoing network sent message", async () => {
+    localStorage.setItem("peppy.layout.v1", JSON.stringify({ compactTimestamps: false }));
+    host.conversations[0].messages.push({
+      ...host.conversations[0].messages[0],
+      id: "network-sent-provider-time",
+      sender: "self",
+      body: "Network sent provider time",
+      network: "whatsapp",
+      timestamp: "1788435100000",
+      status: "sent",
+      statusAt: undefined,
+      attachments: [],
+    });
+    render(<App />);
+    await screen.findByText("Network sent provider time");
+    const meta = document.querySelector<HTMLElement>('[data-message-meta="network-sent-provider-time"]')!;
+    expect(meta.querySelector("time")).toHaveTextContent(formatDateTime("1788435100000")!);
+    expect(meta.querySelector('[aria-label="Sent"]')).toHaveAttribute("title", "Sent");
+    expect(meta).not.toHaveTextContent("Sent");
   });
 
   it("uses icon-only progress receipts when their status time is valid", async () => {

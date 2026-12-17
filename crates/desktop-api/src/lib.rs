@@ -77,6 +77,7 @@ mod conversation_contract_goldens {
             ordered_at: None,
             status: None,
             status_at: None,
+            time_fallback: None,
             group_hint: None,
             attachments: vec![],
             transport: None,
@@ -789,6 +790,21 @@ pub enum MediaPreviewUnavailable {
     ThumbnailUnavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessageTimeFallbackKind {
+    Sent,
+    Delivered,
+    ReceivedByPhone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageTimeFallbackView {
+    pub at: String,
+    pub kind: MessageTimeFallbackKind,
+}
+
 #[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageView {
@@ -821,6 +837,11 @@ pub struct MessageView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub status_at: Option<String>,
+    /// Prior gateway timestamp when `status_at` was cleared on `Read` and `timestamp` is empty.
+    /// Preserves the provenance (`sent`, `delivered`, `received-by-phone`) without reusing `status_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub time_fallback: Option<MessageTimeFallbackView>,
     /// Group refusal or outcome the message view shows (see `group_hint`).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1395,6 +1416,7 @@ pub fn message_view(message: &Message, attachments: Vec<AttachmentView>) -> Mess
         ordered_at,
         status: message.send_state.map(send_state_label),
         status_at: positive_ms_to_decimal(message.status_at_ms),
+        time_fallback: None,
         group_hint: message.send_refusal.and_then(group_hint),
         attachments,
         transport: match message.payload.transport {
