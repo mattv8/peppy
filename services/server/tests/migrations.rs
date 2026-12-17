@@ -3,7 +3,7 @@ use std::env;
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-const UP: [&str; 39] = [
+const UP: [&str; 40] = [
     include_str!("../migrations/0001_foundation.sql"),
     include_str!("../migrations/0002_messaging.sql"),
     include_str!("../migrations/0003_pairing_proofs.sql"),
@@ -43,9 +43,10 @@ const UP: [&str; 39] = [
     include_str!("../migrations/0037_mcp_oauth_provisional.sql"),
     include_str!("../migrations/0038_connectors.sql"),
     include_str!("../migrations/0039_publisher_pin_retention.sql"),
+    include_str!("../migrations/0040_sync_performance_indexes.sql"),
 ];
 
-const DOWN: [&str; 39] = [
+const DOWN: [&str; 40] = [
     include_str!("../migrations/down/0001_foundation.down.sql"),
     include_str!("../migrations/down/0002_messaging.down.sql"),
     include_str!("../migrations/down/0003_pairing_proofs.down.sql"),
@@ -85,6 +86,7 @@ const DOWN: [&str; 39] = [
     include_str!("../migrations/down/0037_mcp_oauth_provisional.down.sql"),
     include_str!("../migrations/down/0038_connectors.down.sql"),
     include_str!("../migrations/down/0039_publisher_pin_retention.down.sql"),
+    include_str!("../migrations/down/0040_sync_performance_indexes.down.sql"),
 ];
 
 #[tokio::test]
@@ -349,6 +351,8 @@ async fn assert_latest_schema(database: &mut PgConnection) {
         .await
     );
     assert!(index_exists(database, "live_ticket_admission_events_created_at_idx").await);
+    assert!(index_exists(database, "compacted_records_command_idx").await);
+    assert!(column_exists(database, "encrypted_records", "wire_flags").await);
     let version: i64 = sqlx::query_scalar(
         "SELECT version FROM membership_versions WHERE vault_id = '00000000-0000-0000-0000-000000000030'",
     )

@@ -19,17 +19,27 @@ pub(in crate::api) async fn snapshot_start(
     authorize(&s, &p, Operation::Export).await?;
     let read = async {
         let mut tx = read_only_snapshot(&s.db, p.vault).await?;
-        let marks = watermarks(&mut tx, p.vault).await?;
-        let row = sqlx::query("SELECT key_epoch,profile_fingerprint FROM vaults WHERE vault_id=$1")
-            .bind(p.vault)
-            .fetch_one(&mut *tx)
-            .await?;
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM encrypted_records WHERE vault_id=$1 AND cursor<=$2",
+        let row = sqlx::query(
+            "SELECT next_cursor,replay_floor_cursor,compaction_generation,key_epoch,profile_fingerprint FROM vaults WHERE vault_id=$1",
         )
         .bind(p.vault)
-        .bind(marks.high_water)
         .fetch_one(&mut *tx)
+        .await?;
+        let marks = Watermarks {
+            high_water: row.get("next_cursor"),
+            replay_floor: row.get("replay_floor_cursor"),
+            compaction_generation: row.get("compaction_generation"),
+        };
+        let count: i64 = peppy_apm::child(
+            peppy_apm::Operation::DbQuery,
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM encrypted_records WHERE vault_id=$1 AND cursor<=$2",
+            )
+            .bind(p.vault)
+            .bind(marks.high_water)
+            .fetch_one(&mut *tx),
+            peppy_apm::Outcome::from_result,
+        )
         .await?;
         let compaction_active: bool = sqlx::query_scalar(ROSTER_FENCED)
             .bind(p.vault)
@@ -38,9 +48,13 @@ pub(in crate::api) async fn snapshot_start(
         tx.commit().await?;
         Ok::<_, sqlx::Error>((marks, row, count, compaction_active))
     };
-    let (marks, row, count, compaction_active) = read
-        .await
-        .map_err(|error| database_unavailable(&error, "snapshot_start"))?;
+    let (marks, row, count, compaction_active) = peppy_apm::child(
+        peppy_apm::Operation::DbTransaction,
+        read,
+        peppy_apm::Outcome::from_result,
+    )
+    .await
+    .map_err(|error| database_unavailable(&error, "snapshot_start"))?;
     // `compaction_supported` means this server stores compaction metadata and
     // fences snapshot pages by generation, so clients always send the fence.
     // Physical deletion is separately gated on every non-revoked device having
@@ -93,39 +107,76 @@ pub(super) async fn snapshot_preamble(
     if after > high_water {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_cursor"));
     }
-    if compaction_generation.is_some() {
-        // Sending the fence is itself the device's declaration that it restarts
-        // a cut when the generation changes.
-        declare_compaction_fence(&state.db, principal.vault, principal.device)
-            .await
-            .map_err(|error| database_unavailable(&error, "snapshot_compaction_declare"))?;
-    }
+    let check_resync = |marks: &Watermarks| -> Option<Resync> {
+        // Pre-compaction clients remain compatible until physical deletion. At
+        // that point a missing generation fails closed instead of returning a
+        // partial fixed-cut import.
+        let generation_changed = compaction_generation
+            .map_or(marks.compaction_generation != 0, |generation| {
+                generation != marks.compaction_generation
+            });
+        if high_water > marks.high_water || generation_changed {
+            Some(Resync {
+                reason: if high_water > marks.high_water {
+                    ResyncReason::CursorAhead
+                } else {
+                    ResyncReason::CompactionGenerationChanged
+                },
+                high_water: marks.high_water,
+                replay_floor: marks.replay_floor,
+            })
+        } else {
+            None
+        }
+    };
     let mut tx = read_only_snapshot(&state.db, principal.vault)
         .await
         .map_err(|error| database_unavailable(&error, operation))?;
-    let marks = watermarks(&mut tx, principal.vault)
-        .await
-        .map_err(|error| database_unavailable(&error, operation))?;
-    // Pre-compaction clients remain compatible until physical deletion. At
-    // that point a missing generation fails closed instead of returning a
-    // partial fixed-cut import.
-    let generation_changed = compaction_generation
-        .map_or(marks.compaction_generation != 0, |generation| {
-            generation != marks.compaction_generation
-        });
-    if high_water > marks.high_water || generation_changed {
+    let row = sqlx::query(
+        "SELECT v.next_cursor,v.replay_floor_cursor,v.compaction_generation,COALESCE(d.compaction_generation_fence,FALSE) AS fenced FROM vaults v LEFT JOIN devices d ON d.vault_id=v.vault_id AND d.device_id=$2 WHERE v.vault_id=$1",
+    )
+    .bind(principal.vault)
+    .bind(principal.device)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| database_unavailable(&error, operation))?;
+    let marks = Watermarks {
+        high_water: row.get("next_cursor"),
+        replay_floor: row.get("replay_floor_cursor"),
+        compaction_generation: row.get("compaction_generation"),
+    };
+    let fenced: bool = row.get("fenced");
+    if compaction_generation.is_some() && !fenced {
+        // Commit the read-only snapshot before acquiring a write transaction
+        // so we never hold two pool connections simultaneously. Sending the
+        // fence is itself the device's declaration that it restarts a cut when
+        // the generation changes.
         tx.commit()
             .await
             .map_err(|error| database_unavailable(&error, operation))?;
-        return Ok(Err(Resync {
-            reason: if high_water > marks.high_water {
-                ResyncReason::CursorAhead
-            } else {
-                ResyncReason::CompactionGenerationChanged
-            },
-            high_water: marks.high_water,
-            replay_floor: marks.replay_floor,
-        }));
+        declare_compaction_fence(&state.db, principal.vault, principal.device)
+            .await
+            .map_err(|error| database_unavailable(&error, "snapshot_compaction_declare"))?;
+        if let Some(resync) = check_resync(&marks) {
+            return Ok(Err(resync));
+        }
+        tx = read_only_snapshot(&state.db, principal.vault)
+            .await
+            .map_err(|error| database_unavailable(&error, operation))?;
+        let marks = watermarks(&mut tx, principal.vault)
+            .await
+            .map_err(|error| database_unavailable(&error, operation))?;
+        if let Some(resync) = check_resync(&marks) {
+            tx.commit()
+                .await
+                .map_err(|error| database_unavailable(&error, operation))?;
+            return Ok(Err(resync));
+        }
+    } else if let Some(resync) = check_resync(&marks) {
+        tx.commit()
+            .await
+            .map_err(|error| database_unavailable(&error, operation))?;
+        return Ok(Err(resync));
     }
     Ok(Ok((
         SnapshotPageRequest {
@@ -201,20 +252,27 @@ pub(super) async fn fetch_manifest(
     upper: i64,
     limit: i64,
 ) -> Result<(Vec<SnapshotManifestEntry>, Option<i64>), sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT cursor, cipher_digest,
-                COALESCE(jsonb_typeof(envelope->'compaction') <> 'null', FALSE) AS has_compaction,
-                COALESCE(jsonb_typeof(envelope->'origin_tag') <> 'null', FALSE) AS has_origin_tag
+    const _: () = assert!(WIRE_FLAG_COMPACTION == 1 && WIRE_FLAG_ORIGIN_TAG == 2);
+    let rows = peppy_apm::child(
+        peppy_apm::Operation::DbQuery,
+        sqlx::query(
+            "SELECT cursor, cipher_digest,
+                CASE WHEN wire_flags IS NOT NULL THEN (wire_flags & 1) <> 0
+                     ELSE COALESCE(jsonb_typeof(envelope->'compaction') <> 'null', FALSE) END AS has_compaction,
+                CASE WHEN wire_flags IS NOT NULL THEN (wire_flags & 2) <> 0
+                     ELSE COALESCE(jsonb_typeof(envelope->'origin_tag') <> 'null', FALSE) END AS has_origin_tag
          FROM encrypted_records
          WHERE vault_id=$1 AND cursor>$2 AND cursor<=$3
          ORDER BY cursor
          LIMIT $4",
+        )
+        .bind(vault)
+        .bind(after)
+        .bind(upper)
+        .bind(limit)
+        .fetch_all(&mut **tx),
+        peppy_apm::Outcome::from_result,
     )
-    .bind(vault)
-    .bind(after)
-    .bind(upper)
-    .bind(limit)
-    .fetch_all(&mut **tx)
     .await?;
     let last = rows.last().map(|row| row.get::<i64, _>("cursor"));
     let entries = rows
