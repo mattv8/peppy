@@ -8,8 +8,9 @@ use std::{
 
 use futures_util::StreamExt;
 use peppy_client_core::{
-    CipherObject, Client, CommandId, Cursor, DeviceId, PermitDecision, RawSnapshotRecord,
-    SendResult, SnapshotPurpose,
+    AttachmentId, CipherObject, Client, CommandId, Cursor, DeviceId, MAX_REPLAY_PAGE,
+    MAX_SNAPSHOT_MANIFEST_PAGE, MAX_SNAPSHOT_PAGE_BYTES, PermitDecision, RawReplayRecord,
+    RawSnapshotRecord, SendResult, SnapshotManifestEntry, SnapshotProgress, SnapshotPurpose,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -271,6 +272,47 @@ pub async fn sync_http_with_transport(
         .applied)
 }
 
+async fn blocking_core_result<T: Send + 'static>(
+    client: &Client,
+    f: impl FnOnce(Client) -> Result<T, peppy_client_core::Error> + Send + 'static,
+) -> Result<Result<T, peppy_client_core::Error>, SimulatorError> {
+    let client = client.clone();
+    tokio::task::spawn_blocking(move || f(client))
+        .await
+        .map_err(|_| SimulatorError::Core)
+}
+
+async fn blocking_core<T: Send + 'static>(
+    client: &Client,
+    f: impl FnOnce(Client) -> Result<T, peppy_client_core::Error> + Send + 'static,
+) -> Result<T, SimulatorError> {
+    blocking_core_result(client, f)
+        .await?
+        .map_err(|_| SimulatorError::Core)
+}
+
+fn ingest_raw_records(
+    client: &Client,
+    records: &[RawReplayRecord],
+) -> Result<(), peppy_client_core::Error> {
+    let mut start = 0;
+    while start < records.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < records.len() && end - start < MAX_REPLAY_PAGE {
+            let next_bytes = bytes.saturating_add(records[end].envelope_json.len());
+            if end > start && next_bytes > MAX_SNAPSHOT_PAGE_BYTES {
+                break;
+            }
+            bytes = next_bytes;
+            end += 1;
+        }
+        client.ingest_raw_batch(&records[start..end])?;
+        start = end;
+    }
+    Ok(())
+}
+
 /// The private-transport counterpart to [`sync_http_report`].
 pub async fn sync_http_with_transport_report(
     client: &Client,
@@ -279,7 +321,7 @@ pub async fn sync_http_with_transport_report(
 ) -> Result<SyncReport, SimulatorError> {
     let api_origin = transport.origin();
     let http = transport.client();
-    let after = client.receive_cursor().map_err(|_| SimulatorError::Core)?.0;
+    let after = blocking_core(client, |c| c.receive_cursor()).await?.0;
     let response = http
         .get(format!("{api_origin}/v1/events?after={after}&limit=100"))
         .bearer_auth(token)
@@ -296,17 +338,23 @@ pub async fn sync_http_with_transport_report(
     let events = response["events"]
         .as_array()
         .ok_or(SimulatorError::Response)?;
-    for item in events {
-        let (cursor, envelope_json) = raw_replay_record(item)?;
-        client
-            .ingest_raw(&envelope_json, cursor)
-            .map_err(|_| SimulatorError::Core)?;
+    let records: Vec<RawReplayRecord> = events
+        .iter()
+        .map(|item| {
+            let (cursor, envelope_json) = raw_replay_record(item)?;
+            Ok(RawReplayRecord {
+                cursor,
+                envelope_json,
+            })
+        })
+        .collect::<Result<_, SimulatorError>>()?;
+    if !records.is_empty() {
+        blocking_core(client, move |c| ingest_raw_records(&c, &records)).await?;
     }
     let replay_backlog = replay_backlog(&response)?;
-    let applied = client
-        .apply_pending(100)
-        .map_err(|_| SimulatorError::Core)
-        .map(|x| x.applied)?;
+    let applied = blocking_core(client, |c| c.apply_pending(100))
+        .await?
+        .applied;
     Ok(SyncReport {
         applied,
         replay_backlog,
@@ -427,6 +475,237 @@ pub async fn bootstrap_snapshot(
     import_snapshot(client, &transport, token, Some(own_device_id)).await
 }
 
+enum ManifestCutError {
+    Fallback,
+    Fatal(SimulatorError),
+}
+
+fn parse_manifest_cursor(value: &str) -> Option<Cursor> {
+    if value.is_empty() || value.bytes().any(|byte| !byte.is_ascii_digit()) {
+        return None;
+    }
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|cursor| *cursor >= 1 && *cursor <= i64::MAX as u64 && cursor.to_string() == value)
+        .map(Cursor)
+}
+
+fn lower_hex_digest(text: &str) -> Option<[u8; 32]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let mut digest = [0_u8; 32];
+    for (index, out) in digest.iter_mut().enumerate() {
+        *out = (nibble(bytes[2 * index])? << 4) | nibble(bytes[2 * index + 1])?;
+    }
+    Some(digest)
+}
+
+fn parse_manifest_entries(entries: &[serde_json::Value]) -> Option<Vec<SnapshotManifestEntry>> {
+    entries
+        .iter()
+        .map(|item| {
+            let cursor = parse_manifest_cursor(item["cursor"].as_str()?)?;
+            let digest = lower_hex_digest(item["digest"].as_str()?)?;
+            let flags = u8::try_from(item["flags"].as_u64()?).ok()?;
+            if flags > 0b11 {
+                return None;
+            }
+            Some(SnapshotManifestEntry {
+                cursor,
+                digest,
+                has_compaction: flags & 1 != 0,
+                has_origin_tag: flags & 2 != 0,
+            })
+        })
+        .collect()
+}
+
+fn parse_snapshot_records(
+    records: &[serde_json::Value],
+) -> Result<Vec<RawSnapshotRecord>, SimulatorError> {
+    // Keep canonical raw JSON for C5: malformed/oversize records must be staged and
+    // quarantined during drain, never discarded by host-side envelope parsing.
+    records
+        .iter()
+        .map(|row| {
+            Ok(RawSnapshotRecord {
+                cursor: Cursor(
+                    row["cursor"]
+                        .as_str()
+                        .ok_or(SimulatorError::Response)?
+                        .parse()
+                        .map_err(|_| SimulatorError::Response)?,
+                ),
+                envelope_json: serde_json::to_vec(&row["envelope"])
+                    .map_err(|_| SimulatorError::Response)?,
+            })
+        })
+        .collect()
+}
+
+async fn import_snapshot_manifest(
+    client: &Client,
+    transport: &HttpTransport,
+    token: &str,
+    high_water: Cursor,
+    count: u64,
+    compaction_generation: Option<u64>,
+) -> Result<SnapshotProgress, ManifestCutError> {
+    let api_origin = transport.origin();
+    let http = transport.client();
+    let mut progress = blocking_core(client, move |c| {
+        c.begin_snapshot_with_manifest(high_water, count, compaction_generation)
+    })
+    .await
+    .map_err(|_| ManifestCutError::Fallback)?;
+
+    while progress.received_records < count {
+        let compaction_param = progress
+            .server_compaction_generation
+            .map(|generation| format!("&compaction_generation={generation}"))
+            .unwrap_or_default();
+        let response = http
+            .get(format!(
+                "{api_origin}/v1/snapshot/manifest?high_water={}&after={}&limit={MAX_SNAPSHOT_MANIFEST_PAGE}{compaction_param}",
+                high_water.0, progress.last_cursor.0,
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| ManifestCutError::Fatal(SimulatorError::Http))?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::CONFLICT
+        ) {
+            return Err(ManifestCutError::Fatal(SimulatorError::Http));
+        }
+        if !response.status().is_success() {
+            return Err(ManifestCutError::Fallback);
+        }
+        let page = read_bounded_json_body(response)
+            .await
+            .map_err(|error| match error {
+                SimulatorError::Http => ManifestCutError::Fatal(SimulatorError::Http),
+                _ => ManifestCutError::Fallback,
+            })?;
+        let Some(entries) = page["entries"]
+            .as_array()
+            .filter(|entries| !entries.is_empty())
+            .and_then(|entries| parse_manifest_entries(entries))
+        else {
+            return Err(ManifestCutError::Fallback);
+        };
+        let generation = progress.generation;
+        let manifest = blocking_core(client, move |c| {
+            c.append_snapshot_manifest(generation, &entries)
+        })
+        .await
+        .map_err(|_| ManifestCutError::Fallback)?;
+        progress = manifest.progress;
+        let mut remaining = manifest.missing as usize;
+        while remaining > 0 {
+            let limit = remaining.min(200);
+            let compaction_param = progress
+                .server_compaction_generation
+                .map(|generation| format!("&compaction_generation={generation}"))
+                .unwrap_or_default();
+            let page = read_bounded_json(
+                http.get(format!(
+                    "{api_origin}/v1/snapshot/records?high_water={}&after={}&limit={limit}{compaction_param}",
+                    high_water.0, progress.last_cursor.0,
+                ))
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|_| ManifestCutError::Fatal(SimulatorError::Http))?,
+            )
+            .await
+            .map_err(ManifestCutError::Fatal)?;
+            let records = page["records"]
+                .as_array()
+                .ok_or(ManifestCutError::Fatal(SimulatorError::Response))?;
+            if records.is_empty() {
+                return Err(ManifestCutError::Fatal(SimulatorError::Response));
+            }
+            let parsed = parse_snapshot_records(records).map_err(ManifestCutError::Fatal)?;
+            let batch_len = parsed.len();
+            let generation = progress.generation;
+            progress = blocking_core(client, move |c| {
+                c.append_snapshot_raw_page(generation, &parsed)
+            })
+            .await
+            .map_err(ManifestCutError::Fatal)?;
+            remaining = remaining.saturating_sub(batch_len);
+        }
+    }
+    Ok(progress)
+}
+
+async fn import_snapshot_records(
+    client: &Client,
+    transport: &HttpTransport,
+    token: &str,
+    high_water: Cursor,
+    count: u64,
+    compaction_generation: Option<u64>,
+    reject_producer: Option<DeviceId>,
+) -> Result<SnapshotProgress, SimulatorError> {
+    let api_origin = transport.origin();
+    let http = transport.client();
+    let mut progress = blocking_core(client, move |c| {
+        c.begin_snapshot_with_compaction(
+            high_water,
+            count,
+            SnapshotPurpose::Resync,
+            compaction_generation,
+        )
+    })
+    .await?;
+    let mut after = 0_u64;
+    while progress.received_records < count {
+        let page = read_bounded_json(
+            http.get(format!(
+                "{api_origin}/v1/snapshot/records?high_water={}&after={after}&limit=200{}",
+                high_water.0,
+                progress
+                    .server_compaction_generation
+                    .map(|generation| format!("&compaction_generation={generation}"))
+                    .unwrap_or_default(),
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| SimulatorError::Http)?,
+        )
+        .await?;
+        let records = page["records"].as_array().ok_or(SimulatorError::Response)?;
+        if records.is_empty() {
+            return Err(SimulatorError::Response);
+        }
+        if reject_producer.is_some_and(|device_id| snapshot_page_has_producer(records, device_id)) {
+            return Err(SimulatorError::FreshPairingRequired);
+        }
+        let parsed = parse_snapshot_records(records)?;
+        after = parsed.last().ok_or(SimulatorError::Response)?.cursor.0;
+        let generation = progress.generation;
+        progress = blocking_core(client, move |c| {
+            c.append_snapshot_raw_page(generation, &parsed)
+        })
+        .await?;
+    }
+    Ok(progress)
+}
+
 async fn import_snapshot(
     client: &Client,
     transport: &HttpTransport,
@@ -469,68 +748,54 @@ async fn import_snapshot(
         }
         _ => return Err(SimulatorError::Response),
     };
+    let manifest_supported = match snapshot.get("manifest_supported") {
+        None | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        _ => return Err(SimulatorError::Response),
+    };
     // A 409 may arrive after a prior snapshot was published but before it fully drained. Core
     // deliberately rejects replacing that generation, so finish its bounded drain first.
     let applied = drain_published_snapshot(client).await?;
-    let mut progress = client
-        .begin_snapshot_with_compaction(
+    let progress = if manifest_supported && reject_producer.is_none() {
+        match import_snapshot_manifest(
+            client,
+            transport,
+            token,
             high_water,
             count,
-            SnapshotPurpose::Resync,
             compaction_generation,
         )
-        .map_err(|_| SimulatorError::Core)?;
-    let mut after = 0_u64;
-    while progress.received_records < count {
-        let page = read_bounded_json(
-            http.get(format!(
-                "{api_origin}/v1/snapshot/records?high_water={}&after={after}&limit=200{}",
-                high_water.0,
-                progress
-                    .server_compaction_generation
-                    .map(|generation| format!("&compaction_generation={generation}"))
-                    .unwrap_or_default(),
-            ))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|_| SimulatorError::Http)?,
+        .await
+        {
+            Ok(progress) => progress,
+            Err(ManifestCutError::Fallback) => {
+                import_snapshot_records(
+                    client,
+                    transport,
+                    token,
+                    high_water,
+                    count,
+                    compaction_generation,
+                    reject_producer,
+                )
+                .await?
+            }
+            Err(ManifestCutError::Fatal(error)) => return Err(error),
+        }
+    } else {
+        import_snapshot_records(
+            client,
+            transport,
+            token,
+            high_water,
+            count,
+            compaction_generation,
+            reject_producer,
         )
-        .await?;
-        let records = page["records"].as_array().ok_or(SimulatorError::Response)?;
-        if records.is_empty() {
-            return Err(SimulatorError::Response);
-        }
-        if reject_producer.is_some_and(|device_id| snapshot_page_has_producer(records, device_id)) {
-            return Err(SimulatorError::FreshPairingRequired);
-        }
-        // Keep canonical raw JSON for C5: malformed/oversize records must be staged and
-        // quarantined during drain, never discarded by host-side envelope parsing.
-        let parsed: Result<Vec<_>, _> = records
-            .iter()
-            .map(|row| {
-                Ok(RawSnapshotRecord {
-                    cursor: Cursor(
-                        row["cursor"]
-                            .as_str()
-                            .ok_or(SimulatorError::Response)?
-                            .parse()
-                            .map_err(|_| SimulatorError::Response)?,
-                    ),
-                    envelope_json: serde_json::to_vec(&row["envelope"])
-                        .map_err(|_| SimulatorError::Response)?,
-                })
-            })
-            .collect();
-        let parsed = parsed?;
-        after = parsed.last().ok_or(SimulatorError::Response)?.cursor.0;
-        progress = client
-            .append_snapshot_raw_page(progress.generation, &parsed)
-            .map_err(|_| SimulatorError::Core)?;
-    }
-    client
-        .finish_snapshot(progress.generation)
-        .map_err(|_| SimulatorError::Core)?;
+        .await?
+    };
+    let generation = progress.generation;
+    blocking_core(client, move |c| c.finish_snapshot(generation)).await?;
     applied
         .checked_add(drain_published_snapshot(client).await?)
         .ok_or(SimulatorError::Response)
@@ -539,9 +804,7 @@ async fn import_snapshot(
 async fn drain_published_snapshot(client: &Client) -> Result<usize, SimulatorError> {
     let mut applied = 0_usize;
     loop {
-        let report = client
-            .apply_pending(SNAPSHOT_APPLY_BATCH)
-            .map_err(|_| SimulatorError::Core)?;
+        let report = blocking_core(client, |c| c.apply_pending(SNAPSHOT_APPLY_BATCH)).await?;
         applied = applied
             .checked_add(report.applied)
             .ok_or(SimulatorError::Response)?;
@@ -602,12 +865,11 @@ pub async fn upload_pending_worker_batch_with_transport_retention(
     token: &str,
     retention_protocol: bool,
 ) -> Result<PendingPublicationReport, SimulatorError> {
-    client
-        .seal_pending_batch(OUTBOX_BATCH)
-        .map_err(|_| SimulatorError::Core)?;
-    let pending = client
-        .pending_outbox_batch(OUTBOX_BATCH)
-        .map_err(|_| SimulatorError::Core)?;
+    let pending = blocking_core(client, |c| {
+        c.seal_pending_batch(OUTBOX_BATCH)?;
+        c.pending_outbox_batch(OUTBOX_BATCH)
+    })
+    .await?;
     if pending.is_empty() {
         return Ok(PendingPublicationReport::default());
     }
@@ -638,19 +900,16 @@ pub async fn upload_pending_worker_batch_with_transport_retention(
             return Err(SimulatorError::Http);
         }
         upload_response(response, RejectedEndpoint::Outbox).await?;
-        client
-            .ack_outbox(envelope.envelope_id)
-            .map_err(|_| SimulatorError::Core)?;
+        let envelope_id = envelope.envelope_id;
+        blocking_core(client, move |c| c.ack_outbox(envelope_id)).await?;
     }
     // Seal only one additional record for a later worker pass. This exposes a real eligible
     // continuation without scanning or spinning on envelopes held by media dependencies.
-    client
-        .seal_pending_batch(1)
-        .map_err(|_| SimulatorError::Core)?;
-    let continuation = !client
-        .pending_outbox_batch(1)
-        .map_err(|_| SimulatorError::Core)?
-        .is_empty();
+    let continuation = blocking_core(client, |c| {
+        c.seal_pending_batch(1)?;
+        Ok(!c.pending_outbox_batch(1)?.is_empty())
+    })
+    .await?;
     Ok(PendingPublicationReport {
         uploaded: pending.len(),
         continuation,
@@ -695,7 +954,8 @@ pub async fn upload_media_with_transport_retention(
     token: &str,
     retention_protocol: bool,
 ) -> Result<(), SimulatorError> {
-    for item in client.pending_uploads().map_err(|_| SimulatorError::Core)? {
+    let pending = blocking_core(client, |c| c.pending_uploads()).await?;
+    for item in pending {
         upload_one_media_with_transport_retention(
             client,
             transport,
@@ -836,9 +1096,12 @@ async fn upload_object(
     if crash_after_finalize {
         return Err(UploadAttempt::Failed(SimulatorError::Core));
     }
-    client
-        .mark_attachment_uploaded(item.attachment_id, &known)
-        .map_err(|_| UploadAttempt::Failed(SimulatorError::Core))
+    let attachment_id = item.attachment_id;
+    blocking_core(client, move |c| {
+        c.mark_attachment_uploaded(attachment_id, &known)
+    })
+    .await
+    .map_err(UploadAttempt::Failed)
 }
 
 /// A finalize answer that means the server does not hold stored bytes for this id yet: the
@@ -885,9 +1148,12 @@ async fn reserve_put_finalize(
     let api_origin = transport.origin();
     let http = transport.client();
     let known = item.attachment_id.to_string();
-    let retention = client
-        .attachment_upload_retention(item.attachment_id)
-        .map_err(|_| UploadAttempt::Failed(SimulatorError::Core))?;
+    let attachment_id = item.attachment_id;
+    let retention = blocking_core(client, move |c| {
+        c.attachment_upload_retention(attachment_id)
+    })
+    .await
+    .map_err(UploadAttempt::Failed)?;
     let retention_class = match retention.retention_class {
         peppy_client_core::AttachmentRetentionClass::Protected => "protected",
         peppy_client_core::AttachmentRetentionClass::MessageMedia => "message_media",
@@ -913,9 +1179,10 @@ async fn reserve_put_finalize(
         }
         Err(error) => return Err(error),
     }
-    let path = client
-        .native_cipher_file(item.attachment_id)
-        .map_err(|_| UploadAttempt::Failed(SimulatorError::Core))?;
+    let attachment_id = item.attachment_id;
+    let path = blocking_core(client, move |c| c.native_cipher_file(attachment_id))
+        .await
+        .map_err(UploadAttempt::Failed)?;
     let source = tokio::fs::File::open(path)
         .await
         .map_err(|_| UploadAttempt::Failed(SimulatorError::Io))?;
@@ -1008,6 +1275,30 @@ pub async fn download_media_with_transport(
     token: &str,
     state_dir: &Path,
 ) -> Result<(), SimulatorError> {
+    download_media_with_transport_filtered(client, transport, token, state_dir, |_| true, |_, _| {})
+        .await
+}
+
+/// Installs pending attachment ciphertext for items admitted by `should_attempt`, skipping
+/// download directory setup and cleanup when no runnable downloads exist. Reports each attempted
+/// attachment's outcome through `on_outcome` (`true` on install or storage-policy removal,
+/// `false` on a recoverable download failure).
+pub async fn download_media_with_transport_filtered(
+    client: &Client,
+    transport: &HttpTransport,
+    token: &str,
+    state_dir: &Path,
+    mut should_attempt: impl FnMut(AttachmentId) -> bool,
+    mut on_outcome: impl FnMut(AttachmentId, bool),
+) -> Result<(), SimulatorError> {
+    let runnable: Vec<_> = blocking_core(client, |c| c.pending_downloads())
+        .await?
+        .into_iter()
+        .filter(|item| should_attempt(item.attachment_id))
+        .collect();
+    if runnable.is_empty() {
+        return Ok(());
+    }
     let api_origin = transport.origin();
     let http = transport.client();
     let download_dir = state_dir.join("SIMULATED-downloads");
@@ -1020,10 +1311,7 @@ pub async fn download_media_with_transport(
     }
     remove_stale_download_parts(&download_dir).await?;
     let mut recoverable_failure = false;
-    for item in client
-        .pending_downloads()
-        .map_err(|_| SimulatorError::Core)?
-    {
+    for item in runnable {
         let remote = item
             .remote_object_id
             .as_deref()
@@ -1063,9 +1351,11 @@ pub async fn download_media_with_transport(
                     .await
                     .map_err(|_| SimulatorError::RecoverableAttachmentDownload)?;
                 if body["code"] == "attachment_removed_by_storage_policy" {
-                    client
-                        .report_attachment_removed_by_storage_policy(item.attachment_id)
-                        .map_err(|_| SimulatorError::Core)?;
+                    let attachment_id = item.attachment_id;
+                    blocking_core(client, move |c| {
+                        c.report_attachment_removed_by_storage_policy(attachment_id)
+                    })
+                    .await?;
                     return Ok(());
                 }
                 return Err(SimulatorError::RecoverableAttachmentDownload);
@@ -1090,7 +1380,13 @@ pub async fn download_media_with_transport(
             tokio::io::AsyncWriteExt::flush(&mut output)
                 .await
                 .map_err(|_| SimulatorError::Io)?;
-            match client.install_downloaded_attachment(item.attachment_id, &target) {
+            let attachment_id = item.attachment_id;
+            let install_target = target.clone();
+            match blocking_core_result(client, move |c| {
+                c.install_downloaded_attachment(attachment_id, &install_target)
+            })
+            .await?
+            {
                 Ok(()) => Ok(()),
                 Err(peppy_client_core::Error::InvalidMedia) => {
                     Err(SimulatorError::RecoverableAttachmentDownload)
@@ -1101,7 +1397,11 @@ pub async fn download_media_with_transport(
         .await;
         let _ = tokio::fs::remove_file(&target).await;
         match download {
-            Err(SimulatorError::RecoverableAttachmentDownload) => recoverable_failure = true,
+            Ok(()) => on_outcome(item.attachment_id, true),
+            Err(SimulatorError::RecoverableAttachmentDownload) => {
+                on_outcome(item.attachment_id, false);
+                recoverable_failure = true;
+            }
             result => result?,
         }
     }
@@ -2246,10 +2546,12 @@ mod fake_http_tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn symlinked_download_directory_is_rejected_without_touching_its_target() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
+        let state: Shared = Arc::default();
+        let origin = start_fake(state.clone()).await;
         let temp = TempDir::new().unwrap();
         let external = TempDir::new().unwrap();
         let external_part = external.path().join("x.part");
@@ -2260,11 +2562,35 @@ mod fake_http_tests {
         fs::create_dir(&state_dir).unwrap();
         symlink(external.path(), state_dir.join("SIMULATED-downloads")).unwrap();
         let vault = vault();
-        let client = client(temp.path(), "client", &vault, DeviceId::new());
+        let gateway = client(temp.path(), "gateway", &vault, DeviceId::new());
+        let desktop = client(temp.path(), "client", &vault, DeviceId::new());
+        let source = temp.path().join("incoming.png");
+        fs::write(&source, b"image data").unwrap();
+        let attachment = gateway
+            .prepare_attachment(&source, "image/png", "incoming.png")
+            .unwrap();
+        gateway
+            .capture_incoming_mms(IncomingMms {
+                conversation_id: None,
+                sender_address: "+15555550100".into(),
+                body: "symlink test".into(),
+                recipients: Vec::new(),
+                subject: None,
+                provider_message_id: Some("symlink-test-mms".into()),
+                imported: false,
+                attachment_ids: vec![attachment.attachment_id],
+            })
+            .unwrap();
+        upload_media_with_transport(&gateway, &private_http_transport(&origin).unwrap(), "token")
+            .await
+            .unwrap();
+        upload_pending(&gateway, &origin, "token").await.unwrap();
+        deliver(&desktop, &state, 1);
+        assert_eq!(desktop.pending_downloads().unwrap().len(), 1);
 
         assert!(matches!(
             download_media_with_transport(
-                &client,
+                &desktop,
                 &private_http_transport("http://127.0.0.1:1").unwrap(),
                 "token",
                 &state_dir,
@@ -2277,6 +2603,289 @@ mod fake_http_tests {
             fs::metadata(external.path()).unwrap().permissions().mode(),
             original_permissions
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_pending_downloads_skips_download_directory_setup() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = temp.path().join("state");
+        let vault = vault();
+        let client = client(temp.path(), "client", &vault, DeviceId::new());
+
+        download_media_with_transport(
+            &client,
+            &private_http_transport("http://127.0.0.1:1").unwrap(),
+            "token",
+            &state_dir,
+        )
+        .await
+        .unwrap();
+        assert!(!state_dir.join("SIMULATED-downloads").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_http_batches_replay_ingestion_and_quarantines_malformed_records() {
+        let state: Shared = Arc::default();
+        let origin = start_fake(state.clone()).await;
+        let temp = TempDir::new().unwrap();
+        let vault = vault();
+        let gateway = client(temp.path(), "gateway", &vault, DeviceId::new());
+        let desktop = client(temp.path(), "desktop", &vault, DeviceId::new());
+
+        for index in 0..3 {
+            gateway
+                .capture_incoming_mms(IncomingMms {
+                    conversation_id: None,
+                    sender_address: "+15555550100".into(),
+                    body: format!("batched message {index}"),
+                    recipients: Vec::new(),
+                    subject: None,
+                    provider_message_id: Some(format!("batch-msg-{index}")),
+                    imported: false,
+                    attachment_ids: Vec::new(),
+                })
+                .unwrap();
+        }
+        upload_pending(&gateway, &origin, "token").await.unwrap();
+
+        let mut replay_rows: Vec<serde_json::Value> = state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .enumerate()
+            .map(|(index, envelope)| {
+                serde_json::json!({
+                    "cursor": (index + 1).to_string(),
+                    "envelope": envelope,
+                })
+            })
+            .collect();
+        let malformed_cursor = replay_rows.len() + 1;
+        replay_rows.push(serde_json::json!({
+            "cursor": malformed_cursor.to_string(),
+            "envelope": { "not": "an envelope" },
+        }));
+
+        let replay_rows = Arc::new(replay_rows);
+        let router = Router::new().route(
+            "/v1/events",
+            get({
+                let replay_rows = replay_rows.clone();
+                move || {
+                    let replay_rows = replay_rows.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "events": *replay_rows,
+                            "next_after": null,
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let replay_origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let report = sync_http_with_transport_report(
+            &desktop,
+            &private_http_transport(&replay_origin).unwrap(),
+            "token",
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.applied, replay_rows.len() - 1);
+        assert!(!report.replay_backlog);
+        assert_eq!(
+            desktop.receive_cursor().unwrap(),
+            Cursor(malformed_cursor as u64)
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resync_snapshot_uses_manifest_to_reuse_journaled_records_and_falls_back_when_unsupported()
+     {
+        use axum::extract::Query;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Deserialize)]
+        struct SnapshotQuery {
+            after: u64,
+            limit: usize,
+        }
+
+        let state: Shared = Arc::default();
+        let origin = start_fake(state.clone()).await;
+        let temp = TempDir::new().unwrap();
+        let vault = vault();
+        let gateway = client(temp.path(), "gateway", &vault, DeviceId::new());
+        let desktop = client(temp.path(), "desktop", &vault, DeviceId::new());
+        let fallback_desktop = client(temp.path(), "fallback", &vault, DeviceId::new());
+
+        for index in 0..3 {
+            gateway
+                .capture_incoming_mms(IncomingMms {
+                    conversation_id: None,
+                    sender_address: "+15555550100".into(),
+                    body: format!("manifest message {index}"),
+                    recipients: Vec::new(),
+                    subject: None,
+                    provider_message_id: Some(format!("manifest-msg-{index}")),
+                    imported: false,
+                    attachment_ids: Vec::new(),
+                })
+                .unwrap();
+        }
+        upload_pending(&gateway, &origin, "token").await.unwrap();
+        let all_events = state.lock().unwrap().events.clone();
+        assert!(all_events.len() >= 4);
+
+        // Pre-journal the first two records on `desktop` so manifest resync reuses them locally.
+        for (index, envelope) in all_events.iter().take(2).enumerate() {
+            desktop
+                .ingest_raw(
+                    &serde_json::to_vec(envelope).unwrap(),
+                    Cursor(index as u64 + 1),
+                )
+                .unwrap();
+        }
+        desktop.apply_pending(100).unwrap();
+
+        let manifest_entries: Vec<serde_json::Value> = all_events
+            .iter()
+            .enumerate()
+            .map(|(index, raw)| {
+                let envelope: peppy_client_core::Envelope =
+                    serde_json::from_value(raw.clone()).unwrap();
+                let digest = hex::encode(envelope.wire_digest().unwrap());
+                let flags = u8::from(envelope.compaction.is_some())
+                    | (u8::from(envelope.origin_tag.is_some()) << 1);
+                serde_json::json!({
+                    "cursor": (index + 1).to_string(),
+                    "digest": digest,
+                    "flags": flags,
+                })
+            })
+            .collect();
+        let snapshot_records: Vec<serde_json::Value> = all_events
+            .iter()
+            .enumerate()
+            .map(|(index, envelope)| {
+                serde_json::json!({
+                    "cursor": (index + 1).to_string(),
+                    "envelope": envelope,
+                })
+            })
+            .collect();
+
+        let manifest_calls = Arc::new(AtomicUsize::new(0));
+        let downloaded_cursors = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let fail_manifest = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let total_records = all_events.len();
+
+        let router = Router::new()
+            .route(
+                "/v1/snapshot",
+                get(move || async move {
+                    Json(serde_json::json!({
+                        "high_water_cursor": total_records.to_string(),
+                        "record_count": total_records.to_string(),
+                        "compaction_supported": false,
+                        "manifest_supported": true,
+                    }))
+                }),
+            )
+            .route(
+                "/v1/snapshot/manifest",
+                get({
+                    let manifest_entries = Arc::new(manifest_entries);
+                    let manifest_calls = manifest_calls.clone();
+                    let fail_manifest = fail_manifest.clone();
+                    move |Query(query): Query<SnapshotQuery>| {
+                        let manifest_entries = manifest_entries.clone();
+                        let manifest_calls = manifest_calls.clone();
+                        let fail_manifest = fail_manifest.clone();
+                        async move {
+                            manifest_calls.fetch_add(1, Ordering::SeqCst);
+                            if fail_manifest.load(Ordering::SeqCst) {
+                                return StatusCode::NOT_FOUND.into_response();
+                            }
+                            let entries: Vec<_> = manifest_entries
+                                .iter()
+                                .skip(query.after as usize)
+                                .take(query.limit)
+                                .cloned()
+                                .collect();
+                            Json(serde_json::json!({ "entries": entries })).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/snapshot/records",
+                get({
+                    let snapshot_records = Arc::new(snapshot_records);
+                    let downloaded_cursors = downloaded_cursors.clone();
+                    move |Query(query): Query<SnapshotQuery>| {
+                        let snapshot_records = snapshot_records.clone();
+                        let downloaded_cursors = downloaded_cursors.clone();
+                        async move {
+                            let records: Vec<_> = snapshot_records
+                                .iter()
+                                .skip(query.after as usize)
+                                .take(query.limit)
+                                .cloned()
+                                .collect();
+                            let mut log = downloaded_cursors.lock().unwrap();
+                            for row in &records {
+                                log.push(row["cursor"].as_str().unwrap().parse().unwrap());
+                            }
+                            Json(serde_json::json!({ "records": records }))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let snapshot_origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let transport = private_http_transport(&snapshot_origin).unwrap();
+
+        let applied = resync_snapshot_with_transport(&desktop, &transport, "token")
+            .await
+            .unwrap();
+        assert_eq!(applied, total_records - 2);
+        assert_eq!(manifest_calls.load(Ordering::SeqCst), 1);
+        let expected_missing: Vec<u64> = (3..=total_records as u64).collect();
+        assert_eq!(
+            *downloaded_cursors.lock().unwrap(),
+            expected_missing,
+            "manifest resync must reuse already-journaled records 1..=2 without re-downloading them"
+        );
+        assert_eq!(
+            desktop.receive_cursor().unwrap(),
+            Cursor(total_records as u64)
+        );
+
+        // When /v1/snapshot/manifest returns 404, import_snapshot falls back cleanly to full records.
+        downloaded_cursors.lock().unwrap().clear();
+        fail_manifest.store(true, Ordering::SeqCst);
+        let fallback_applied =
+            resync_snapshot_with_transport(&fallback_desktop, &transport, "token")
+                .await
+                .unwrap();
+        assert_eq!(fallback_applied, total_records);
+        let expected_all: Vec<u64> = (1..=total_records as u64).collect();
+        assert_eq!(*downloaded_cursors.lock().unwrap(), expected_all);
+        assert_eq!(
+            fallback_desktop.receive_cursor().unwrap(),
+            Cursor(total_records as u64)
+        );
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
