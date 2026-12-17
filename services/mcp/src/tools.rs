@@ -465,7 +465,21 @@ async fn get_attachment(
     runtime: &Runtime,
     args: &Value,
 ) -> Result<Value, (&'static str, &'static str)> {
-    fetch_attachment(runtime.client(), args, &|| runtime.request_sync()).await
+    let attachment_id = id(args, "attachment_id").ok().map(AttachmentId);
+    let wake = || {
+        if let Some(id) = attachment_id {
+            runtime.clear_download_backoff(id);
+        }
+        runtime.request_sync();
+    };
+    let result = fetch_attachment(runtime.client(), args, &wake).await;
+    if let (Ok(value), Some(id)) = (&result, attachment_id)
+        && value.get("status").and_then(Value::as_str) == Some("downloading")
+        && runtime.clear_download_backoff(id)
+    {
+        runtime.request_sync();
+    }
+    result
 }
 
 pub(crate) async fn fetch_attachment(

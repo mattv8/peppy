@@ -22,7 +22,7 @@ use peppy_client_core::{
 use peppy_domain::MessageId;
 #[cfg(feature = "test-support")]
 use peppy_gateway_simulator::upload_one_media_stopping_after_finalize;
-use peppy_gateway_simulator::{MediaUploadFailure, upload_one_media_outcome, worker_retention};
+use peppy_gateway_simulator::{MediaUploadFailure, upload_one_media_outcome};
 use rusqlite::params;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -353,12 +353,11 @@ async fn upload_rows(runtime: &VaultRuntime, cancel: &CancellationToken, live: &
     }
     let negotiated = tokio::select! {
         biased;
-        () = cancel.cancelled() => return,
-        result = worker_retention::negotiate(
-            &runtime.transport,
-            &runtime.client,
-            runtime.credential.as_str(),
-        ) => result,
+        () = cancel.cancelled() => {
+            runtime.reset_capabilities();
+            return;
+        }
+        result = runtime.negotiate_capabilities() => result,
     };
     if !live() {
         return;

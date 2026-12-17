@@ -24,7 +24,7 @@ use peppy_domain::{ConversationId, MessageId};
 use peppy_domain::{DeviceId, VaultId};
 use peppy_gateway_simulator::{
     HttpTransport, SimulatorError,
-    worker_retention::{self, RetentionError},
+    worker_retention::{self, RetentionError, WorkerCapabilityState},
 };
 use peppy_hosted_api::account_access::{AccountAccessLevel, AccountAccessResponse, routes};
 use peppy_hosted_api::connectors::{
@@ -185,6 +185,12 @@ enum BatchError {
     Failed(RuntimeError),
 }
 
+#[derive(Default)]
+struct CapabilityTracker {
+    state: WorkerCapabilityState,
+    generation: u64,
+}
+
 /// Counts of the run loop's one-time and repeated work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunCounters {
@@ -215,6 +221,8 @@ pub struct VaultRuntime {
     media_capacity_blocked: AtomicBool,
     /// Serializes sync, gate and revoke work on this vault.
     work: Mutex<()>,
+    /// Cached retention/compaction capability state across sync and media passes.
+    capabilities: StdMutex<CapabilityTracker>,
     /// Publishes that fail before they reach core. A test seam; production never sets it.
     #[cfg(any(test, feature = "test-support"))]
     publish_faults: AtomicUsize,
@@ -293,6 +301,7 @@ impl VaultRuntime {
             media_limit: AtomicUsize::new(MAX_PENDING_MEDIA),
             media_capacity_blocked: AtomicBool::new(false),
             work: Mutex::new(()),
+            capabilities: StdMutex::new(CapabilityTracker::default()),
             #[cfg(any(test, feature = "test-support"))]
             publish_faults: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -780,6 +789,9 @@ impl VaultRuntime {
     async fn pass(&self, bridge: &BridgeSupervisor) {
         let _work = self.work.lock().await;
         let roster = self.roster().await;
+        if roster.is_err() {
+            self.reset_capabilities();
+        }
         // Only an affirmative full-write answer opens the gate. An empty outbox is not evidence.
         let writable = self.write_access().await;
         let sync_paused = match self.sync_batch().await {
@@ -912,19 +924,57 @@ impl VaultRuntime {
         Ok(roster.devices)
     }
 
+    pub(crate) fn reset_capabilities(&self) {
+        let mut capabilities = lock(&self.capabilities);
+        capabilities.state = WorkerCapabilityState::default();
+        capabilities.generation = capabilities.generation.wrapping_add(1);
+    }
+
+    pub(crate) async fn negotiate_capabilities(&self) -> Result<bool, RetentionError> {
+        let (mut state, generation) = {
+            let capabilities = lock(&self.capabilities);
+            (capabilities.state, capabilities.generation)
+        };
+        let result = worker_retention::negotiate_if_needed(
+            &self.transport,
+            &self.client,
+            self.credential.as_str(),
+            &mut state,
+        )
+        .await;
+        match result {
+            Ok(enabled) => {
+                let mut capabilities = lock(&self.capabilities);
+                if capabilities.generation == generation {
+                    capabilities.state = state;
+                }
+                Ok(enabled)
+            }
+            Err(error) => {
+                self.reset_capabilities();
+                Err(error)
+            }
+        }
+    }
+
     async fn sync_batch(&self) -> Result<(), BatchError> {
+        let result = self.sync_batch_inner().await;
+        if result.is_err() {
+            self.reset_capabilities();
+        }
+        result
+    }
+
+    async fn sync_batch_inner(&self) -> Result<(), BatchError> {
         self.ensure_key_profile()
             .await
             .map_err(BatchError::Failed)?;
-        let retention =
-            worker_retention::negotiate(&self.transport, &self.client, self.credential.as_str())
-                .await
-                .map_err(|error| {
-                    BatchError::Failed(RuntimeError::Transport(match error {
-                        RetentionError::Transport => "retention negotiation".into(),
-                        RetentionError::Core => "retention client state".into(),
-                    }))
-                })?;
+        let retention = self.negotiate_capabilities().await.map_err(|error| {
+            BatchError::Failed(RuntimeError::Transport(match error {
+                RetentionError::Transport => "retention negotiation".into(),
+                RetentionError::Core => "retention client state".into(),
+            }))
+        })?;
         peppy_gateway_simulator::sync_http_with_transport_report(
             &self.client,
             &self.transport,

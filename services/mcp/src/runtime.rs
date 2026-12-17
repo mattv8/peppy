@@ -1,7 +1,13 @@
-use std::{path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant, SystemTime},
+};
 
 use peppy_client_core::{Client, ClientConfig, DatabaseKey, NativeKeyCache};
-use peppy_domain::{DeviceId, VaultId};
+use peppy_domain::{AttachmentId, DeviceId, VaultId};
+use peppy_gateway_simulator::worker_retention::{RetentionError, WorkerCapabilityState};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
@@ -15,6 +21,28 @@ use crate::{
 
 const RECORD_NAME: &str = "runtime";
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024 + 64 * 1024;
+const DOWNLOAD_BACKOFF_INITIAL: Duration = Duration::from_secs(30);
+const DOWNLOAD_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
+const MAX_DOWNLOAD_BACKOFF_ENTRIES: usize = 256;
+
+#[derive(Default)]
+struct CapabilityTracker {
+    state: WorkerCapabilityState,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DownloadRetry {
+    attempts: u32,
+    next_attempt: Instant,
+}
+
+fn download_retry_delay(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(16);
+    DOWNLOAD_BACKOFF_INITIAL
+        .saturating_mul(1_u32 << shift)
+        .min(DOWNLOAD_BACKOFF_MAX)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeState {
@@ -91,6 +119,8 @@ pub struct Runtime {
     last_synced_at: Arc<Mutex<Option<SystemTime>>>,
     work: Mutex<()>,
     sync_notify: Arc<Notify>,
+    capabilities: StdMutex<CapabilityTracker>,
+    download_backoff: StdMutex<HashMap<AttachmentId, DownloadRetry>>,
     /// Registry-owned tombstones. Shared, so a revoke-grant applies to every
     /// runtime without taking the registry mutation lock on the write path.
     grant_fence: Arc<Mutex<OrderedSet<RevokedGrant>>>,
@@ -143,6 +173,8 @@ impl Runtime {
             last_synced_at: Arc::new(Mutex::new(None)),
             work: Mutex::new(()),
             sync_notify: Arc::new(Notify::new()),
+            capabilities: StdMutex::new(CapabilityTracker::default()),
+            download_backoff: StdMutex::new(HashMap::new()),
             grant_fence: Arc::default(),
             #[cfg(test)]
             panic_next_sync: std::sync::atomic::AtomicBool::new(false),
@@ -258,6 +290,8 @@ impl Runtime {
             last_synced_at: Arc::new(Mutex::new(None)),
             work: Mutex::new(()),
             sync_notify: Arc::new(Notify::new()),
+            capabilities: StdMutex::new(CapabilityTracker::default()),
+            download_backoff: StdMutex::new(HashMap::new()),
             grant_fence: Arc::default(),
             #[cfg(test)]
             panic_next_sync: std::sync::atomic::AtomicBool::new(false),
@@ -319,11 +353,18 @@ impl Runtime {
         if self.state().await == RuntimeState::Revoked {
             return Err(RuntimeError::NotLive);
         }
-        self.ensure_device_live().await?;
-        self.ensure_current_key_profile().await
+        let (device_result, profile_result) =
+            tokio::join!(self.check_device_live(), self.check_current_key_profile());
+        self.apply_device_live_result(device_result).await?;
+        self.apply_key_profile_result(profile_result).await
     }
 
     async fn ensure_device_live(&self) -> Result<(), RuntimeError> {
+        let result = self.check_device_live().await;
+        self.apply_device_live_result(result).await
+    }
+
+    async fn check_device_live(&self) -> Result<(), DeviceCheckError> {
         let response = self
             .transport
             .client()
@@ -331,12 +372,13 @@ impl Runtime {
             .bearer_auth(self.credential.as_str())
             .send()
             .await
-            .map_err(|_| RuntimeError::Sync)?;
+            .map_err(|_| DeviceCheckError::Sync)?;
         if !response.status().is_success() {
-            self.mark_offline().await;
-            return Err(RuntimeError::Sync);
+            return Err(DeviceCheckError::Offline);
         }
-        let roster: RosterResponse = read_bounded_json(response).await?;
+        let roster: RosterResponse = read_bounded_json(response)
+            .await
+            .map_err(|_| DeviceCheckError::Sync)?;
         let device_is_live = roster
             .devices
             .iter()
@@ -345,12 +387,29 @@ impl Runtime {
         if device_is_live {
             Ok(())
         } else {
-            *self.state.lock().await = RuntimeState::Revoked;
-            Err(RuntimeError::NotLive)
+            Err(DeviceCheckError::Revoked)
         }
     }
 
-    async fn ensure_current_key_profile(&self) -> Result<(), RuntimeError> {
+    async fn apply_device_live_result(
+        &self,
+        result: Result<(), DeviceCheckError>,
+    ) -> Result<(), RuntimeError> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(DeviceCheckError::Revoked) => {
+                *self.state.lock().await = RuntimeState::Revoked;
+                Err(RuntimeError::NotLive)
+            }
+            Err(DeviceCheckError::Offline) => {
+                self.mark_offline().await;
+                Err(RuntimeError::Sync)
+            }
+            Err(DeviceCheckError::Sync) => Err(RuntimeError::Sync),
+        }
+    }
+
+    async fn check_current_key_profile(&self) -> Result<(), ProfileCheckError> {
         let response = self
             .transport
             .client()
@@ -358,28 +417,55 @@ impl Runtime {
             .bearer_auth(self.credential.as_str())
             .send()
             .await
-            .map_err(|_| RuntimeError::Sync)?;
+            .map_err(|_| ProfileCheckError::Sync)?;
         if !response.status().is_success() {
-            self.mark_offline().await;
-            return Err(RuntimeError::Sync);
+            return Err(ProfileCheckError::Offline);
         }
-        let header: VaultResponse = read_bounded_json(response).await?;
-        let profile = self
-            .client
-            .active_key_profile()
-            .map_err(|_| RuntimeError::NeedsApproval)?;
-        let fingerprint = profile
-            .fingerprint()
-            .map_err(|_| RuntimeError::NeedsApproval)?;
+        let header: VaultResponse = read_bounded_json(response)
+            .await
+            .map_err(|_| ProfileCheckError::Sync)?;
+        let client = self.client.clone();
+        let (key_epoch, fingerprint) = tokio::task::spawn_blocking(move || {
+            let profile = client
+                .active_key_profile()
+                .map_err(|_| ProfileCheckError::MissingLocalProfile)?;
+            let fingerprint = profile
+                .fingerprint()
+                .map_err(|_| ProfileCheckError::MissingLocalProfile)?;
+            Ok((profile.key_epoch as u64, fingerprint))
+        })
+        .await
+        .map_err(|_| ProfileCheckError::MissingLocalProfile)??;
         let matches = header.vault_id == self.vault_id.0
             && header.device_id == self.device_id.0
-            && header.key_epoch == profile.key_epoch as u64
+            && header.key_epoch == key_epoch
             && header.profile_fingerprint == fingerprint;
         if matches {
             Ok(())
         } else {
-            *self.state.lock().await = RuntimeState::NeedsApproval;
-            Err(RuntimeError::NeedsApproval)
+            Err(ProfileCheckError::Mismatch)
+        }
+    }
+
+    async fn apply_key_profile_result(
+        &self,
+        result: Result<(), ProfileCheckError>,
+    ) -> Result<(), RuntimeError> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(ProfileCheckError::Mismatch) => {
+                let mut state = self.state.lock().await;
+                if *state != RuntimeState::Revoked {
+                    *state = RuntimeState::NeedsApproval;
+                }
+                Err(RuntimeError::NeedsApproval)
+            }
+            Err(ProfileCheckError::MissingLocalProfile) => Err(RuntimeError::NeedsApproval),
+            Err(ProfileCheckError::Offline) => {
+                self.mark_offline().await;
+                Err(RuntimeError::Sync)
+            }
+            Err(ProfileCheckError::Sync) => Err(RuntimeError::Sync),
         }
     }
 
@@ -432,6 +518,91 @@ impl Runtime {
         if !matches!(*state, RuntimeState::NeedsApproval | RuntimeState::Revoked) {
             *state = RuntimeState::Offline;
         }
+        drop(state);
+        self.reset_capabilities();
+    }
+
+    fn reset_capabilities(&self) {
+        let mut capabilities = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        capabilities.state = WorkerCapabilityState::default();
+        capabilities.generation = capabilities.generation.wrapping_add(1);
+    }
+
+    async fn negotiate_capabilities(&self) -> Result<bool, RetentionError> {
+        let (mut state, generation) = {
+            let capabilities = self
+                .capabilities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (capabilities.state, capabilities.generation)
+        };
+        let result = peppy_gateway_simulator::worker_retention::negotiate_if_needed(
+            &self.transport,
+            &self.client,
+            self.credential.as_str(),
+            &mut state,
+        )
+        .await;
+        if result.is_ok() {
+            let mut capabilities = self
+                .capabilities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if capabilities.generation == generation {
+                capabilities.state = state;
+            }
+        }
+        result
+    }
+
+    fn should_attempt_download(&self, attachment_id: AttachmentId) -> bool {
+        let now = Instant::now();
+        let map = self
+            .download_backoff
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        map.get(&attachment_id)
+            .is_none_or(|retry| retry.next_attempt <= now)
+    }
+
+    fn record_download_outcome(&self, attachment_id: AttachmentId, succeeded: bool) {
+        let mut map = self
+            .download_backoff
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if succeeded {
+            map.remove(&attachment_id);
+            return;
+        }
+        let now = Instant::now();
+        if !map.contains_key(&attachment_id) && map.len() >= MAX_DOWNLOAD_BACKOFF_ENTRIES {
+            map.retain(|_, entry| entry.next_attempt > now);
+            if map.len() >= MAX_DOWNLOAD_BACKOFF_ENTRIES
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.next_attempt)
+                    .map(|(id, _)| *id)
+            {
+                map.remove(&oldest);
+            }
+        }
+        let entry = map.entry(attachment_id).or_insert(DownloadRetry {
+            attempts: 0,
+            next_attempt: now,
+        });
+        entry.attempts = entry.attempts.saturating_add(1);
+        entry.next_attempt = now + download_retry_delay(entry.attempts);
+    }
+
+    pub(crate) fn clear_download_backoff(&self, attachment_id: AttachmentId) -> bool {
+        self.download_backoff
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&attachment_id)
+            .is_some()
     }
 
     /// Runs replay, retained-history snapshot recovery, and byte-identical
@@ -459,14 +630,20 @@ impl Runtime {
             },
             RuntimeState::Offline | RuntimeState::Online => {}
         }
-        if let Err(error) = self.ensure_live().await {
+        if let Err(error) = peppy_apm::child(
+            peppy_apm::Operation::ProviderCall,
+            self.ensure_live(),
+            peppy_apm::Outcome::from_result,
+        )
+        .await
+        {
             self.mark_offline().await;
             return Err(error);
         }
-        let retention_protocol = match peppy_gateway_simulator::worker_retention::negotiate(
-            &self.transport,
-            &self.client,
-            self.credential.as_str(),
+        let retention_protocol = match peppy_apm::child(
+            peppy_apm::Operation::ProviderCall,
+            self.negotiate_capabilities(),
+            peppy_apm::Outcome::from_result,
         )
         .await
         {
@@ -474,19 +651,19 @@ impl Runtime {
             Err(error) => {
                 self.mark_offline().await;
                 return Err(match error {
-                    peppy_gateway_simulator::worker_retention::RetentionError::Transport => {
-                        RuntimeError::Sync
-                    }
-                    peppy_gateway_simulator::worker_retention::RetentionError::Core => {
-                        RuntimeError::Core
-                    }
+                    RetentionError::Transport => RuntimeError::Sync,
+                    RetentionError::Core => RuntimeError::Core,
                 });
             }
         };
-        let report = match peppy_gateway_simulator::sync_http_with_transport_report(
-            &self.client,
-            &self.transport,
-            &self.credential,
+        let report = match peppy_apm::child(
+            peppy_apm::Operation::Sync,
+            peppy_gateway_simulator::sync_http_with_transport_report(
+                &self.client,
+                &self.transport,
+                &self.credential,
+            ),
+            peppy_apm::Outcome::from_result,
         )
         .await
         {
@@ -496,11 +673,17 @@ impl Runtime {
                 return Err(RuntimeError::Sync);
             }
         };
-        if let Err(error) = peppy_gateway_simulator::download_media_with_transport(
-            &self.client,
-            &self.transport,
-            &self.credential,
-            &self.state_dir,
+        if let Err(error) = peppy_apm::child(
+            peppy_apm::Operation::ProviderCall,
+            peppy_gateway_simulator::download_media_with_transport_filtered(
+                &self.client,
+                &self.transport,
+                &self.credential,
+                &self.state_dir,
+                |attachment_id| self.should_attempt_download(attachment_id),
+                |attachment_id, succeeded| self.record_download_outcome(attachment_id, succeeded),
+            ),
+            peppy_apm::Outcome::from_result,
         )
         .await
             && !matches!(
@@ -511,11 +694,21 @@ impl Runtime {
             self.mark_offline().await;
             return Err(RuntimeError::Sync);
         }
-        if let Err(error) = peppy_gateway_simulator::upload_media_with_transport_retention(
-            &self.client,
-            &self.transport,
-            &self.credential,
-            retention_protocol,
+        if let Err(error) = peppy_apm::child(
+            peppy_apm::Operation::ProviderCall,
+            peppy_gateway_simulator::upload_media_with_transport_retention(
+                &self.client,
+                &self.transport,
+                &self.credential,
+                retention_protocol,
+            ),
+            |result| match result {
+                Ok(()) => peppy_apm::Outcome::Ok,
+                Err(peppy_gateway_simulator::SimulatorError::Rejected(_)) => {
+                    peppy_apm::Outcome::Rejected
+                }
+                Err(_) => peppy_apm::Outcome::Error,
+            },
         )
         .await
             && !matches!(error, peppy_gateway_simulator::SimulatorError::Rejected(_))
@@ -523,29 +716,38 @@ impl Runtime {
             self.mark_offline().await;
             return Err(RuntimeError::Sync);
         }
-        let publication =
-            match peppy_gateway_simulator::upload_pending_worker_batch_with_transport_retention(
+        let publication = match peppy_apm::child(
+            peppy_apm::Operation::ProviderCall,
+            peppy_gateway_simulator::upload_pending_worker_batch_with_transport_retention(
                 &self.client,
                 &self.transport,
                 &self.credential,
                 retention_protocol,
-            )
-            .await
-            {
-                Ok(publication) => publication,
-                Err(error) => match error {
-                    peppy_gateway_simulator::SimulatorError::Rejected(
-                        peppy_gateway_simulator::RejectedEndpoint::Outbox,
-                    ) => {
-                        self.mark_offline().await;
-                        return Err(RuntimeError::OutboxRejected);
-                    }
-                    _ => {
-                        self.mark_offline().await;
-                        return Err(RuntimeError::Sync);
-                    }
-                },
-            };
+            ),
+            |result| match result {
+                Ok(_) => peppy_apm::Outcome::Ok,
+                Err(peppy_gateway_simulator::SimulatorError::Rejected(_)) => {
+                    peppy_apm::Outcome::Rejected
+                }
+                Err(_) => peppy_apm::Outcome::Error,
+            },
+        )
+        .await
+        {
+            Ok(publication) => publication,
+            Err(error) => match error {
+                peppy_gateway_simulator::SimulatorError::Rejected(
+                    peppy_gateway_simulator::RejectedEndpoint::Outbox,
+                ) => {
+                    self.mark_offline().await;
+                    return Err(RuntimeError::OutboxRejected);
+                }
+                _ => {
+                    self.mark_offline().await;
+                    return Err(RuntimeError::Sync);
+                }
+            },
+        };
         if publication.continuation {
             self.request_sync();
         }
@@ -636,6 +838,19 @@ pub(crate) fn sweep_owned_scratch(state_dir: &std::path::Path) -> std::io::Resul
         }
     }
     Ok(())
+}
+
+enum DeviceCheckError {
+    Revoked,
+    Offline,
+    Sync,
+}
+
+enum ProfileCheckError {
+    Mismatch,
+    MissingLocalProfile,
+    Offline,
+    Sync,
 }
 
 #[derive(Deserialize)]
@@ -729,6 +944,8 @@ mod tests {
         download_status: StatusCode,
         retention_status: StatusCode,
         retention_readiness: Vec<bool>,
+        compaction_calls: usize,
+        download_calls: usize,
         transfers: usize,
         sync_passes: usize,
         publication_gate: Option<StdArc<WorkerPublicationGate>>,
@@ -856,7 +1073,8 @@ mod tests {
         StatusCode::OK.into_response()
     }
 
-    async fn fixture_no_content() -> StatusCode {
+    async fn fixture_compaction(State(fixture): State<SharedFixture>) -> StatusCode {
+        fixture.lock().unwrap().compaction_calls += 1;
         StatusCode::NO_CONTENT
     }
 
@@ -877,6 +1095,7 @@ mod tests {
     async fn fixture_download(State(fixture): State<SharedFixture>) -> (StatusCode, Vec<u8>) {
         let mut fixture = fixture.lock().unwrap();
         fixture.transfers += 1;
+        fixture.download_calls += 1;
         (fixture.download_status, fixture.ciphertext.clone())
     }
 
@@ -908,6 +1127,8 @@ mod tests {
             last_synced_at: Arc::new(Mutex::new(None)),
             work: Mutex::new(()),
             sync_notify: Arc::new(Notify::new()),
+            capabilities: StdMutex::new(CapabilityTracker::default()),
+            download_backoff: StdMutex::new(HashMap::new()),
             grant_fence: Arc::default(),
             panic_next_sync: std::sync::atomic::AtomicBool::new(false),
         }
@@ -938,6 +1159,8 @@ mod tests {
             download_status: StatusCode::OK,
             retention_status: StatusCode::NO_CONTENT,
             retention_readiness: Vec::new(),
+            compaction_calls: 0,
+            download_calls: 0,
             transfers: 0,
             sync_passes: 0,
             publication_gate: None,
@@ -956,7 +1179,7 @@ mod tests {
                 "/v1/devices/self/retention-capability",
                 put(fixture_retention),
             )
-            .route("/v1/compaction/capability", post(fixture_no_content))
+            .route("/v1/compaction/capability", post(fixture_compaction))
             .route("/v1/attachments/{id}", get(fixture_download))
             .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
             .with_state(fixture.clone());
@@ -1514,6 +1737,123 @@ mod tests {
             fixture.lock().unwrap().retention_readiness,
             vec![false, true]
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn steady_state_sync_skips_redundant_retention_and_compaction_capability_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runtime, fixture, server) = sync_fixture(temp.path()).await;
+
+        runtime.sync_once().await.unwrap();
+        assert_eq!(
+            fixture.lock().unwrap().retention_readiness,
+            vec![false, true]
+        );
+        assert_eq!(fixture.lock().unwrap().compaction_calls, 1);
+
+        runtime.sync_once().await.unwrap();
+        assert_eq!(
+            fixture.lock().unwrap().retention_readiness,
+            vec![false, true],
+            "second steady-state pass must perform 0 retention-capability PUT calls"
+        );
+        assert_eq!(
+            fixture.lock().unwrap().compaction_calls,
+            1,
+            "second steady-state pass must perform 0 compaction/capability POST calls"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn offline_recovery_resets_capabilities_and_renegotiates_on_next_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runtime, fixture, server) = sync_fixture(temp.path()).await;
+
+        runtime.sync_once().await.unwrap();
+        assert_eq!(
+            fixture.lock().unwrap().retention_readiness,
+            vec![false, true]
+        );
+        assert_eq!(fixture.lock().unwrap().compaction_calls, 1);
+
+        fixture.lock().unwrap().devices_status = StatusCode::SERVICE_UNAVAILABLE;
+        assert!(matches!(runtime.sync_once().await, Err(RuntimeError::Sync)));
+        assert_eq!(runtime.state().await, RuntimeState::Offline);
+
+        fixture.lock().unwrap().devices_status = StatusCode::OK;
+        runtime.sync_once().await.unwrap();
+        assert_eq!(runtime.state().await, RuntimeState::Online);
+        assert_eq!(
+            fixture.lock().unwrap().retention_readiness,
+            vec![false, true, false, true]
+        );
+        assert_eq!(fixture.lock().unwrap().compaction_calls, 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn recoverable_download_failure_backs_off_until_cleared_by_get_attachment() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runtime, fixture, server) = sync_fixture(temp.path()).await;
+        queue_remote_attachment(&runtime).await;
+        fixture.lock().unwrap().download_status = StatusCode::NOT_FOUND;
+
+        runtime.sync_once().await.unwrap();
+        assert_eq!(runtime.state().await, RuntimeState::Online);
+        assert_eq!(fixture.lock().unwrap().download_calls, 1);
+        let pending = runtime.client.pending_downloads().unwrap();
+        assert_eq!(pending.len(), 1);
+        let attachment_id = pending[0].attachment_id;
+
+        // Immediate follow-up sync must back off instead of re-fetching the missing attachment.
+        runtime.sync_once().await.unwrap();
+        assert_eq!(
+            fixture.lock().unwrap().download_calls,
+            1,
+            "backed-off attachment must not be immediately re-fetched"
+        );
+
+        // Explicit get_attachment demand clears the backoff so the next sync retries immediately.
+        fixture.lock().unwrap().download_status = StatusCode::OK;
+        let call = peppy_hosted_api::mcp::McpWorkerCallRequest {
+            vault_id: runtime.vault_id().0,
+            device_id: runtime.device_id().0,
+            grant_id: Uuid::new_v4(),
+            scopes: vec![peppy_hosted_api::mcp::McpScope::ConversationsRead],
+            request: serde_json::json!({
+                "method": "tools/call",
+                "params": {
+                    "name": "get_attachment",
+                    "arguments": { "attachment_id": attachment_id }
+                }
+            }),
+        };
+        let response = crate::tools::call_tool(&runtime, &call).await.unwrap();
+        assert_eq!(tool_payload(&response)["status"], "downloading");
+
+        runtime.sync_once().await.unwrap();
+        assert_eq!(fixture.lock().unwrap().download_calls, 2);
+        assert!(runtime.client.pending_downloads().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_live_revocation_takes_precedence_over_key_profile_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runtime, fixture, server) = sync_fixture(temp.path()).await;
+        {
+            let mut fixture = fixture.lock().unwrap();
+            fixture.device_revoked = true;
+            fixture.vault["profile_fingerprint"] = serde_json::json!("mismatched-fingerprint");
+        }
+
+        assert!(matches!(
+            runtime.ensure_live().await,
+            Err(RuntimeError::NotLive)
+        ));
+        assert_eq!(runtime.state().await, RuntimeState::Revoked);
         server.abort();
     }
 
