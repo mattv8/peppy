@@ -2001,6 +2001,90 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         }
     }
 
+    @Test fun `local capture and progressed command wakes invalidate the bootstrap unresolved cache`() {
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex() = """{"code":"ok","index":"reused"}"""
+        }
+        val executor = QueueExecutor()
+        var now = 1_000L
+        val resolved = mutableListOf<String>()
+        val snapshot = """{"code":"conversation_candidate_snapshot","complete":true,"conversations":[{"google_conversation_id":"google-a","classification":"eligible","group":false,"last_message_ms":500,"participants":[{"raw_number":"+15550009999","visible":true,"self":true},{"raw_number":"+15550000001","visible":true,"self":false}]}]}"""
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            bootstrapExecutor = executor,
+            currentTimeMillis = { now },
+            bootstrapFactory = { _, _, current ->
+                RcsLinkBootstrap(
+                    core = object : RcsBootstrapCorePort {
+                        override fun ownedGoogleIds() = emptySet<String>()
+                        override fun resolve(candidates: List<Pair<String, String>>) = candidates.map { (_, id) ->
+                            resolved += id
+                            uniffi.peppy_mobile_bindings.NativeRcsBootstrapResolution.Missing
+                        }
+                        override fun tuple(snapshot: JSONObject) = RcsNativeContextTuple(1u, 1u, 1u)
+                        override fun revision(conversationId: String) = 1uL
+                        override fun lifecycleGeneration() = 1uL
+                        override fun verify(observation: String, nowMs: Long) = uniffi.peppy_mobile_bindings.NativeRcsMappingVerdict(
+                            uniffi.peppy_mobile_bindings.NativeRcsMappingVerification.MAPPED,
+                            null,
+                        )
+                        override fun claim(json: String) = uniffi.peppy_mobile_bindings.NativeRcsLinkOwnershipClaimOutcome.CLAIMED
+                    },
+                    link = object : RcsBootstrapLinkPort {
+                        override fun candidateSnapshot() = snapshot
+                        override fun observe(request: String) = """{"code":"ok","observation":"proof"}"""
+                    },
+                    routeReader = { error("no route") },
+                    clock = object : RcsBootstrapClock { override fun nowMs() = now },
+                    current = current,
+                )
+            },
+        )
+        installEngine(handle)
+        val controller = startService()
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
+        try {
+            GoogleMessagesLinkService.registerSendWake()
+
+            // First full bootstrap resolves google-a and records cooldown.
+            GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
+            executor.runAll()
+            assertEquals(listOf("google-a"), resolved)
+
+            // Next full bootstrap (5 min later) skips google-a because it is cooled down.
+            resolved.clear()
+            now += 5 * 60 * 1000L
+            GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
+            executor.runAll()
+            assertTrue(resolved.isEmpty())
+
+            // Non-progress wake does not invalidate cooldown.
+            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = false)
+            now += 5 * 60 * 1000L
+            GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
+            executor.runAll()
+            assertTrue(resolved.isEmpty())
+
+            // Local conversation capture invalidates cooldown.
+            dev.peppy.mobile.RcsSendWake.notifyLocalConversationsCaptured()
+            now += 5 * 60 * 1000L
+            GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
+            executor.runAll()
+            assertEquals(listOf("google-a"), resolved)
+
+            // Progressed command wake also invalidates cooldown.
+            resolved.clear()
+            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
+            now += 5 * 60 * 1000L
+            GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
+            executor.runAll()
+            assertEquals(listOf("google-a"), resolved)
+        } finally {
+            controller.destroy()
+            handle.allowRunReturn.countDown()
+        }
+    }
+
     @Test fun `readiness record carries the link trigger and the index outcome`() {
         val cases = listOf(
             """{"code":"ok","index":"reused"}""" to 1L,

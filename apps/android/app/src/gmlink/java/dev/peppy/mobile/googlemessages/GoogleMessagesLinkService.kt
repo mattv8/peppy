@@ -326,7 +326,10 @@ class GoogleMessagesLinkService : Service() {
             it.registerDefaultNetworkCallback(networkCallback)
             networkCallbackRegistered = true
         }
-        typingRetirementListener = NativeGateway.addRetirementListener { typingBridge.stop() }
+        typingRetirementListener = NativeGateway.addRetirementListener {
+            typingBridge.stop()
+            invalidateBootstrapUnresolvedCache()
+        }
         LinkCoreBridge.scheduleOwnerUnlinkCutover(applicationContext)
     }
 
@@ -824,6 +827,10 @@ class GoogleMessagesLinkService : Service() {
             }
             checkNotNull(bootstrap)
         }
+    }
+
+    private fun invalidateBootstrapUnresolvedCache() {
+        synchronized(lock) { bootstrap }?.invalidateUnresolvedCache()
     }
 
     private fun startWorkerLocked(generation: Long) {
@@ -1545,12 +1552,17 @@ class GoogleMessagesLinkService : Service() {
                 runCatching { active?.groupCarrierRouteBudget?.proofBlocked(ids) }
                     .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
             }
+            RcsSendWake.localCaptureListener = {
+                runCatching { active?.invalidateBootstrapUnresolvedCache() }
+                    .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
+            }
             RcsSendWake.listener = { commandsProgressed ->
                 runCatching {
                     recordGoogleMessagesLinkEvent("send_work", "wake", 0L)
                     active?.nativeRcsSendWork?.start()
                     active?.mediaRcsSendWork?.start()
                     if (commandsProgressed) {
+                        active?.invalidateBootstrapUnresolvedCache()
                         active?.mediaRcsReceiveWork?.start()
                         active?.groupMemberChangeWork?.start()
                         active?.groupNameChangeWork?.start()

@@ -110,7 +110,7 @@ class RcsLinkBootstrapTest {
         val ids = (0 until 45).map { "google-$it" }
         val fixture = Fixture(
             candidates = ids.mapIndexed { index, id -> candidate(id, "+1555000%04d".format(index)) },
-            resolution = { NativeRcsBootstrapResolution.Missing },
+            resolution = { NativeRcsBootstrapResolution.Uncertain },
         )
         val bootstrap = fixture.bootstrap()
 
@@ -119,6 +119,194 @@ class RcsLinkBootstrapTest {
         bootstrap.run()
 
         assertEquals(ids.drop(40) + ids.take(35), fixture.resolved)
+    }
+
+    @Test fun `untargeted deterministic unresolved resolutions are cooled down without repeating diagnostics or resolve calls`() {
+        val cases = listOf(
+            NativeRcsBootstrapResolution.Missing to "234",
+            NativeRcsBootstrapResolution.Ambiguous to "235",
+            NativeRcsBootstrapResolution.InvalidIdentity to "237",
+            NativeRcsBootstrapResolution.AlreadyMappedElsewhere to "238",
+        )
+        for ((outcome, expectedCode) in cases) {
+            val fixture = Fixture(
+                candidates = listOf(candidate("google-a", "+15550000001", lastMessageMs = 500L)),
+                resolution = { outcome },
+            )
+            val bootstrap = fixture.bootstrap()
+            val firstRecords = mutableListOf<String>()
+            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, firstRecords::add) {
+                assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            }
+            assertEquals(listOf("google-a"), fixture.resolved)
+            assertEquals(1, fixture.resolveCalls)
+            assertEquals(listOf(expectedCode), firstRecords.map { it.substringAfterLast("29=") })
+
+            fixture.resolved.clear()
+            fixture.resolveCalls = 0
+            fixture.nowMs += RcsLinkBootstrap.UNRESOLVED_COOLDOWN_MS - 1L
+            val secondRecords = mutableListOf<String>()
+            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, secondRecords::add) {
+                assertEquals(RcsBootstrapResult.COMPLETE, bootstrap.run())
+            }
+            assertTrue("expected no resolve for $outcome", fixture.resolved.isEmpty())
+            assertEquals(0, fixture.resolveCalls)
+            assertTrue("expected no diagnostics for cooled-down $outcome, got $secondRecords", secondRecords.isEmpty())
+        }
+    }
+
+    @Test fun `cooldown invalidates on lastMessageMs advance number change clock expiry and explicit cache invalidation`() {
+        // Advancing lastMessageMs
+        run {
+            val fixture = Fixture(
+                candidates = listOf(candidate("google-a", "+15550000001", lastMessageMs = 100L)),
+                resolution = { NativeRcsBootstrapResolution.Missing },
+            )
+            val bootstrap = fixture.bootstrap()
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            fixture.resolved.clear()
+            fixture.candidates = listOf(candidate("google-a", "+15550000001", lastMessageMs = 200L))
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            assertEquals(listOf("google-a"), fixture.resolved)
+        }
+
+        // Changing number
+        run {
+            val fixture = Fixture(
+                candidates = listOf(candidate("google-a", "+15550000001", lastMessageMs = 100L)),
+                resolution = { NativeRcsBootstrapResolution.Missing },
+            )
+            val bootstrap = fixture.bootstrap()
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            fixture.resolved.clear()
+            fixture.candidates = listOf(candidate("google-a", "+15550000002", lastMessageMs = 100L))
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            assertEquals(listOf("google-a"), fixture.resolved)
+        }
+
+        // Advancing clock past UNRESOLVED_COOLDOWN_MS
+        run {
+            val fixture = Fixture(
+                candidates = listOf(candidate("google-a", "+15550000001", lastMessageMs = 100L)),
+                resolution = { NativeRcsBootstrapResolution.Missing },
+            )
+            val bootstrap = fixture.bootstrap()
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            fixture.resolved.clear()
+            fixture.nowMs += RcsLinkBootstrap.UNRESOLVED_COOLDOWN_MS
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            assertEquals(listOf("google-a"), fixture.resolved)
+        }
+
+        // Calling invalidateUnresolvedCache()
+        run {
+            val fixture = Fixture(
+                candidates = listOf(candidate("google-a", "+15550000001", lastMessageMs = 100L)),
+                resolution = { NativeRcsBootstrapResolution.Missing },
+            )
+            val bootstrap = fixture.bootstrap()
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            fixture.resolved.clear()
+            bootstrap.invalidateUnresolvedCache()
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            assertEquals(listOf("google-a"), fixture.resolved)
+        }
+    }
+
+    @Test fun `invalidation during in flight resolve prevents caching stale unresolved entry`() {
+        lateinit var bootstrap: RcsLinkBootstrap
+        val fixture = Fixture(
+            candidates = listOf(candidate("google-a", "+15550000001", lastMessageMs = 100L)),
+            resolution = {
+                bootstrap.invalidateUnresolvedCache()
+                NativeRcsBootstrapResolution.Missing
+            },
+        )
+        bootstrap = fixture.bootstrap()
+
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        fixture.resolved.clear()
+        fixture.resolution = { NativeRcsBootstrapResolution.Missing }
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        assertEquals(listOf("google-a"), fixture.resolved)
+    }
+
+    @Test fun `targeted run always bypasses cooldown and clears cooldown when claimed`() {
+        val fixture = Fixture(
+            candidates = listOf(candidate("google-a", "+15550000001", lastMessageMs = 100L)),
+            resolution = { NativeRcsBootstrapResolution.Missing },
+        )
+        val bootstrap = fixture.bootstrap()
+
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        fixture.resolved.clear()
+        assertEquals(RcsBootstrapResult.COMPLETE, bootstrap.run())
+        assertTrue(fixture.resolved.isEmpty())
+
+        // Targeted run still resolves immediately while in cooldown.
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run(targetGoogleId = "google-a"))
+        assertEquals(listOf("google-a"), fixture.resolved)
+
+        // Targeted run claims and removes the candidate from cooldown.
+        fixture.resolved.clear()
+        fixture.resolution = { NativeRcsBootstrapResolution.Resolved("conv-$it") }
+        assertEquals(RcsBootstrapResult.COMPLETE, bootstrap.run(targetGoogleId = "google-a"))
+        assertEquals(listOf("google-a"), fixture.resolved)
+        assertEquals(1, fixture.claims.size)
+
+        // Even if unowned again at the same timestamp, the cleared cooldown does not suppress untargeted resolution.
+        fixture.resolved.clear()
+        assertEquals(RcsBootstrapResult.COMPLETE, bootstrap.run())
+        assertEquals(listOf("google-a"), fixture.resolved)
+    }
+
+    @Test fun `uncertain and transient attempt failures are not cooled down`() {
+        val failureCases: List<Pair<String, (Fixture) -> Unit>> = listOf(
+            "uncertain" to { f -> f.resolution = { NativeRcsBootstrapResolution.Uncertain } },
+            "tuple" to { f -> f.tupleFailure = true },
+            "revision" to { f -> f.revisionFailure = true },
+            "route" to { f -> f.routeFailure = true },
+            "observe" to { f -> f.observeFailure = setOf("google-a") },
+            "verify_throws" to { f -> f.verifyFailure = true },
+            "verify_refused" to { f -> f.verifyOutcome = { NativeRcsMappingVerdict(NativeRcsMappingVerification.REFUSED, "stale_observation") } },
+            "claim_throws" to { f -> f.claimFailure = setOf("google-a") },
+            "claim_refused" to { f -> f.claimOutcome = NativeRcsLinkOwnershipClaimOutcome.REFUSED },
+        )
+        for ((name, configure) in failureCases) {
+            val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001", lastMessageMs = 100L)))
+            configure(fixture)
+            val bootstrap = fixture.bootstrap()
+
+            assertEquals("first run for $name", RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            assertEquals("first resolve for $name", listOf("google-a"), fixture.resolved)
+
+            fixture.resolved.clear()
+            assertEquals("second run for $name", RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            assertEquals("second resolve for $name should not be cooled down", listOf("google-a"), fixture.resolved)
+        }
+    }
+
+    @Test fun `unresolved cooldown evicts oldest entries past MAX_UNRESOLVED_MEMO`() {
+        val total = RcsLinkBootstrap.MAX_UNRESOLVED_MEMO + 1
+        val ids = (0 until total).map { "google-%04d".format(it) }
+        val fixture = Fixture(
+            candidates = ids.mapIndexed { index, id ->
+                candidate(id, "+1555%07d".format(index), lastMessageMs = (total - index).toLong())
+            },
+            resolution = { NativeRcsBootstrapResolution.Missing },
+        )
+        val bootstrap = fixture.bootstrap()
+
+        // Process all MAX_UNRESOLVED_MEMO + 1 candidates in bounded batches of 40.
+        repeat((total + 39) / 40) {
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        }
+        assertEquals(ids, fixture.resolved)
+
+        // Entry 0 was evicted when entry 512 was inserted; entries 1..512 remain cooled down.
+        fixture.resolved.clear()
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        assertEquals(listOf(ids.first()), fixture.resolved)
     }
 
     @Test fun `refusals and failures at every step are contained and later candidates still claim`() {
@@ -279,18 +467,25 @@ class RcsLinkBootstrapTest {
     }
 
     private class Fixture(
-        private val candidates: List<JSONObject>,
-        private val owned: Set<String> = emptySet(),
+        var candidates: List<JSONObject>,
+        var owned: Set<String> = emptySet(),
         private val complete: Boolean = true,
-        private val resolution: (String) -> NativeRcsBootstrapResolution = { NativeRcsBootstrapResolution.Resolved("conv-$it") },
+        var resolution: (String) -> NativeRcsBootstrapResolution = { NativeRcsBootstrapResolution.Resolved("conv-$it") },
     ) {
         val events = mutableListOf<String>()
         val resolved = mutableListOf<String>()
+        var resolveCalls = 0
         val claims = mutableListOf<String>()
         val published = mutableListOf<List<String>>()
         val swept = mutableListOf<String>()
+        var nowMs = 1_000L
+        var tupleFailure = false
+        var revisionFailure = false
+        var routeFailure = false
         var observeFailure = emptySet<String>()
+        var verifyFailure = false
         var claimFailure = emptySet<String>()
+        var claimOutcome = NativeRcsLinkOwnershipClaimOutcome.CLAIMED
         var verifyOutcome: (String) -> NativeRcsMappingVerdict = {
             NativeRcsMappingVerdict(NativeRcsMappingVerification.MAPPED, null)
         }
@@ -299,20 +494,35 @@ class RcsLinkBootstrapTest {
         fun bootstrap(current: () -> Boolean = { true }) = RcsLinkBootstrap(
             core = object : RcsBootstrapCorePort {
                 override fun ownedGoogleIds() = owned.also { events += "owned" }
-                override fun resolve(candidates: List<Pair<String, String>>) = candidates.map { (_, googleId) -> resolution(googleId).also {
-                    events += "resolve:$googleId"
-                    resolved += googleId
-                } }
-                override fun tuple(snapshot: JSONObject) = RcsNativeContextTuple(1u, 2u, 4u).also { events += "tuple" }
-                override fun revision(conversationId: String) = 3uL.also { events += "revision:$conversationId" }
+                override fun resolve(candidates: List<Pair<String, String>>): List<NativeRcsBootstrapResolution> {
+                    resolveCalls += 1
+                    return candidates.map { (_, googleId) -> resolution(googleId).also {
+                        events += "resolve:$googleId"
+                        resolved += googleId
+                    } }
+                }
+                override fun tuple(snapshot: JSONObject): RcsNativeContextTuple {
+                    events += "tuple"
+                    if (tupleFailure) error("synthetic tuple failure")
+                    return RcsNativeContextTuple(1u, 2u, 4u)
+                }
+                override fun revision(conversationId: String): ULong {
+                    events += "revision:$conversationId"
+                    if (revisionFailure) error("synthetic revision failure")
+                    return 3uL
+                }
                 override fun lifecycleGeneration() = 5uL.also { events += "lifecycle" }
-                override fun verify(observation: String, nowMs: Long) = verifyOutcome(observation).also { events += "verify" }
+                override fun verify(observation: String, nowMs: Long): NativeRcsMappingVerdict {
+                    events += "verify"
+                    if (verifyFailure) error("synthetic verify failure")
+                    return verifyOutcome(observation)
+                }
                 override fun claim(json: String): NativeRcsLinkOwnershipClaimOutcome {
                     val googleId = JSONObject(json).getString("googleConversationId")
                     events += "claim:$googleId"
                     if (googleId in claimFailure) error("synthetic claim failure")
                     claims += json
-                    return NativeRcsLinkOwnershipClaimOutcome.CLAIMED
+                    return claimOutcome
                 }
             },
             link = object : RcsBootstrapLinkPort {
@@ -336,8 +546,11 @@ class RcsLinkBootstrapTest {
                         .toString()
                 }
             },
-            routeReader = { RcsNativeRouteEvidence("route", 1, "+15550009999", RcsNativeOwnNumberSource.SubscriptionManagerPhoneNumber, "US", 800L) },
-            clock = object : RcsBootstrapClock { override fun nowMs() = 1_000L },
+            routeReader = {
+                if (routeFailure) error("synthetic route failure")
+                RcsNativeRouteEvidence("route", 1, "+15550009999", RcsNativeOwnNumberSource.SubscriptionManagerPhoneNumber, "US", 800L)
+            },
+            clock = object : RcsBootstrapClock { override fun nowMs() = this@Fixture.nowMs },
             publish = { ids -> events += "publish:$ids"; published += ids.toList() },
             sweep = { id -> events += "sweep:$id"; swept += id; recovery(id) },
             current = current,
@@ -350,8 +563,9 @@ private fun participant(number: String, self: Boolean = false) = JSONObject()
     .put("visible", true)
     .put("self", self)
 
-private fun candidate(googleId: String, number: String) = JSONObject()
+private fun candidate(googleId: String, number: String, lastMessageMs: Long? = null) = JSONObject()
     .put("google_conversation_id", googleId)
     .put("classification", "eligible")
     .put("group", false)
     .put("participants", JSONArray().put(participant("+15550009999", self = true)).put(participant(number)))
+    .apply { if (lastMessageMs != null) put("last_message_ms", lastMessageMs) }
