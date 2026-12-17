@@ -327,6 +327,12 @@ class GoogleMessagesLinkDiagnosticsTest {
         assertEquals(GoogleMessagesLinkDiagnosticReason.codes.size, GoogleMessagesLinkDiagnosticReason.codes.values.toSet().size)
     }
 
+    @Test fun `bootstrap unresolved unanchored diagnostic code is appended`() {
+        assertEquals(478L, GoogleMessagesLinkDiagnosticReason.codes["bootstrap" to "unresolved_unanchored"])
+        val values = GoogleMessagesLinkDiagnosticReason.codes.values
+        assertEquals(values.size, values.toSet().size)
+    }
+
     @Test fun `reply diagnostics append stable codes`() {
         assertEquals(339L, GoogleMessagesLinkDiagnosticReason.codes["receive" to "reply_unresolved"])
         assertEquals(340L, GoogleMessagesLinkDiagnosticReason.codes["reply" to "native_target_unresolved"])

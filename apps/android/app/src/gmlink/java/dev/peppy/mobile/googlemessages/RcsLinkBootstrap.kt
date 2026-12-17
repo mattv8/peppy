@@ -210,6 +210,7 @@ private fun NativeRcsBootstrapResolution.diagnosticCode(): String = when (this) 
     is NativeRcsBootstrapResolution.Uncertain -> "unresolved_uncertain"
     is NativeRcsBootstrapResolution.InvalidIdentity -> "unresolved_invalid_identity"
     is NativeRcsBootstrapResolution.AlreadyMappedElsewhere -> "unresolved_mapped_elsewhere"
+    is NativeRcsBootstrapResolution.Unanchored -> "unresolved_unanchored"
     is NativeRcsBootstrapResolution.Resolved -> error("resolved bootstrap resolution has no diagnostic code")
 }
 
