@@ -1090,7 +1090,7 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     
     func pendingRcsReadEffects(nowMs: Int64, limit: UInt32) throws  -> [NativeRcsReadEffect]
     
-    func pendingReactionJobs() throws  -> [NativeReactionJob]
+    func pendingReactionJobsReport() throws  -> NativeReactionJobsReport
     
     func pendingSenderUnblocks() throws  -> [NativeSenderUnblockWork]
     
@@ -3075,10 +3075,10 @@ open func pendingRcsReadEffects(nowMs: Int64, limit: UInt32)throws  -> [NativeRc
 })
 }
     
-open func pendingReactionJobs()throws  -> [NativeReactionJob]  {
-    return try  FfiConverterSequenceTypeNativeReactionJob.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+open func pendingReactionJobsReport()throws  -> NativeReactionJobsReport  {
+    return try  FfiConverterTypeNativeReactionJobsReport_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
-    uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_reaction_jobs(
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_reaction_jobs_report(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -13332,6 +13332,60 @@ public func FfiConverterTypeNativeReactionJob_lift(_ buf: RustBuffer) throws -> 
 #endif
 @Sendable public func FfiConverterTypeNativeReactionJob_lower(_ value: NativeReactionJob) -> RustBuffer {
     return FfiConverterTypeNativeReactionJob.lower(value)
+}
+
+
+public struct NativeReactionJobsReport: Equatable, Hashable {
+    public var jobs: [NativeReactionJob]
+    public var settledResults: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(jobs: [NativeReactionJob], settledResults: UInt32) {
+        self.jobs = jobs
+        self.settledResults = settledResults
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeReactionJobsReport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeReactionJobsReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeReactionJobsReport {
+        return
+            try NativeReactionJobsReport(
+                jobs: FfiConverterSequenceTypeNativeReactionJob.read(from: &buf), 
+                settledResults: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeReactionJobsReport, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeNativeReactionJob.write(value.jobs, into: &buf)
+        FfiConverterUInt32.write(value.settledResults, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeReactionJobsReport_lift(_ buf: RustBuffer) throws -> NativeReactionJobsReport {
+    return try FfiConverterTypeNativeReactionJobsReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeReactionJobsReport_lower(_ value: NativeReactionJobsReport) -> RustBuffer {
+    return FfiConverterTypeNativeReactionJobsReport.lower(value)
 }
 
 
@@ -24617,7 +24671,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_rcs_read_effects() != 35628) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs() != 20373) {
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs_report() != 25158) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_sender_unblocks() != 53046) {

@@ -1179,7 +1179,7 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_rcs_read_effects(
     ): Int
-    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs(
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs_report(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_sender_unblocks(
     ): Int
@@ -1868,7 +1868,7 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_rcs_read_effects(`ptr`: Long,`nowMs`: Long,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_reaction_jobs(`ptr`: Long,uniffi_out_err: Pointer, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_reaction_jobs_report(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_sender_unblocks(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -3234,7 +3234,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_rcs_read_effects() and 0xFFFF) != 35628) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs() and 0xFFFF) != 20373) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs_report() and 0xFFFF) != 25158) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_sender_unblocks() and 0xFFFF) != 53046) {
@@ -4724,7 +4724,7 @@ public interface NativeClientInterface {
     
     fun `pendingRcsReadEffects`(`nowMs`: kotlin.Long, `limit`: kotlin.UInt): List<NativeRcsReadEffect>
     
-    fun `pendingReactionJobs`(): List<NativeReactionJob>
+    fun `pendingReactionJobsReport`(): NativeReactionJobsReport
     
     fun `pendingSenderUnblocks`(): List<NativeSenderUnblockWork>
     
@@ -7469,11 +7469,11 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
     
 
     
-    @Throws(MobileBindingsException::class)override fun `pendingReactionJobs`(): List<NativeReactionJob> {
-            return FfiConverterSequenceTypeNativeReactionJob.lift(
+    @Throws(MobileBindingsException::class)override fun `pendingReactionJobsReport`(): NativeReactionJobsReport {
+            return FfiConverterTypeNativeReactionJobsReport.lift(
     callWithHandle {
     uniffiRustCallWithError(MobileBindingsException) { _status ->
-    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_reaction_jobs(
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_reaction_jobs_report(
         it,
         _status)
 }
@@ -18258,6 +18258,44 @@ public object FfiConverterTypeNativeReactionJob: FfiConverterRustBuffer<NativeRe
             FfiConverterString.write(value.`messageId`, buf)
             FfiConverterString.write(value.`conversationId`, buf)
             FfiConverterOptionalString.write(value.`emoji`, buf)
+    }
+}
+
+
+
+data class NativeReactionJobsReport (
+    var `jobs`: List<NativeReactionJob>
+    , 
+    var `settledResults`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeReactionJobsReport: FfiConverterRustBuffer<NativeReactionJobsReport> {
+    override fun read(buf: ByteBuffer): NativeReactionJobsReport {
+        return NativeReactionJobsReport(
+            FfiConverterSequenceTypeNativeReactionJob.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeReactionJobsReport) = (
+            FfiConverterSequenceTypeNativeReactionJob.allocationSize(value.`jobs`) +
+            FfiConverterUInt.allocationSize(value.`settledResults`)
+    )
+
+    override fun write(value: NativeReactionJobsReport, buf: ByteBuffer) {
+            FfiConverterSequenceTypeNativeReactionJob.write(value.`jobs`, buf)
+            FfiConverterUInt.write(value.`settledResults`, buf)
     }
 }
 

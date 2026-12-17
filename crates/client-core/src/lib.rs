@@ -1522,6 +1522,12 @@ pub struct ReactionJob {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReactionJobsReport {
+    pub jobs: Vec<ReactionJob>,
+    pub settled_results: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReactionAction {
     Add,
     Switch,

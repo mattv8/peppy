@@ -53,6 +53,8 @@ internal data class LinkServiceDeps(
     val peersPresent: () -> Boolean?,
     val publishReactionCapability: (Context, Boolean) -> Boolean,
     val wakeGatewayForReactionCapability: (Context) -> Unit,
+    val reactionCore: (() -> NativeClientInterface?) -> RcsReactionCore?,
+    val wakeGatewayForReactionResult: (Context) -> Unit,
     val publishGroupMemberChangeCapability: (Context, Boolean) -> Boolean,
     val wakeGatewayForGroupMemberChangeCapability: (Context) -> Unit,
     val publishGroupNameChangeCapability: (Context, Boolean) -> Boolean,
@@ -89,6 +91,10 @@ internal data class LinkServiceDeps(
             },
             wakeGatewayForReactionCapability = { context ->
                 GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_REACTION_CAPABILITY)
+            },
+            reactionCore = { open -> pinnedReactionCore(open) },
+            wakeGatewayForReactionResult = { context ->
+                GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_REACTION_RESULT)
             },
             publishGroupMemberChangeCapability = { context, supported ->
                 val client = NativeGateway.open(context) ?: return@LinkServiceDeps false
