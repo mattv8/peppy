@@ -97,7 +97,7 @@ services:
   signoz:
     <<: *restart
     image: signoz/signoz:v0.76.2
-    command: ["--use-logs-new-schema=true"]
+    command: ["--use-logs-new-schema=true", "--use-trace-new-schema=true"]
     mem_limit: 512m
     depends_on:
       schema-migrator:
