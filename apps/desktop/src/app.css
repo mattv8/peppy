@@ -867,7 +867,7 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
 .message-meta [data-message-recovery] { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .message-meta [data-message-send-again-done] { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .message-meta:has(.message-meta-action), .message-meta:has([data-message-recovery] button) { align-items: center; }
-.message-row.self .message-meta:has(.message-resend-warning) { justify-content: flex-end; }
+.message-row.self .message-meta { justify-content: flex-end; }
 .message-row.self .message-resend-warning { justify-content: flex-end; }
 .message-meta-action { display: inline-flex; min-width: 28px; min-height: 28px; align-items: center; justify-content: center; gap: 3px; padding: 2px; border: 0; background: transparent; color: inherit; cursor: pointer; }
 .message-meta-text-action { text-decoration: underline; text-underline-offset: 2px; }

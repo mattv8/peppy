@@ -2,7 +2,7 @@ import { toDate } from "@peppy/desktop-ui";
 
 const BURST_WINDOW_MS = 60 * 60 * 1000;
 
-export type ConsolidatableStatus = "sent" | "delivery-confirmed" | "read" | "phone-history";
+export type ConsolidatableStatus = "sent" | "delivery-confirmed" | "read" | "read-fallback" | "phone-history";
 
 export type BurstTimelineEntry<T> =
   | { kind: "boundary" }
@@ -13,6 +13,7 @@ export type BurstMetaOptions<T> = {
   senderKey(message: T): string | undefined;
   timestamp(message: T): string | undefined;
   statusAt?(message: T): string | undefined;
+  fallbackTime?(message: T): string | undefined;
   orderedAt?(message: T): string | undefined;
   timeShown(message: T): boolean;
   statusKey(message: T): ConsolidatableStatus | undefined;
@@ -53,6 +54,7 @@ export function consolidateBurstMeta<T>(
     const senderKey = options.senderKey(message);
     const time = toDate(options.timestamp(message))?.getTime()
       ?? toDate(options.statusAt?.(message))?.getTime()
+      ?? toDate(options.fallbackTime?.(message))?.getTime()
       ?? toDate(options.orderedAt?.(message))?.getTime();
     const beginsBurst = previousMessageId === undefined
       || senderKey === undefined

@@ -112,6 +112,8 @@ export const STATUS_LABEL: Record<MessageStatus, string> = {
 const TIMELESS_OUTGOING_STATUSES = new Set<MessageStatus>(["queued-local", "server-accepted"]);
 
 type MessageTime = {
+  readTimeFallback?: NonNullable<MessageView["timeFallback"]>["kind"];
+  readTimeUnavailable?: boolean;
   displayedTime?: string;
   deliveryTimeFallback?: boolean;
   deliveryTimeUnavailable?: boolean;
@@ -125,6 +127,17 @@ function messageTime(message: MessageView): MessageTime {
   }
 
   if (message.sender === "other" || !message.status) return { displayedTime: message.timestamp };
+  if (message.transport === "rcs" && message.status === "read") {
+    if (isoDateTime(message.statusAt)) return { displayedTime: message.statusAt };
+    if (message.timeFallback && isoDateTime(message.timeFallback.at)) return { displayedTime: message.timeFallback.at, readTimeFallback: message.timeFallback.kind };
+    if (isoDateTime(message.timestamp)) return { displayedTime: message.timestamp, readTimeFallback: "sent" };
+    return { readTimeUnavailable: true };
+  }
+  if (message.status === "sent") {
+    if (isoDateTime(message.statusAt)) return { displayedTime: message.statusAt };
+    if (isoDateTime(message.timestamp)) return { displayedTime: message.timestamp };
+    return {};
+  }
   return { displayedTime: TIMELESS_OUTGOING_STATUSES.has(message.status) ? undefined : message.statusAt };
 }
 
@@ -149,7 +162,7 @@ export type RowRegistry = (id: string, row: HTMLElement | null) => void;
 
 function messageMetaFacts(source: MessageView, resend?: ResendChain, storeSentAgain?: string) {
   const message = rcsOutcomeStatus(source);
-  const { displayedTime, deliveryTimeFallback, deliveryTimeUnavailable } = messageTime(message);
+  const { displayedTime, deliveryTimeFallback, deliveryTimeUnavailable, readTimeFallback, readTimeUnavailable } = messageTime(message);
   const formattedTime = formatDateTime(displayedTime);
   const isoTime = isoDateTime(displayedTime);
   const validTime = Boolean(formattedTime && isoTime);
@@ -164,7 +177,18 @@ function messageMetaFacts(source: MessageView, resend?: ResendChain, storeSentAg
   const hasRcsMediaIssues = rcsMessage && (message.attachments.some((attachment) => ["not_sent", "send_failed", "outcome_unknown", "members_changed"].includes(attachment.rcsSendStatus ?? "")) || message.attachments.filter((attachment) => canRetryRcsDownload(attachment.rcsState)).length >= 2);
   const canConsolidate = !recovery && !resolvedSentAgain && !resend && !message.groupHint && !hasRcsMediaIssues;
   const consolidatableStatus: ConsolidatableStatus | undefined = !canConsolidate ? undefined
-    : read ? "read" : deliveryConfirmed ? "delivery-confirmed" : message.status === "sent" && validTime ? "sent" : phoneHistory ? "phone-history" : undefined;
+    : read ? readTimeFallback || readTimeUnavailable ? "read-fallback" : "read" : deliveryConfirmed ? "delivery-confirmed" : message.status === "sent" && validTime ? "sent" : phoneHistory ? "phone-history" : undefined;
+  const readClause = readTimeFallback && {
+    sent: "sent time shown because read time is unavailable",
+    delivered: "delivery time shown because read time is unavailable",
+    "received-by-phone": "time received by phone shown because read time is unavailable",
+  }[readTimeFallback];
+  const readLabel = (timeVisible: boolean) => readClause
+    ? timeVisible ? `Read; ${readClause}` : "Read; read time unavailable"
+    : readTimeUnavailable ? "Read; time unavailable" : STATUS_LABEL.read;
+  const readSrDetail = (timeVisible: boolean) => readClause
+    ? timeVisible ? `, ${readClause}` : ", read time unavailable"
+    : readTimeUnavailable ? ", time unavailable" : undefined;
   const deliveryLabel = (hideTime: boolean) => deliveryTimeFallback
     ? hideTime ? "Delivery confirmed; delivery time unavailable" : "Delivery confirmed; sent time shown because delivery time is unavailable"
     : deliveryTimeUnavailable ? "Delivery confirmed; time unavailable" : "Delivery confirmed";
@@ -173,11 +197,13 @@ function messageMetaFacts(source: MessageView, resend?: ResendChain, storeSentAg
       case "sent": return STATUS_LABEL.sent;
       case "delivery-confirmed": return deliveryLabel(hideTime);
       case "read": return STATUS_LABEL.read;
+      // Any fallback time is visible on this row or in the hover title, so the status title always explains it.
+      case "read-fallback": return readLabel(true);
       case "phone-history": return "From phone history";
       default: return undefined;
     }
   };
-  return { message, formattedTime, isoTime, validTime, deliveryConfirmed, rcsMessage, read, phoneHistory, compactStatus, recovery, resolvedSentAgain, statusLabel, hasRcsMediaIssues, consolidatableStatus, deliveryLabel, consolidatableLabel };
+  return { message, formattedTime, isoTime, validTime, deliveryConfirmed, rcsMessage, read, phoneHistory, compactStatus, recovery, resolvedSentAgain, statusLabel, hasRcsMediaIssues, consolidatableStatus, deliveryLabel, readLabel, readSrDetail, consolidatableLabel };
 }
 
 export function MessageMeta({ message: source, hideTime = false, hideStatus = false, onEditResend, onCreateAgain, resend }: { message: MessageView; hideTime?: boolean; hideStatus?: boolean; onEditResend?(): void; onCreateAgain?(): void; resend?: ResendChain }) {
@@ -196,7 +222,7 @@ export function MessageMeta({ message: source, hideTime = false, hideStatus = fa
   const showTextStatus = !read && !deliveryConfirmed && Boolean(statusLabel) && (Boolean(recovery) || !facts.compactStatus || !facts.validTime);
   const showCompactStatus = !deliveryConfirmed && !recovery && Boolean(facts.compactStatus && facts.validTime) && !(statusHidden && facts.consolidatableStatus === "sent");
   const showDeliveryIcon = deliveryConfirmed && !(statusHidden && facts.consolidatableStatus === "delivery-confirmed");
-  const showReadStatus = read && !(statusHidden && facts.consolidatableStatus === "read");
+  const showReadStatus = read && !statusHidden;
   const showPhoneHistory = facts.phoneHistory && !(statusHidden && facts.consolidatableStatus === "phone-history");
   if (!showTextStatus && !showTime && !showCompactStatus && !showDeliveryIcon && !showPhoneHistory && !showReadStatus && !message.groupHint && !facts.hasRcsMediaIssues && !recovery && !facts.resolvedSentAgain && !resend) return null;
   const historyButton = resend && <button ref={historyOpener} type="button" className={`message-meta-action ${deliveryConfirmed ? "message-meta-delivered-action" : "message-meta-text-action"}`} id={`message-send-history-${message.id}`} aria-haspopup="dialog" aria-label={formatCopy(deliveryConfirmed ? peppyCopy.message_send_history_delivered_label : peppyCopy.message_send_history_label, String(resend.attempts.length))} title={deliveryConfirmed ? "Delivery confirmed" : undefined} onClick={() => setDialog("history")}>{deliveryConfirmed ? <CheckCheck size={10} aria-hidden /> : <><History size={12} aria-hidden />{peppyCopy.message_send_history_action}</>}</button>;
@@ -205,9 +231,9 @@ export function MessageMeta({ message: source, hideTime = false, hideStatus = fa
     {resend && deliveryConfirmed ? historyButton : <>
     {showTextStatus && <span className="message-meta-status" data-recovery-tone={recovery ? SEND_RECOVERY_STATUS[recovery.kind].tone : undefined}>{recovery ? (recovery.kind === "not-sent" ? <X size={10} aria-hidden /> : <TriangleAlert size={10} aria-hidden />) : ["failed-before-submit", "failed-confirmed"].includes(message.status!) ? <X size={10} aria-hidden /> : message.status === "unknown" ? <TriangleAlert size={10} aria-hidden /> : statusIcon}{statusLabel}</span>}
     {recovery && <button ref={detailsOpener} type="button" className="message-meta-action" id={`message-send-details-${message.id}`} aria-haspopup="dialog" aria-label={formatCopy(peppyCopy.message_send_details_label, statusLabel ?? "")} onClick={() => setDialog("details")}><Info size={12} aria-hidden /></button>}
-    {showReadStatus && <RcsMessageMeta messageId={message.id} status={message.status} statusLabel={STATUS_LABEL[message.status!]} groupHint={message.groupHint} attachments={message.attachments} />}
-    {!recovery && !resend && (showTextStatus || showReadStatus) && showTime && <span className="message-meta-separator" aria-hidden>·</span>}
+    {!recovery && !resend && showTextStatus && showTime && <span className="message-meta-separator" aria-hidden>·</span>}
     {showTime && <time dateTime={isoTime}>{formattedTime}</time>}
+    {showReadStatus && <RcsMessageMeta messageId={message.id} status={message.status} statusLabel={STATUS_LABEL[message.status!]} readTitle={facts.readLabel(showTime)} readSrDetail={facts.readSrDetail(showTime)} groupHint={message.groupHint} attachments={message.attachments} />}
     {showCompactStatus && <span className="message-meta-status" role="img" aria-label={statusLabel} title={statusLabel}>{statusIcon}</span>}
     {showDeliveryIcon && <span className="message-meta-status" role="img" aria-label={facts.deliveryLabel(hideTime)} title={facts.deliveryLabel(hideTime)}><CheckCheck size={10} aria-hidden /></span>}
     {showPhoneHistory && <span className="message-meta-status" role="img" aria-label="From phone history" title="From phone history" data-message-phone-icon={message.id}><Smartphone size={10} aria-hidden /></span>}
@@ -218,7 +244,8 @@ export function MessageMeta({ message: source, hideTime = false, hideStatus = fa
     </>}
     {dialog === "details" && recovery && <Modal id={`send-details-${message.id}`} title={statusLabel} opener={detailsOpener} onDismiss={closeDialog} actions={<button type="button" className="secondary-button" onClick={closeDialog}>{peppyCopy.message_send_history_close}</button>}><p>{SEND_RECOVERY_REASON[recovery.kind]}</p></Modal>}
     {dialog === "history" && resend && <Modal id={`send-history-${message.id}`} title={peppyCopy.message_send_history_title} opener={historyOpener} onDismiss={closeDialog} actions={<button type="button" className="secondary-button" onClick={closeDialog}>{peppyCopy.message_send_history_close}</button>}><ul className="message-send-history" data-send-history-list={message.id}>{[...resend.attempts].reverse().map((attempt, index) => {
-      const time = messageTime(attempt).displayedTime;
+      const attemptTime = messageTime(attempt);
+      const time = attemptTime.readTimeFallback ? undefined : attemptTime.displayedTime;
       const label = attempt.sendRecovery ? SEND_RECOVERY_STATUS[attempt.sendRecovery.kind].label : attempt.status ? STATUS_LABEL[attempt.status] : undefined;
       const tone = attempt.sendRecovery ? SEND_RECOVERY_STATUS[attempt.sendRecovery.kind].tone : attempt.status === "failed-before-submit" || attempt.status === "failed-confirmed" ? "error" : attempt.status === "unknown" ? "warning" : undefined;
       const icon = tone === "error" ? <X size={10} aria-hidden /> : tone === "warning" ? <TriangleAlert size={10} aria-hidden /> : attempt.status === "delivery-confirmed" || attempt.status === "read" ? <CheckCheck size={10} aria-hidden /> : attempt.status === "sent" ? <Check size={10} aria-hidden /> : <Clock size={10} aria-hidden />;
@@ -742,6 +769,8 @@ export const MessageList = memo(function MessageList({
         senderKey: (message) => message.sender === "self" ? "self" : !isGroup ? "other" : message.senderAddress ? `other:${message.senderAddress}` : undefined,
         timestamp: (message) => message.timestamp,
         statusAt: (message) => message.statusAt,
+        // desktop-api sets timeFallback only when timestamp is empty and clears statusAt on Read, so fallback never shadows a real time.
+        fallbackTime: (message) => message.timeFallback?.at,
         orderedAt: (message) => message.orderedAt,
         timeShown: (message) => metaFacts.get(message.id)!.validTime,
         statusKey: (message) => metaFacts.get(message.id)!.consolidatableStatus,

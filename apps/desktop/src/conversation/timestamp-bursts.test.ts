@@ -5,6 +5,7 @@ type Message = {
   id: string;
   timestamp?: string;
   statusAt?: string;
+  fallbackTime?: string;
   orderedAt?: string;
   sender?: string;
   shown?: boolean;
@@ -29,6 +30,7 @@ function consolidate(entries: readonly BurstTimelineEntry<Message>[]) {
     senderKey: (item) => item.sender,
     timestamp: (item) => item.timestamp,
     statusAt: (item) => item.statusAt,
+    fallbackTime: (item) => item.fallbackTime,
     orderedAt: (item) => item.orderedAt,
     timeShown: (item) => item.shown === true,
     statusKey: (item) => item.status,
@@ -108,7 +110,7 @@ describe("consolidateBurstMeta", () => {
     ])).toEqual(result(["first", "third"], ["first", "third"], ["second", "fourth"]));
   });
 
-  it.each<ConsolidatableStatus>(["sent", "delivery-confirmed", "read", "phone-history"])(
+  it.each<ConsolidatableStatus>(["sent", "delivery-confirmed", "read", "read-fallback", "phone-history"])(
     "consolidates consecutive %s statuses", (status) => {
       expect(consolidate([
         entry(message("first", { status })), entry(message("second", { status })), entry(message("third", { status })),
@@ -228,6 +230,47 @@ describe("consolidateBurstMeta", () => {
       entry(message("statusOnly", { timestamp: undefined, statusAt: start })),
       entry(message("read", { timestamp: undefined, orderedAt: "2026-01-01T13:00:00.001Z", status: "read", shown: false })),
     ])).toEqual(result([], [], ["statusOnly", "read"]));
+  });
+
+  it("consolidates consecutive read-fallback entries anchored by fallbackTime within one hour only", () => {
+    const fallbackAt = (id: string, fallbackTime: string) =>
+      entry(message(id, { timestamp: undefined, fallbackTime, status: "read-fallback", shown: false }));
+    expect(consolidate([fallbackAt("a", start), fallbackAt("b", later), fallbackAt("c", later)]))
+      .toEqual(result([], ["a", "b"], ["c"]));
+    expect(consolidate([fallbackAt("a", start), fallbackAt("b", "2026-01-01T13:00:00.001Z")]))
+      .toEqual(result([], [], ["a", "b"]));
+  });
+
+  it("never collapses read and read-fallback statuses into one keeper", () => {
+    expect(consolidate([
+      entry(message("real", { status: "read" })),
+      entry(message("fallback", { status: "read-fallback" })),
+    ])).toEqual(result(["real"], [], ["fallback"]));
+    expect(consolidate([
+      entry(message("fallback", { status: "read-fallback" })),
+      entry(message("real", { status: "read" })),
+    ])).toEqual(result(["fallback"], [], ["real"]));
+  });
+
+  it("anchors on timestamp > statusAt > fallbackTime > orderedAt", () => {
+    expect(consolidate([
+      entry(message("first")),
+      entry(message("second", {
+        timestamp: undefined,
+        statusAt: later,
+        fallbackTime: "2026-01-01T18:00:00.000Z",
+        orderedAt: "2026-01-01T18:00:00.000Z",
+      })),
+    ])).toEqual(result(["first"], ["first"], ["second"]));
+    expect(consolidate([
+      entry(message("first")),
+      entry(message("second", {
+        timestamp: undefined,
+        statusAt: undefined,
+        fallbackTime: later,
+        orderedAt: "2026-01-01T18:00:00.000Z",
+      })),
+    ])).toEqual(result(["first"], ["first"], ["second"]));
   });
 
   it("makes entries with no usable timestamp, statusAt, or orderedAt singleton bursts", () => {

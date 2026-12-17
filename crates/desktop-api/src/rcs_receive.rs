@@ -1,12 +1,13 @@
 use crate::send_recovery::sent_again_view;
 use crate::{
     AttachmentStateDto, AttachmentView, MessageReplyView, MessageSender, MessageStatus,
-    MessageTransport, MessageView, RcsAttachmentState, RcsSendStatus, SendCancellationStateDto,
-    SendCancellationView, message_view as base_message_view, send_recovery_view,
+    MessageTimeFallbackKind, MessageTimeFallbackView, MessageTransport, MessageView,
+    RcsAttachmentState, RcsSendStatus, SendCancellationStateDto, SendCancellationView,
+    message_view as base_message_view, send_recovery_view,
 };
 use peppy_client_core::{
     Client, Direction, Error, Message, MessageReplySummary, PageRcsProjection, RcsMediaReceiveView,
-    RcsMediaSyncState, RcsMessageStatus, SendCancellationState, Transport,
+    RcsMediaSyncState, RcsMessageStatus, SendCancellationState, SendState, Transport,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -227,7 +228,11 @@ fn mms_shaped_receipt(status: RcsMessageStatus, all_slots_sent: bool) -> Option<
     }
 }
 
-fn apply_rcs_receipt(view: &mut MessageView, status: RcsMessageStatus) {
+fn apply_rcs_receipt(
+    view: &mut MessageView,
+    status: RcsMessageStatus,
+    prior_send_state: Option<SendState>,
+) {
     view.status = Some(match status {
         RcsMessageStatus::Sending => MessageStatus::Submitted,
         RcsMessageStatus::Sent => MessageStatus::Sent,
@@ -236,7 +241,29 @@ fn apply_rcs_receipt(view: &mut MessageView, status: RcsMessageStatus) {
         RcsMessageStatus::Failed => MessageStatus::FailedConfirmed,
     });
     if status == RcsMessageStatus::Read {
-        view.status_at = None;
+        let prior_status_at = view.status_at.take();
+        if view.timestamp.is_empty()
+            && let Some(at) = prior_status_at
+        {
+            let kind = match prior_send_state {
+                Some(SendState::Delivered) => Some(MessageTimeFallbackKind::Delivered),
+                Some(SendState::Sent) => Some(MessageTimeFallbackKind::Sent),
+                Some(
+                    SendState::PersistedGateway
+                    | SendState::AttemptRecorded
+                    | SendState::SubmittedToOs,
+                ) => Some(MessageTimeFallbackKind::ReceivedByPhone),
+                Some(
+                    SendState::QueuedLocal
+                    | SendState::AcceptedServer
+                    | SendState::FailedBeforeSubmission
+                    | SendState::FailedConfirmed
+                    | SendState::OutcomeUnknown,
+                )
+                | None => None,
+            };
+            view.time_fallback = kind.map(|kind| MessageTimeFallbackView { at, kind });
+        }
     }
 }
 
@@ -392,7 +419,7 @@ fn conversation_message_view(
             && let Some(receipt) =
                 mms_shaped_receipt(status.status, outgoing_outcome.all_slots_sent())
         {
-            apply_rcs_receipt(&mut view, receipt);
+            apply_rcs_receipt(&mut view, receipt, message.send_state);
         }
         return Ok(view);
     }
@@ -400,7 +427,7 @@ fn conversation_message_view(
     if definitive.is_none()
         && let Some(status) = rcs_status
     {
-        apply_rcs_receipt(&mut view, status.status);
+        apply_rcs_receipt(&mut view, status.status, message.send_state);
     }
     Ok(view)
 }
@@ -538,6 +565,60 @@ mod tests {
         let mut message = rcs_message(None);
         message.payload.transport = Transport::Mms;
         message
+    }
+
+    #[test]
+    fn read_receipt_preserves_only_proven_gateway_time() {
+        use peppy_client_core::SendState;
+        for (state, expected) in [
+            (Some(SendState::Delivered), Some("delivered")),
+            (Some(SendState::Sent), Some("sent")),
+            (Some(SendState::PersistedGateway), Some("received-by-phone")),
+            (Some(SendState::AttemptRecorded), Some("received-by-phone")),
+            (Some(SendState::SubmittedToOs), Some("received-by-phone")),
+            (Some(SendState::QueuedLocal), None),
+            (Some(SendState::AcceptedServer), None),
+            (Some(SendState::FailedBeforeSubmission), None),
+            (Some(SendState::FailedConfirmed), None),
+            (Some(SendState::OutcomeUnknown), None),
+            (None, None),
+        ] {
+            let mut message = rcs_message(state);
+            message.payload.sent_at_ms = None;
+            let mut view = base_message_view(&message, vec![]);
+            apply_rcs_receipt(&mut view, RcsMessageStatus::Read, state);
+            assert_eq!(view.status_at, None);
+            let actual = serde_json::to_value(view).unwrap();
+            assert_eq!(
+                actual
+                    .get("timeFallback")
+                    .map(|v| v["kind"].as_str().unwrap()),
+                expected
+            );
+            if expected.is_some() {
+                assert_eq!(actual["timeFallback"]["at"], "2");
+            }
+        }
+        let message = rcs_message(Some(SendState::Sent));
+        let mut view = base_message_view(&message, vec![]);
+        apply_rcs_receipt(&mut view, RcsMessageStatus::Read, message.send_state);
+        assert_eq!(view.status_at, None);
+        assert!(
+            serde_json::to_value(view)
+                .unwrap()
+                .get("timeFallback")
+                .is_none()
+        );
+        let mut message = rcs_message(Some(SendState::Sent));
+        message.payload.sent_at_ms = None;
+        message.status_at_ms = None;
+        let mut view = base_message_view(&message, vec![]);
+        apply_rcs_receipt(&mut view, RcsMessageStatus::Read, message.send_state);
+        assert!(view.time_fallback.is_none());
+        message.status_at_ms = Some(2);
+        let mut view = base_message_view(&message, vec![]);
+        apply_rcs_receipt(&mut view, RcsMessageStatus::Sent, message.send_state);
+        assert!(view.time_fallback.is_none());
     }
 
     #[test]
@@ -904,14 +985,58 @@ mod tests {
 
     #[test]
     fn read_outgoing_media_preserves_ordering_time_without_status_time() {
-        let media = outgoing_media(2);
+        let mut media = outgoing_media(2);
+        media.message.send_state = Some(SendState::PersistedGateway);
         media.seed(&[(0, "sent"), (1, "sent")], Some(READ_RANK));
         let view = media.project(Transport::Rcs);
         assert_eq!(view.status, Some(MessageStatus::Read));
         assert_eq!(view.status_at, None);
         assert_eq!(view.timestamp, "");
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["timeFallback"],
+            serde_json::json!({"at": "1000", "kind": "received-by-phone"})
+        );
         assert!(media.base().ordered_at.is_some());
         assert_eq!(view.ordered_at, media.base().ordered_at);
+    }
+
+    #[test]
+    fn read_rcs_text_and_media_project_prior_gateway_times() {
+        for slots in [0, 1] {
+            let mut media = outgoing_media(slots);
+            media.seed(
+                if slots == 0 { &[] } else { &[(0, "sent")] },
+                Some(READ_RANK),
+            );
+            for (state, expected) in [
+                (Some(SendState::Delivered), Some("delivered")),
+                (Some(SendState::Sent), Some("sent")),
+                (Some(SendState::PersistedGateway), Some("received-by-phone")),
+                (Some(SendState::SubmittedToOs), Some("received-by-phone")),
+                (Some(SendState::QueuedLocal), None),
+                (Some(SendState::AcceptedServer), None),
+                (Some(SendState::FailedConfirmed), None),
+                (None, None),
+            ] {
+                media.message.send_state = state;
+                let view = media.project(Transport::Rcs);
+                assert_eq!(view.status_at, None);
+                let json = serde_json::to_value(view).unwrap();
+                assert_eq!(
+                    json.get("timeFallback")
+                        .map(|v| v["kind"].as_str().unwrap()),
+                    expected
+                );
+                if expected.is_some() {
+                    assert_eq!(json["timeFallback"]["at"], "1000");
+                }
+            }
+            media.message.payload.sent_at_ms = Some(3_000);
+            media.message.send_state = Some(SendState::Sent);
+            let view = media.project(Transport::Rcs);
+            assert_eq!(view.status_at, None);
+            assert!(view.time_fallback.is_none());
+        }
     }
 
     #[test]

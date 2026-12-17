@@ -11,6 +11,10 @@ type RcsMessageMetaProps = {
   status?: MessageStatus;
   rcsReported?: boolean;
   statusLabel: string;
+  /** Tooltip for a read status, such as why a fallback time is shown. */
+  readTitle?: string;
+  /** Screen-reader-only suffix appended to a read status label. */
+  readSrDetail?: string;
   /** Group outcome from core. Takes precedence over the generic status hints. */
   groupHint?: GroupMessageHint;
   /** Copies the failed body back into the composer. Nothing is sent automatically. */
@@ -36,7 +40,7 @@ function membersChangedHint(messageId: string, onEditResend?: () => void) {
   </div>;
 }
 
-export function RcsMessageMeta({ messageId, status, rcsReported = false, statusLabel, groupHint, onEditResend, onCreateAgain, attachments = [] }: RcsMessageMetaProps) {
+export function RcsMessageMeta({ messageId, status, rcsReported = false, statusLabel, readTitle, readSrDetail, groupHint, onEditResend, onCreateAgain, attachments = [] }: RcsMessageMetaProps) {
   const rcsSent = attachments.filter((attachment) => attachment.rcsSendStatus);
   const sent = rcsSent.filter((attachment) => attachment.rcsSendStatus === "sent").length;
   const problems = rcsSent.filter((attachment) => rcsSendNeedsAttention(attachment.rcsSendStatus) && attachment.rcsSendStatus !== "members_changed");
@@ -72,7 +76,7 @@ export function RcsMessageMeta({ messageId, status, rcsReported = false, statusL
     <RcsRetryAll messageId={messageId} placeholders={retryPlaceholders} />
     </div>}
   </>;
-  if (status === "read") return <span className="message-meta-status" data-message-read={messageId}><CheckCheck size={10} aria-hidden />{statusLabel}</span>;
+  if (status === "read") return <span className="message-meta-status" data-message-read={messageId} title={readTitle}><CheckCheck size={10} aria-hidden />{statusLabel}{readSrDetail && <span className="sr-only">{readSrDetail}</span>}</span>;
   if (status === "failed-confirmed") return rcsReported
     ? <p data-message-route-hint={messageId} data-hint="failed-reported">{peppyCopy.rcs_message_failed_reported}</p>
     : <p data-message-route-hint={messageId} data-hint="failed">{peppyCopy.rcs_message_failed_unreported}</p>;

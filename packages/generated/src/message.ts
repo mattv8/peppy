@@ -74,6 +74,8 @@ senderName?: string, excerpt?: string,
  * Whether the target message is loaded on this device.
  */
 available: boolean, };
+export type MessageTimeFallbackKind = "sent" | "delivered" | "received-by-phone";
+export type MessageTimeFallbackView = { at: string, kind: MessageTimeFallbackKind, };
 export type MessageView = { id: string, revision: string, sender: MessageSender, 
 /**
  * Actual incoming sender, retained separately from the self/other display category.
@@ -96,6 +98,11 @@ orderedAt?: string, status?: MessageStatus,
  * Gateway-recorded time of `status`, as positive decimal epoch milliseconds.
  */
 statusAt?: string, 
+/**
+ * Prior gateway timestamp when `status_at` was cleared on `Read` and `timestamp` is empty.
+ * Preserves the provenance (`sent`, `delivered`, `received-by-phone`) without reusing `status_at`.
+ */
+timeFallback?: MessageTimeFallbackView, 
 /**
  * Group refusal or outcome the message view shows (see `group_hint`).
  */

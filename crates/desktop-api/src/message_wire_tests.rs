@@ -68,6 +68,7 @@ fn message(sender: MessageSender) -> MessageView {
         ordered_at: None,
         status: None,
         status_at: None,
+        time_fallback: None,
         group_hint: None,
         attachments: vec![],
         transport: None,
@@ -81,6 +82,32 @@ fn message(sender: MessageSender) -> MessageView {
         own_reaction_request: None,
         reactable: None,
         reply_to: None,
+    }
+}
+
+#[test]
+fn time_fallback_json_adds_only_time_fallback() {
+    for (kind, label) in [
+        (MessageTimeFallbackKind::Sent, "sent"),
+        (MessageTimeFallbackKind::Delivered, "delivered"),
+        (
+            MessageTimeFallbackKind::ReceivedByPhone,
+            "received-by-phone",
+        ),
+    ] {
+        let mut view = message(MessageSender::Other);
+        view.time_fallback = Some(MessageTimeFallbackView {
+            at: "1000".into(),
+            kind,
+        });
+        assert_eq!(
+            wire(&view),
+            with_field(
+                minimal_message_json(),
+                "timeFallback",
+                json!({"at": "1000", "kind": label})
+            )
+        );
     }
 }
 

@@ -203,6 +203,35 @@ describe("Peppy-sent RCS read messages", () => {
   });
 });
 
+/** The same Peppy-sent read messages after the desktop projection adds a read-time fallback (Wave 1). */
+const fallbackReadText = { ...peppyReadText, timeFallback: { at: "1788434465000", kind: "delivered" } } as unknown as MessageView;
+const fallbackReadImage = { ...peppyReadImage, timeFallback: { at: "1788434462000", kind: "received-by-phone" } } as unknown as MessageView;
+
+describe("Peppy-sent RCS read messages with a time fallback", () => {
+  it("keeps timeFallback, orderedAt, and an absent statusAt through normalizeGroupSnapshot", () => {
+    const result = normalizeGroupSnapshot(snapshot([{ ...conversation(), messages: [fallbackReadText, fallbackReadImage] } as ConversationView]));
+    const [text, image] = result.conversations[0].messages;
+    expect(text).toMatchObject({ orderedAt: peppyOrderedAt, status: "read", timeFallback: { at: "1788434465000", kind: "delivered" } });
+    expect(text).not.toHaveProperty("statusAt");
+    expect(image).toMatchObject({ orderedAt: peppyOrderedAt, status: "read", timeFallback: { at: "1788434462000", kind: "received-by-phone" } });
+    expect(image).not.toHaveProperty("statusAt");
+  });
+
+  it("keeps timeFallback, orderedAt, and an absent statusAt through normalizeMessageWindow", () => {
+    const window = normalizeMessageWindow({ conversationId: "conv-group", messages: [fallbackReadText, fallbackReadImage], hasOlder: false, hasNewer: false } as MessageWindow);
+    const [text, image] = window.messages;
+    expect(text).toMatchObject({ orderedAt: peppyOrderedAt, status: "read", timeFallback: { at: "1788434465000", kind: "delivered" } });
+    expect(text).not.toHaveProperty("statusAt");
+    expect(image).toMatchObject({ orderedAt: peppyOrderedAt, status: "read", timeFallback: { at: "1788434462000", kind: "received-by-phone" } });
+    expect(image).not.toHaveProperty("statusAt");
+  });
+
+  it("keeps the fallback object exactly as sent, with no extra or dropped keys", () => {
+    const window = normalizeMessageWindow({ conversationId: "conv-group", messages: [fallbackReadText], hasOlder: false, hasNewer: false } as MessageWindow);
+    expect(window.messages[0].timeFallback).toEqual({ at: "1788434465000", kind: "delivered" });
+  });
+});
+
 describe("parseSendResult", () => {
   it("preserves a non-empty destination conversation", () => {
     expect(parseSendResult({ accepted: true, status: "sent", conversationId: "rcs" }).conversationId).toBe("rcs");
