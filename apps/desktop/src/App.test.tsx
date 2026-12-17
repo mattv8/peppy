@@ -6966,7 +6966,10 @@ describe("host state display", () => {
     render(<App />);
     await screen.findByText("Hello from Aurora");
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    expect(document.getElementById("settings-connection-summary")).toHaveTextContent("Peppy Hosted · https://example.test");
+    const connectionSummary = document.getElementById("settings-connection-summary");
+    expect(connectionSummary).toHaveTextContent("Peppy Hosted");
+    expect(connectionSummary).toHaveTextContent("https://example.test");
+    expect(connectionSummary).not.toHaveTextContent("·");
 
     expect(screen.queryByLabelText("Server URL")).not.toBeInTheDocument();
     await screen.findByRole("button", { name: /manage storage on the website/i });
