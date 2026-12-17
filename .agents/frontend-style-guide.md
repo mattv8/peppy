@@ -174,10 +174,17 @@ Settings controls:
   the radio's accessible description, not part of its name. Do not stack bare
   radios. A plain list of values that needs no description, such as Theme, stays
   a `select`.
-- Actions size to their label and sit at the end of the row they act on, with
-  the explanation on the left. A settings card stretches its children, so give
-  standalone actions `justify-self: start` or put them in a row. Only provider
-  sign-in choices may span the card.
+- Actions size to their label and sit at the end of a `.settings-action-row`
+  (`.settings-action-row-copy` on the left, `.settings-action-row-actions` on the
+  right, wrapping cleanly when the card is 420px or narrower). A settings card
+  stretches its children, so direct card actions get `justify-self: start` (or
+  give standalone actions `justify-self: start` or put them in a row). Only
+  provider sign-in buttons may span the card: they span one column when narrow
+  and may sit in two columns when the card is 560px or wider.
+- Pair a `.settings-control-row` with its `.settings-hint`,
+  `.settings-field-hint`, or `.settings-note` inside `.settings-setting-group` so
+  they stay grouped with a tight 2px gap rather than separating at the card's
+  row gap.
 - A section-level refresh is an icon button (`RefreshCw`) at the end of the
   section heading, with an accessible name and `aria-disabled` while loading.
 - Leaving the app for Peppy's website is a link (`.link-button` with an
@@ -193,8 +200,16 @@ Settings controls:
   row with a danger-tinted border: the consequence on the left, and a compact
   solid `.destructive-button` on the right that opens a confirmation dialog.
 - Notes, hints, and status text inside cards use the 12px secondary size,
-  including in nested subsections. Separate subsections within one card with a
-  top border, not a nested card.
+  including in nested subsections. Separate subsections within one card using
+  `.settings-subsection` (a top-bordered section with an `<h3>`), not a nested
+  card.
+- Use `.settings-badge` (with optional `data-tone="success"` or
+  `data-tone="accent"`) for inline status labels inside Settings cards. Never
+  concatenate `·` separators in Settings cards; separate facts with layout,
+  `<dl>`/`<ul>`, spaced spans, or badges.
+- Scroll to a Settings section or subsection with `scrollSettingsSection`
+  (`apps/desktop/src/settings/scrollToSection.ts`) so only `#settings-content`
+  scrolls; never call `scrollIntoView` or `window.scrollTo` inside Settings.
 
 ## Account website admin lists
 
