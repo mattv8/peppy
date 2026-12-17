@@ -1265,6 +1265,29 @@ mod spool_tests {
 mod report_tests {
     use super::*;
 
+    #[test]
+    fn context_wakes_remain_in_reports_but_not_the_auto_share_spool() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = DiagnosticsLog::new(directory.path().to_path_buf(), "header".into());
+        log.set_enabled(true);
+        log.set_auto_share_active(true);
+        let wake = "event=30 session=1 timestamp_ms=1 trace=0 29=7".to_string();
+        let other_reason = "event=30 session=1 timestamp_ms=2 trace=0 29=6".to_string();
+        let other_event = "event=37 session=1 timestamp_ms=3 trace=0 29=7".to_string();
+        for line in [&wake, &other_reason, &other_event] {
+            log.accept(line.clone());
+        }
+        assert_eq!(
+            log.read_report_lines(u64::MAX, 100).unwrap(),
+            vec![wake, other_reason.clone(), other_event.clone()]
+        );
+        let batch = log.peek_spool_batch();
+        assert_eq!(batch, vec![other_reason, other_event]);
+        assert_eq!(log.peek_spool_batch(), batch);
+        log.acknowledge_spool_batch(batch.len());
+        assert!(log.peek_spool_batch().is_empty());
+    }
+
     const ANCHOR: &str = "event=38 session=7 timestamp_ms=100 trace=0 75=1000";
 
     fn record(session: u64, timestamp: u64) -> String {
