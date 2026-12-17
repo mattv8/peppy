@@ -140,6 +140,7 @@ pub enum RcsBootstrapResolution {
     Uncertain,
     InvalidIdentity,
     AlreadyMappedElsewhere,
+    Unanchored,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -476,6 +477,10 @@ fn verify_with_plan(
                 conn,
                 &participant,
                 google_conversation_id,
+                Some(MappingAttestation {
+                    identity_region: &observation.identity_region,
+                    own_identity: &own_identity,
+                }),
             )?),
             None,
             false,
@@ -550,7 +555,7 @@ pub(crate) fn resolve_rcs_bootstrap_conversations(
             let Some(identity) = canonical_identity(identity) else {
                 return Ok(RcsBootstrapResolution::InvalidIdentity);
             };
-            resolve_identity_conversation(conn, &identity, google_conversation_id)
+            resolve_identity_conversation(conn, &identity, google_conversation_id, None)
         })
         .collect()
 }
@@ -570,7 +575,9 @@ fn resolved_conversation(
 ) -> Result<ConversationId, RcsMappingRefusal> {
     match resolution {
         RcsBootstrapResolution::Resolved { conversation_id } => Ok(conversation_id),
-        RcsBootstrapResolution::Missing => Err(RcsMappingRefusal::PeppyConversationMissing),
+        RcsBootstrapResolution::Missing | RcsBootstrapResolution::Unanchored => {
+            Err(RcsMappingRefusal::PeppyConversationMissing)
+        }
         RcsBootstrapResolution::Ambiguous => Err(RcsMappingRefusal::PeppyConversationAmbiguous),
         RcsBootstrapResolution::Uncertain => Err(RcsMappingRefusal::PeppyConversationUncertain),
         RcsBootstrapResolution::InvalidIdentity => Err(RcsMappingRefusal::InvalidIdentity),
@@ -944,25 +951,92 @@ fn mapped_elsewhere(
     )
 }
 
+#[derive(Clone, Copy)]
+struct MappingAttestation<'a> {
+    identity_region: &'a str,
+    own_identity: &'a str,
+}
+
 /// The one rule shared by bootstrap resolution and mapping verification: a canonical identity
 /// resolves to the thread the number index holds for it, when that thread carries no one else.
 fn resolve_identity_conversation(
     conn: &Connection,
     identity: &str,
     google_conversation_id: &str,
+    attestation: Option<MappingAttestation<'_>>,
 ) -> Result<RcsBootstrapResolution, Error> {
     let Some(conversation_id) = indexed_conversation(conn, identity)? else {
         return Ok(RcsBootstrapResolution::Missing);
     };
     match indexed_thread(conn, conversation_id, identity)? {
         IndexedThread::OneToOne => {}
-        IndexedThread::Unanchored => return Ok(RcsBootstrapResolution::Missing),
+        IndexedThread::Unanchored { national_sms } => {
+            if !national_thread_anchored(
+                conn,
+                conversation_id,
+                identity,
+                national_sms,
+                attestation,
+            )? {
+                return Ok(RcsBootstrapResolution::Unanchored);
+            }
+        }
         IndexedThread::HoldsOthers => return Ok(RcsBootstrapResolution::Uncertain),
     }
     if mapped_elsewhere(conn, conversation_id, google_conversation_id)? {
         return Ok(RcsBootstrapResolution::AlreadyMappedElsewhere);
     }
     Ok(RcsBootstrapResolution::Resolved { conversation_id })
+}
+
+fn national_thread_anchored(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    identity: &str,
+    national_sms: bool,
+    attestation: Option<MappingAttestation<'_>>,
+) -> Result<bool, Error> {
+    if !national_sms
+        || !(identity.starts_with('+') && canonical_e164(identity).as_deref() == Some(identity))
+    {
+        return Ok(false);
+    }
+    let Ok(Some(region)) = crate::rcs_target::resolved_region(conn) else {
+        return Ok(false);
+    };
+    if crate::get_meta(
+        conn,
+        &format!("conversation_counterpart_region:{conversation_id}"),
+    )?
+    .as_deref()
+        != Some(region.as_str())
+    {
+        return Ok(false);
+    }
+    if !crate::rcs_target::conversation_exclusively_matches_participant(
+        conn,
+        conversation_id,
+        index_key(identity),
+        Some(&region),
+    ) {
+        return Ok(false);
+    }
+    if let Some(attestation) = attestation
+        && (attestation.identity_region != region
+            || !own_number_recanonicalizes_under_region(attestation.own_identity, &region))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn own_number_recanonicalizes_under_region(own_identity: &str, region: &str) -> bool {
+    let Ok(own) = parse(None, own_identity) else {
+        return false;
+    };
+    let national = own.format().mode(Mode::National).to_string();
+    !national.trim().starts_with('+')
+        && crate::conversation_match::canonical_address(&national, Some(region)) == own_identity
 }
 
 fn canonical_e164(identity: &str) -> Option<String> {
@@ -1108,7 +1182,7 @@ enum IndexedThread {
     /// Names the identity exactly and carries no one else.
     OneToOne,
     /// No message names the identity exactly: the index entry came from an inferred country code.
-    Unanchored,
+    Unanchored { national_sms: bool },
     /// Also carries a group or a mass text.
     HoldsOthers,
 }
@@ -1124,6 +1198,7 @@ fn indexed_thread(
     let mut region = None;
     let mut own_addresses = crate::conversation_match::OwnAddressCache::new();
     let mut anchored = false;
+    let mut national_sms = false;
     let has_effective_id: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='effective_conversation_id')",
         [],
@@ -1145,6 +1220,7 @@ fn indexed_thread(
             .flatten();
         let mut others = BTreeSet::new();
         let mut names_identity_exactly = false;
+        let mut names_identity_nationally = false;
         for address in payload.recipients.iter().chain(sender) {
             if canonical_identity(address).as_deref() == Some(identity) {
                 names_identity_exactly = true;
@@ -1159,6 +1235,8 @@ fn indexed_thread(
             // The same number written without its country code is still the contact.
             if canonical(address) != canonical(index_key(identity)) {
                 others.insert((sender == Some(address), canonical(address)));
+            } else if !address.trim().starts_with('+') {
+                names_identity_nationally = true;
             }
         }
         if !others.is_empty()
@@ -1173,11 +1251,14 @@ fn indexed_thread(
             return Ok(IndexedThread::HoldsOthers);
         }
         anchored |= names_identity_exactly && payload.mms_context.is_none();
+        national_sms |= names_identity_nationally
+            && payload.mms_context.is_none()
+            && payload.transport != crate::Transport::Mms;
     }
     Ok(if anchored {
         IndexedThread::OneToOne
     } else {
-        IndexedThread::Unanchored
+        IndexedThread::Unanchored { national_sms }
     })
 }
 
@@ -2545,5 +2626,128 @@ mod tests {
             resolutions,
             vec![RcsBootstrapResolution::Missing; MAX_RCS_BOOTSTRAP_CANDIDATES]
         );
+    }
+
+    #[test]
+    fn verify_and_store_for_send_keeps_indexed_thread_unanchored_semantics_without_command_message()
+    {
+        let open_with_national_sms = |device_id: DeviceId| {
+            let directory = tempfile::tempdir().unwrap();
+            let client = crate::Client::open(
+                crate::ClientConfig {
+                    database_path: directory.path().join("send-unanchored.db"),
+                    vault_id: crate::VaultId::new(),
+                    device_id,
+                },
+                crate::DatabaseKey::new(&[7; 32]).unwrap(),
+            )
+            .unwrap();
+            {
+                let guard = client.lock().unwrap();
+                guard
+                    .conn
+                    .execute(
+                        "INSERT INTO contact_books(id,owner_device_id,generation,state,body,forgotten) VALUES('book-us',?,1,'active','{\"region\":\"US\"}',0)",
+                        [device_id.to_string()],
+                    )
+                    .unwrap();
+            }
+            (directory, client)
+        };
+
+        let send_obs = || {
+            let mut obs = observation();
+            obs.identity_region = "US".into();
+            obs.participants[0].identity = "+12025550123".into();
+            obs
+        };
+        let send_command = |device_id: DeviceId, conversation_id: ConversationId| MessagePayload {
+            reply_to: None,
+            record: MessageRecord {
+                message_id: MessageId::new(),
+                conversation_id,
+                source_sequence: SourceSequence(2),
+                attachments: Vec::new(),
+            },
+            source_device_id: device_id,
+            provider_message_id: None,
+            sender_address: None,
+            recipients: vec!["+12025550123".into()],
+            subject: None,
+            body: "hello".into(),
+            transport: Transport::Sms,
+            direction: Direction::Outgoing,
+            rcs_capture: false,
+            imported: false,
+            sent_at_ms: None,
+            ordered_at_ms: Some(1_000),
+            mms_context: None,
+        };
+
+        // Case 1: addresses["+12025550123"] points to nat_conv; without the outgoing command in
+        // `messages`, send maps (line 232 keeps OneToOne-only check) without setting receive guard.
+        {
+            let device_id = DeviceId::new();
+            let (_directory, client) = open_with_national_sms(device_id);
+            let nat_conv = ConversationId::new();
+            capture(&client, nat_conv, "2025550123", "row-national");
+
+            let guard = client.lock().unwrap();
+            assert!(matches!(
+                indexed_thread(&guard.conn, nat_conv, "+12025550123").unwrap(),
+                IndexedThread::Unanchored { national_sms: true }
+            ));
+            let (outcome, retirable) = verify_and_store_for_send(
+                &guard.conn,
+                &send_obs(),
+                &send_command(device_id, nat_conv),
+                1_000,
+            )
+            .unwrap();
+            assert!(!retirable);
+            assert!(
+                matches!(outcome, RcsMappingOutcome::Mapped(ref mapping) if mapping.conversation_id == nat_conv),
+                "{outcome:?}"
+            );
+            let guarded: Option<String> = guard
+                .conn
+                .query_row(
+                    "SELECT v FROM metadata WHERE k=?",
+                    [format!("{RECEIVE_GUARD_KEY_PREFIX}{nat_conv}")],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(guarded, None);
+        }
+
+        // Case 2: addresses["+12025550123"] points to another conversation; a national-only
+        // sibling without the command in `messages` refuses with PeppyConversationAmbiguous (line 689).
+        {
+            let device_id = DeviceId::new();
+            let (_directory, client) = open_with_national_sms(device_id);
+            let other_conv = ConversationId::new();
+            let sibling_nat = ConversationId::new();
+            capture(&client, other_conv, "+12025550123", "row-other");
+            capture(&client, sibling_nat, "2025550123", "row-national");
+
+            let guard = client.lock().unwrap();
+            assert!(matches!(
+                indexed_thread(&guard.conn, sibling_nat, "+12025550123").unwrap(),
+                IndexedThread::Unanchored { national_sms: true }
+            ));
+            let (outcome, retirable) = verify_and_store_for_send(
+                &guard.conn,
+                &send_obs(),
+                &send_command(device_id, sibling_nat),
+                1_000,
+            )
+            .unwrap();
+            assert!(!retirable);
+            assert_eq!(
+                outcome,
+                RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationAmbiguous)
+            );
+        }
     }
 }

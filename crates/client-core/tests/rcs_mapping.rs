@@ -1546,7 +1546,7 @@ fn duplicate_conversations_for_one_identity_map_to_the_indexed_one() {
 }
 
 #[test]
-fn raw_national_identity_never_matches_inferred_international_alias() {
+fn raw_national_identity_never_matches_inferred_international_alias_without_a_resolved_region() {
     let (_directory, _config, client, _conversation_id) = client_with_participant("2025550123");
     let international = format!("+{}{}", "1202", "5550123");
     assert_eq!(
@@ -1948,6 +1948,12 @@ fn bootstrap_resolution_refuses_missing_invalid_and_conflicting_candidates() {
         client
             .resolve_rcs_bootstrap_conversation(&international, &google_id)
             .unwrap(),
+        RcsBootstrapResolution::Unanchored
+    );
+    assert_eq!(
+        client
+            .resolve_rcs_bootstrap_conversation("+12025550199", &google_id)
+            .unwrap(),
         RcsBootstrapResolution::Missing
     );
     assert_eq!(
@@ -2064,5 +2070,262 @@ fn bootstrap_batch_accepts_forty_and_rejects_forty_one_candidates() {
     assert_eq!(
         client.resolve_rcs_bootstrap_conversations(&[candidate; 41]),
         Err(Error::InvalidRequest("too many bootstrap candidates"))
+    );
+}
+
+fn seed_contact_book(client: &Client, config: &ClientConfig, book_id: &str, region: &str) {
+    client
+        .capture_contact_book(
+            &serde_json::json!({
+                "schema_version": 1,
+                "book": {
+                    "id": book_id,
+                    "owner_device_id": config.device_id.to_string(),
+                    "generation": "1",
+                    "state": "active",
+                    "region": region,
+                },
+                "contacts": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+}
+
+fn observation_in_region(
+    participant: &str,
+    revision: u64,
+    region: &str,
+    own_identity: &str,
+) -> RcsMappingObservation {
+    let mut obs = observation(participant, revision);
+    obs.identity_region = region.into();
+    obs.selected_sim_own_identity = own_identity.into();
+    obs.carrier_binding.own_number_raw = own_identity.into();
+    obs.outgoing.own_identity_raw = own_identity.into();
+    obs.native_evidence.current_settings_sims[0].own_identity_raw = own_identity.into();
+    obs
+}
+
+fn setup_national_sms_thread(
+    name: &str,
+    book_region: &str,
+) -> (tempfile::TempDir, ClientConfig, Client, ConversationId) {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let cfg = config(&directory, name, &vault);
+    let client = unlocked(&cfg, &vault);
+    seed_contact_book(&client, &cfg, &format!("book-{book_region}"), book_region);
+    let conversation_id = capture_thread_sms(
+        &client,
+        "thread-national",
+        "sms-national-1",
+        Direction::Incoming,
+        "2025550123",
+    );
+    (directory, cfg, client, conversation_id)
+}
+
+#[test]
+fn national_sms_thread_maps_when_region_provenance_and_attestation_match() {
+    let (_directory, cfg, client, conversation_id) =
+        setup_national_sms_thread("rcs-mapping-national-mapped", "US");
+    let obs = observation_in_region(THREAD_PEER, 1, "US", THREAD_OWN);
+
+    assert_eq!(
+        client
+            .resolve_rcs_bootstrap_conversation(THREAD_PEER, &obs.google_conversation_id)
+            .unwrap(),
+        RcsBootstrapResolution::Resolved { conversation_id }
+    );
+    let RcsMappingOutcome::Mapped(mapping) = client.verify_rcs_mapping(&obs, 1_000).unwrap() else {
+        panic!("expected nationally-anchored thread to map");
+    };
+    assert_eq!(mapping.conversation_id, conversation_id);
+    assert_eq!(mapping.proof.canonical_participant, THREAD_PEER);
+
+    let conn = encrypted_mapping_connection(&cfg);
+    let guarded: String = conn
+        .query_row(
+            "SELECT v FROM metadata WHERE k=?",
+            [format!("rcs_receive_guarded:{conversation_id}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(guarded, "1");
+}
+
+#[test]
+fn national_sms_thread_refuses_when_contact_book_regions_conflict_or_provenance_invalid() {
+    // Two distinct contact-book regions ("US" and "CA").
+    {
+        let (_directory, cfg, client, _conversation_id) =
+            setup_national_sms_thread("rcs-mapping-national-two-books", "US");
+        seed_contact_book(&client, &cfg, "book-CA", "CA");
+        let obs = observation_in_region(THREAD_PEER, 1, "US", THREAD_OWN);
+        assert_eq!(
+            client
+                .resolve_rcs_bootstrap_conversation(THREAD_PEER, &obs.google_conversation_id)
+                .unwrap(),
+            RcsBootstrapResolution::Unanchored
+        );
+        assert_eq!(
+            client.verify_rcs_mapping(&obs, 1_000).unwrap(),
+            RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationMissing)
+        );
+    }
+
+    // Provenance absent (deleted), "", "*", and mismatched ("CA" with "US" book).
+    for mutation in [None, Some(""), Some("*"), Some("CA")] {
+        let (_directory, cfg, client, conversation_id) =
+            setup_national_sms_thread("rcs-mapping-national-provenance", "US");
+        let conn = encrypted_mapping_connection(&cfg);
+        let key = format!("conversation_counterpart_region:{conversation_id}");
+        match mutation {
+            None => {
+                conn.execute("DELETE FROM metadata WHERE k=?", [&key])
+                    .unwrap();
+            }
+            Some(value) => {
+                conn.execute(
+                    "INSERT OR REPLACE INTO metadata(k,v) VALUES(?,?)",
+                    rusqlite::params![key, value],
+                )
+                .unwrap();
+            }
+        }
+        drop(conn);
+
+        let obs = observation_in_region(THREAD_PEER, 1, "US", THREAD_OWN);
+        assert_eq!(
+            client
+                .resolve_rcs_bootstrap_conversation(THREAD_PEER, &obs.google_conversation_id)
+                .unwrap(),
+            RcsBootstrapResolution::Unanchored,
+            "mutation={mutation:?}"
+        );
+        assert_eq!(
+            client.verify_rcs_mapping(&obs, 1_000).unwrap(),
+            RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationMissing),
+            "mutation={mutation:?}"
+        );
+    }
+}
+
+#[test]
+fn national_sms_thread_refuses_observation_region_and_own_country_mismatches() {
+    // Observation identity_region mismatch ("CA" while book and provenance are "US").
+    {
+        let (_directory, _cfg, client, conversation_id) =
+            setup_national_sms_thread("rcs-mapping-national-obs-region", "US");
+        let obs = observation_in_region(THREAD_PEER, 1, "CA", THREAD_OWN);
+        assert_eq!(
+            client
+                .resolve_rcs_bootstrap_conversation(THREAD_PEER, &obs.google_conversation_id)
+                .unwrap(),
+            RcsBootstrapResolution::Resolved { conversation_id }
+        );
+        assert_eq!(
+            client.verify_rcs_mapping(&obs, 1_000).unwrap(),
+            RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationMissing)
+        );
+    }
+
+    // Own number from another country code (+442079460018 and 10-digit non-NANP +522225550100).
+    for foreign_own in ["+442079460018", "+522225550100"] {
+        let (_directory, _cfg, client, conversation_id) =
+            setup_national_sms_thread("rcs-mapping-national-foreign-own", "US");
+        let obs = observation_in_region(THREAD_PEER, 1, "US", foreign_own);
+        assert_eq!(
+            client
+                .resolve_rcs_bootstrap_conversation(THREAD_PEER, &obs.google_conversation_id)
+                .unwrap(),
+            RcsBootstrapResolution::Resolved { conversation_id },
+            "foreign_own={foreign_own}"
+        );
+        assert_eq!(
+            client.verify_rcs_mapping(&obs, 1_000).unwrap(),
+            RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationMissing),
+            "foreign_own={foreign_own}"
+        );
+    }
+
+    // Prove native_observation_is_current still passes with +442079460018 on an E.164 thread.
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = Vault::new();
+        let cfg = config(&directory, "rcs-mapping-e164-foreign-own", &vault);
+        let client = unlocked(&cfg, &vault);
+        seed_contact_book(&client, &cfg, "book-US", "US");
+        let e164_thread = capture_thread_sms(
+            &client,
+            "thread-e164",
+            "sms-e164-1",
+            Direction::Incoming,
+            THREAD_PEER,
+        );
+        let obs = observation_in_region(THREAD_PEER, 1, "US", "+442079460018");
+        let RcsMappingOutcome::Mapped(mapping) = client.verify_rcs_mapping(&obs, 1_000).unwrap()
+        else {
+            panic!("expected E.164-anchored thread to still map with +442079460018 own number");
+        };
+        assert_eq!(mapping.conversation_id, e164_thread);
+    }
+}
+
+#[test]
+fn national_mms_only_thread_remains_unanchored_and_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let cfg = config(&directory, "rcs-mapping-national-mms-only", &vault);
+    let client = unlocked(&cfg, &vault);
+    seed_contact_book(&client, &cfg, "book-US", "US");
+    client
+        .set_mms_own_address(THREAD_SUBSCRIPTION, THREAD_OWN)
+        .unwrap();
+    capture_thread_mms(
+        &client,
+        "thread-mms-only",
+        "mms-national-1",
+        Direction::Incoming,
+        Some("2025550123"),
+        &[THREAD_OWN],
+    );
+
+    let obs = observation_in_region(THREAD_PEER, 1, "US", THREAD_OWN);
+    assert_eq!(
+        client
+            .resolve_rcs_bootstrap_conversation(THREAD_PEER, &obs.google_conversation_id)
+            .unwrap(),
+        RcsBootstrapResolution::Unanchored
+    );
+    assert_eq!(
+        client.verify_rcs_mapping(&obs, 1_000).unwrap(),
+        RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationMissing)
+    );
+}
+
+#[test]
+fn national_sms_thread_with_third_party_remains_uncertain() {
+    let (_directory, _cfg, client, _conversation_id) =
+        setup_national_sms_thread("rcs-mapping-national-third-party", "US");
+    capture_thread_sms(
+        &client,
+        "thread-national",
+        "sms-other",
+        Direction::Outgoing,
+        THREAD_OTHER,
+    );
+
+    let obs = observation_in_region(THREAD_PEER, 1, "US", THREAD_OWN);
+    assert_eq!(
+        client
+            .resolve_rcs_bootstrap_conversation(THREAD_PEER, &obs.google_conversation_id)
+            .unwrap(),
+        RcsBootstrapResolution::Uncertain
+    );
+    assert_eq!(
+        client.verify_rcs_mapping(&obs, 1_000).unwrap(),
+        RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationUncertain)
     );
 }

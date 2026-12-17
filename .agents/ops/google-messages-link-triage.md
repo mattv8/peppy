@@ -30,6 +30,15 @@ The mirrored RCS **group** text row differs from the one-to-one row above. Obser
 ## Rules that follow
 
 - **Do not decide identity or routing from stored message history.** Mirrored rows are captured MMS that name the chat participant and the phone's own number. A history scan sees them as "an MMS involving this contact" and concludes the contact is uncertain or has two threads. Two shipped bugs had this cause: a send refused forever with `peppy_conversation_uncertain` (222), and every mirrored row captured as a duplicate. Use the number index (`addresses`, read through `rcs_mapping::indexed_conversation`), the proven mapping, and group rosters. A captured MMS never writes the number index, and a group never holds an index entry (`index_address`).
+- **Bootstrap resolution and receive verification allow one national-anchoring exception (`resolve_identity_conversation`).** An `Unanchored` thread (where `addresses` holds an inferred E.164 alias and no non-MMS message names the `+` number) resolves as one-to-one only when all six conditions hold:
+  1. the identity is canonical E.164 (not `raw:`);
+  2. `rcs_target::resolved_region` returns one unique contact-book region;
+  3. `conversation_counterpart_region:<id>` equals that region (absent, `""`, and `"*"` refuse);
+  4. `conversation_exclusively_matches_participant` passes for that region;
+  5. at least one non-MMS message in the thread names the number in national form (`indexed_thread` reports `Unanchored { national_sms }`); and
+  6. at verify time, `observation.identity_region` equals that region and the verified own E.164 number re-canonicalizes from national form back to itself under that region.
+
+  The two send-path `indexed_thread` callers keep requiring `IndexedThread::OneToOne`.
 - **Link ownership of a chat is not delivery of a message.** The provider-row router (`route_rcs_provider_row_result`) returning `DetectorRecorded` makes the capture skip the row for good. Review found that nothing re-offers a skipped row and that detectors do not drive recovery. Skip a row only when Peppy already holds that message. Skipping on ownership alone turns a duplicate into a missing message whenever the link misses an event.
 - **Match the two copies only through `rcs_mirror`.** IDs are scoped to one Peppy conversation and one source (`link` or `capture`), matched across sources only, and only for text. Each source records every ID it sees before any lookup, under its own identity for the message, so an ID reported for two messages becomes untrusted for both sources. Any attachment on either copy keeps both: the copies can hold different media. Removing any of these scopes reintroduces a wrong merge that review found.
 - **The core cannot delete or retract a message.** A duplicate that is already stored stays, and a late second copy cannot be merged afterwards. Prevent duplicates at ingest; do not plan on cleanup.
@@ -369,6 +378,11 @@ On the phone, diagnostics are off unless enabled in **Settings → Advanced → 
 | 415 | `bootstrap/no_candidates`: untargeted run found no eligible candidates. |
 | 416 | `bootstrap/stopped`: untargeted run stopped. |
 | 417 | `bootstrap/all_owned`: untargeted run found candidates, all already owned. |
+| 234 | `bootstrap/unresolved_missing`: no indexed Peppy thread for the candidate. |
+| 478 | `bootstrap/unresolved_unanchored`: `addresses` holds a thread via an inferred regional alias without third parties, but no non-MMS message names `+` E.164 and the national-anchoring gate refused. Verify refusal stays `247` (`bootstrap_refusal/peppy_conversation_missing`). |
+| 235 to 238 | Other per-candidate `bootstrap/*` resolution outcomes: `235` `unresolved_ambiguous`, `236` `unresolved_uncertain` (indexed thread also holds a group or third party), `237` `unresolved_invalid_identity`, `238` `unresolved_mapped_elsewhere` (Peppy conversation already mapped to another Google chat). |
+| 239 | `bootstrap/claimed`: bootstrap resolved, verified, and claimed ownership of the Google chat, then ran targeted receive recovery. |
+| 240 to 254 | `bootstrap_refusal/*`: verify-step refusals matching `210`–`224` (`240` `stale_observation` through `254` `recipient_mismatch`, including `247` `peppy_conversation_missing`), followed by `196` (`bootstrap/not_mapped`). |
 | 418 | `receive/live_dropped_conversation_id_empty`: live message event not projected because its conversation ID was empty. |
 | 419 to 422 | `group_member/pending_failed`, `begin_failed`, `refused`, `owner_not_current`: the pending list or the attempt could not be read, core refused the attempt before any Google call, or the link's owner was not current. See [group member changes](#group-member-changes). |
 | 423 to 429 | Refusals before any Google call. `prepare_failed` (threw), `prepare_busy`, `prepare_members_changed`, `prepare_already_member`, `prepare_not_member`, `prepare_refused` (any other prepare reply), and `owner_changed` (the lease moved after prepare). |
@@ -385,7 +399,7 @@ On the phone, diagnostics are off unless enabled in **Settings → Advanced → 
 | 230 | A mirrored row is waiting one capture pass for the link. |
 | 233 | A mirrored row with an attachment; always captured, so the picture appears twice. |
 | 227, 228 | The row predates the receive claim (claim time minus 15 minutes) or falls in the 120-second guard band after it; the capture takes it. |
-| 190 in bulk | Bootstrap could not bind a chat for receive, for example no recorded own number for the SIM or a thread that also holds a group. Those chats arrive only as provider copies. |
+| 190 in bulk | Bootstrap could not bind a chat for receive (older combined code; current builds split resolution into `234`–`238` and `478`, and verify refusals into `240`–`254` before `196`), for example no recorded own number for the SIM or a thread that also holds a group. Provider capture receives those chats only when `READ_RESTRICTED_MESSAGES` is allowed (or for unrestricted group rows). On Play (`READ_RESTRICTED_MESSAGES` is `ignore`), one-to-one mirrored RCS rows have `restricted=1` and stay invisible to capture, so an unowned one-to-one RCS chat does not arrive in Peppy at all. |
 | 44, 45 | History recovery aborted or incomplete for a chat. |
 | 309 and 310 | Google delivered a typing start or stop for a burst, and the link projected it. This is not host acceptance: 56 records that. |
 | 307 and 308 | 307: the record was ignored (unknown typing type, no sender number, or a sender who is not a visible participant). 308: the conversation is unknown or its ID is empty. With no 307, 308, or 309, the link dropped the event silently (closed, stale stream, or no receive verification). |
@@ -498,6 +512,26 @@ What to read in the next log after the bump:
 - libgm also fills a blank message ID from the nested one. The link identifies its own observations by the primary ID. Whether Google presents one message under two different primary IDs is not established; watch history walks for repeated messages.
 
 Lesson: a rising 155 with 377 as the only shape means the IDs are in the nested field. Check upstream libgm commits newer than the pin before changing index logic.
+
+## Observed on 2026-12-16 on the same Pixel 7 running 0.68.0 (Play)
+
+Five messages in an active 1:1 RCS chat (with typing bursts logging `317` `typing/inbound_not_owned`) reached Google Messages and never arrived in Peppy. Provider metadata on the phone showed five mirrored 1:1 RCS text rows (`restricted=1`, `text_only=1`, 24-char `Mx…` ID at path 1 → 2 → 2 → 5), invisible to capture on Play (`READ_RESTRICTED_MESSAGES: ignore`), while 2023 SMS history (`creator=com.textra`) on that thread stored a national 10-digit SMS address without `+1`.
+
+What `PEPPY-WQ8RYCTG` (3,500 records, detail window 14:19–16:07 MST, commit `fa189877ddf8`) showed:
+
+- Targeted bootstrap after in-window messages logged `234` (`bootstrap/unresolved_missing`) and then `42` (`link/rcs_bootstrap_failed`).
+- Across the window, `234` fired 323 times, with 121 of 530 Google chats owned and every untargeted batch of 40 failing resolution.
+
+Root cause and fix: because the 2023 SMS rows stored a national 10-digit address without `+1`, `index_address` wrote the inferred `+1` alias into `addresses`. `indexed_conversation` found that entry, and `indexed_thread` returned `Unanchored` because no stored non-MMS message named the `+` number. `resolve_identity_conversation` previously mapped `Unanchored` to `234` (`Missing`), leaving the chat unowned where Play capture cannot read restricted mirrored rows. The national-anchoring fix (the six-part rule under [Rules that follow](#rules-that-follow)) lets eligible national-only threads resolve for receive and splits refused `Unanchored` threads into `478` (`bootstrap/unresolved_unanchored`), while keeping verify refusals as `247` (`bootstrap_refusal/peppy_conversation_missing`).
+
+Not established: the phone's encrypted Peppy database was unreadable, so whether the affected thread passes the single-region (`rcs_target::resolved_region`) and `conversation_counterpart_region` checks is not established.
+
+What to read and expect after the update:
+
+- The affected chat will appear in the next Play-track report as `239` (`bootstrap/claimed`) if it passes the region checks, or `478` (`bootstrap/unresolved_unanchored`) if the national-anchoring gate refuses it.
+- Messages older than 15 minutes before claim are not backfilled (a claim sets its proof time to `now minus 15 minutes`).
+- Newly resolvable threads can produce a one-time claim burst (up to 40 per untargeted run); check `239` alongside `413` (`sweep/owned_indexed`) and `414` (`sweep/owned_unindexed`).
+- Contacts with no Peppy thread stay `234` (`bootstrap/unresolved_missing`), whose count sizes the deferred 1:1 conversation-creation follow-up.
 
 ## Evidence boundary
 

@@ -80,6 +80,7 @@ class RcsLinkBootstrapTest {
         assertEquals(listOf("236"), reasons(Fixture(candidates = one, resolution = { NativeRcsBootstrapResolution.Uncertain })))
         assertEquals(listOf("237"), reasons(Fixture(candidates = one, resolution = { NativeRcsBootstrapResolution.InvalidIdentity })))
         assertEquals(listOf("238"), reasons(Fixture(candidates = one, resolution = { NativeRcsBootstrapResolution.AlreadyMappedElsewhere })))
+        assertEquals(listOf("478"), reasons(Fixture(candidates = one, resolution = { NativeRcsBootstrapResolution.Unanchored })))
         assertEquals(listOf("194"), reasons(Fixture(candidates = one).apply { observeFailure = setOf("google-a") }))
         assertEquals(listOf("240", "196"), reasons(Fixture(candidates = one).apply {
             verifyOutcome = { NativeRcsMappingVerdict(NativeRcsMappingVerification.REFUSED, "stale_observation") }

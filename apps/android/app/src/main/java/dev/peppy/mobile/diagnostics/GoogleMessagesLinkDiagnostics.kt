@@ -491,6 +491,7 @@ internal object GoogleMessagesLinkDiagnosticReason {
         ("read" to "markers") to 475L,
         ("read" to "markers_taken") to 476L,
         ("read" to "markers_applied") to 477L,
+        ("bootstrap" to "unresolved_unanchored") to 478L,
     )
 }
 

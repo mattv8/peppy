@@ -273,7 +273,7 @@ class DiagnosticsLogTest {
             "408:live_dropped_verification_unavailable", "409:live_dropped_index_incomplete",
             "410:live_dropped_pending_events", "411:identified", "412:unidentified",
             "413:owned_indexed", "414:owned_unindexed", "415:no_candidates",
-            "416:stopped", "417:all_owned", "418:live_dropped_conversation_id_empty").forEach {
+            "416:stopped", "417:all_owned", "478:unresolved_unanchored", "418:live_dropped_conversation_id_empty").forEach {
             assertTrue(header.contains(it))
         }
         assertTrue(header.contains("gateway_enqueue(reason=cause)"))
