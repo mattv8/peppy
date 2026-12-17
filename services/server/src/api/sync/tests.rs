@@ -870,3 +870,110 @@ fn cursor_and_page_parsing_are_bounded() {
     assert_eq!(page_limit(None), i64::from(DEFAULT_PAGE));
     assert_eq!(interval_millis(Duration::MAX), MAX_INTERVAL_MILLIS);
 }
+
+#[test]
+fn wire_flags_match_envelope_fields_and_sql_bit_positions() {
+    use peppy_domain::{DeviceId, EnvelopeId, SourceSequence, VaultId};
+    use peppy_protocol::{CompactionMetadata, Envelope, EnvelopePurpose, publisher_pin_origin_tag};
+
+    assert_eq!(WIRE_FLAG_COMPACTION, 1);
+    assert_eq!(WIRE_FLAG_ORIGIN_TAG, 2);
+    assert_eq!(WIRE_FLAG_OWNER_ONLY, 4);
+    assert_eq!(WIRE_FLAG_PUBLISHER_PIN, 8);
+
+    let base = Envelope {
+        protocol_version: 1,
+        envelope_id: EnvelopeId::new(),
+        command_id: None,
+        vault_id: VaultId::new(),
+        producer_device_id: DeviceId::new(),
+        producer_sequence: SourceSequence(1),
+        key_epoch: 1,
+        crypto_suite: 1,
+        profile_fingerprint: "00".repeat(32),
+        purpose: EnvelopePurpose::Event,
+        route: None,
+        owner_only: false,
+        compaction: None,
+        origin_tag: None,
+        ciphertext: vec![1, 2, 3],
+    };
+    assert_eq!(super::super::envelope_wire_flags(&base, false), 0);
+
+    let mut with_compaction = base.clone();
+    with_compaction.compaction = Some(CompactionMetadata {
+        key: vec![0; 32],
+        terminal: false,
+        supersedes: vec![],
+        checkpoint: false,
+    });
+    assert_eq!(
+        super::super::envelope_wire_flags(&with_compaction, false),
+        WIRE_FLAG_COMPACTION
+    );
+
+    let mut with_origin_and_owner = base.clone();
+    with_origin_and_owner.origin_tag = Some([7; 32]);
+    with_origin_and_owner.owner_only = true;
+    assert_eq!(
+        super::super::envelope_wire_flags(&with_origin_and_owner, false),
+        WIRE_FLAG_ORIGIN_TAG | WIRE_FLAG_OWNER_ONLY
+    );
+
+    let mut pin = base.clone();
+    pin.origin_tag = Some(publisher_pin_origin_tag(pin.envelope_id));
+    assert_eq!(
+        super::super::envelope_wire_flags(&pin, true),
+        WIRE_FLAG_ORIGIN_TAG | WIRE_FLAG_PUBLISHER_PIN
+    );
+}
+
+#[test]
+fn cursor_report_due_matches_upsert_rules() {
+    // Missing row is always due.
+    assert!(cursor_report_due(None, 0, false, false));
+    // Equal, fresh cursor skips writing even on last page or hello.
+    assert!(!cursor_report_due(Some((10, false)), 10, true, false));
+    assert!(!cursor_report_due(Some((10, false)), 10, false, true));
+    // Equal, stale cursor is due.
+    assert!(cursor_report_due(Some((10, true)), 10, false, false));
+    // Forward progress on intermediate page skips writing; last page or hello writes.
+    assert!(!cursor_report_due(Some((10, false)), 12, false, false));
+    assert!(cursor_report_due(Some((10, false)), 12, true, false));
+    assert!(cursor_report_due(Some((10, false)), 12, false, true));
+    // Rewind is always due, even on an intermediate page.
+    assert!(cursor_report_due(Some((10, false)), 8, false, false));
+}
+
+#[test]
+fn prune_cut_respects_chunk_and_batch_bounds() {
+    // Progress cut is clamped to newest and never exceeds floor + chunk_limit.
+    assert_eq!(compute_prune_cut(0, 0, Some(500), 300, 1_000), 300);
+    assert_eq!(
+        compute_prune_cut(0, 5_000, Some(2_000), 5_000, 1_000),
+        1_000
+    );
+    assert_eq!(compute_prune_cut(10, 5, None, 100, 1_000), 5);
+
+    // Simulate one vault pass across 15_000 eligible rows: must advance in
+    // 1_000-row chunks and cap total advance at PRUNE_BATCH_ROWS (10_000).
+    let mut floor = 0_i64;
+    let mut remaining = PRUNE_BATCH_ROWS;
+    let mut chunks = Vec::new();
+    while remaining > 0 {
+        let chunk_limit = remaining.min(PRUNE_TX_CHUNK_ROWS);
+        let cut = compute_prune_cut(floor, 15_000, None, 15_000, chunk_limit);
+        if cut <= floor {
+            break;
+        }
+        let advanced = cut - floor;
+        chunks.push(advanced);
+        floor = cut;
+        remaining = remaining.saturating_sub(advanced);
+        if advanced < chunk_limit {
+            break;
+        }
+    }
+    assert_eq!(chunks, vec![PRUNE_TX_CHUNK_ROWS; 10]);
+    assert_eq!(floor, PRUNE_BATCH_ROWS);
+}

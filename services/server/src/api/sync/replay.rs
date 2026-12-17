@@ -97,11 +97,7 @@ pub(super) fn next_after_cursor(last: Option<i64>, upper: i64) -> Option<String>
 }
 
 pub(in crate::api) enum ReplayPage {
-    Rows {
-        high_water: i64,
-        replay_floor: i64,
-        rows: Vec<CursorRecord>,
-    },
+    Rows { rows: Vec<CursorRecord> },
     Resync(Resync),
 }
 
@@ -138,20 +134,115 @@ async fn replay_page_inner(
         tx.commit().await?;
         return Ok(ReplayPage::Resync(resync));
     }
-    let rows = fetch_budgeted(
-        &mut tx,
-        PageSource::TransportLog,
-        vault,
-        after,
-        marks.high_water,
-        limit,
+    let rows = if after == marks.high_water {
+        Vec::new()
+    } else {
+        fetch_budgeted(
+            &mut tx,
+            PageSource::TransportLog,
+            vault,
+            after,
+            marks.high_water,
+            limit,
+        )
+        .await?
+    };
+    tx.commit().await?;
+    Ok(ReplayPage::Rows { rows })
+}
+
+enum EventsReplayPage {
+    Revoked,
+    Resync(Resync),
+    Rows {
+        high_water: i64,
+        replay_floor: i64,
+        rows: Vec<CursorRecord>,
+        stored_cursor: Option<(i64, bool)>,
+    },
+}
+
+/// Reads principal liveness, vault watermarks, the device's cursor decision
+/// state, and one budgeted replay page inside a single `REPEATABLE READ READ
+/// ONLY` transaction so steady-state `GET /v1/events` needs only one DB tx.
+async fn replay_page_for_events(
+    db: &PgPool,
+    principal: &Principal,
+    after: i64,
+    limit: i64,
+) -> Result<EventsReplayPage, sqlx::Error> {
+    peppy_apm::child(
+        peppy_apm::Operation::Sync,
+        peppy_apm::child(
+            peppy_apm::Operation::DbTransaction,
+            replay_page_for_events_inner(db, principal, after, limit),
+            peppy_apm::Outcome::from_result,
+        ),
+        peppy_apm::Outcome::from_result,
+    )
+    .await
+}
+
+async fn replay_page_for_events_inner(
+    db: &PgPool,
+    principal: &Principal,
+    after: i64,
+    limit: i64,
+) -> Result<EventsReplayPage, sqlx::Error> {
+    let mut tx = read_only_snapshot(db, principal.vault).await?;
+    let header = peppy_apm::child(
+        peppy_apm::Operation::DbQuery,
+        sqlx::query(
+            "SELECT EXISTS(SELECT 1 FROM devices d JOIN device_credentials c ON c.vault_id=d.vault_id AND c.device_id=d.device_id WHERE d.vault_id=$1 AND d.device_id=$2 AND c.token_digest=$3 AND d.revoked_at IS NULL AND c.revoked_at IS NULL) AS active, v.next_cursor, v.replay_floor_cursor, dc.receive_cursor AS stored_cursor, (dc.reported_at < now()-interval '5 minutes') AS cursor_stale FROM vaults v LEFT JOIN device_cursors dc ON dc.vault_id=v.vault_id AND dc.device_id=$2 WHERE v.vault_id=$1",
+        )
+        .bind(principal.vault)
+        .bind(principal.device)
+        .bind(&principal.token_digest)
+        .fetch_optional(&mut *tx),
+        peppy_apm::Outcome::from_result,
     )
     .await?;
+    let Some(header) = header else {
+        tx.commit().await?;
+        return Ok(EventsReplayPage::Revoked);
+    };
+    if !header.get::<bool, _>("active") {
+        tx.commit().await?;
+        return Ok(EventsReplayPage::Revoked);
+    }
+    let high_water: i64 = header.get("next_cursor");
+    let replay_floor: i64 = header.get("replay_floor_cursor");
+    if let Some(resync) = Resync::classify(after, high_water, replay_floor) {
+        tx.commit().await?;
+        return Ok(EventsReplayPage::Resync(resync));
+    }
+    let stored_cursor = header.get::<Option<i64>, _>("stored_cursor").map(|stored| {
+        (
+            stored,
+            header
+                .get::<Option<bool>, _>("cursor_stale")
+                .unwrap_or(true),
+        )
+    });
+    let rows = if after == high_water {
+        Vec::new()
+    } else {
+        fetch_budgeted(
+            &mut tx,
+            PageSource::TransportLog,
+            principal.vault,
+            after,
+            high_water,
+            limit,
+        )
+        .await?
+    };
     tx.commit().await?;
-    Ok(ReplayPage::Rows {
-        high_water: marks.high_water,
-        replay_floor: marks.replay_floor,
+    Ok(EventsReplayPage::Rows {
+        high_water,
+        replay_floor,
         rows,
+        stored_cursor,
     })
 }
 
@@ -194,25 +285,24 @@ pub(in crate::api) async fn events(
 ) -> Result<Response, ApiError> {
     let p = auth_with_mode(&s, &h).await?;
     authorize(&s, &p, Operation::Sync).await?;
-    if !still_active(&s, &p)
-        .await
-        .map_err(|error| database_unavailable(&error, "events_replay_revalidate"))?
-    {
-        return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid_bearer"));
-    }
     let after = parse_cursor(q.after.as_deref().unwrap_or("0"))?;
-    match replay_page(&s.db, p.vault, after, page_limit(q.limit))
+    match replay_page_for_events(&s.db, &p, after, page_limit(q.limit))
         .await
         .map_err(|error| database_unavailable(&error, "events_replay"))?
     {
-        ReplayPage::Resync(resync) => Ok(resync.into_response()),
-        ReplayPage::Rows {
+        EventsReplayPage::Revoked => Err(ApiError(StatusCode::UNAUTHORIZED, "invalid_bearer")),
+        EventsReplayPage::Resync(resync) => Ok(resync.into_response()),
+        EventsReplayPage::Rows {
             high_water,
             replay_floor,
             rows,
+            stored_cursor,
         } => {
             let next = next_after(&rows, high_water);
-            record_device_cursor(&s.db, p.vault, p.device, after, next.is_none(), false).await;
+            if cursor_report_due(stored_cursor, after, next.is_none(), false) {
+                record_device_cursor_write(&s.db, p.vault, p.device, after, next.is_none(), false)
+                    .await;
+            }
             Ok(Json(EventsPage {
                 high_water_cursor: high_water.to_string(),
                 replay_floor_cursor: replay_floor.to_string(),
@@ -220,6 +310,23 @@ pub(in crate::api) async fn events(
                 events: rows,
             })
             .into_response())
+        }
+    }
+}
+
+/// Mirrors the `device_cursors` upsert predicate so unchanged, fresh reports
+/// skip taking the vault `FOR SHARE` lock (and skip opening a write tx in
+/// `GET /v1/events`).
+pub(super) fn cursor_report_due(
+    stored: Option<(i64, bool)>,
+    cursor: i64,
+    last_page: bool,
+    hello: bool,
+) -> bool {
+    match stored {
+        None => true,
+        Some((stored, stale)) => {
+            cursor < stored || stale || (cursor != stored && (last_page || hello))
         }
     }
 }
@@ -246,41 +353,80 @@ pub(in crate::api) async fn record_device_cursor(
     last_page: bool,
     hello: bool,
 ) {
-    let result = async {
-        let mut tx = crate::scope::begin(db, vault).await?;
-        // Mirrors the upsert's WHERE below; the upsert stays the final arbiter.
-        let stored: Option<(i64, bool)> = sqlx::query_as("SELECT receive_cursor, reported_at < now()-interval '5 minutes' FROM device_cursors WHERE vault_id=$1 AND device_id=$2")
-            .bind(vault)
-            .bind(device)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let due = match stored {
-            None => true,
-            Some((stored, stale)) => {
-                cursor < stored || stale || (cursor != stored && (last_page || hello))
+    record_device_cursor_impl(db, vault, device, cursor, last_page, hello, true).await;
+}
+
+async fn record_device_cursor_write(
+    db: &PgPool,
+    vault: Uuid,
+    device: Uuid,
+    cursor: i64,
+    last_page: bool,
+    hello: bool,
+) {
+    record_device_cursor_impl(db, vault, device, cursor, last_page, hello, false).await;
+}
+
+async fn record_device_cursor_impl(
+    db: &PgPool,
+    vault: Uuid,
+    device: Uuid,
+    cursor: i64,
+    last_page: bool,
+    hello: bool,
+    check_decision_read: bool,
+) {
+    let result = peppy_apm::child(
+        peppy_apm::Operation::DbTransaction,
+        async {
+            let mut tx = crate::scope::begin(db, vault).await?;
+            if check_decision_read {
+                // Mirrors the upsert's WHERE below; the upsert stays the final arbiter.
+                let stored: Option<(i64, bool)> = peppy_apm::child(
+                    peppy_apm::Operation::DbQuery,
+                    sqlx::query_as(
+                        "SELECT receive_cursor, reported_at < now()-interval '5 minutes' FROM device_cursors WHERE vault_id=$1 AND device_id=$2",
+                    )
+                    .bind(vault)
+                    .bind(device)
+                    .fetch_optional(&mut *tx),
+                    peppy_apm::Outcome::from_result,
+                )
+                .await?;
+                if !cursor_report_due(stored, cursor, last_page, hello) {
+                    return tx.commit().await;
+                }
             }
-        };
-        if !due {
-            return tx.commit().await;
-        }
-        // A cursor below the floor read under the share lock was pruned: not recorded.
-        let floor: i64 = sqlx::query_scalar("SELECT replay_floor_cursor FROM vaults WHERE vault_id=$1 FOR SHARE")
-            .bind(vault)
-            .fetch_one(&mut *tx)
+            // A cursor below the floor read under the share lock was pruned: not recorded.
+            let floor: i64 = peppy_apm::child(
+                peppy_apm::Operation::DbQuery,
+                sqlx::query_scalar(
+                    "SELECT replay_floor_cursor FROM vaults WHERE vault_id=$1 FOR SHARE",
+                )
+                .bind(vault)
+                .fetch_one(&mut *tx),
+                peppy_apm::Outcome::from_result,
+            )
             .await?;
-        if cursor < floor {
-            return tx.commit().await;
-        }
-        sqlx::query("INSERT INTO device_cursors(vault_id,device_id,receive_cursor,reported_at) VALUES($1,$2,$3,now()) ON CONFLICT(vault_id,device_id) DO UPDATE SET receive_cursor=EXCLUDED.receive_cursor,reported_at=now() WHERE EXCLUDED.receive_cursor < device_cursors.receive_cursor OR device_cursors.reported_at < now()-interval '5 minutes' OR (EXCLUDED.receive_cursor <> device_cursors.receive_cursor AND ($4 OR $5))")
-            .bind(vault)
-            .bind(device)
-            .bind(cursor)
-            .bind(last_page)
-            .bind(hello)
-            .execute(&mut *tx)
+            if cursor < floor {
+                return tx.commit().await;
+            }
+            peppy_apm::child(
+                peppy_apm::Operation::DbQuery,
+                sqlx::query("INSERT INTO device_cursors(vault_id,device_id,receive_cursor,reported_at) VALUES($1,$2,$3,now()) ON CONFLICT(vault_id,device_id) DO UPDATE SET receive_cursor=EXCLUDED.receive_cursor,reported_at=now() WHERE EXCLUDED.receive_cursor < device_cursors.receive_cursor OR device_cursors.reported_at < now()-interval '5 minutes' OR (EXCLUDED.receive_cursor <> device_cursors.receive_cursor AND ($4 OR $5))")
+                    .bind(vault)
+                    .bind(device)
+                    .bind(cursor)
+                    .bind(last_page)
+                    .bind(hello)
+                    .execute(&mut *tx),
+                peppy_apm::Outcome::from_result,
+            )
             .await?;
-        tx.commit().await
-    }
+            tx.commit().await
+        },
+        peppy_apm::Outcome::from_result,
+    )
     .await;
     if let Err(error) = result {
         tracing::warn!(error_kind = %error, "device cursor report failed");

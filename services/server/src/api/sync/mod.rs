@@ -21,8 +21,9 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::{
-    ApiError, ApiResult, ApiState, Operation, Principal, auth_with_mode, authorize,
-    database_unavailable, still_active,
+    ApiError, ApiResult, ApiState, Operation, Principal, WIRE_FLAG_COMPACTION,
+    WIRE_FLAG_ORIGIN_TAG, WIRE_FLAG_OWNER_ONLY, WIRE_FLAG_PUBLISHER_PIN, auth_with_mode, authorize,
+    database_unavailable,
 };
 use crate::storage::Storage;
 
@@ -51,6 +52,10 @@ const DEFAULT_PAGE: u16 = 100;
 
 /// Upper bound on transport-log rows removed for one vault per maintenance pass.
 const PRUNE_BATCH_ROWS: i64 = 10_000;
+
+/// Upper bound on transport-log rows removed per transaction while pruning one vault,
+/// releasing `vaults FOR UPDATE` between chunks so concurrent ingests can interleave.
+const PRUNE_TX_CHUNK_ROWS: i64 = 1_000;
 
 /// Upper bound on vaults examined per maintenance pass.
 const PRUNE_BATCH_VAULTS: i64 = 100;

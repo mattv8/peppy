@@ -66,8 +66,22 @@ pub async fn drain_outbox(
 /// `$1` = retention in milliseconds, `d` = `devices` and `c` = `device_cursors`.
 pub(super) const COUNTED_PROGRESS: &str = "MIN(CASE WHEN d.revoked_at IS NULL AND c.reported_at >= now() - ($1::bigint * interval '1 millisecond') THEN c.receive_cursor WHEN d.revoked_at IS NULL AND c.device_id IS NULL AND d.created_at >= now() - ($1::bigint * interval '1 millisecond') THEN 0 END)";
 
+pub(super) fn compute_prune_cut(
+    floor: i64,
+    age_cut: i64,
+    progress_cut: Option<i64>,
+    newest: i64,
+    chunk_limit: i64,
+) -> i64 {
+    age_cut
+        .max(progress_cut.map_or(age_cut, |cursor| cursor.min(newest)))
+        .min(floor.saturating_add(chunk_limit))
+}
+
 /// Prunes the eligible contiguous prefix of each vault's transport log and
-/// advances `replay_floor_cursor` in the same transaction. Immutable
+/// advances `replay_floor_cursor` in bounded `PRUNE_TX_CHUNK_ROWS` transactions
+/// (up to `PRUNE_BATCH_ROWS` per vault per pass), releasing `vaults FOR UPDATE`
+/// between chunks so concurrent ingests can interleave. Immutable
 /// `encrypted_records` are never touched. Returns the number of rows removed.
 ///
 /// A row is eligible when it is older than the retention (the cap) or when every
@@ -101,55 +115,66 @@ pub async fn prune_replay_log(db: &PgPool, retention: Duration) -> Result<u64, s
     }
     let mut removed = 0;
     for vault in vaults {
-        let mut tx = db.begin().await?;
-        // Ingest allocates cursors under this lock, so no cursor can appear
-        // below the computed cut while it is held.
-        let floor: i64 = sqlx::query_scalar(
-            "SELECT replay_floor_cursor FROM vaults WHERE vault_id=$1 FOR UPDATE",
-        )
-        .bind(vault)
-        .fetch_one(&mut *tx)
-        .await?;
-        let bounds = sqlx::query("SELECT (SELECT MIN(cursor) FROM event_log WHERE vault_id=$1 AND created_at >= now() - ($2::bigint * interval '1 millisecond')) AS youngest, (SELECT MAX(cursor) FROM event_log WHERE vault_id=$1) AS newest")
+        let mut remaining = PRUNE_BATCH_ROWS;
+        while remaining > 0 {
+            let chunk_limit = remaining.min(PRUNE_TX_CHUNK_ROWS);
+            let mut tx = db.begin().await?;
+            // Ingest allocates cursors under this lock, so no cursor can appear
+            // below the computed cut while it is held.
+            let Some(floor): Option<i64> = sqlx::query_scalar(
+                "SELECT replay_floor_cursor FROM vaults WHERE vault_id=$1 FOR UPDATE",
+            )
             .bind(vault)
+            .fetch_optional(&mut *tx)
+            .await?
+            else {
+                tx.commit().await?;
+                break;
+            };
+            let bounds = sqlx::query("SELECT (SELECT MIN(cursor) FROM event_log WHERE vault_id=$1 AND created_at >= now() - ($2::bigint * interval '1 millisecond')) AS youngest, (SELECT MAX(cursor) FROM event_log WHERE vault_id=$1) AS newest")
+                .bind(vault)
+                .bind(retention)
+                .fetch_one(&mut *tx)
+                .await?;
+            let youngest: Option<i64> = bounds.get("youngest");
+            let newest: Option<i64> = bounds.get("newest");
+            let Some(newest) = newest else {
+                tx.commit().await?;
+                break;
+            };
+            let age_cut = youngest.map_or(newest, |cursor| cursor - 1);
+            // NULL (no counted device) means no progress cut. Never pass the newest
+            // cursor here: that would prune rows nobody has received.
+            let progress_cut: Option<i64> = sqlx::query_scalar(&format!(
+                "SELECT {COUNTED_PROGRESS} FROM devices d LEFT JOIN device_cursors c ON c.vault_id=d.vault_id AND c.device_id=d.device_id WHERE d.vault_id=$2"
+            ))
             .bind(retention)
+            .bind(vault)
             .fetch_one(&mut *tx)
             .await?;
-        let youngest: Option<i64> = bounds.get("youngest");
-        let newest: Option<i64> = bounds.get("newest");
-        let Some(newest) = newest else {
+            let cut = compute_prune_cut(floor, age_cut, progress_cut, newest, chunk_limit);
+            if cut <= floor {
+                tx.commit().await?;
+                break;
+            }
+            removed += sqlx::query("DELETE FROM event_log WHERE vault_id=$1 AND cursor<=$2")
+                .bind(vault)
+                .bind(cut)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            sqlx::query("UPDATE vaults SET replay_floor_cursor=$2 WHERE vault_id=$1")
+                .bind(vault)
+                .bind(cut)
+                .execute(&mut *tx)
+                .await?;
             tx.commit().await?;
-            continue;
-        };
-        let age_cut = youngest.map_or(newest, |cursor| cursor - 1);
-        // NULL (no counted device) means no progress cut. Never pass the newest
-        // cursor here: that would prune rows nobody has received.
-        let progress_cut: Option<i64> = sqlx::query_scalar(&format!(
-            "SELECT {COUNTED_PROGRESS} FROM devices d LEFT JOIN device_cursors c ON c.vault_id=d.vault_id AND c.device_id=d.device_id WHERE d.vault_id=$2"
-        ))
-        .bind(retention)
-        .bind(vault)
-        .fetch_one(&mut *tx)
-        .await?;
-        let cut = age_cut
-            .max(progress_cut.map_or(age_cut, |cursor| cursor.min(newest)))
-            .min(floor.saturating_add(PRUNE_BATCH_ROWS));
-        if cut <= floor {
-            tx.commit().await?;
-            continue;
+            let advanced = cut - floor;
+            remaining = remaining.saturating_sub(advanced);
+            if advanced < chunk_limit {
+                break;
+            }
         }
-        removed += sqlx::query("DELETE FROM event_log WHERE vault_id=$1 AND cursor<=$2")
-            .bind(vault)
-            .bind(cut)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        sqlx::query("UPDATE vaults SET replay_floor_cursor=$2 WHERE vault_id=$1")
-            .bind(vault)
-            .bind(cut)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
     }
     Ok(removed)
 }
