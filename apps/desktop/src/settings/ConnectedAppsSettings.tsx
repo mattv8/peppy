@@ -377,9 +377,13 @@ function ConnectedAppsSession({ configuredOrigin, hosted = false, locked, server
           })}
         </ul>
       </>}
-      {canTurnOff && <div id="connected-apps-turn-off" className="connected-apps-turn-off">
-        <p className="settings-note">{hosted ? "Turning off revokes the connector's access to this vault. Provider cleanup may still be pending." : "Turning off removes the connector from this vault and signs out its accounts."}</p>
-        <button id="connected-apps-disable" ref={disableButton} type="button" className="secondary-button" aria-haspopup="dialog" disabled={serverOffline} onClick={() => setDisableOpen(true)}>Turn off connected apps</button>
+      {canTurnOff && <div id="connected-apps-turn-off" className="connected-apps-turn-off settings-action-row">
+        <div className="settings-action-row-copy">
+          <p className="settings-note">{hosted ? "Turning off revokes the connector's access to this vault. Provider cleanup may still be pending." : "Turning off removes the connector from this vault and signs out its accounts."}</p>
+        </div>
+        <div className="settings-action-row-actions">
+          <button id="connected-apps-disable" ref={disableButton} type="button" className="secondary-button" aria-haspopup="dialog" disabled={serverOffline} onClick={() => setDisableOpen(true)}>Turn off connected apps</button>
+        </div>
       </div>}
       {pollsExhausted && <p id="connected-apps-polls-exhausted" className="settings-note">Still waiting. Select Refresh to check again.</p>}
       <p id="connected-apps-notice" className="settings-section-status" role="status">{notice}</p>

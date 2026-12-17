@@ -4,29 +4,48 @@
   container: webhooks / inline-size;
 }
 
+#webhooks-settings {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
 .webhooks-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  gap: 8px 16px;
 }
 
 .webhooks-heading {
   display: grid;
+  flex: 1 1 220px;
   gap: 2px;
   min-width: 0;
+}
+
+#webhook-add {
+  flex: none;
 }
 
 #webhooks-settings h3 {
   margin: 0;
   color: var(--peppy-text-strong);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
+  line-height: 1.4;
 }
 
 #webhooks-settings h3:focus-visible {
   outline: 2px solid var(--peppy-focus);
   outline-offset: 2px;
+}
+
+#webhooks-settings .settings-note {
+  margin: 0;
+  color: var(--peppy-text-secondary);
+  font-size: 12px;
 }
 
 .webhooks-status {
@@ -450,24 +469,42 @@
   font-size: 11px;
 }
 
-/* Narrow Advanced card: keep the switch, name, and actions; filter and last delivery move out of the way. */
+/* Narrow Advanced card: hide filter and stack last delivery under the name/URL row. */
 @container webhooks (max-width: 560px) {
   .webhook-row {
     grid-template-columns: 32px minmax(0, 1fr) auto;
+    row-gap: 4px;
+    padding: 6px 6px 6px 10px;
+  }
+
+  .webhook-row > .settings-switch,
+  .webhook-actions {
+    grid-row: 1 / span 2;
   }
 
   .webhook-row.webhook-row-confirm {
     grid-template-columns: minmax(0, 1fr) auto auto;
   }
 
-  .webhook-filter,
-  .webhook-last {
+  .webhook-filter {
     display: none;
   }
 
-  .webhook-name-status {
-    display: inline-block;
+  .webhook-last {
+    grid-column: 2;
+    grid-row: 2;
+    max-width: none;
   }
+
+  .webhook-row-error {
+    grid-row: auto;
+  }
+}
+
+@container webhooks (max-width: 420px) {
+  .webhooks-header { justify-content: flex-start; }
+  .webhooks-heading { flex-basis: 100%; }
+  .webhooks-callout { flex-wrap: wrap; }
 }
 
 @media (forced-colors: active) {

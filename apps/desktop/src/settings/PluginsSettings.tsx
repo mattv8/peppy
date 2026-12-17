@@ -8,6 +8,7 @@ import type { usePlugins } from "../plugins/usePlugins";
 import { PluginInstallConsent } from "./PluginInstallConsent";
 import { PluginLinkDialog } from "./PluginLinkDialog";
 import { pluginErrorText } from "./pluginDisplay";
+import { scrollSettingsSection } from "./scrollToSection";
 import { pluginDomId } from "./settingsSections";
 import { PluginRow } from "./PluginRow";
 import { PluginDetailsModal } from "./PluginDetailsModal";
@@ -133,7 +134,7 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
     setDetailsNote("");
     setCheckFailed(false);
     setDetails({ pluginId: pluginRequest.pluginId, mode: pluginRequest.mode === "remove" ? "remove" : "view", fromFrame: true });
-    document.getElementById("settings-plugins")?.scrollIntoView?.({ block: "start" });
+    scrollSettingsSection("settings-plugins");
   }, [pluginRequest]);
 
   /** Locking closes an open link dialog (its download is cancelled on unmount) and cancels every running update. */
@@ -433,15 +434,15 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
           )}
         </div>
         {developerFolders !== null && !locked && (
-          <div id="settings-plugin-dev-folders" className="settings-control-row">
-            <div>
+          <div id="settings-plugin-dev-folders" className="settings-setting-group">
+            <div className="settings-control-row">
               <label htmlFor="plugin-dev-folders-switch">Run unsigned plugin folders</label>
-              <p id="plugin-dev-folders-hint" className="settings-note">For plugin authors, for this desktop session only. Peppy can't check who made these files.</p>
+              <span className="settings-switch">
+                <input id="plugin-dev-folders-switch" type="checkbox" role="switch" aria-checked={developerFolders} aria-describedby="plugin-dev-folders-hint" checked={developerFolders} disabled={developerBusy} onChange={event => void setDeveloperFolderState(event.target.checked)} />
+                <span aria-hidden />
+              </span>
             </div>
-            <span className="settings-switch">
-              <input id="plugin-dev-folders-switch" type="checkbox" role="switch" aria-checked={developerFolders} aria-describedby="plugin-dev-folders-hint" checked={developerFolders} disabled={developerBusy} onChange={event => void setDeveloperFolderState(event.target.checked)} />
-              <span aria-hidden />
-            </span>
+            <p id="plugin-dev-folders-hint" className="settings-note">For plugin authors, for this desktop session only. Peppy can't check who made these files.</p>
           </div>
         )}
         {error && <p id="plugins-error" className="settings-error" role="alert">{error}</p>}
@@ -606,7 +607,7 @@ export function PluginSettingsSection({ plugin, plugins, onRemove }: { plugin: P
         act={plugins.action}
         reload={plugins.reload}
         openExternal={openExternal}
-        onOpenSettings={() => document.getElementById(`settings-plugin-${dom}`)?.scrollIntoView?.({ block: "start" })}
+        onOpenSettings={() => scrollSettingsSection(`settings-plugin-${dom}`)}
         onRemove={() => onRemove(plugin.id)}
       />
     </section>

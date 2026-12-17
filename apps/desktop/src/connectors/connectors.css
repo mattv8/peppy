@@ -74,9 +74,9 @@
 @media (pointer: coarse) {
   #settings-view .connected-network-header > button, #settings-view .connected-account-actions > button, #settings-view #connected-apps-help-open, #settings-view #connected-apps-refresh { min-height: 44px; }
 }
+#settings-connected-apps .connected-apps-turn-off { margin-top: 8px; padding-top: 16px; border-top: 1px solid var(--peppy-border); }
 @media (forced-colors: active) {
   .connected-network, .connected-account, [data-account-badge], [data-connector-badge], .connected-apps-callout, #connector-signin-qr-frame { border-color: CanvasText; }
   .connected-apps-callout[data-tone="warning"], .connected-account[data-account-confirm] { background: Canvas; }
+  #settings-connected-apps .connected-apps-turn-off { border-top-color: CanvasText; }
 }
-.connected-apps-turn-off { display: grid; justify-items: start; gap: 8px; }
-.connected-apps-turn-off > p { margin: 0; }
