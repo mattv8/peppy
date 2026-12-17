@@ -601,6 +601,7 @@ pub async fn drain_apply(session: &Arc<Session>, max_steps: usize) -> BridgeResu
     })
     .await?;
     let mut progressed = false;
+    let mut applied_any = false;
     for _ in 0..max_steps {
         if session.cancel.is_cancelled() {
             break;
@@ -626,6 +627,7 @@ pub async fn drain_apply(session: &Arc<Session>, max_steps: usize) -> BridgeResu
             blocking(move || c.apply_pending(MAX_APPLY_BATCH).map_err(core_error)).await
         })
         .await?;
+        applied_any |= report.applied > 0;
         let step = report.applied + report.drained + report.quarantined + report.superseded > 0;
         progressed |= step;
         // No progress at all ends the pass (history waiting for keys stays journaled); while
@@ -664,6 +666,9 @@ pub async fn drain_apply(session: &Arc<Session>, max_steps: usize) -> BridgeResu
     }
     if progressed {
         session.notify();
+    }
+    if applied_any {
+        session.notify_live_context_changed();
     }
     Ok(progressed)
 }
@@ -3907,6 +3912,7 @@ async fn recover_decoder_with_page_callback(
         after_page();
         if progress.is_none() {
             session.notify();
+            session.notify_live_context_changed();
             session.request_work();
             return Ok(());
         }

@@ -781,6 +781,7 @@ pub(crate) fn recover_phone_handoff_after_fetch(
         Ok(()) => {
             session.request_replay();
             session.notify();
+            session.notify_live_context_changed();
             Ok(true)
         }
         Err(

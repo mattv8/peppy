@@ -309,6 +309,7 @@ pub(crate) async fn unlock_with(
         s.clear_mismatch_after_verified_unlock(&verified);
         // The server reports this epoch as current; local work must be sealed under it.
         s.activate_epoch_if_newer(epoch)?;
+        s.notify_live_context_changed();
         let cache = s
             .client
             .export_native_key_cache(epoch)

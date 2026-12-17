@@ -442,6 +442,7 @@ pub async fn mcp_enable(
             .await?;
             session.request_replay();
             session.notify();
+            session.notify_live_context_changed();
             current(&state, &session).await?;
             current_account(&hosted, account_generation)?;
             let client = session.client.clone();

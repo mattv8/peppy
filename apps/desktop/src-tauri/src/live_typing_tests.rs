@@ -1878,7 +1878,7 @@ async fn supervisor_retires_and_reenables_after_roster_refresh() {
     roster_refresh(&session, &fixture.binding.device_id, false);
     wait_for_status(&session, |status| status.rcs_roster_validated).await;
     install_gateway(&session, &fixture.binding.device_id);
-    session.notify();
+    session.notify_live_context_changed();
     wait_for_live_enabled(&session, true).await;
 
     assert!(crate::sync::drain(&session, Duration::from_secs(5)).await);
@@ -3317,4 +3317,418 @@ fn socket_flaps_ending_down_disable_the_core() {
         Err(LiveError::Disabled)
     );
     drop(bare);
+}
+
+async fn assert_wait_stays_pending_past_floor_until_delay_async<F>(
+    session: &Session,
+    delay: Duration,
+    trigger: impl FnOnce() -> F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    let start = tokio::time::Instant::now();
+    let (clock, receiver) = watch::channel(start);
+    let sleep_until = |deadline| {
+        let mut receiver = receiver.clone();
+        async move {
+            while *receiver.borrow_and_update() < deadline {
+                receiver.changed().await.unwrap();
+            }
+        }
+    };
+    let wait = wait_or_cancel_with(session, delay, start, start, &sleep_until);
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    trigger().await;
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    clock.send_replace(start + Duration::from_secs(5));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    clock.send_replace(start + delay - Duration::from_millis(1));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    clock.send_replace(start + delay);
+    assert_eq!(futures_util::poll!(&mut wait), std::task::Poll::Ready(true));
+}
+
+async fn assert_wait_stays_pending_past_floor_until_delay(
+    session: &Session,
+    delay: Duration,
+    trigger: impl FnOnce(),
+) {
+    assert_wait_stays_pending_past_floor_until_delay_async(session, delay, || async move {
+        trigger();
+    })
+    .await;
+}
+
+async fn assert_wait_wakes_at_floor_async<F>(
+    session: &Session,
+    delay: Duration,
+    trigger: impl FnOnce() -> F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    let start = tokio::time::Instant::now();
+    let (clock, receiver) = watch::channel(start);
+    let sleep_until = |deadline| {
+        let mut receiver = receiver.clone();
+        async move {
+            while *receiver.borrow_and_update() < deadline {
+                receiver.changed().await.unwrap();
+            }
+        }
+    };
+    let wait = wait_or_cancel_with(session, delay, start, start, &sleep_until);
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    trigger().await;
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    clock.send_replace(start + Duration::from_millis(4_999));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    clock.send_replace(start + Duration::from_secs(5));
+    assert_eq!(futures_util::poll!(&mut wait), std::task::Poll::Ready(true));
+}
+
+async fn assert_wait_wakes_at_floor(session: &Session, delay: Duration, trigger: impl FnOnce()) {
+    assert_wait_wakes_at_floor_async(session, delay, || async move {
+        trigger();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn generic_notify_does_not_wake_live_context_while_backing_off_or_connected() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (_fixture, session, _) = real_supervisor_session(&origin);
+    let delay = Duration::from_secs(30);
+
+    // Clear any permit from session setup (`roster_refresh` runs inline before `start`).
+    assert_wait_wakes_at_floor(&session, delay, || {}).await;
+
+    // While backing off, generic `session.notify()` must not wake `live_context_wake`.
+    assert_wait_stays_pending_past_floor_until_delay(&session, delay, || {
+        for _ in 0..5 {
+            session.notify();
+        }
+    })
+    .await;
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&LiveHelloV2::new()).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        while socket.next().await.is_some() {}
+    });
+    session.live_typing.set_suspend_ticks_enabled(false);
+    start(session.clone());
+    wait_for_live_enabled(&session, true).await;
+
+    let sends_before = session.live_typing.reevaluate_sends.load(Ordering::Acquire);
+    for _ in 0..10 {
+        session.notify();
+    }
+    // Round-trip an actor command and yield so any supervisor wake would have fired.
+    assert_eq!(display_count(&session).await, 0);
+    sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        session.live_typing.reevaluate_sends.load(Ordering::Acquire),
+        sends_before,
+        "generic session.notify() must not trigger live_context_wake reevaluation"
+    );
+
+    // Explicit `notify_live_context_changed` wakes immediately while connected.
+    session.notify_live_context_changed();
+    wait_until("notify_live_context_changed to queue Reevaluate", || {
+        session.live_typing.reevaluate_sends.load(Ordering::Acquire) > sends_before
+    })
+    .await;
+    wait_until("queued Reevaluate to settle", || {
+        !session
+            .live_typing
+            .reevaluate_queued
+            .load(Ordering::Acquire)
+    })
+    .await;
+
+    // `set_typing_sharing` wakes immediately while connected.
+    let sends_before_sharing = session.live_typing.reevaluate_sends.load(Ordering::Acquire);
+    set_typing_sharing_for_session(&session, false)
+        .await
+        .unwrap();
+    wait_until("set_typing_sharing to queue Reevaluate", || {
+        session.live_typing.reevaluate_sends.load(Ordering::Acquire) > sends_before_sharing
+    })
+    .await;
+    wait_until("sharing Reevaluate to settle", || {
+        !session
+            .live_typing
+            .reevaluate_queued
+            .load(Ordering::Acquire)
+    })
+    .await;
+
+    // `set_mismatch` wakes immediately and disables / re-enables live typing.
+    let sends_before_mismatch = session.live_typing.reevaluate_sends.load(Ordering::Acquire);
+    session.set_mismatch(true);
+    wait_until("set_mismatch(true) to queue Reevaluate", || {
+        session.live_typing.reevaluate_sends.load(Ordering::Acquire) > sends_before_mismatch
+    })
+    .await;
+    wait_for_live_enabled(&session, false).await;
+
+    let sends_before_clear = session.live_typing.reevaluate_sends.load(Ordering::Acquire);
+    session.set_mismatch(false);
+    wait_until("set_mismatch(false) to queue Reevaluate", || {
+        session.live_typing.reevaluate_sends.load(Ordering::Acquire) > sends_before_clear
+    })
+    .await;
+    wait_for_live_enabled(&session, true).await;
+
+    assert!(crate::sync::drain(&session, Duration::from_secs(5)).await);
+    server.abort();
+}
+
+#[tokio::test]
+async fn publish_vault_summary_wakes_live_context_only_when_changed() {
+    let (_fixture, session, _) = session_with_linked_eligible_gateway();
+    let delay = Duration::from_secs(30);
+    let first = crate::session::VaultSummary {
+        epoch: 1,
+        fingerprint: "fp-epoch-1".into(),
+    };
+    let next = crate::session::VaultSummary {
+        epoch: 2,
+        fingerprint: "fp-epoch-2".into(),
+    };
+
+    // Initial publication (None -> Some) wakes live_context_wake.
+    assert_wait_wakes_at_floor(&session, delay, || {
+        session.publish_vault_summary(first.clone());
+    })
+    .await;
+
+    // Unchanged summary must NOT wake live_context_wake.
+    assert_wait_stays_pending_past_floor_until_delay(&session, delay, || {
+        session.publish_vault_summary(first.clone());
+    })
+    .await;
+
+    // New vault epoch DOES wake live_context_wake.
+    assert_wait_wakes_at_floor(&session, delay, || {
+        session.publish_vault_summary(next);
+    })
+    .await;
+
+    // Stale/regressing epoch is ignored and must NOT wake live_context_wake.
+    assert_wait_stays_pending_past_floor_until_delay(&session, delay, || {
+        session.publish_vault_summary(first);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn real_context_changes_wake_backoff_at_attempt_floor() {
+    let (_fixture, session, _) = real_supervisor_session("http://127.0.0.1:9");
+    let delay = Duration::from_secs(30);
+    // Drain the initial permit from setup's inline `roster_refresh`.
+    assert_wait_wakes_at_floor(&session, delay, || {}).await;
+
+    assert_wait_wakes_at_floor(&session, delay, || {
+        session.set_mismatch(true);
+    })
+    .await;
+    // Repeating the same mismatch value is a no-op and must not wake.
+    assert_wait_stays_pending_past_floor_until_delay(&session, delay, || {
+        session.set_mismatch(true);
+    })
+    .await;
+    assert_wait_wakes_at_floor(&session, delay, || {
+        session.set_mismatch(false);
+    })
+    .await;
+    assert_wait_wakes_at_floor(&session, delay, || {
+        session.notify_live_context_changed();
+    })
+    .await;
+
+    // With an actor installed, `set_typing_sharing` wakes backoff too.
+    let bare = spawn_bare_actor(&session);
+    let start = tokio::time::Instant::now();
+    let (clock, receiver) = watch::channel(start);
+    let sleep_until = |deadline| {
+        let mut receiver = receiver.clone();
+        async move {
+            while *receiver.borrow_and_update() < deadline {
+                receiver.changed().await.unwrap();
+            }
+        }
+    };
+    let wait = wait_or_cancel_with(&session, delay, start, start, &sleep_until);
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    set_typing_sharing_for_session(&session, false)
+        .await
+        .unwrap();
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    clock.send_replace(start + Duration::from_millis(4_999));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    clock.send_replace(start + Duration::from_secs(5));
+    assert_eq!(futures_util::poll!(&mut wait), std::task::Poll::Ready(true));
+    drop(bare);
+}
+
+#[tokio::test]
+async fn gateway_refresh_wakes_only_when_disconnected_or_without_actor() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (fixture, session, _) = real_supervisor_session(&origin);
+    let delay = Duration::from_secs(30);
+    // Drain setup's inline refresh permit.
+    assert_wait_wakes_at_floor(&session, delay, || {}).await;
+
+    // Inline path (no actor): unchanged refresh does not wake; changed refresh does.
+    let unchanged = status_refresh(&session, &[&fixture.binding.device_id], true);
+    assert_wait_stays_pending_past_floor_until_delay(&session, delay, || {
+        apply_gateway_refresh_now(&session, &unchanged);
+    })
+    .await;
+    let revoked_refresh = GatewayRefresh {
+        revoked_device_ids: [fixture.binding.device_id.clone()].into_iter().collect(),
+        rcs_roster_validated: false,
+        rcs_live_roster: Vec::new(),
+        ..status_refresh(&session, &[], false)
+    };
+    assert_wait_wakes_at_floor(&session, delay, || {
+        apply_gateway_refresh_now(&session, &revoked_refresh);
+    })
+    .await;
+    // Restore valid roster inline and drain permit.
+    assert_wait_wakes_at_floor(&session, delay, || {
+        apply_gateway_refresh_now(&session, &unchanged);
+    })
+    .await;
+
+    // Actor path while disconnected (`socket_up == false`): unchanged refresh does not wake,
+    // changed refresh wakes backoff.
+    let bare = spawn_bare_actor(&session);
+    let unchanged_while_disconnected =
+        status_refresh(&session, &[&fixture.binding.device_id], true);
+    assert_wait_stays_pending_past_floor_until_delay_async(&session, delay, || async {
+        session
+            .live_typing
+            .submit_gateway_refresh(&session, unchanged_while_disconnected);
+        assert_eq!(display_count(&session).await, 0);
+    })
+    .await;
+    assert_wait_wakes_at_floor_async(&session, delay, || async {
+        session
+            .live_typing
+            .submit_gateway_refresh(&session, revoked_refresh);
+        assert_eq!(display_count(&session).await, 0);
+    })
+    .await;
+    // Restore valid roster while disconnected (consumes wake).
+    assert_wait_wakes_at_floor_async(&session, delay, || async {
+        session
+            .live_typing
+            .submit_gateway_refresh(&session, unchanged);
+        assert_eq!(display_count(&session).await, 0);
+    })
+    .await;
+    drop(bare);
+
+    // Connected supervisor path (`socket_up == true`): `apply_refresh` calls `self.reevaluate()`
+    // directly and must NOT also fire `live_context_wake` (avoiding double reevaluation).
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&LiveHelloV2::new()).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        while socket.next().await.is_some() {}
+    });
+    session.live_typing.set_suspend_ticks_enabled(false);
+    start(session.clone());
+    wait_for_live_enabled(&session, true).await;
+
+    let sends_before = session.live_typing.reevaluate_sends.load(Ordering::Acquire);
+    roster_refresh(&session, &fixture.binding.device_id, true);
+    wait_for_live_enabled(&session, false).await;
+    sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        session.live_typing.reevaluate_sends.load(Ordering::Acquire),
+        sends_before,
+        "connected apply_refresh must reevaluate inline without firing live_context_wake"
+    );
+
+    assert!(crate::sync::drain(&session, Duration::from_secs(5)).await);
+    server.abort();
+}
+
+#[tokio::test]
+async fn drain_apply_wakes_live_context_only_when_records_apply() {
+    let (fixture, session, conversation) = real_supervisor_session("http://127.0.0.1:9");
+    let delay = Duration::from_secs(30);
+    // Drain setup's inline refresh permit.
+    assert_wait_wakes_at_floor(&session, delay, || {}).await;
+
+    // Empty drain_apply must not wake `live_context_wake`.
+    let start = tokio::time::Instant::now();
+    let (clock, receiver) = watch::channel(start);
+    let sleep_until = |deadline| {
+        let mut receiver = receiver.clone();
+        async move {
+            while *receiver.borrow_and_update() < deadline {
+                receiver.changed().await.unwrap();
+            }
+        }
+    };
+    let wait = wait_or_cancel_with(&session, delay, start, start, &sleep_until);
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    assert!(!crate::sync::drain_apply(&session, 1).await.unwrap());
+    clock.send_replace(start + Duration::from_secs(5));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    clock.send_replace(start + delay);
+    assert_eq!(futures_util::poll!(&mut wait), std::task::Poll::Ready(true));
+
+    // Ingesting a real RCS capability envelope and applying it DOES wake `live_context_wake`.
+    let gateway: DeviceId = fixture.binding.device_id.parse().unwrap();
+    let peer = peer_sender(&fixture, gateway, &[conversation]);
+    let envelopes = upload(&peer.client);
+    assert!(!envelopes.is_empty());
+    for (index, envelope) in envelopes.iter().enumerate() {
+        let cursor = peppy_client_core::Cursor(index as u64 + 1);
+        let result = session.client.ingest(envelope, cursor).unwrap();
+        assert!(matches!(
+            result,
+            peppy_client_core::IngestResult::Journaled | peppy_client_core::IngestResult::Duplicate
+        ));
+    }
+    let start = tokio::time::Instant::now();
+    let (clock, receiver) = watch::channel(start);
+    let sleep_until = |deadline| {
+        let mut receiver = receiver.clone();
+        async move {
+            while *receiver.borrow_and_update() < deadline {
+                receiver.changed().await.unwrap();
+            }
+        }
+    };
+    let wait = wait_or_cancel_with(&session, delay, start, start, &sleep_until);
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    assert!(crate::sync::drain_apply(&session, 1).await.unwrap());
+    clock.send_replace(start + Duration::from_millis(4_999));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    clock.send_replace(start + Duration::from_secs(5));
+    assert_eq!(futures_util::poll!(&mut wait), std::task::Poll::Ready(true));
 }
