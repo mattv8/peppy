@@ -50,6 +50,14 @@ internal class RcsLinkBootstrap(
     private val current: () -> Boolean = { true },
 ) {
     private var continuationGoogleId: String? = null
+    private val cooldownLock = Any()
+    private val unresolvedCooldown = LinkedHashMap<String, UnresolvedMemo>()
+    private var cooldownGeneration = 0L
+
+    fun invalidateUnresolvedCache() = synchronized(cooldownLock) {
+        unresolvedCooldown.clear()
+        cooldownGeneration += 1
+    }
 
     constructor(context: Context, lease: LinkHandleLease, current: () -> Boolean = { true }) : this(
         GeneratedRcsBootstrapCorePort(NativeGateway.open(context.applicationContext)),
@@ -75,32 +83,47 @@ internal class RcsLinkBootstrap(
         val snapshot = parseSnapshot() ?: return transient("snapshot_unavailable")
         val lifecycleGeneration = quietly { core.lifecycleGeneration() } ?: return transient("lifecycle_failed")
         val owned = quietly { core.ownedGoogleIds() } ?: return transient("owned_failed")
-        if (targetGoogleId != null && targetGoogleId in owned) return sweepConversation(targetGoogleId).toBootstrapResult()
+        if (targetGoogleId != null && targetGoogleId in owned) {
+            removeUnresolved(targetGoogleId)
+            return sweepConversation(targetGoogleId).toBootstrapResult()
+        }
         val candidates = eligibleCandidates(snapshot, targetGoogleId)
         if (targetGoogleId != null && candidates.isEmpty()) return RcsBootstrapResult.TRANSIENT
         val claimed = mutableListOf<String>()
         var transient = false
         var attempted = 0
         var targetResult: RcsBootstrapResult? = null
-        val attemptedCandidates = candidates.filter { it.googleId !in owned }.take(MAX_CANDIDATES)
-        if (targetGoogleId == null && attemptedCandidates.isEmpty()) {
+        val unowned = candidates.filter { it.googleId !in owned }
+        val (resolveGeneration, attemptedCandidates) = if (targetGoogleId == null) {
+            val nowMs = clock.nowMs()
+            synchronized(cooldownLock) {
+                if (unresolvedCooldown.isNotEmpty() && owned.isNotEmpty()) unresolvedCooldown.keys.removeAll(owned)
+                val filtered = unowned.filterNot { isCooledDownLocked(it, nowMs) }
+                cooldownGeneration to filtered.take(MAX_CANDIDATES)
+            }
+        } else {
+            synchronized(cooldownLock) { cooldownGeneration } to unowned.take(MAX_CANDIDATES)
+        }
+        if (targetGoogleId == null && unowned.isEmpty()) {
             recordGoogleMessagesLinkEvent(STEP_KIND, if (candidates.isEmpty()) "no_candidates" else "all_owned", 0)
         }
-        val resolutions = quietly { core.resolve(attemptedCandidates.map { it.number to it.googleId }) }
-            ?: return transient("resolve_failed")
-        for ((candidate, resolution) in attemptedCandidates.zip(resolutions)) {
-            if (!current()) {
-                if (targetGoogleId == null) recordGoogleMessagesLinkEvent(STEP_KIND, "stopped", 0)
-                return RcsBootstrapResult.STOPPED
+        if (attemptedCandidates.isNotEmpty()) {
+            val resolutions = quietly { core.resolve(attemptedCandidates.map { it.number to it.googleId }) }
+                ?: return transient("resolve_failed")
+            for ((candidate, resolution) in attemptedCandidates.zip(resolutions)) {
+                if (!current()) {
+                    if (targetGoogleId == null) recordGoogleMessagesLinkEvent(STEP_KIND, "stopped", 0)
+                    return RcsBootstrapResult.STOPPED
+                }
+                if (attempted == MAX_CANDIDATES) break
+                attempted += 1
+                continuationGoogleId = candidate.googleId
+                val outcome = attempt(candidate, resolution, snapshot, lifecycleGeneration, resolveGeneration, targetGoogleId == null)
+                val result = outcome.toBootstrapResult()
+                if (result == RcsBootstrapResult.TRANSIENT) transient = true
+                if (targetGoogleId != null) targetResult = result
+                if (outcome is Attempt.Claimed) claimed += outcome.conversationId
             }
-            if (attempted == MAX_CANDIDATES) break
-            attempted += 1
-            continuationGoogleId = candidate.googleId
-            val outcome = attempt(candidate, resolution, snapshot, lifecycleGeneration)
-            val result = outcome.toBootstrapResult()
-            if (result == RcsBootstrapResult.TRANSIENT) transient = true
-            if (targetGoogleId != null) targetResult = result
-            if (outcome is Attempt.Claimed) claimed += outcome.conversationId
         }
         if (claimed.isNotEmpty()) publish(claimed)
         if (!current()) {
@@ -112,9 +135,18 @@ internal class RcsLinkBootstrap(
         return targetResult ?: RcsBootstrapResult.STOPPED
     }
 
-    private fun attempt(candidate: Candidate, resolution: NativeRcsBootstrapResolution, snapshot: JSONObject, lifecycleGeneration: ULong): Attempt {
-        val conversationId = (resolution as? NativeRcsBootstrapResolution.Resolved)?.conversationId
-            ?: return transientAttempt(resolution.diagnosticCode())
+    private fun attempt(
+        candidate: Candidate,
+        resolution: NativeRcsBootstrapResolution,
+        snapshot: JSONObject,
+        lifecycleGeneration: ULong,
+        resolveGeneration: Long,
+        untargeted: Boolean,
+    ): Attempt {
+        val conversationId = (resolution as? NativeRcsBootstrapResolution.Resolved)?.conversationId ?: run {
+            if (untargeted && resolution.shouldCooldown()) recordUnresolved(candidate, resolveGeneration)
+            return transientAttempt(resolution.diagnosticCode())
+        }
         val tuple = quietly { core.tuple(snapshot) } ?: return transientAttempt("tuple_failed")
         val revision = quietly { core.revision(conversationId) } ?: return transientAttempt("revision_failed")
         val route = quietly { routeReader.currentRoute() } ?: return transientAttempt("route_unavailable")
@@ -129,8 +161,38 @@ internal class RcsLinkBootstrap(
             core.claim(claimJson(conversationId, candidate.googleId, revision, tuple, lifecycleGeneration))
         } ?: return transientAttempt("claim_failed")
         if (outcome != NativeRcsLinkOwnershipClaimOutcome.CLAIMED) return transientAttempt("not_claimed")
+        removeUnresolved(candidate.googleId)
         recordGoogleMessagesLinkEvent(STEP_KIND, "claimed", 0)
         return Attempt.Claimed(conversationId, sweepConversation(candidate.googleId))
+    }
+
+    private fun isCooledDownLocked(candidate: Candidate, nowMs: Long): Boolean {
+        val memo = unresolvedCooldown[candidate.googleId] ?: return false
+        if (memo.number == candidate.number &&
+            memo.lastMessageMs == candidate.lastMessageMs &&
+            nowMs < memo.retryAfterMs
+        ) {
+            return true
+        }
+        unresolvedCooldown.remove(candidate.googleId)
+        return false
+    }
+
+    private fun recordUnresolved(candidate: Candidate, generation: Long) {
+        val retryAfterMs = clock.nowMs() + UNRESOLVED_COOLDOWN_MS
+        synchronized(cooldownLock) {
+            if (cooldownGeneration != generation) return
+            unresolvedCooldown.remove(candidate.googleId)
+            while (unresolvedCooldown.size >= MAX_UNRESOLVED_MEMO) {
+                val oldest = unresolvedCooldown.keys.firstOrNull() ?: break
+                unresolvedCooldown.remove(oldest)
+            }
+            unresolvedCooldown[candidate.googleId] = UnresolvedMemo(candidate.number, candidate.lastMessageMs, retryAfterMs)
+        }
+    }
+
+    private fun removeUnresolved(googleId: String) = synchronized(cooldownLock) {
+        unresolvedCooldown.remove(googleId)
     }
 
     private fun sweepConversation(googleId: String): RcsRecoveryResult =
@@ -197,11 +259,28 @@ internal class RcsLinkBootstrap(
 
     private data class Candidate(val googleId: String, val number: String, val lastMessageMs: Long?)
 
-    private companion object {
-        const val MAX_CANDIDATES = 40
-        const val STEP_KIND = "bootstrap"
-        const val REFUSAL_KIND = "bootstrap_refusal"
+    private data class UnresolvedMemo(
+        val number: String,
+        val lastMessageMs: Long?,
+        val retryAfterMs: Long,
+    )
+
+    internal companion object {
+        private const val MAX_CANDIDATES = 40
+        private const val STEP_KIND = "bootstrap"
+        private const val REFUSAL_KIND = "bootstrap_refusal"
+        internal const val UNRESOLVED_COOLDOWN_MS = 6L * 60L * 60L * 1000L
+        internal const val MAX_UNRESOLVED_MEMO = 512
     }
+}
+
+private fun NativeRcsBootstrapResolution.shouldCooldown(): Boolean = when (this) {
+    is NativeRcsBootstrapResolution.Missing,
+    is NativeRcsBootstrapResolution.Ambiguous,
+    is NativeRcsBootstrapResolution.InvalidIdentity,
+    is NativeRcsBootstrapResolution.AlreadyMappedElsewhere -> true
+    is NativeRcsBootstrapResolution.Uncertain,
+    is NativeRcsBootstrapResolution.Resolved -> false
 }
 
 private fun NativeRcsBootstrapResolution.diagnosticCode(): String = when (this) {

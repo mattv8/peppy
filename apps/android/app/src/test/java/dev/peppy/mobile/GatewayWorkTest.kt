@@ -166,6 +166,22 @@ class GatewayWorkTest {
         assertFalse(GatewayWork.beginPass(context))
     }
 
+    @Test fun smsAndMmsCaptureFollowupsNotifyLocalCaptureListener() {
+        val context = testContext()
+        var notifications = 0
+        val previous = RcsSendWake.localCaptureListener
+        RcsSendWake.localCaptureListener = { notifications += 1 }
+        try {
+            GatewayWork.enqueueAfterCapture(context, GatewayEnqueueCause.SMS_CAPTURE)
+            GatewayWork.enqueueAfterCapture(context, GatewayEnqueueCause.MMS_CAPTURE)
+            GatewayWork.enqueueAfterCapture(context, GatewayEnqueueCause.RCS_RECEIVE)
+            GatewayWork.enqueueAfterCapture(context, GatewayEnqueueCause.HISTORY_CONTROL)
+            assertEquals(2, notifications)
+        } finally {
+            RcsSendWake.localCaptureListener = previous
+        }
+    }
+
     @Test fun ordinaryAndUrgentEnqueuesRequestCapture() {
         val context = testContext()
 

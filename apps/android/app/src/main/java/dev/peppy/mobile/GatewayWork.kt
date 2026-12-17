@@ -79,6 +79,9 @@ object GatewayWork {
 
     /** Schedules an upload after capture without requesting another capture pass. */
     internal fun enqueueAfterCapture(context: Context, cause: GatewayEnqueueCause, diagnosticParent: Long = 0L) {
+        if (cause == GatewayEnqueueCause.SMS_CAPTURE || cause == GatewayEnqueueCause.MMS_CAPTURE) {
+            RcsSendWake.notifyLocalConversationsCaptured()
+        }
         request(context, cause, urgent = false, diagnosticParent = diagnosticParent, captureHint = false)
     }
 
