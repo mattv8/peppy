@@ -143,12 +143,17 @@ impl Client {
     /// and not yet attempted. Requests that have expired or belong to a retired epoch are
     /// answered `NotSent { expired }` here and never attempted.
     pub fn pending_reaction_jobs(&self) -> Result<Vec<ReactionJob>, Error> {
+        Ok(self.pending_reaction_jobs_report()?.jobs)
+    }
+
+    /// Returns runnable jobs and the number of results settled while discovering them.
+    pub fn pending_reaction_jobs_report(&self) -> Result<ReactionJobsReport, Error> {
         let mut store = self.lock()?;
         let (conn, ctx) = store.parts();
         let epoch = ctx.active_epoch.ok_or(Error::KeysUnavailable)?;
         let now = notifications::now_ms();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        settle_unfinished_attempts(&tx, &ctx)?;
+        let settled_unfinished = settle_unfinished_attempts(&tx, &ctx)?;
         let device = ctx.device_id.to_string();
         let expired: Vec<(String, String)> = tx
             .prepare(
@@ -166,6 +171,7 @@ impl Client {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?
             .collect::<Result<_, _>>()?;
+        let settled_expired = u32::try_from(expired.len()).unwrap_or(u32::MAX);
         for (request, message) in expired {
             record_reaction_result(
                 &tx,
@@ -207,7 +213,10 @@ impl Client {
             })
             .collect::<Result<Vec<_>, Error>>()?;
         tx.commit()?;
-        Ok(jobs)
+        Ok(ReactionJobsReport {
+            jobs,
+            settled_results: settled_unfinished.saturating_add(settled_expired),
+        })
     }
 
     /// Takes the one-use permit for a request. A second begin, or a begin after an attempt
@@ -222,7 +231,7 @@ impl Client {
         let epoch = ctx.active_epoch.ok_or(Error::KeysUnavailable)?;
         let now = notifications::now_ms();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        settle_unfinished_attempts(&tx, &ctx)?;
+        let _ = settle_unfinished_attempts(&tx, &ctx)?;
         let request = request_id.to_string();
         let device = ctx.device_id.to_string();
         let row: Option<(String, Option<String>, i64, u32)> = tx
@@ -740,7 +749,7 @@ fn refusal_before_attempt(
 
 /// Requests whose attempt never finished (a restart or a crash mid-commit) are `Unknown`. The
 /// result is published, and the request is never retried.
-fn settle_unfinished_attempts(conn: &Connection, ctx: &Ctx) -> Result<(), Error> {
+fn settle_unfinished_attempts(conn: &Connection, ctx: &Ctx) -> Result<u32, Error> {
     let unfinished: Vec<(String, String)> = conn
         .prepare(
             "SELECT a.request_id,r.message_id FROM reaction_attempts a JOIN reaction_requests r ON r.request_id=a.request_id
@@ -748,6 +757,7 @@ fn settle_unfinished_attempts(conn: &Connection, ctx: &Ctx) -> Result<(), Error>
         )?
         .query_map([ctx.device_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    let count = u32::try_from(unfinished.len()).unwrap_or(u32::MAX);
     for (request, message) in unfinished {
         conn.execute(
             "UPDATE reaction_attempts SET finished_at_ms=?,outcome='unknown' WHERE request_id=?",
@@ -761,7 +771,7 @@ fn settle_unfinished_attempts(conn: &Connection, ctx: &Ctx) -> Result<(), Error>
             ReactionResultState::Unknown,
         )?;
     }
-    Ok(())
+    Ok(count)
 }
 
 /// Stores a published or received reaction set when it is newer than the stored one, and marks

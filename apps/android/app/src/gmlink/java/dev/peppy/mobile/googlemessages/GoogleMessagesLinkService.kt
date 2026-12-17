@@ -271,8 +271,22 @@ class GoogleMessagesLinkService : Service() {
             enabled = ::nativeRcsEnabled,
             // Like the sibling queues, the link is opened only when core holds work for it.
             candidates = {
-                val pending = NativeGateway.open(applicationContext)?.pendingReactionJobs().orEmpty()
-                if (pending.isEmpty()) emptyList() else listOf(REACTION_PASS)
+                val generation = lifecycleGeneration
+                if (!isCurrent(generation) || Thread.currentThread().isInterrupted) {
+                    emptyList()
+                } else {
+                    val core = pinnedReactionCore()
+                    val report = try {
+                        core?.pendingJobsReport()
+                    } catch (failure: Exception) {
+                        if (failure is InterruptedException) Thread.currentThread().interrupt()
+                        recordGoogleMessagesLinkEvent("reaction", "pending_failed", 0L)
+                        null
+                    }
+                    if (report != null && report.settledResults > 0u) reactionSettledUploadPending.set(true)
+                    if (report != null && report.jobs.isEmpty()) uploadPendingReactionRecovery(generation)
+                    if (report == null || report.jobs.isEmpty()) emptyList() else listOf(REACTION_PASS)
+                }
             },
             execute = { runReactionPass() },
             current = { isCurrent(lifecycleGeneration) },
@@ -361,6 +375,8 @@ class GoogleMessagesLinkService : Service() {
     }
 
     override fun onDestroy() {
+        // Fence in-flight work before teardown cleanup runs and before cancelWorker() detaches the handle.
+        synchronized(lock) { cancelled = true }
         typingRetirementListener?.invoke()
         typingRetirementListener = null
         typingBridge.stop()
@@ -1322,10 +1338,37 @@ class GoogleMessagesLinkService : Service() {
         }
     }
 
+    private fun pinnedReactionCore(): RcsReactionCore? = deps.reactionCore { NativeGateway.open(applicationContext) }
+
+    private fun requestReactionResultUpload() {
+        runCatching { deps.wakeGatewayForReactionResult(applicationContext) }
+    }
+
+    private fun uploadPendingReactionRecovery(generation: Long) {
+        if (!isCurrent(generation) || Thread.currentThread().isInterrupted) return
+        val settled = reactionSettledUploadPending.getAndSet(false)
+        val recovery = reactionUploadLatch.claim()
+        if (settled || recovery) requestReactionResultUpload()
+    }
+
     /** One serialized pass over pending reaction jobs, off the main thread. */
     private fun runReactionPass() {
-        val lease = LinkRuntime.handleLease(this) ?: return
-        RcsReactionCoordinator(RcsReactionGoAdapter(lease), RcsReactionCoreAdapter(applicationContext)).drain()
+        val generation = lifecycleGeneration
+        if (!isCurrent(generation) || Thread.currentThread().isInterrupted) return
+        val core = pinnedReactionCore() ?: return
+        val lease = LinkRuntime.handleLease(this) ?: run {
+            uploadPendingReactionRecovery(generation)
+            return
+        }
+        val shouldContinue = { isCurrent(generation) }
+        RcsReactionCoordinator(
+            go = RcsReactionGoAdapter(lease, shouldContinue),
+            core = core,
+            requestUpload = ::requestReactionResultUpload,
+            uploadLatch = reactionUploadLatch,
+            settledUploadPending = reactionSettledUploadPending,
+            shouldContinue = shouldContinue,
+        ).drain()
     }
 
     /** One serialized pass over pending RCS read effects, off the main thread. */
@@ -1389,6 +1432,8 @@ class GoogleMessagesLinkService : Service() {
 
     private fun isCurrent(generation: Long): Boolean =
         !cancelled && active === this && lifecycleGeneration == generation && serviceGeneration == generation
+
+    @VisibleForTesting internal fun isLifecycleCurrentForTest(): Boolean = isCurrent(lifecycleGeneration)
 
     /** Reads Go state before the gateway session, so no core mutex is held across a Go call. */
     private fun requestLiveTypingUpdate(status: LinkStatus? = null) {
@@ -1466,6 +1511,12 @@ class GoogleMessagesLinkService : Service() {
         private val groupMemberReadinessPolicy = FenceReadinessPolicy()
         @Volatile private var groupMemberFirstDrainRan = false
         private val groupNameUploadLatch = GroupNameUploadLatch()
+        private val reactionUploadLatch = ReactionUploadLatch()
+        private val reactionSettledUploadPending = AtomicBoolean(false)
+        internal fun resetReactionUploadLatchForTest() {
+            reactionUploadLatch.resetForTest()
+            reactionSettledUploadPending.set(false)
+        }
         /** Memory only: a sweep that core or Go still has work for. Read by [RcsReadWake.sweepPending]. */
         @Volatile private var readSweepPending = false
         internal fun resetReactionSupportForTest() = synchronized(activeLock) { lastPublishedReactionSupport = null }
@@ -1564,6 +1615,7 @@ class GoogleMessagesLinkService : Service() {
                     if (commandsProgressed) {
                         active?.invalidateBootstrapUnresolvedCache()
                         active?.mediaRcsReceiveWork?.start()
+                        active?.reactionWork?.start()
                         active?.groupMemberChangeWork?.start()
                         active?.groupNameChangeWork?.start()
                     }

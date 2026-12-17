@@ -748,6 +748,12 @@ pub struct NativeReactionJob {
     pub emoji: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeReactionJobsReport {
+    pub jobs: Vec<NativeReactionJob>,
+    pub settled_results: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NativeGroupMemberChangeAction {
     Add,
@@ -3709,16 +3715,24 @@ impl NativeClient {
         )
     }
 
-    pub fn pending_reaction_jobs(&self) -> Result<Vec<NativeReactionJob>, MobileBindingsError> {
-        with_client(&self.client, Client::pending_reaction_jobs).map(|jobs| {
-            jobs.into_iter()
+    pub fn pending_reaction_jobs_report(
+        &self,
+    ) -> Result<NativeReactionJobsReport, MobileBindingsError> {
+        with_client(&self.client, Client::pending_reaction_jobs_report).map(|report| {
+            let jobs = report
+                .jobs
+                .into_iter()
                 .map(|job| NativeReactionJob {
                     request_id: job.request_id.to_string(),
                     message_id: job.message_id.to_string(),
                     conversation_id: job.conversation_id.to_string(),
                     emoji: job.emoji,
                 })
-                .collect()
+                .collect();
+            NativeReactionJobsReport {
+                jobs,
+                settled_results: report.settled_results,
+            }
         })
     }
 

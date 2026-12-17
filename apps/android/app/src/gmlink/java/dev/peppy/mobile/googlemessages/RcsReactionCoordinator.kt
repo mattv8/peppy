@@ -1,31 +1,38 @@
 package dev.peppy.mobile.googlemessages
 
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
-import dev.peppy.mobile.gateway.NativeGateway
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
-import uniffi.peppy_mobile_bindings.NativeClient
+import uniffi.peppy_mobile_bindings.NativeClientInterface
 import uniffi.peppy_mobile_bindings.NativeReactionAction
 import uniffi.peppy_mobile_bindings.NativeReactionAttemptDecision
 import uniffi.peppy_mobile_bindings.NativeReactionJob
+import uniffi.peppy_mobile_bindings.NativeReactionJobsReport
 import uniffi.peppy_mobile_bindings.NativeReactionOutcome
 import uniffi.peppy_mobile_bindings.NativeReactionRefusal
 import uniffi.peppy_mobile_bindings.NativeRcsReactionEntry
 
 /** Phone-side reaction core operations; the production adapter wraps the generated `NativeClient`. */
 internal interface RcsReactionCore {
-    fun pendingJobs(): List<NativeReactionJob>
+    fun pendingJobsReport(): NativeReactionJobsReport
     fun begin(requestId: String): NativeReactionAttemptDecision
     fun recordOutcome(requestId: String, outcome: NativeReactionOutcome, reason: NativeReactionRefusal?)
 }
 
-/** Go reaction boundary. Each call returns the Go reply code; a thrown exception means no reply was read. */
+/** Go reaction boundary. Returns the Go reply code, or null if skipped before entering Go; a thrown exception means no reply was read. */
 internal interface RcsReactionGo {
     fun ownerGeneration(): Long
     fun isCurrent(): Boolean
-    fun prepare(requestJson: String): String
-    fun commit(requestJson: String): String
+    fun prepare(requestJson: String): String?
+    fun commit(requestJson: String): String?
+}
+
+internal class ReactionUploadLatch {
+    private val tripped = AtomicBoolean(false)
+    val isTripped: Boolean get() = tripped.get()
+    fun claim(): Boolean = tripped.compareAndSet(false, true)
+    internal fun resetForTest() { tripped.set(false) }
 }
 
 /**
@@ -35,6 +42,10 @@ internal interface RcsReactionGo {
 internal class RcsReactionCoordinator(
     private val go: RcsReactionGo,
     private val core: RcsReactionCore,
+    private val requestUpload: () -> Unit = {},
+    private val uploadLatch: ReactionUploadLatch = ReactionUploadLatch(),
+    private val settledUploadPending: AtomicBoolean = AtomicBoolean(false),
+    private val shouldContinue: () -> Boolean = { true },
 ) {
     private val draining = AtomicBoolean(false)
 
@@ -42,29 +53,43 @@ internal class RcsReactionCoordinator(
     fun drain() {
         if (!draining.compareAndSet(false, true)) return
         try {
-            val jobs = try {
-                core.pendingJobs()
+            val report = try {
+                core.pendingJobsReport()
             } catch (failure: Exception) {
                 preserveInterruption(failure)
                 recordGoogleMessagesLinkEvent(KIND, "pending_failed", 0L)
                 return
             }
-            for (job in jobs) attempt(job)
+            if (report.settledResults > 0u) settledUploadPending.set(true)
+            if (stopping()) return
+            val recovery = uploadLatch.claim()
+            var resultEnqueued = false
+            for (job in report.jobs) {
+                if (stopping()) break
+                if (attempt(job)) resultEnqueued = true
+            }
+            val settled = settledUploadPending.getAndSet(false)
+            if (resultEnqueued || settled || recovery) requestUpload()
         } finally {
             draining.set(false)
         }
     }
 
-    private fun attempt(job: NativeReactionJob) {
+    private fun stopping(): Boolean = !shouldContinue() || Thread.currentThread().isInterrupted
+
+    private fun attempt(job: NativeReactionJob): Boolean {
         val decision = try {
             core.begin(job.requestId)
         } catch (failure: Exception) {
             preserveInterruption(failure)
             recordGoogleMessagesLinkEvent(KIND, "begin_failed", 0L)
-            return
+            return false
         }
-        // A refused permit was already recorded as NotSent by core, so nothing more is written here.
-        if (!decision.permitted) return recordGoogleMessagesLinkEvent(KIND, "refused", 0L)
+        // Core records non-busy refusals as NotSent; busy does not create a result.
+        if (!decision.permitted) {
+            recordGoogleMessagesLinkEvent(KIND, "refused", 0L)
+            return decision.reason != NativeReactionRefusal.BUSY
+        }
         val requestId = decision.requestId ?: job.requestId
         val action = decision.action
         val googleConversationId = decision.googleConversationId
@@ -75,7 +100,11 @@ internal class RcsReactionCoordinator(
         }
         if (action == NativeReactionAction.NOOP) return finish(requestId, NativeReactionOutcome.SENT, null, "noop")
 
-        if (go.ownerGeneration() <= 0 || !go.isCurrent()) {
+        if (stopping()) {
+            return finish(requestId, NativeReactionOutcome.NOT_SENT, NativeReactionRefusal.LINK_UNAVAILABLE, "owner_not_current")
+        }
+        val ownerGeneration = go.ownerGeneration()
+        if (stopping() || ownerGeneration <= 0 || !go.isCurrent()) {
             return finish(requestId, NativeReactionOutcome.NOT_SENT, NativeReactionRefusal.LINK_UNAVAILABLE, "owner_not_current")
         }
         val request = JSONObject()
@@ -84,7 +113,7 @@ internal class RcsReactionCoordinator(
             .put("google_message_id", googleMessageId)
             .put("action", action.wireName())
             .put("emoji", emoji)
-            .put("owner_generation", go.ownerGeneration())
+            .put("owner_generation", ownerGeneration)
             .toString()
 
         val prepared = try {
@@ -94,38 +123,41 @@ internal class RcsReactionCoordinator(
             return finish(requestId, NativeReactionOutcome.NOT_SENT, NativeReactionRefusal.REJECTED, "prepare_failed")
         }
         when (prepared) {
+            null -> return finish(requestId, NativeReactionOutcome.NOT_SENT, NativeReactionRefusal.LINK_UNAVAILABLE, "owner_not_current")
             "prepared" -> Unit
             "busy" -> return finish(requestId, NativeReactionOutcome.NOT_SENT, NativeReactionRefusal.BUSY, "prepare_busy")
             "invalid_emoji" -> return finish(requestId, NativeReactionOutcome.NOT_SENT, NativeReactionRefusal.INVALID_EMOJI, "prepare_invalid_emoji")
             else -> return finish(requestId, NativeReactionOutcome.NOT_SENT, NativeReactionRefusal.REJECTED, "prepare_refused")
         }
-        if (!go.isCurrent()) {
+        if (stopping() || !go.isCurrent()) {
             return finish(requestId, NativeReactionOutcome.NOT_SENT, NativeReactionRefusal.LINK_UNAVAILABLE, "owner_changed")
         }
 
-        // The commit call is the single dispatch point: any failure from here on is an unknown outcome.
+        // Once Go is entered, a commit failure or unreadable reply has an unknown outcome.
         val committed = try {
             go.commit(request)
         } catch (failure: Exception) {
             preserveInterruption(failure)
             return finish(requestId, NativeReactionOutcome.UNKNOWN, null, "commit_failed")
         }
-        when (committed) {
+        return when (committed) {
+            null -> finish(requestId, NativeReactionOutcome.NOT_SENT, NativeReactionRefusal.LINK_UNAVAILABLE, "owner_changed")
             "accepted" -> finish(requestId, NativeReactionOutcome.SENT, null, "accepted")
             "rejected" -> finish(requestId, NativeReactionOutcome.NOT_SENT, NativeReactionRefusal.REJECTED, "commit_rejected")
             else -> finish(requestId, NativeReactionOutcome.UNKNOWN, null, "outcome_unknown")
         }
     }
 
-    private fun finish(requestId: String, outcome: NativeReactionOutcome, reason: NativeReactionRefusal?, code: String) {
+    private fun finish(requestId: String, outcome: NativeReactionOutcome, reason: NativeReactionRefusal?, code: String): Boolean {
         try {
             core.recordOutcome(requestId, outcome, reason)
         } catch (failure: Exception) {
             preserveInterruption(failure)
             recordGoogleMessagesLinkEvent(KIND, "record_failed", 0L)
-            return
+            return false
         }
         recordGoogleMessagesLinkEvent(KIND, code, 0L)
+        return true
     }
 
     private fun NativeReactionAction.wireName(): String = when (this) {
@@ -145,10 +177,14 @@ internal class RcsReactionCoordinator(
 }
 
 /** Production core port over the generated gateway client. Missing client means no attempt can be made. */
-internal class RcsReactionCoreAdapter(private val client: () -> NativeClient?) : RcsReactionCore {
-    constructor(context: android.content.Context) : this({ NativeGateway.open(context) })
+internal fun pinnedReactionCore(open: () -> NativeClientInterface?): RcsReactionCoreAdapter? {
+    val client = open() ?: return null
+    return RcsReactionCoreAdapter { client }
+}
 
-    override fun pendingJobs(): List<NativeReactionJob> = client()?.pendingReactionJobs().orEmpty()
+internal class RcsReactionCoreAdapter(private val client: () -> NativeClientInterface?) : RcsReactionCore {
+    override fun pendingJobsReport(): NativeReactionJobsReport =
+        client()?.pendingReactionJobsReport() ?: throw IllegalStateException("reaction_client_unavailable")
 
     override fun begin(requestId: String): NativeReactionAttemptDecision =
         client()?.beginReactionAttempt(requestId) ?: throw IllegalStateException("reaction_client_unavailable")
@@ -159,16 +195,39 @@ internal class RcsReactionCoreAdapter(private val client: () -> NativeClient?) :
 }
 
 /** Production Go port. Every call runs on the captured lease, or fails closed when that owner is no longer current. */
-internal class RcsReactionGoAdapter(private val lease: LinkHandleLease) : RcsReactionGo {
-    override fun ownerGeneration(): Long = LinkRuntime.withCapturedLinkOperation(lease) { it.ownerGeneration() } ?: 0L
+internal class RcsReactionGoAdapter(
+    private val lease: LinkHandleLease,
+    private val shouldContinue: () -> Boolean = { true },
+) : RcsReactionGo {
+    private fun stopping(): Boolean = !shouldContinue() || Thread.currentThread().isInterrupted
 
-    override fun isCurrent(): Boolean = LinkRuntime.ownsObservationLease(lease)
+    override fun ownerGeneration(): Long = LinkRuntime.withCapturedLinkOperation(lease) { handle ->
+        if (stopping()) 0L else handle.ownerGeneration()
+    } ?: 0L
 
-    override fun prepare(requestJson: String): String =
-        replyCode(LinkRuntime.withCapturedLinkOperation(lease) { it.prepareReaction(requestJson) })
+    override fun isCurrent(): Boolean = !stopping() && LinkRuntime.ownsObservationLease(lease)
 
-    override fun commit(requestJson: String): String =
-        replyCode(LinkRuntime.withCapturedLinkOperation(lease) { it.commitPreparedReaction(requestJson) })
+    override fun prepare(requestJson: String): String? {
+        var entered = false
+        val reply = LinkRuntime.withCapturedLinkOperation(lease) { handle ->
+            if (stopping()) null else {
+                entered = true
+                handle.prepareReaction(requestJson)
+            }
+        }
+        return if (!entered) null else replyCode(reply)
+    }
+
+    override fun commit(requestJson: String): String? {
+        var entered = false
+        val reply = LinkRuntime.withCapturedLinkOperation(lease) { handle ->
+            if (stopping()) null else {
+                entered = true
+                handle.commitPreparedReaction(requestJson)
+            }
+        }
+        return if (!entered) null else replyCode(reply)
+    }
 
     /** A reply without a parseable `code` field is treated as no reply: prepare refuses, commit is unknown. */
     private fun replyCode(reply: String?): String = reply

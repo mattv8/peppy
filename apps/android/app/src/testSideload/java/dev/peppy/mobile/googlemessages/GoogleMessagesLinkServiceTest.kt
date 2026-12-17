@@ -69,6 +69,12 @@ import uniffi.peppy_mobile_bindings.NativeGroupNameChangeJob
 import uniffi.peppy_mobile_bindings.NativeGroupNameChangeOutcome
 import uniffi.peppy_mobile_bindings.NativeGroupNameChangeRefusal
 import uniffi.peppy_mobile_bindings.NativePendingGroupCarrierRoute
+import uniffi.peppy_mobile_bindings.NativeReactionAction
+import uniffi.peppy_mobile_bindings.NativeReactionAttemptDecision
+import uniffi.peppy_mobile_bindings.NativeReactionJob
+import uniffi.peppy_mobile_bindings.NativeReactionJobsReport
+import uniffi.peppy_mobile_bindings.NativeReactionOutcome
+import uniffi.peppy_mobile_bindings.NativeReactionRefusal
 
 @Target(AnnotationTarget.FUNCTION)
 @Retention(AnnotationRetention.RUNTIME)
@@ -300,7 +306,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installEngine(StatusHandle(UNLINKED_STATUS))
         val controller = createService()
         val calls = mutableListOf<String>()
-        for (field in listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork", "groupMemberChangeWork")) {
+        for (field in listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork", "reactionWork", "groupMemberChangeWork", "groupNameChangeWork")) {
             val work = RcsNativeSendWork(
                 enabled = { true }, candidates = { calls += field; emptyList() },
                 execute = {}, current = { true }, executor = Executor(Runnable::run),
@@ -313,7 +319,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             assertEquals(listOf("nativeRcsSendWork", "mediaRcsSendWork"), calls)
             calls.clear()
             dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
-            assertEquals(listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork", "groupMemberChangeWork"), calls)
+            assertEquals(listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork", "reactionWork", "groupMemberChangeWork", "groupNameChangeWork"), calls)
         } finally { controller.destroy() }
     }
     @Test fun `journaled command wake starts media discovery without service restart`() {
@@ -424,7 +430,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installEngine(StatusHandle(UNLINKED_STATUS))
         val controller = createService()
         val calls = mutableListOf<String>()
-        for (field in listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork", "groupMemberChangeWork")) {
+        for (field in listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork", "reactionWork", "groupMemberChangeWork", "groupNameChangeWork")) {
             val work = RcsNativeSendWork(
                 enabled = { true }, candidates = { calls += field; emptyList() },
                 execute = {}, current = { true }, executor = Executor(Runnable::run),
@@ -439,6 +445,8 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             assertEquals(1, calls.count { it == "mediaRcsSendWork" })
             assertEquals(0, calls.count { it == "mediaRcsReceiveWork" })
             assertEquals(0, calls.count { it == "groupMemberChangeWork" })
+            assertEquals(0, calls.count { it == "reactionWork" })
+            assertEquals(0, calls.count { it == "groupNameChangeWork" })
         } finally { controller.destroy() }
     }
 
@@ -927,6 +935,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         RemoteMessagingRuntime.peersListener = null
         awaitQueuedLinkWork()
         GoogleMessagesLinkService.resetReactionSupportForTest()
+        GoogleMessagesLinkService.resetReactionUploadLatchForTest()
         // The last-published cache is process-wide; without this reset a earlier test's false hides a later teardown.
         GoogleMessagesLinkService.resetGroupMemberSupportForTest()
         GoogleMessagesLinkService.resetGroupNameChangeSupportForTest()
@@ -1049,6 +1058,431 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         controller.destroy()
         releaseBlocker.countDown()
         assertTrue("startup settlement still runs after teardown", core.settled.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test fun `a reaction listed after readiness runs on the native-progress wake without any later link callback and requests a result upload`() {
+        val prepared = AtomicInteger()
+        val committed = AtomicInteger()
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+            override fun ownerGeneration(): Long = 1L
+            override fun prepareReaction(requestJson: String): String {
+                prepared.incrementAndGet()
+                return "{\"code\":\"prepared\"}"
+            }
+            override fun commitPreparedReaction(requestJson: String): String {
+                committed.incrementAndGet()
+                return "{\"code\":\"accepted\"}"
+            }
+        }
+        val bootstrap = QueueExecutor()
+        val notifications = QueueExecutor()
+        val pending = AtomicBoolean(false)
+        val outcomes = mutableListOf<NativeReactionOutcome>()
+        val core = object : RcsReactionCore {
+            override fun pendingJobsReport() = NativeReactionJobsReport(if (pending.get()) listOf(NativeReactionJob("r", "m", "c", "👍")) else emptyList(), 0u)
+            override fun begin(requestId: String) = NativeReactionAttemptDecision(
+                true, requestId, "g-c", "g-m", NativeReactionAction.ADD, "👍", null,
+            )
+            override fun recordOutcome(requestId: String, outcome: NativeReactionOutcome, reason: NativeReactionRefusal?) {
+                outcomes.add(outcome)
+                pending.set(false)
+            }
+        }
+        val uploads = AtomicInteger()
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications, bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run), receiveSweep = { _, _ -> },
+            reactionCore = { _ -> core }, wakeGatewayForReactionResult = { uploads.incrementAndGet() },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.runAll()
+            notifications.runAll()
+            val sendExecutor = privateExecutor(GoogleMessagesLinkService::class.java, null, "NATIVE_RCS_SEND_EXECUTOR")
+            sendExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            val recoveryUploads = uploads.get()
+            pending.set(true)
+            GoogleMessagesLinkService.registerSendWake()
+            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
+            sendExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(1, prepared.get())
+            assertEquals(1, committed.get())
+            assertEquals(listOf(NativeReactionOutcome.SENT), outcomes)
+            assertEquals(recoveryUploads + 1, uploads.get())
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test fun `empty reaction discovery uploads once across progress wakes`() {
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+        }
+        val bootstrap = QueueExecutor()
+        val notifications = QueueExecutor()
+        val uploads = AtomicInteger()
+        val core = object : RcsReactionCore {
+            override fun pendingJobsReport() = NativeReactionJobsReport(emptyList(), 0u)
+            override fun begin(requestId: String): NativeReactionAttemptDecision = error("unexpected begin")
+            override fun recordOutcome(requestId: String, outcome: NativeReactionOutcome, reason: NativeReactionRefusal?) = Unit
+        }
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications, bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run), receiveSweep = { _, _ -> },
+            reactionCore = { _ -> core }, wakeGatewayForReactionResult = { uploads.incrementAndGet() },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.runAll()
+            notifications.runAll()
+            val executor = privateExecutor(GoogleMessagesLinkService::class.java, null, "NATIVE_RCS_SEND_EXECUTOR")
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(1, uploads.get())
+            GoogleMessagesLinkService.registerSendWake()
+            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(1, uploads.get())
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test fun `settlements discovered on progress wake upload even after recovery`() {
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+        }
+        val bootstrap = QueueExecutor()
+        val notifications = QueueExecutor()
+        val uploads = AtomicInteger()
+        val mode = AtomicInteger()
+        val discoveries = AtomicInteger()
+        val core = object : RcsReactionCore {
+            override fun pendingJobsReport(): NativeReactionJobsReport = when (mode.get()) {
+                1 -> NativeReactionJobsReport(emptyList(), 1u)
+                2 -> NativeReactionJobsReport(listOf(NativeReactionJob("r", "m", "c", "👍")), if (discoveries.getAndIncrement() == 0) 1u else 0u)
+                else -> NativeReactionJobsReport(emptyList(), 0u)
+            }
+            override fun begin(requestId: String) = NativeReactionAttemptDecision(false, null, null, null, null, null, NativeReactionRefusal.BUSY)
+            override fun recordOutcome(requestId: String, outcome: NativeReactionOutcome, reason: NativeReactionRefusal?) = Unit
+        }
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications, bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run), receiveSweep = { _, _ -> },
+            reactionCore = { _ -> core }, wakeGatewayForReactionResult = { uploads.incrementAndGet() },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.runAll()
+            notifications.runAll()
+            val executor = privateExecutor(GoogleMessagesLinkService::class.java, null, "NATIVE_RCS_SEND_EXECUTOR")
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals(1, uploads.get())
+            GoogleMessagesLinkService.registerSendWake()
+            fun wake() {
+                dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
+                executor.submit {}.get(5, TimeUnit.SECONDS)
+            }
+            wake()
+            assertEquals(1, uploads.get())
+            mode.set(1)
+            wake()
+            assertEquals(2, uploads.get())
+            mode.set(0)
+            wake()
+            assertEquals(2, uploads.get())
+            mode.set(2)
+            wake()
+            assertEquals(3, uploads.get())
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test fun `destroyed service does not claim recovery after paused discovery`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val uploads = AtomicInteger()
+        val paused = AtomicBoolean(true)
+        val destroying = AtomicBoolean(false)
+        val releasedDuringDestroy = AtomicBoolean(false)
+        val executor = privateExecutor(GoogleMessagesLinkService::class.java, null, "NATIVE_RCS_SEND_EXECUTOR")
+        val core = object : RcsReactionCore {
+            override fun pendingJobsReport(): NativeReactionJobsReport {
+                if (paused.get()) {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                return NativeReactionJobsReport(emptyList(), 0u)
+            }
+            override fun begin(requestId: String): NativeReactionAttemptDecision = error("unexpected begin")
+            override fun recordOutcome(requestId: String, outcome: NativeReactionOutcome, reason: NativeReactionRefusal?) = Unit
+        }
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            receiveSweepExecutor = Executor(Runnable::run), receiveSweep = { _, _ -> },
+            reactionCore = { _ -> core }, wakeGatewayForReactionResult = { uploads.incrementAndGet() },
+            typingExecutor = QueueExecutor(),
+            typingBridgeFactory = { app -> TypingBridge(context = app, executor = Executor { task ->
+                if (destroying.get() && releasedDuringDestroy.compareAndSet(false, true)) {
+                    paused.set(false)
+                    release.countDown()
+                    executor.submit {}.get(5, TimeUnit.SECONDS)
+                }
+                task.run()
+            }) },
+        )
+        val first = MutableStatusRunHandle()
+        installEngine(first)
+        val controller1 = startService()
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            destroying.set(true)
+            controller1.destroy()
+            assertTrue(releasedDuringDestroy.get())
+            assertEquals(0, uploads.get())
+            val second = MutableStatusRunHandle()
+            installEngine(second)
+            val controller2 = startService()
+            try {
+                executor.submit {}.get(5, TimeUnit.SECONDS)
+                assertEquals(1, uploads.get())
+            } finally {
+                second.allowRunReturn.countDown()
+                controller2.destroy()
+            }
+        } finally {
+            release.countDown()
+            first.allowRunReturn.countDown()
+        }
+    }
+
+    @Test fun `commit waiting for native lock during teardown skips Go commit and records link unavailable`() {
+        reactionWaitingForNativeLockDuringDestroy(commit = true)
+    }
+
+    @Test fun `prepare waiting for native lock during teardown skips Go prepare and records link unavailable`() {
+        reactionWaitingForNativeLockDuringDestroy(commit = false)
+    }
+
+    private fun reactionWaitingForNativeLockDuringDestroy(commit: Boolean) {
+        val lockHeld = CountDownLatch(1)
+        val releaseLock = CountDownLatch(1)
+        val enteringCall = CountDownLatch(1)
+        val destroying = AtomicBoolean(false)
+        val releasedDuringDestroy = AtomicBoolean(false)
+        val prepared = AtomicInteger()
+        val committed = AtomicInteger()
+        val uploads = AtomicInteger()
+        val outcomes = mutableListOf<Pair<NativeReactionOutcome, NativeReactionRefusal?>>()
+        var drainThread = Thread()
+        var lockHolder: Thread? = null
+        val handle = object : MutableStatusRunHandle() {
+            override fun ownerGeneration() = 1L
+            override fun prepareReaction(requestJson: String): String {
+                prepared.incrementAndGet()
+                return "{\"code\":\"prepared\"}"
+            }
+            override fun commitPreparedReaction(requestJson: String): String {
+                committed.incrementAndGet()
+                return "{\"code\":\"accepted\"}"
+            }
+        }
+        val core = object : RcsReactionCore {
+            override fun pendingJobsReport() = NativeReactionJobsReport(listOf(NativeReactionJob("r", "m", "c", "👍")), 0u)
+            override fun begin(requestId: String) = NativeReactionAttemptDecision(
+                true, requestId, "g-c", "g-m", NativeReactionAction.ADD, "👍", null,
+            )
+            override fun recordOutcome(requestId: String, outcome: NativeReactionOutcome, reason: NativeReactionRefusal?) {
+                outcomes.add(outcome to reason)
+            }
+        }
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            reactionCore = { _ -> null },
+            typingExecutor = QueueExecutor(),
+            typingBridgeFactory = { app -> TypingBridge(context = app, executor = Executor { task ->
+                if (destroying.get() && releasedDuringDestroy.compareAndSet(false, true)) {
+                    releaseLock.countDown()
+                    drainThread.join(5_000)
+                }
+                task.run()
+            }) },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            val service = controller.get()
+            val lease = requireNotNull(LinkRuntime.handleLease(service))
+            val shouldContinue = { service.isLifecycleCurrentForTest() }
+            val adapter = RcsReactionGoAdapter(lease, shouldContinue)
+            fun holdLock() {
+                lockHolder = Thread {
+                    LinkRuntime.withCapturedLinkOperation(lease) {
+                        lockHeld.countDown()
+                        releaseLock.await(5, TimeUnit.SECONDS)
+                    }
+                }.apply { isDaemon = true; start() }
+                check(lockHeld.await(5, TimeUnit.SECONDS))
+            }
+            val go = object : RcsReactionGo {
+                override fun ownerGeneration(): Long {
+                    val generation = adapter.ownerGeneration()
+                    if (!commit) holdLock()
+                    return generation
+                }
+                override fun isCurrent() = adapter.isCurrent()
+                override fun prepare(requestJson: String): String? {
+                    if (!commit) enteringCall.countDown()
+                    val result = adapter.prepare(requestJson)
+                    if (commit) holdLock()
+                    return result
+                }
+                override fun commit(requestJson: String): String? {
+                    enteringCall.countDown()
+                    return adapter.commit(requestJson)
+                }
+            }
+            drainThread = Thread {
+                RcsReactionCoordinator(go, core, { uploads.incrementAndGet() }, ReactionUploadLatch().apply { claim() }, shouldContinue = shouldContinue).drain()
+            }.apply { isDaemon = true; start() }
+            assertTrue(enteringCall.await(5, TimeUnit.SECONDS))
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (drainThread.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L)
+            }
+            assertEquals(Thread.State.BLOCKED, drainThread.state)
+            destroying.set(true)
+            controller.destroy()
+            assertTrue(releasedDuringDestroy.get())
+            assertTrue(!drainThread.isAlive)
+            assertEquals(if (commit) 1 else 0, prepared.get())
+            assertEquals(0, committed.get())
+            assertEquals(listOf(NativeReactionOutcome.NOT_SENT to NativeReactionRefusal.LINK_UNAVAILABLE), outcomes)
+            assertEquals(1, uploads.get())
+        } finally {
+            releaseLock.countDown()
+            handle.allowRunReturn.countDown()
+            lockHolder?.join(5_000)
+            drainThread.join(5_000)
+        }
+    }
+
+    @Test fun `destroy during prepare records not sent and uploads`() {
+        reactionReleasedDuringDestroy(commitInFlight = false)
+    }
+
+    @Test fun `destroy during commit records sent and uploads`() {
+        reactionReleasedDuringDestroy(commitInFlight = true)
+    }
+
+    private fun reactionReleasedDuringDestroy(commitInFlight: Boolean) {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val destroying = AtomicBoolean(false)
+        val releasedDuringDestroy = AtomicBoolean(false)
+        val committed = AtomicInteger()
+        val uploads = AtomicInteger()
+        val pending = AtomicBoolean(false)
+        val outcomes = mutableListOf<Pair<NativeReactionOutcome, NativeReactionRefusal?>>()
+        val sendExecutor = privateExecutor(GoogleMessagesLinkService::class.java, null, "NATIVE_RCS_SEND_EXECUTOR")
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+            override fun ownerGeneration(): Long = 1L
+            override fun prepareReaction(requestJson: String): String {
+                if (!commitInFlight) {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                return "{\"code\":\"prepared\"}"
+            }
+            override fun commitPreparedReaction(requestJson: String): String {
+                if (commitInFlight) {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                committed.incrementAndGet()
+                return "{\"code\":\"accepted\"}"
+            }
+        }
+        val core = object : RcsReactionCore {
+            override fun pendingJobsReport() = NativeReactionJobsReport(
+                if (pending.get()) listOf(NativeReactionJob("r", "m", "c", "👍")) else emptyList(), 0u,
+            )
+            override fun begin(requestId: String) = NativeReactionAttemptDecision(
+                true, requestId, "g-c", "g-m", NativeReactionAction.ADD, "👍", null,
+            )
+            override fun recordOutcome(requestId: String, outcome: NativeReactionOutcome, reason: NativeReactionRefusal?) {
+                outcomes.add(outcome to reason)
+                pending.set(false)
+            }
+        }
+        val bootstrap = QueueExecutor()
+        val notifications = QueueExecutor()
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications, bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run), receiveSweep = { _, _ -> },
+            reactionCore = { _ -> core }, wakeGatewayForReactionResult = { uploads.incrementAndGet() },
+            typingExecutor = QueueExecutor(),
+            typingBridgeFactory = { app -> TypingBridge(context = app, executor = Executor { task ->
+                if (destroying.get() && releasedDuringDestroy.compareAndSet(false, true)) {
+                    release.countDown()
+                    sendExecutor.submit {}.get(5, TimeUnit.SECONDS)
+                }
+                task.run()
+            }) },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.runAll()
+            notifications.runAll()
+            sendExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            val recoveryUploads = uploads.get()
+            pending.set(true)
+            GoogleMessagesLinkService.registerSendWake()
+            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            destroying.set(true)
+            controller.destroy()
+            assertTrue(releasedDuringDestroy.get())
+            assertEquals(if (commitInFlight) 1 else 0, committed.get())
+            assertEquals(
+                if (commitInFlight) listOf(NativeReactionOutcome.SENT to null)
+                else listOf(NativeReactionOutcome.NOT_SENT to NativeReactionRefusal.LINK_UNAVAILABLE),
+                outcomes,
+            )
+            assertEquals(recoveryUploads + 1, uploads.get())
+        } finally {
+            release.countDown()
+            handle.allowRunReturn.countDown()
+        }
     }
 
     @Test fun `a rename listed after readiness runs on the native-progress wake without any later link callback`() {

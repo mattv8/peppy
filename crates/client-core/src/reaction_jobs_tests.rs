@@ -316,6 +316,9 @@ fn ingest_rcs_message_reactions_refuses_conflicted_or_unlinked_capture_mirror() 
 #[test]
 fn reaction_jobs_offer_a_live_request_for_this_gateway_until_it_is_attempted() {
     let fixture = Fixture::new();
+    let empty = fixture.client.pending_reaction_jobs_report().unwrap();
+    assert!(empty.jobs.is_empty());
+    assert_eq!(empty.settled_results, 0);
     let own = fixture.device_id;
     let request = deliver_request(&fixture, own, MessageId::new(), Some("👍"), now());
     deliver_request(
@@ -326,7 +329,10 @@ fn reaction_jobs_offer_a_live_request_for_this_gateway_until_it_is_attempted() {
         now(),
     );
 
-    let jobs = fixture.client.pending_reaction_jobs().unwrap();
+    insert_request(&fixture, ReactionRequestId::new(), own, now(), 1, true);
+    let report = fixture.client.pending_reaction_jobs_report().unwrap();
+    assert_eq!(report.settled_results, 0);
+    let jobs = report.jobs;
     assert_eq!(
         jobs.len(),
         1,
@@ -362,7 +368,12 @@ fn reaction_jobs_skip_snapshot_rows_and_answer_expired_and_retired_requests_not_
     insert_request(&fixture, retired, own, now(), 0, false);
     let before = outbox_count(&fixture);
 
-    assert!(fixture.client.pending_reaction_jobs().unwrap().is_empty());
+    let report = fixture.client.pending_reaction_jobs_report().unwrap();
+    assert!(report.jobs.is_empty());
+    assert_eq!(report.settled_results, 2);
+    let second = fixture.client.pending_reaction_jobs_report().unwrap();
+    assert!(second.jobs.is_empty());
+    assert_eq!(second.settled_results, 0);
 
     assert_eq!(
         state_of(&fixture, snapshot).as_deref(),
@@ -392,6 +403,29 @@ fn reaction_jobs_skip_snapshot_rows_and_answer_expired_and_retired_requests_not_
         before + 2,
         "each answer is a ReactionResult"
     );
+}
+
+#[test]
+fn reaction_jobs_report_counts_unfinished_attempt_alongside_live_job_after_restart() {
+    let fixture = Fixture::new();
+    let (message, _) = ready_rcs_message(&fixture, "g-report-restart");
+    let request = deliver_request(&fixture, fixture.device_id, message, Some("👍"), now());
+    assert!(matches!(
+        fixture.client.begin_reaction_attempt(request).unwrap(),
+        ReactionAttemptDecision::Permit { .. }
+    ));
+    let live = deliver_request(
+        &fixture,
+        fixture.device_id,
+        MessageId::new(),
+        Some("👍"),
+        now(),
+    );
+    let (_dir, reopened, _profile) = reopen_unlocked(fixture);
+    let report = reopened.pending_reaction_jobs_report().unwrap();
+    assert_eq!(report.settled_results, 1);
+    assert_eq!(report.jobs.len(), 1);
+    assert_eq!(report.jobs[0].request_id, live);
 }
 
 #[test]
