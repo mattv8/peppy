@@ -29,6 +29,74 @@ describe("GatewayPicker", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([false, true])("renders a single selected route statically (simulated: %s)", (simulated) => {
+    const option = { ...options[0], simLabel: undefined, simulated };
+    const { container } = render(<GatewayPicker options={[option]} value={option.value} placeholder="No phone" onChange={vi.fn()} />);
+    const picker = container.querySelector('[data-route-mode="static"]');
+    expect(picker).toBeInTheDocument();
+    expect(picker?.querySelectorAll("[data-route-badge]")).toHaveLength(simulated ? 3 : 2);
+    expect(picker?.querySelector('[data-route-badge="device"]')).toHaveTextContent("Pixel 8");
+    expect(picker?.querySelector('[data-route-badge="status"]')).toHaveTextContent("Connected");
+    if (simulated) expect(picker?.querySelector('[data-route-badge="simulated"]')).toHaveTextContent("Simulated");
+    else expect(picker?.querySelector('[data-route-badge="simulated"]')).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(picker?.querySelector(".lucide-chevron-down")).not.toBeInTheDocument();
+  });
+
+  it("opens a single unselected route", () => {
+    const { trigger } = renderPicker({ options: [options[0]], value: "", placeholder: "No phone" });
+    expect(trigger.closest('[data-route-mode="picker"]')).toBeInTheDocument();
+    expect(trigger).toHaveTextContent("No phone");
+    fireEvent.click(trigger);
+    expect(screen.getByRole("listbox")).toBeInTheDocument();
+  });
+
+  it("hides a shared phone name in the summary but keeps full dropdown rows", () => {
+    const routes = [options[0], { ...options[0], value: "pixel:sim-2", simLabel: "SIM 2" }];
+    const { trigger } = renderPicker({ options: routes });
+    expect(trigger.closest('[data-route-mode="picker"]')).toBeInTheDocument();
+    expect(trigger.querySelectorAll("[data-route-badge]")).toHaveLength(2);
+    expect(trigger.querySelector('[data-route-badge="device"]')).not.toBeInTheDocument();
+    expect(trigger.querySelector('[data-route-hidden="device"].sr-only')).toHaveTextContent("Pixel 8");
+    expect(trigger).toHaveAccessibleDescription(/Pixel 8/);
+    fireEvent.click(trigger);
+    for (const row of screen.getAllByRole("option")) {
+      expect(row.querySelectorAll("[data-route-badge]")).toHaveLength(3);
+      expect(row.querySelector('[data-route-badge="device"]')).toHaveTextContent("Pixel 8");
+    }
+  });
+
+  it("keeps device and status for two single-SIM phones", () => {
+    const routes = [options[0], options[2]].map((option) => ({ ...option, simLabel: undefined }));
+    const { trigger } = renderPicker({ options: routes });
+    expect(trigger.querySelectorAll("[data-route-badge]")).toHaveLength(2);
+    expect(trigger.querySelector('[data-route-badge="device"]')).toBeInTheDocument();
+    expect(trigger.querySelector('[data-route-badge="status"]')).toBeInTheDocument();
+  });
+
+  it("hides simulated in the trigger but not the dropdown", () => {
+    const { trigger } = renderPicker({ value: "galaxy:sim-3" });
+    expect(trigger.querySelectorAll("[data-route-badge]")).toHaveLength(3);
+    expect(trigger.querySelector('[data-route-hidden="simulated"].sr-only')).toHaveTextContent("Simulated");
+    expect(trigger).toHaveAccessibleDescription(/Simulated/);
+    fireEvent.click(trigger);
+    expect(screen.getByRole("option", { name: /Galaxy S24/ }).querySelector('[data-route-badge="simulated"]')).toHaveTextContent("Simulated");
+  });
+
+  it("retains the stale route name when another option has the same gateway", () => {
+    const stale = { value: "stale", name: "Unavailable route", simLabel: "SIM sim-9", gatewayId: "pixel" };
+    const { trigger } = renderPicker({ options: [stale, options[0]], value: "stale" });
+    expect(trigger.querySelector('[data-route-badge="device"]')).toHaveTextContent("Unavailable route");
+    expect(trigger.querySelector('[data-route-badge="sim"]')).toHaveTextContent("SIM sim-9");
+  });
+
+  it.each([false, true])("keeps blocked status visible in static and shared-phone picker modes (picker: %s)", (picker) => {
+    const routes = picker ? [options[0], { ...options[0], value: "pixel:sim-2", simLabel: "SIM 2" }] : [options[0]];
+    const { container } = render(<GatewayPicker options={routes} value={options[0].value} placeholder="No phone" onChange={vi.fn()} valueStatusOverride={{ label: "RCS unconfirmed", availability: "unsupported_platform", title: "Cannot send RCS" }} />);
+    expect(container.querySelector(`[data-route-mode="${picker ? "picker" : "static"}"] [data-route-send-state="blocked"]`)).toHaveAttribute("title", "Cannot send RCS");
+    expect(container.querySelector('[data-route-send-state="blocked"]')).toHaveTextContent("RCS unconfirmed");
+  });
+
   it("shows a selected-route send block without changing dropdown option states", () => {
     const { trigger } = renderPicker({ valueStatusOverride: { label: "RCS unconfirmed", availability: "unsupported_platform", title: "Can’t confirm RCS for this chat." } });
 
@@ -181,10 +249,12 @@ describe("GatewayPicker", () => {
       statusLabel: "No SMS SIM",
       availability: "no_sms_sim" as const,
     };
-    const { trigger } = renderPicker({ options: [unavailable], value: unavailable.value });
+    const { container } = render(<GatewayPicker options={[unavailable]} value={unavailable.value} placeholder="No phone" onChange={vi.fn()} />);
 
-    expect(trigger.querySelector('[data-route-badge="status"][data-gateway-availability="no_sms_sim"]')).toBeInTheDocument();
-    expect(trigger.querySelector('[data-route-badge="sim"]')).not.toBeInTheDocument();
+    expect(container.querySelector('[data-route-mode="static"]')).toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(container.querySelector('[data-route-badge="status"][data-gateway-availability="no_sms_sim"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-route-badge="sim"]')).not.toBeInTheDocument();
   });
 
   it("keeps a blocked option focusable and announced with its reason, but never selectable", () => {
@@ -215,12 +285,14 @@ describe("GatewayPicker", () => {
 
   it("badges a setting-up phone with a spinner and no SIM badge", () => {
     const settingUp = { ...options[0], simLabel: undefined, statusLabel: "Setting up", availability: "setting_up" as const };
-    const { trigger } = renderPicker({ options: [settingUp], value: settingUp.value });
+    const { container } = render(<GatewayPicker options={[settingUp]} value={settingUp.value} placeholder="No phone" onChange={vi.fn()} />);
 
-    const status = trigger.querySelector('[data-route-badge="status"][data-gateway-availability="setting_up"]');
+    expect(container.querySelector('[data-route-mode="static"]')).toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    const status = container.querySelector('[data-route-badge="status"][data-gateway-availability="setting_up"]');
     expect(status).toHaveTextContent("Setting up");
     expect(status?.querySelector(".busy-indicator-icon")).toBeInTheDocument();
-    expect(trigger.querySelector('[data-route-badge="sim"]')).not.toBeInTheDocument();
+    expect(container.querySelector('[data-route-badge="sim"]')).not.toBeInTheDocument();
   });
 
   it("keeps the active descendant valid when choices change while open", () => {
@@ -236,11 +308,32 @@ describe("GatewayPicker", () => {
     fireEvent.keyDown(trigger, { key: "End" });
     rerender(
       <div className="theme-dark">
-        <GatewayPicker options={[options[0]]} value="pixel:sim-1" placeholder="Choose phone" onChange={onChange} />
+         <GatewayPicker options={[options[0], options[1]]} value="pixel:sim-1" placeholder="Choose phone" onChange={onChange} />
       </div>,
     );
     expect(trigger).toHaveAttribute("aria-activedescendant", expect.stringContaining("pixel"));
-    fireEvent.keyDown(trigger, { key: "Enter" });
+    rerender(<GatewayPicker options={[options[0]]} value="pixel:sim-1" placeholder="Choose phone" onChange={onChange} />);
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-route-mode="static"]')).toBeInTheDocument();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("closes an open listbox when options shrink to one selected route", () => {
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <div className="theme-dark">
+        <GatewayPicker options={options} value="pixel:sim-1" placeholder="Choose phone" onChange={onChange} />
+      </div>,
+    );
+    fireEvent.click(screen.getByRole("combobox", { name: "Phone" }));
+    expect(screen.getByRole("listbox")).toBeInTheDocument();
+
+    rerender(<GatewayPicker options={[options[0]]} value="pixel:sim-1" placeholder="Choose phone" onChange={onChange} />);
+
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-route-mode="static"]')).toBeInTheDocument();
     expect(onChange).not.toHaveBeenCalled();
   });
 
@@ -249,7 +342,7 @@ describe("GatewayPicker", () => {
     const disabledOption = { ...options[1], value: "unsupported iPhone SIM 2" };
     render(
       <div className="theme-dark">
-        <GatewayPicker options={[disabledOption]} value={disabledOption.value} placeholder="Choose phone" onChange={onChange} />
+        <GatewayPicker options={[disabledOption, { ...disabledOption, value: "other", name: "Other" }]} value={disabledOption.value} placeholder="Choose phone" onChange={onChange} />
       </div>,
     );
     const trigger = screen.getByRole("combobox", { name: "Phone" });
@@ -287,7 +380,7 @@ describe("GatewayPicker", () => {
     render(
       <div className="theme-dark">
         <span id="route-hint">Route status</span>
-        <GatewayPicker options={[spacedOption]} value={spacedOption.value} placeholder="Choose phone" onChange={vi.fn()} describedBy="route-hint" />
+        <GatewayPicker options={[spacedOption, options[2]]} value={spacedOption.value} placeholder="Choose phone" onChange={vi.fn()} describedBy="route-hint" />
       </div>,
     );
     const trigger = screen.getByRole("combobox", { name: "Phone" });
@@ -296,7 +389,7 @@ describe("GatewayPicker", () => {
     const descriptionIds = trigger.getAttribute("aria-describedby")?.split(" ") ?? [];
     expect(descriptionIds).toContain("route-hint");
     expect(descriptionIds).toHaveLength(2);
-    expect(document.getElementById(trigger.getAttribute("aria-activedescendant") ?? "")).toBe(screen.getByRole("option"));
+    expect(document.getElementById(trigger.getAttribute("aria-activedescendant") ?? "")).toBe(screen.getByRole("option", { name: /Pixel 8/ }));
   });
 
   it("cancels an open list when focus or a pointer moves outside", () => {
@@ -404,12 +497,14 @@ describe("GatewayPicker", () => {
 
   it("does not open when the picker itself is disabled or without choices", () => {
     const { trigger } = renderPicker({ disabled: true });
+    expect(trigger).toBeDisabled();
     fireEvent.click(trigger);
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
 
     cleanup();
-    const { trigger: emptyTrigger } = renderPicker({ options: [] });
-    fireEvent.click(emptyTrigger);
+    const { container } = render(<GatewayPicker options={[]} value="" placeholder="No phone" onChange={vi.fn()} />);
+    expect(container.querySelector('[data-route-mode="static"] [data-route-badge="status"][data-gateway-availability="none"]')).toHaveTextContent("No phone");
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
   });
 });
