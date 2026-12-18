@@ -28,6 +28,9 @@ export type GatewayPickerProps = {
   valueStatusOverride?: { label: string; availability: GatewayAvailability; title?: string };
 };
 
+export type GatewayPickerMode = "static" | "picker";
+export type RouteBadgePart = "device" | "simulated";
+
 type PopupPosition = Pick<CSSProperties, "top" | "left" | "width" | "maxHeight" | "transform">;
 
 const TYPEAHEAD_RESET_MS = 500;
@@ -35,8 +38,24 @@ const POPUP_GAP_PX = 6;
 const VIEWPORT_GUTTER_PX = 8;
 const PREFERRED_POPUP_HEIGHT_PX = 280;
 
-function findOption(options: GatewayPickerOption[], value: string) {
+function findOption(options: readonly GatewayPickerOption[], value: string) {
   return options.find((option) => option.value === value);
+}
+
+export function gatewayPickerMode(options: readonly GatewayPickerOption[], value: string): GatewayPickerMode {
+  const selected = findOption(options, value);
+  return options.length > 1 || (!selected && options.length > 0) ? "picker" : "static";
+}
+
+export function hiddenTriggerBadges(options: readonly GatewayPickerOption[], selected: GatewayPickerOption | undefined, statusOverride?: GatewayPickerProps["valueStatusOverride"]): ReadonlySet<RouteBadgePart> {
+  const hidden = new Set<RouteBadgePart>();
+  if (!selected || gatewayPickerMode(options, selected.value) !== "picker") return hidden;
+  if (selected.simulated) hidden.add("simulated");
+  const hasSim = Boolean(selected.simLabel && selected.simLabel !== selected.statusLabel);
+  const hasStatus = Boolean(statusOverride || selected.statusLabel);
+  const singleDevice = options.length > 0 && selected.gatewayId !== undefined && options.every((option) => option.gatewayId === selected.gatewayId && option.name === selected.name);
+  if (hasSim && hasStatus && singleDevice) hidden.add("device");
+  return hidden;
 }
 
 /** Options a user can move to: enabled ones, and blocked ones that explain why (never committable). */
@@ -78,14 +97,16 @@ function optionId(listboxId: string, value: string) {
   return `${listboxId}-option-${encodeURIComponent(value)}`;
 }
 
-export function routeBadges(option: GatewayPickerOption, id?: string, statusOverride?: GatewayPickerProps["valueStatusOverride"]) {
+export function routeBadges(option: GatewayPickerOption, id?: string, statusOverride?: GatewayPickerProps["valueStatusOverride"], hidden?: ReadonlySet<RouteBadgePart>) {
   const showSim = option.simLabel && option.simLabel !== option.statusLabel;
+  const statusBadge = statusOverride ?? (option.statusLabel ? { label: option.statusLabel } : undefined);
+  const statusAvailability = statusOverride?.availability ?? option.availability;
   return (
     <span id={id} data-gateway-badges>
-      <span data-route-badge="device">{option.name}</span>
+      {hidden?.has("device") ? <span className="sr-only" data-route-hidden="device">{option.name} </span> : <span data-route-badge="device">{option.name}</span>}
       {showSim && <span data-route-badge="sim">{option.simLabel}</span>}
-      {(statusOverride ?? (option.statusLabel ? { label: option.statusLabel } : undefined)) && <span data-route-badge="status" data-gateway-availability={statusOverride?.availability ?? option.availability} data-route-send-state={statusOverride ? "blocked" : undefined} title={statusOverride?.title}>{statusIcon(statusOverride?.availability ?? option.availability)}{statusOverride?.label ?? option.statusLabel}</span>}
-      {option.simulated && <span data-route-badge="simulated">Simulated</span>}
+      {statusBadge && <span data-route-badge="status" data-gateway-availability={statusAvailability} data-route-send-state={statusOverride ? "blocked" : undefined} title={statusOverride?.title ?? statusBadge.label}>{statusIcon(statusAvailability)}<span data-route-badge-label>{statusBadge.label}</span></span>}
+      {option.simulated && (hidden?.has("simulated") ? <span className="sr-only" data-route-hidden="simulated"> Simulated</span> : <span data-route-badge="simulated">Simulated</span>)}
     </span>
   );
 }
@@ -101,7 +122,8 @@ export function GatewayPicker({ options, value, placeholder, disabled = false, o
   const [popupPosition, setPopupPosition] = useState<PopupPosition>();
   const popupVisible = open && Boolean(popupPosition);
   const selected = findOption(options, value);
-  const canOpen = !disabled && options.length > 0;
+  const mode = gatewayPickerMode(options, value);
+  const canOpen = mode === "picker" && !disabled && options.length > 0;
   const activeCandidate = findOption(options, activeValue ?? "");
   const active = activeCandidate && isNavigable(activeCandidate)
     ? activeCandidate
@@ -269,7 +291,15 @@ export function GatewayPicker({ options, value, placeholder, disabled = false, o
   );
 
   return (
-    <span data-gateway-picker>
+    <span data-gateway-picker data-route-mode={mode}>
+      {/* disabled and describedBy apply only to picker mode's combobox; static mode relies on the host landmark's aria-describedby. */}
+      {mode === "static" ? (
+        selected ? routeBadges(selected, summaryId, valueStatusOverride) : (
+          <span id={summaryId} data-gateway-badges>
+            <span data-route-badge="status" data-gateway-availability="none"><span data-route-badge-label>{placeholder}</span></span>
+          </span>
+        )
+      ) : <>
       <button
         ref={triggerRef}
         type="button"
@@ -290,10 +320,11 @@ export function GatewayPicker({ options, value, placeholder, disabled = false, o
           close();
         }}
       >
-        {selected ? routeBadges(selected, summaryId, valueStatusOverride) : <span id={summaryId} data-gateway-picker-placeholder>{placeholder}</span>}
+        {selected ? routeBadges(selected, summaryId, valueStatusOverride, hiddenTriggerBadges(options, selected, valueStatusOverride)) : <span id={summaryId} data-gateway-picker-placeholder>{placeholder}</span>}
         <ChevronDown aria-hidden size={14} />
       </button>
       {popup && createPortal(popup, popupHost)}
+      </>}
     </span>
   );
 }
