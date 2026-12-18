@@ -5,7 +5,6 @@ use std::{
 
 struct Target {
     name: String,
-    is_release: bool,
 }
 
 impl Target {
@@ -20,10 +19,7 @@ impl Target {
             target = format!("riscv{bitness}-{rest}");
         }
 
-        Self {
-            name: target,
-            is_release: env::var("PROFILE").unwrap() == "release",
-        }
+        Self { name: target }
     }
 }
 
@@ -130,31 +126,21 @@ fn extract_libsodium_precompiled_mingw(_: &str, _: &Path, install_dir: &Path) ->
     }
 }
 
+// Peppy deviation: Debug runs the Argon2id KDF unoptimized, and Cargo's opt-level
+// cannot optimize a precompiled library.
 // Get the directory containing precompiled MSVC binaries for Win32
 fn get_precompiled_lib_dir_msvc_win32(install_dir: &Path) -> PathBuf {
-    if Target::get().is_release {
-        install_dir.join("libsodium/Win32/Release/v143/static/")
-    } else {
-        install_dir.join("libsodium/Win32/Debug/v143/static/")
-    }
+    install_dir.join("libsodium/Win32/Release/v143/static/")
 }
 
 // Get the directory containing precompiled MSVC binaries for x64
 fn get_precompiled_lib_dir_msvc_x64(install_dir: &Path) -> PathBuf {
-    if Target::get().is_release {
-        install_dir.join("libsodium/x64/Release/v143/static/")
-    } else {
-        install_dir.join("libsodium/x64/Debug/v143/static/")
-    }
+    install_dir.join("libsodium/x64/Release/v143/static/")
 }
 
 // Get the directory containing precompiled MSVC binaries for aarch64
 fn get_precompiled_lib_dir_msvc_arm64(install_dir: &Path) -> PathBuf {
-    if Target::get().is_release {
-        install_dir.join("libsodium/ARM64/Release/v143/static/")
-    } else {
-        install_dir.join("libsodium/ARM64/Debug/v143/static/")
-    }
+    install_dir.join("libsodium/ARM64/Release/v143/static/")
 }
 
 fn compile_libsodium_wasm_freestanding(

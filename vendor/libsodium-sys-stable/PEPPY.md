@@ -7,14 +7,22 @@ licensed under MIT OR Apache-2.0. The downloaded crate archive SHA-256 is:
 `b6513f7ca2de7338a74fab1e69ffaee2bf9897d111d571915355251e0ca661f5`
 
 All retained upstream source, build, license, manifest-original, test, example,
-and bundled libsodium source archive and signature files are byte-for-byte copies
-of that package. `LATEST.tar.gz` and `LATEST.tar.gz.minisig` are required build
-inputs for the maintained bundled libsodium 1.0.22 source. The upstream
-`Cargo.lock` is intentionally omitted because its `.gitignore` excludes it.
+and bundled libsodium source archive and signature files, except `build.rs`, are
+byte-for-byte copies of that package. `LATEST.tar.gz` and `LATEST.tar.gz.minisig`
+are required build inputs for the maintained bundled libsodium 1.0.22 source. The
+upstream `Cargo.lock` is intentionally omitted because its `.gitignore` excludes it.
 
 The upstream `Cargo.toml` requires build dependency `zip` version `9.5` or
 newer within the compatible major version, retaining `deflate` and disabled
 default features. The earlier Peppy pin is no longer needed.
+
+## Local changes
+
+When `build.rs` falls back to the precompiled MSVC binaries, every Cargo profile
+selects the Release library, and the unused `is_release` field was removed. The
+Debug library runs the Argon2id KDF unoptimized, and Cargo's `opt-level` cannot
+optimize a precompiled library. Release builds already linked this same library.
+Re-apply this patch when re-vendoring the crate.
 
 ## Audit coverage
 
