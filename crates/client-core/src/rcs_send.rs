@@ -167,6 +167,12 @@ pub(crate) fn carrier_admission_with_route(
     route_current: Option<bool>,
     diagnostic: bool,
 ) -> Result<CarrierAdmission, Error> {
+    // A queued command against a merged-away carrier group obeys the surviving group's rules.
+    let conversation_id = if crate::conversation_match::table_exists(conn, "conversation_merges")? {
+        crate::conversation_merge::survivor(conn, conversation_id)?
+    } else {
+        conversation_id
+    };
     let mapping = rcs_group::group_mapping(conn, conversation_id)?;
     // Hold without a mapping or when another gateway replaced a former owner's link.
     if crate::group_metadata::link_held_elsewhere(
@@ -1023,6 +1029,95 @@ mod tests {
             super::carrier_admission_with_route(
                 &conn,
                 id,
+                &[],
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                None,
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::GroupRefused(crate::SendRefusalReason::Withdrawn)
+        ));
+    }
+
+    /// Carrier group `source` merged into RCS group `target`; the synced state belongs to `target`.
+    fn merged_carrier_store(target_state: &str) -> (Connection, ConversationId, ConversationId) {
+        let (conn, target) = synced_group_store(target_state);
+        let source = ConversationId::new();
+        conn.execute_batch(
+            "CREATE TABLE conversation_merges(source_id TEXT PRIMARY KEY, target_id TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_merges VALUES(?,?)",
+            params![source.to_string(), target.to_string()],
+        )
+        .unwrap();
+        (conn, source, target)
+    }
+
+    #[test]
+    fn carrier_command_on_merged_source_obeys_target_link_hold() {
+        let (conn, source, _target) = merged_carrier_store("live");
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                source,
+                &[],
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                None,
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::Blocked
+        ));
+    }
+
+    #[test]
+    fn carrier_command_on_merged_source_obeys_target_fence() {
+        let (conn, source, target) = merged_carrier_store("unlinked");
+        conn.execute(
+            "INSERT INTO rcs_group_mapping SELECT conversation_id, 'google', link_writer_device_id, 'live', 1, 'digest', 1, 'token' FROM conversation_group_meta WHERE conversation_id=?",
+            [target.to_string()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO group_member_change_requests VALUES('request', (SELECT conversation_id FROM conversation_group_meta));
+             INSERT INTO group_member_change_attempts VALUES('request', NULL, NULL, NULL);",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                source,
+                &[],
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                None,
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::Blocked
+        ));
+    }
+
+    #[test]
+    fn carrier_command_on_merged_source_obeys_target_withdrawal() {
+        let (conn, source, _target) = merged_carrier_store("withdrawn");
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                source,
                 &[],
                 crate::Transport::Mms,
                 false,
