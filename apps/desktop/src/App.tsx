@@ -147,7 +147,7 @@ import { ConversationWindowCache, HydratedPreviewCache } from "./conversations/c
 import { clipboardImageSupported } from "./media/clipboard";
 import { DETACHED_HISTORY_LIMIT, boundedAroundMessages, mergeDetachedMessages, searchSessionKey as createSearchSessionKey, type DetachedHistory } from "./search/detachedHistory";
 
-import { GatewayPicker } from "./setup/GatewayPicker";
+import { GatewayPicker, gatewayPickerMode, type GatewayPickerOption } from "./setup/GatewayPicker";
 import { installHostedSessionRenewal } from "./bridge/hostedSessionRenewal";
 import { LAYOUT_KEY, isTheme, parseStoredLayout, persistLayoutPatch, persistRecipientPosition, readCompactTimestamps, readComposerAttachmentLayout, readContactsBookCollapsed, readGroupSenderAvatars, readShareTyping, readStoredLayout, readTheme, type Theme } from "./shell/layout-persistence";
 import { MmsGroupBadge, RcsBadge } from "./rcs/RcsBadge";
@@ -746,34 +746,36 @@ function GatewaySelector({
   const finishedSetupHint = finishedSetupName ? formatCopy(peppyCopy.gateway_presence_finished_setup, finishedSetupName) : undefined;
   const presenceHint = finishedSetupHint ?? (selectedGateway && (availabilityProblem(selectedGateway) ?? (selectedAvailability === "unknown" ? `${selectedGateway.name}'s status is unknown.` : undefined)));
   const rcsStatus = rcsStatusPresentation(rcsBlock);
+  const options: GatewayPickerOption[] = [
+    ...(route.kind === "stale" && !settingUpGatewayFor(route, gateways)
+      ? [{
+          value,
+          name: "Unavailable route",
+          simLabel: `SIM ${route.simId}`,
+          disabled: true,
+          gatewayId: route.gatewayId,
+          simId: route.simId,
+        }]
+      : []),
+    ...gateways.map((item) => ({
+      value: routeKey(item.id, item.simId),
+      name: item.name,
+      simLabel: isSettingUp(item) ? undefined : simLabel(item),
+      statusLabel: availabilityLabel(item, accountReadOnly),
+      simulated: item.simulated,
+      availability: gatewayAvailability(item),
+      // A setting-up phone is listed and explained, but cannot be chosen (ux-design 6.1, ruling R13).
+      disabled: isSettingUp(item) || gatewayAvailability(item) === "unsupported_platform",
+      disabledReason: isSettingUp(item) ? importingRefusal(item, gateways) : undefined,
+      gatewayId: item.id,
+      simId: item.simId,
+    })),
+  ];
+  const routeMode = gatewayPickerMode(options, value);
   return (
-    <section id="gateway-selector" aria-label="Phone and SIM" aria-describedby={presenceHint ? "gateway-presence-hint" : undefined} data-route-state={problem ? "blocked" : selectedAvailability === "delayed" ? "delayed" : "ready"} data-route-reason={selectedSettingUp ? "setting-up" : undefined}>
+    <section id="gateway-selector" aria-label="Phone and SIM" aria-describedby={presenceHint ? "gateway-presence-hint" : undefined} data-route-mode={routeMode} data-route-empty={options.length === 0 || undefined} data-route-state={problem ? "blocked" : selectedAvailability === "delayed" ? "delayed" : "ready"} data-route-reason={selectedSettingUp ? "setting-up" : undefined}>
       <GatewayPicker
-        options={[
-          ...(route.kind === "stale" && !settingUpGatewayFor(route, gateways)
-            ? [{
-                value,
-                name: "Unavailable route",
-                simLabel: `SIM ${route.simId}`,
-                disabled: true,
-                gatewayId: route.gatewayId,
-                simId: route.simId,
-              }]
-            : []),
-          ...gateways.map((item) => ({
-            value: routeKey(item.id, item.simId),
-            name: item.name,
-            simLabel: isSettingUp(item) ? undefined : simLabel(item),
-            statusLabel: availabilityLabel(item, accountReadOnly),
-            simulated: item.simulated,
-            availability: gatewayAvailability(item),
-            // A setting-up phone is listed and explained, but cannot be chosen (ux-design 6.1, ruling R13).
-            disabled: isSettingUp(item) || gatewayAvailability(item) === "unsupported_platform",
-            disabledReason: isSettingUp(item) ? importingRefusal(item, gateways) : undefined,
-            gatewayId: item.id,
-            simId: item.simId,
-          })),
-        ]}
+        options={options}
         value={value}
         placeholder={gateways.length ? "Choose phone and SIM" : "No phone"}
         disabled={!gateways.length}
