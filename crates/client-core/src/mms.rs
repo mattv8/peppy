@@ -1094,13 +1094,22 @@ fn conversation_for_proven_roster(
     input: &MmsAcquisitionInput,
 ) -> Result<Option<ConversationId>, Error> {
     let own = crate::rcs_group::own_addresses(conn)?;
-    let group_participants = input
-        .sender_address
-        .iter()
-        .chain(input.recipients.iter())
-        .filter_map(|address| crate::rcs_mapping::canonical_recipient(address))
-        .filter(|address| !own.contains(address))
-        .collect::<std::collections::BTreeSet<_>>();
+    let region = crate::conversation_match::identity_region(conn)?;
+    let mut group_participants = std::collections::BTreeSet::new();
+    for address in input.sender_address.iter().chain(input.recipients.iter()) {
+        if address.trim().is_empty() {
+            continue;
+        }
+        let address = crate::conversation_match::canonical_address(address, Some(&region));
+        if !address.starts_with('+')
+            || !phonenumber::parse(None, &address).is_ok_and(|number| number.is_valid())
+        {
+            return Ok(None);
+        }
+        if !own.contains(&address) {
+            group_participants.insert(address);
+        }
+    }
     if group_participants.len() < 2 {
         return Ok(None);
     }
@@ -1305,15 +1314,31 @@ fn resolve_new_acquisition_conversation(
         Some(&crate::conversation_match::identity_region(conn)?),
         &mut crate::conversation_match::OwnAddressCache::new(),
     )?;
-    let fallback = if mapped_is_none {
-        conversation_for_mms_participants(conn, ctx.device_id, input)?
-    } else {
-        mapped
-    };
     let mirror_id = unavailable_reason
         .is_none()
         .then(|| mirrored_message_id(input))
         .flatten();
+    // A thread moved into a merged group keeps its original carrier owner for capture.
+    if mirror_id.is_none()
+        && let Some(moved_source) =
+            moved_thread_source(conn, &ctx.device_id.to_string(), &input.source)?
+    {
+        return Ok(moved_source);
+    }
+    let rebound = if mirror_id.is_none()
+        && let Some(orphan) = mapped
+        && is_empty_orphan_conversation(conn, orphan)?
+    {
+        conversation_for_mms_participants(conn, ctx.device_id, input)?
+            .filter(|candidate| *candidate != orphan)
+    } else {
+        None
+    };
+    let fallback = if mapped_is_none {
+        conversation_for_mms_participants(conn, ctx.device_id, input)?
+    } else {
+        rebound.or(mapped)
+    };
     // A proven chat or roster places a mirrored row without rebinding an already mapped thread.
     let mirror_match = if let Some(mirror_id) = mirror_id.as_deref() {
         match conversation_for_proven_roster(conn, input)? {
@@ -1337,7 +1362,9 @@ fn resolve_new_acquisition_conversation(
         .or(carrier_override)
         .or(fallback)
         .unwrap_or_else(ConversationId::new);
-    if unavailable_reason.is_none() && (carrier_override.is_some() || mapped_is_none) {
+    if unavailable_reason.is_none()
+        && (carrier_override.is_some() || mapped_is_none || rebound.is_some())
+    {
         link_thread_conversation(
             conn,
             &ctx.device_id.to_string(),
@@ -1346,6 +1373,85 @@ fn resolve_new_acquisition_conversation(
         )?;
     }
     Ok(conversation_id)
+}
+
+/// Returns the carrier conversation that owns a thread moved into a currently merged group.
+fn moved_thread_source(
+    conn: &rusqlite::Connection,
+    device_id: &str,
+    source: &MmsSource,
+) -> Result<Option<ConversationId>, Error> {
+    let Some(provider_thread_id) = source.provider_thread_id.as_deref() else {
+        return Ok(None);
+    };
+    if !crate::conversation_match::table_exists(conn, "conversation_merge_moved_threads")?
+        || !crate::conversation_match::table_exists(conn, "conversation_merges")?
+    {
+        return Ok(None);
+    }
+    let source_id: Option<String> = conn
+        .query_row(
+            "SELECT m.source_id
+             FROM conversation_merge_moved_threads m
+             JOIN conversation_merges cm ON cm.source_id = m.source_id
+             WHERE m.source_device_id = ?1
+               AND m.source_generation = ?2
+               AND m.subscription_id = ?3
+               AND m.provider_thread_id = ?4
+             LIMIT 1",
+            params![
+                device_id,
+                source.source_generation,
+                source.subscription_id,
+                provider_thread_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    source_id
+        .map(|id| crate::parse::<ConversationId>(&id))
+        .transpose()
+}
+
+fn is_empty_orphan_conversation(
+    conn: &rusqlite::Connection,
+    id: ConversationId,
+) -> Result<bool, Error> {
+    let checks = [
+        (
+            "messages",
+            "conversation_id=?1 OR effective_conversation_id=?1",
+        ),
+        (
+            "mms_acquisitions",
+            "conversation_id=?1 AND state IN ('pending','blocked','complete')",
+        ),
+        ("sms_acquisitions", "conversation_id=?1"),
+        ("rcs_mirror_ids", "conversation_id=?1"),
+        ("addresses", "conversation_id=?1"),
+        ("drafts", "conversation_id=?1"),
+        ("compose_drafts", "conversation_id=?1"),
+        ("conversation_merges", "source_id=?1 OR target_id=?1"),
+        ("conversation_merge_jobs", "source_id=?1 OR target_id=?1"),
+        ("rcs_group_mapping", "conversation_id=?1"),
+        ("conversation_group_meta", "conversation_id=?1"),
+        ("conversation_group_members", "conversation_id=?1"),
+        ("rcs_conversation_mappings", "peppy_conversation_id=?1"),
+        ("rcs_lane_ownership", "conversation_id=?1"),
+    ];
+    for (table, condition) in checks {
+        if crate::conversation_match::table_exists(conn, table)? {
+            let occupied: bool = conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {condition})"),
+                [id.to_string()],
+                |row| row.get(0),
+            )?;
+            if occupied {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Updates a reserved acquisition with a re-observed input and its state. Returns the updated
@@ -1790,10 +1896,16 @@ fn mapped_thread_conversation(
     let Some(thread) = source.provider_thread_id.as_deref() else {
         return Ok(None);
     };
-    conn.query_row(
+    let id = conn.query_row(
         "SELECT conversation_id FROM mms_thread_conversations WHERE source_device_id=? AND source_generation=? AND subscription_id=? AND provider_thread_id=?",
         params![device_id, source.source_generation, source.subscription_id, thread], |row| row.get::<_, String>(0),
-    ).optional()?.map(|id| super::parse(&id)).transpose()
+    ).optional()?.map(|id| super::parse(&id)).transpose()?;
+    if crate::conversation_match::table_exists(conn, "conversation_merges")? {
+        id.map(|id| crate::conversation_merge::survivor(conn, id))
+            .transpose()
+    } else {
+        Ok(id)
+    }
 }
 
 fn link_thread_conversation(
@@ -1836,13 +1948,22 @@ fn conversation_for_mms_participants(
     // A current synced roster is stronger than inferred history. This deliberately runs after
     // provider-thread routing: a provider thread remains carrier reality until a roster change
     // retires that row.
-    let roster_match = conversation_for_group_roster(conn, &expected)?;
-    if let Some(conversation_id) = roster_match {
-        return crate::parse(&conversation_id).map(Some);
+    match lookup_group_roster_match(conn, &expected)? {
+        GroupRosterMatch::Unique(conversation_id) => {
+            return crate::parse(&conversation_id).map(Some);
+        }
+        // Two active groups share this roster: a legacy history scan must not rebind an orphan.
+        GroupRosterMatch::Ambiguous => return Ok(None),
+        GroupRosterMatch::None => {}
     }
     // A conversation with a synced roster matches only by that roster: its old message history
     // must not keep routing a previous member set into it after a membership change.
-    let mut statement = conn.prepare(
+    let merged_filter = if crate::conversation_match::table_exists(conn, "conversation_merges")? {
+        "AND NOT EXISTS(SELECT 1 FROM conversation_merges cm WHERE cm.source_id=m.conversation_id)"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare(&format!(
         "SELECT m.conversation_id,m.payload FROM
           (SELECT DISTINCT conversation_id FROM messages) c
           JOIN messages m ON m.local_order=(
@@ -1851,8 +1972,9 @@ fn conversation_for_mms_participants(
             ORDER BY n.sort_at_ms DESC,n.local_order DESC LIMIT 1
           )
           WHERE m.conversation_id NOT IN (SELECT conversation_id FROM conversation_group_members)
+          {merged_filter}
           ORDER BY m.sort_at_ms DESC,m.local_order DESC",
-    )?;
+    ))?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -1882,27 +2004,87 @@ fn conversation_for_mms_participants(
     Ok(None)
 }
 
+/// Outcome of matching a synced group roster exactly.
+enum GroupRosterMatch {
+    Unique(String),
+    None,
+    /// Two or more active RCS groups share the exact roster; no single one may be chosen.
+    Ambiguous,
+}
+
 /// The conversation whose synced roster is exactly `expected`, if any. Deterministic by id.
+/// An ambiguous active match yields `None`.
+#[cfg(test)]
 pub(crate) fn conversation_for_group_roster(
     conn: &rusqlite::Connection,
     expected: &std::collections::BTreeSet<String>,
 ) -> Result<Option<String>, Error> {
+    Ok(match lookup_group_roster_match(conn, expected)? {
+        GroupRosterMatch::Unique(id) => Some(id),
+        GroupRosterMatch::None | GroupRosterMatch::Ambiguous => None,
+    })
+}
+
+fn lookup_group_roster_match(
+    conn: &rusqlite::Connection,
+    expected: &std::collections::BTreeSet<String>,
+) -> Result<GroupRosterMatch, Error> {
     if expected.is_empty() {
-        return Ok(None);
+        return Ok(GroupRosterMatch::None);
     }
     let placeholders = std::iter::repeat_n("?", expected.len())
         .collect::<Vec<_>>()
         .join(",");
+    let has_merges = crate::conversation_match::table_exists(conn, "conversation_merges")?;
+    let has_mapping = crate::conversation_match::table_exists(conn, "rcs_group_mapping")?;
+    let has_meta = crate::conversation_match::table_exists(conn, "conversation_group_meta")?
+        && conn
+            .prepare("PRAGMA table_info(conversation_group_meta)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == "link_state");
+    let merged_filter = if has_merges {
+        "WHERE NOT EXISTS(SELECT 1 FROM conversation_merges cm WHERE cm.source_id=conversation_group_members.conversation_id)"
+    } else {
+        ""
+    };
+    let mapping_active = if has_mapping {
+        "EXISTS(SELECT 1 FROM rcs_group_mapping g WHERE g.conversation_id=conversation_group_members.conversation_id AND g.state IN ('live','paused','proving'))"
+    } else {
+        "0"
+    };
+    let meta_active = if has_meta {
+        "EXISTS(SELECT 1 FROM conversation_group_meta g WHERE g.conversation_id=conversation_group_members.conversation_id AND g.link_state IN ('live','paused','proving'))"
+    } else {
+        "0"
+    };
     let sql = format!(
-        "SELECT conversation_id FROM conversation_group_members GROUP BY conversation_id HAVING COUNT(*)=? AND SUM(CASE WHEN canonical_address IN ({placeholders}) THEN 1 ELSE 0 END)=? ORDER BY conversation_id LIMIT 1"
+        "SELECT conversation_id, ({mapping_active} OR {meta_active}) FROM conversation_group_members {merged_filter} GROUP BY conversation_id HAVING COUNT(*)=? AND SUM(CASE WHEN canonical_address IN ({placeholders}) THEN 1 ELSE 0 END)=? ORDER BY conversation_id"
     );
     let count = i64::try_from(expected.len()).map_err(|_| Error::Database)?;
     let mut values = vec![rusqlite::types::Value::Integer(count)];
     values.extend(expected.iter().cloned().map(rusqlite::types::Value::Text));
     values.push(rusqlite::types::Value::Integer(count));
-    conn.query_row(&sql, rusqlite::params_from_iter(values), |row| row.get(0))
-        .optional()
-        .map_err(Into::into)
+    let mut statement = conn.prepare(&sql)?;
+    let candidates = statement
+        .query_map(rusqlite::params_from_iter(values), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let active = candidates
+        .iter()
+        .filter(|(_, active)| *active)
+        .collect::<Vec<_>>();
+    Ok(match active.as_slice() {
+        [] => candidates
+            .first()
+            .map_or(GroupRosterMatch::None, |(id, _)| {
+                GroupRosterMatch::Unique(id.clone())
+            }),
+        [(id, _)] => GroupRosterMatch::Unique(id.clone()),
+        _ => GroupRosterMatch::Ambiguous,
+    })
 }
 
 fn next_acquisition_sequence(
@@ -2319,6 +2501,44 @@ mod tests {
             "blocked".into(),
             Some("awaiting media".into()),
         )
+    }
+
+    #[test]
+    fn orphan_check_uses_the_conversation_state_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::open(
+            crate::ClientConfig {
+                database_path: dir.path().join("client.db"),
+                vault_id: crate::VaultId::new(),
+                device_id: crate::DeviceId::new(),
+            },
+            crate::DatabaseKey::new(&[7; 32]).unwrap(),
+        )
+        .unwrap();
+        let guard = client.lock().unwrap();
+        let mut statement = guard
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT EXISTS(SELECT 1 FROM mms_acquisitions WHERE conversation_id=?1 AND state IN ('pending','blocked','complete'))",
+            )
+            .unwrap();
+        let details = statement
+            .query_map(["conversation"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("mms_acquisitions_conversation_state")),
+            "plan was {details:?}"
+        );
+        assert!(
+            !details
+                .iter()
+                .any(|detail| detail.starts_with("SCAN mms_acquisitions")),
+            "plan was {details:?}"
+        );
     }
 
     #[test]

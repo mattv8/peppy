@@ -6,7 +6,8 @@ use crate::{
     MessageId, MessagePayload, MessageRecord, MessageReplySummary, PrivatePayload,
     RcsMediaNotSentReason, RcsMediaOutgoingStatus, RcsMediaReceiveView, RcsMediaSyncState,
     RcsMessageStatus, SendCancellationState, SendCancellationView, Transport, decode, enqueue,
-    get_meta, insert_message, json, next_source_sequence, quote_excerpt, set_meta,
+    get_meta, insert_message, insert_message_deferring_suppression, json, next_source_sequence,
+    quote_excerpt, set_meta,
 };
 use peppy_crypto::compaction_hmac;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -593,7 +594,8 @@ impl Client {
             let mut stmt = conn.prepare_cached(
                 "SELECT m.id,m.payload FROM messages m
                  WHERE m.id IN (SELECT value FROM json_each(?1))
-                   AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')",
+                   AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')
+                   AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id)",
             )?;
             let rows = stmt
                 .query_map([&targets_json], |row| {
@@ -1576,7 +1578,14 @@ impl Client {
                     ordered_at_ms: None,
                     mms_context: None,
                 };
-                if insert_message(&tx, &payload)? != Inserted::New {
+                // Captions with media bind their attachments after this insert, so suppression
+                // waits for those bindings rather than deciding on a text-only view.
+                let inserted = if record.attachments.is_empty() {
+                    insert_message(&tx, &payload)?
+                } else {
+                    insert_message_deferring_suppression(&tx, &payload)?
+                };
+                if inserted != Inserted::New {
                     return Err(Error::Database);
                 }
                 rcs_media::reconcile_staged_states(&tx, message_id)?;
@@ -2205,13 +2214,37 @@ impl Client {
         // party and would make every later row look uncertain.
         let mut conversations = BTreeSet::new();
         // Group rows match a receivable group whose roster equals the row's non-own addresses.
-        let group_own = crate::rcs_group::own_addresses(&tx)?;
-        let group_participants = row
+        let region = crate::rcs_target::resolved_region(&tx).ok().flatten();
+        // Own numbers match only as exact valid E.164 values: a digit-suffix match could strip a
+        // foreign participant that shares national digits with a SIM number.
+        let group_own = tx
+            .prepare("SELECT DISTINCT address FROM mms_own_addresses")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|own| crate::conversation_match::canonical_address(&own, region.as_deref()))
+            .filter(|own| {
+                own.starts_with('+')
+                    && phonenumber::parse(None, own).is_ok_and(|number| number.is_valid())
+            })
+            .collect::<BTreeSet<_>>();
+        let mut group_participants = BTreeSet::new();
+        for address in row
             .addresses
             .iter()
-            .filter_map(|address| crate::rcs_mapping::canonical_recipient(address))
-            .filter(|address| !group_own.contains(address))
-            .collect::<BTreeSet<_>>();
+            .filter(|address| !address.trim().is_empty())
+        {
+            let canon = crate::conversation_match::canonical_address(address, region.as_deref());
+            if !canon.starts_with('+')
+                || !phonenumber::parse(None, &canon).is_ok_and(|number| number.is_valid())
+            {
+                group_participants.clear();
+                break;
+            }
+            if !group_own.contains(&canon) {
+                group_participants.insert(canon);
+            }
+        }
         if !group_participants.is_empty() {
             conversations.extend(crate::rcs_group::receivable_conversations_for_roster(
                 &tx,
@@ -3999,12 +4032,250 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn media_caption_does_not_suppress_an_existing_text_mms_twin() {
+        use crate::{ConversationId, MessageRecord, SourceSequence, duplicate_suppression};
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let device = DeviceId::new();
+        let client = Client::open(
+            ClientConfig {
+                database_path: directory.path().join("caption-twin.db"),
+                vault_id: VaultId::new(),
+                device_id: device,
+            },
+            DatabaseKey::new(&[23; 32]).unwrap(),
+        )
+        .unwrap();
+        let target = ConversationId::new();
+        let source = ConversationId::new();
+        let payload = |transport: Transport, conversation: ConversationId| MessagePayload {
+            reply_to: None,
+            record: MessageRecord {
+                message_id: MessageId::new(),
+                conversation_id: conversation,
+                source_sequence: SourceSequence(1),
+                attachments: Vec::new(),
+            },
+            source_device_id: device,
+            provider_message_id: None,
+            sender_address: Some("+15555550100".into()),
+            recipients: Vec::new(),
+            subject: None,
+            body: "same caption".into(),
+            transport,
+            direction: Direction::Incoming,
+            rcs_capture: false,
+            imported: false,
+            sent_at_ms: Some(200_000),
+            ordered_at_ms: None,
+            mms_context: None,
+        };
+        let mms = payload(Transport::Mms, source);
+        let caption = payload(Transport::Rcs, target);
+        let attachment = RcsIncomingAttachment {
+            original_index: 0,
+            media_type: "image/jpeg".into(),
+            display_name: "full".into(),
+            plaintext_bytes: 1,
+            too_large: false,
+            media_ref: r#"{"media_id":"full","key":"ZnVsbA==","action_message_id":"a"}"#.into(),
+        };
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        conn.execute(
+            "INSERT INTO conversation_merges(source_id,target_id) VALUES(?,?)",
+            params![source.to_string(), target.to_string()],
+        )
+        .unwrap();
+        insert_message(conn, &mms).unwrap();
+        insert_message_deferring_suppression(conn, &caption).unwrap();
+        assert!(!duplicate_suppression::is_suppressed(conn, mms.record.message_id).unwrap());
+
+        let tx = conn.transaction().unwrap();
+        rcs_media::record_receive_manifest(
+            &tx,
+            caption.record.message_id,
+            device,
+            std::slice::from_ref(&attachment),
+            false,
+            &ctx,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        duplicate_suppression::enqueue_dirty(conn, &target.to_string()).unwrap();
+        duplicate_suppression::reconcile_dirty(conn, 10).unwrap();
+        assert!(!duplicate_suppression::is_suppressed(conn, mms.record.message_id).unwrap());
+    }
+
     fn config(directory: &tempfile::TempDir) -> ClientConfig {
         ClientConfig {
             database_path: directory.path().join("receive.db"),
             vault_id: VaultId::new(),
             device_id: DeviceId::new(),
         }
+    }
+
+    #[test]
+    fn cross_country_own_number_collision_does_not_strip_or_match_a_foreign_participant() {
+        use crate::{RcsCapabilityState, RcsLinkStatusEvent};
+        use peppy_crypto::{create_vault_check_header, derive_root_key};
+
+        const PASSPHRASE: &str = "correct horse battery staple";
+        const SIM_OWN: &str = "+12032371234";
+        const SIM_OWN_NATIONAL: &str = "2032371234";
+        const FOREIGN: &str = "+442032371234";
+        const ALEX: &str = "+14155552671";
+        const SAM: &str = "+14155552672";
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let vault_id = VaultId::new();
+        let profile = crate::KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = derive_root_key(PASSPHRASE, &profile).unwrap();
+        let header = create_vault_check_header(&root, profile.clone()).unwrap();
+        let config = ClientConfig {
+            database_path: directory.path().join("collision.db"),
+            vault_id,
+            device_id: DeviceId::new(),
+        };
+        let client = Client::open(config.clone(), DatabaseKey::new(&[17; 32]).unwrap()).unwrap();
+        client.unlock(&profile, &header, PASSPHRASE).unwrap();
+        let now = crate::notifications::now_ms();
+        client
+            .publish_rcs_capability(
+                &RcsLinkStatusEvent {
+                    gateway_device_id: config.device_id,
+                    state: RcsCapabilityState::Linked,
+                    availability: true,
+                    health: true,
+                    phone_responsive: true,
+                    observed_at_ms: now,
+                    capability_revision: 1,
+                    feature_bits: 1,
+                    linked_since_ms: Some(now),
+                },
+                &[],
+                now,
+            )
+            .unwrap();
+        client
+            .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, now, now)
+            .unwrap();
+        client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "INSERT INTO metadata(k,v) VALUES('rcs_mapping_context_v1',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                [serde_json::json!({
+                    "link_generation": 1,
+                    "session_generation": 1,
+                    "context_revision": 1,
+                    "link_state": 0,
+                })
+                .to_string()],
+            )
+            .unwrap();
+        client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "INSERT INTO contact_books(id,owner_device_id,generation,state,body,forgotten) VALUES(?,?,1,'active',?,0)",
+                params![
+                    ConversationId::new().to_string(),
+                    config.device_id.to_string(),
+                    r#"{"region":"US"}"#
+                ],
+            )
+            .unwrap();
+        // The device's MMS own number is national, so only the US region can match it to SIM_OWN.
+        client.set_mms_own_address("sim", SIM_OWN_NATIONAL).unwrap();
+
+        // A linked two-member group whose roster is exactly ALEX and SAM.
+        let participant = |number: &str, is_self: bool| {
+            serde_json::json!({
+                "participant_id": format!("p-{number}"),
+                "identifier_type": 1,
+                "raw_number": number,
+                "formatted_number": number,
+                "participant_id_present": true,
+                "number_present": true,
+                "visible": true,
+                "self": is_self,
+                "canonical_address": number,
+                "canonical_address_present": true,
+                "display_name": "",
+            })
+        };
+        let group = serde_json::json!({
+            "google_conversation_id": "g-weekend",
+            "conversation_type": 2,
+            "conversation_status": 1,
+            "classification": "eligible",
+            "group": true,
+            "visible_non_self_count": 2,
+            "last_message_ms": now,
+            "participants": [participant(SIM_OWN, true), participant(ALEX, false), participant(SAM, false)],
+            "name": "Weekend",
+            "is_group_chat": true,
+            "read_only": false,
+            "invisible_participant_count": 0,
+            "member_digest": "digest-2",
+        });
+        let snapshot = serde_json::json!({
+            "code": "conversation_candidate_snapshot",
+            "snapshot_token": "1:2:1",
+            "generation": 1,
+            "stream_epoch": 2,
+            "revision": 1,
+            "run_incarnation": "run",
+            "pairing_evidence_id": "pairing",
+            "complete": true,
+            "conversations": [group],
+        })
+        .to_string();
+        client.ingest_group_candidates(&snapshot, now).unwrap();
+
+        // The provider row names the foreign number, whose national digits equal the SIM number's.
+        let row = RcsProviderRow {
+            provider_row_id: 1,
+            provider_thread_id: 7,
+            provider_type: 2,
+            observed_at_ms: now,
+            transaction_id: None,
+            addresses: vec![ALEX.into(), SAM.into(), FOREIGN.into()],
+            restricted: true,
+            text_only: true,
+        };
+        let result = client
+            .route_rcs_provider_row_result_at(row, move || now)
+            .unwrap();
+        assert!(matches!(result.route, RcsProviderRowRoute::Alert));
+
+        // Positive control: the same group with the SIM's national number in place of the foreign
+        // number resolves to the linked group lane. Observed past the guard band with no Google
+        // message id, the link has not proven delivery, so the provider keeps the row.
+        let positive = RcsProviderRow {
+            provider_row_id: 2,
+            provider_thread_id: 7,
+            provider_type: 2,
+            observed_at_ms: now + RCS_PROVIDER_GUARD_BAND_MS + 1,
+            transaction_id: None,
+            addresses: vec![ALEX.into(), SAM.into(), SIM_OWN_NATIONAL.into()],
+            restricted: true,
+            text_only: true,
+        };
+        let positive_result = client
+            .route_rcs_provider_row_result_at(positive, move || now)
+            .unwrap();
+        assert_eq!(
+            positive_result,
+            RcsProviderRowRouteResult {
+                route: RcsProviderRowRoute::Provider,
+                reason: Some(RcsProviderRouteReason::Unidentified),
+            }
+        );
     }
 
     #[test]

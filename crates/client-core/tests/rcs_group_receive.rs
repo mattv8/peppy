@@ -378,6 +378,91 @@ fn mirrored_group_keeps_preexisting_empty_thread_mapping() {
 }
 
 #[test]
+fn national_number_mirror_routes_to_group_and_deduplicates() {
+    use base64::Engine;
+
+    let alex = "+13852120289";
+    let sam = "+13852120290";
+    let (_directory, client, config, context) = linked_group(&[alex, sam]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let db = sqlcipher(&config.database_path);
+    db.execute(
+        "INSERT INTO contact_books(id,owner_device_id,generation,state,body,forgotten) VALUES(?,?,1,'active',?,0)",
+        rusqlite::params![ConversationId::new().to_string(), config.device_id.to_string(), r#"{"region":"US"}"#],
+    ).unwrap();
+    let id = "national-message";
+    assert_eq!(
+        client
+            .ingest_rcs_receive_observation(
+                context.conversation_id,
+                context.ownership_generation,
+                incoming(id, "x"),
+                Some(RcsGroupSender::Address(alex.into())),
+                RcsObservationProvenance::Live,
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Inserted
+    );
+    fn field(number: u8, value: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![number << 3 | 2, value.len() as u8];
+        bytes.extend_from_slice(value);
+        bytes
+    }
+    let mut inner = vec![0x08, 0x96, 0x01];
+    inner.extend(field(5, id.as_bytes()));
+    let identity = field(2, &inner);
+    let mut envelope = field(1, b"com.google.android.apps.messaging.");
+    envelope.extend(field(2, &identity));
+    let mut row = mirrored_group_input("national-row", id);
+    row.sender_address = Some("(385) 212-0289".into());
+    row.recipients = vec!["3852120289".into(), "3852120290".into(), SELF.into()];
+    row.transaction_id = Some(format!(
+        "proto:{}",
+        base64::engine::general_purpose::STANDARD.encode(field(1, &envelope))
+    ));
+    let acquisition = client.begin_mms_acquisition(row).unwrap();
+    assert_eq!(acquisition.conversation_id, context.conversation_id);
+    let captured = client
+        .complete_mms_acquisition(&acquisition.acquisition_id)
+        .unwrap();
+    assert!(captured.duplicate);
+    assert_eq!(client.messages(context.conversation_id).unwrap().len(), 1);
+}
+
+#[test]
+fn restricted_national_numbers_without_region_do_not_match_group() {
+    let alex = "+13852120289";
+    let sam = "+13852120290";
+    let (_directory, client, config, context) = linked_group(&[alex, sam]);
+    let db = sqlcipher(&config.database_path);
+    let books: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM contact_books WHERE forgotten=0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(books, 0);
+    client
+        .ingest_rcs_receive_observation(
+            context.conversation_id,
+            context.ownership_generation,
+            incoming("national-message", "x"),
+            Some(RcsGroupSender::Address(alex.into())),
+            RcsObservationProvenance::Live,
+        )
+        .unwrap();
+    let row = RcsProviderRow {
+        transaction_id: Some(mirrored_transaction_id("national-message")),
+        ..restricted_text_row(309, &["(385) 212-0289", "3852120290"], now_ms() + 180_000)
+    };
+    assert_eq!(
+        client.route_rcs_provider_row(row).unwrap(),
+        RcsProviderRowRoute::Alert
+    );
+}
+
+#[test]
 fn mirrored_group_link_and_capture_order_deduplicates() {
     for link_first in [true, false] {
         let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
@@ -464,6 +549,27 @@ fn mirrored_group_without_own_address_keeps_thread_mapping() {
 }
 
 #[test]
+fn non_mirrored_group_rebinds_empty_thread_mapping() {
+    let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let db = sqlcipher(&config.database_path);
+    let orphan = ConversationId::new();
+    db.execute("INSERT INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?,?,?,?,?)", rusqlite::params![config.device_id.to_string(), "generation", "sim", "thread", orphan.to_string()]).unwrap();
+    let mut row = mirrored_group_input("row", &"a".repeat(36));
+    row.transaction_id = None;
+    let acquisition = client.begin_mms_acquisition(row).unwrap();
+    assert_eq!(acquisition.conversation_id, context.conversation_id);
+    let mapping: String = db
+        .query_row(
+            "SELECT conversation_id FROM mms_thread_conversations",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(mapping, context.conversation_id.to_string());
+}
+
+#[test]
 fn non_mirrored_group_keeps_thread_mapping() {
     let (_directory, client, _config, context) = linked_group(&[ALEX, SAM]);
     client.set_mms_own_address("sim", SELF).unwrap();
@@ -522,6 +628,59 @@ fn ambiguous_mirrored_group_rosters_keep_thread_mapping() {
         .begin_mms_acquisition(mirrored_group_input("row", &"a".repeat(36)))
         .unwrap();
     assert_eq!(acquisition.conversation_id, prior.conversation_id);
+}
+
+#[test]
+fn ambiguous_active_roster_does_not_rebind_orphan_to_legacy_fallback() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let config = config(&directory, "rcs-group-receive", &vault);
+    let client = unlocked(&config, &vault);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    publish_current_gateway(&client, &config);
+    authorize_local_link_gateway(&client, &config);
+    let now = now_ms();
+    client
+        .ingest_group_candidates(&snapshot(1, vec![group(&[ALEX, SAM], now)]), now)
+        .unwrap();
+    let context = client.rcs_receive_context(GOOGLE).unwrap().unwrap();
+    let db = sqlcipher(&config.database_path);
+    let other = ConversationId::new().to_string();
+    let original = context.conversation_id.to_string();
+    db.execute(
+        "INSERT INTO rcs_group_mapping SELECT ?, 'other-google', gateway_device_id, state, proved_member_revision, member_set_digest, proof_observed_at_ms, snapshot_token, created_at_ms, updated_at_ms FROM rcs_group_mapping WHERE conversation_id=?",
+        rusqlite::params![other, original],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO conversation_group_members SELECT ?, canonical_address FROM conversation_group_members WHERE conversation_id=?",
+        rusqlite::params![other, original],
+    ).unwrap();
+    // A legacy MMS conversation with the same roster, not backed by any RCS group. Acquired only
+    // after the roster is ambiguous, so it becomes a distinct unrostered conversation.
+    let mut legacy = mirrored_group_input("legacy", &"a".repeat(36));
+    legacy.transaction_id = None;
+    legacy.source.provider_thread_id = Some("legacy-thread".into());
+    let legacy = client.begin_mms_acquisition(legacy).unwrap();
+    client
+        .complete_mms_acquisition(&legacy.acquisition_id)
+        .unwrap();
+    assert_ne!(legacy.conversation_id, context.conversation_id);
+    assert_ne!(legacy.conversation_id.to_string(), other);
+    let member_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM conversation_group_members WHERE conversation_id=?",
+            [legacy.conversation_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(member_count, 0);
+    let orphan = ConversationId::new();
+    db.execute("INSERT INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?,?,?,?,?)", rusqlite::params![config.device_id.to_string(), "generation", "sim", "thread", orphan.to_string()]).unwrap();
+    let mut carrier = mirrored_group_input("carrier", &"b".repeat(36));
+    carrier.transaction_id = None;
+    let acquisition = client.begin_mms_acquisition(carrier).unwrap();
+    assert_eq!(acquisition.conversation_id, orphan);
+    assert_ne!(acquisition.conversation_id, legacy.conversation_id);
 }
 
 #[test]
