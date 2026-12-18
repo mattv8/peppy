@@ -328,11 +328,31 @@ pub(crate) fn apply(
         }
         // A first roster fill is not a membership change: legacy MMS threads stay mapped.
         if !stored.members.is_empty() {
-            conn.execute(
-                "DELETE FROM mms_thread_conversations WHERE conversation_id=?",
-                [&id],
-            )?;
+            // Threads moved in by a group merge stay put so an unmerge can restore them.
+            if crate::conversation_match::table_exists(conn, "conversation_merge_moved_threads")? {
+                conn.execute(
+                    "DELETE FROM mms_thread_conversations
+                     WHERE conversation_id=?1
+                       AND NOT EXISTS(
+                         SELECT 1 FROM conversation_merge_moved_threads m
+                         WHERE m.source_device_id=mms_thread_conversations.source_device_id
+                           AND m.source_generation=mms_thread_conversations.source_generation
+                           AND m.subscription_id=mms_thread_conversations.subscription_id
+                           AND m.provider_thread_id=mms_thread_conversations.provider_thread_id
+                       )",
+                    [&id],
+                )?;
+            } else {
+                conn.execute(
+                    "DELETE FROM mms_thread_conversations WHERE conversation_id=?",
+                    [&id],
+                )?;
+            }
         }
+        crate::conversation_merge::sync_group_target_roster(conn, metadata.conversation_id)?;
+    }
+    if link_wins {
+        crate::set_meta(conn, "conversation_merge_dirty", "1")?;
     }
     if members_wins {
         crate::group_member_change::settle_visible_roster_changes(conn, metadata.conversation_id)?;
