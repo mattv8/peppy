@@ -285,14 +285,14 @@ jobs:
       - run: python3 infra/audit/check-vendored.py
 
   integration:
-    needs: [changes, integration-build]
-    if: needs.changes.outputs.integration == 'true'
+    needs: [changes, integration-build, preflight]
+    if: "!cancelled() && needs.preflight.result == 'success' && needs.integration-build.result == 'success' && needs.changes.outputs.integration == 'true'"
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: bash .github/scripts/install-apt-packages.sh build-essential pkg-config libpq-dev libsqlite3-dev libssl-dev libsodium-dev
@@ -335,7 +335,7 @@ jobs:
           }
           trap cleanup EXIT
           peppy_test_infra_up
-          bash .github/scripts/run-rust-test-shard.sh workspace ${{ matrix.shard }} 4
+          bash .github/scripts/run-rust-test-shard.sh workspace ${{ matrix.shard }} 8
 
   frontend:
     needs: changes
@@ -430,8 +430,8 @@ jobs:
           if-no-files-found: error
 
   desktop-windows-build:
-    needs: [changes, frontend]
-    if: needs.changes.outputs.desktop_windows == 'true'
+    needs: [changes, frontend, preflight]
+    if: "!cancelled() && needs.preflight.result == 'success' && needs.frontend.result == 'success' && needs.changes.outputs.desktop_windows == 'true'"
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -499,8 +499,8 @@ jobs:
           if-no-files-found: error
 
   desktop-windows-check:
-    needs: [changes, frontend]
-    if: needs.changes.outputs.desktop_windows == 'true'
+    needs: [changes, frontend, preflight]
+    if: "!cancelled() && needs.preflight.result == 'success' && needs.frontend.result == 'success' && needs.changes.outputs.desktop_windows == 'true'"
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -545,7 +545,7 @@ jobs:
 
   desktop-windows:
     needs: [changes, desktop-windows-build]
-    if: needs.changes.outputs.desktop_windows == 'true'
+    if: "!cancelled() && needs.desktop-windows-build.result == 'success' && needs.changes.outputs.desktop_windows == 'true'"
     runs-on: windows-2025
     timeout-minutes: 60
     strategy:
@@ -595,8 +595,8 @@ jobs:
           }
 
   desktop:
-    needs: [changes, frontend]
-    if: needs.changes.outputs.desktop == 'true'
+    needs: [changes, frontend, preflight]
+    if: "!cancelled() && needs.preflight.result == 'success' && needs.frontend.result == 'success' && needs.changes.outputs.desktop == 'true'"
     strategy:
         fail-fast: false
         matrix:
@@ -681,8 +681,8 @@ jobs:
         run: cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml --config deny.toml check licenses bans sources advisories
 
   desktop-updater:
-    needs: [changes, frontend]
-    if: needs.changes.outputs.desktop == 'true'
+    needs: [changes, frontend, preflight]
+    if: "!cancelled() && needs.preflight.result == 'success' && needs.frontend.result == 'success' && needs.changes.outputs.desktop == 'true'"
     strategy:
       fail-fast: false
       matrix:
@@ -813,8 +813,8 @@ jobs:
       - run: just --list
 
   swift-bindings:
-    needs: changes
-    if: needs.changes.outputs.swift_bindings == 'true'
+    needs: [changes, preflight]
+    if: "!cancelled() && needs.preflight.result == 'success' && needs.changes.outputs.swift_bindings == 'true'"
     # Serial native tests exercise the production 256 MiB KDF on hosted macOS runners.
     timeout-minutes: 60
     runs-on: macos-15
@@ -840,8 +840,8 @@ jobs:
 
   development-artifacts:
     uses: ./.github/workflows/build-artifacts.yml
-    needs: [changes, version]
-    if: needs.changes.outputs.development_artifacts == 'true'
+    needs: [changes, version, preflight]
+    if: "!cancelled() && needs.preflight.result == 'success' && needs.version.result == 'success' && needs.changes.outputs.development_artifacts == 'true'"
     with:
       ref: ${{ github.sha }}
       version: ${{ needs.version.outputs.version }}
@@ -879,14 +879,40 @@ jobs:
 
   container-image:
     uses: ./.github/workflows/build-container.yml
-    needs: [changes, version]
-    if: needs.changes.outputs.container_image == 'true'
+    needs: [changes, version, preflight]
+    if: "!cancelled() && needs.preflight.result == 'success' && needs.version.result == 'success' && needs.changes.outputs.container_image == 'true'"
     with:
       version: ${{ needs.version.outputs.version }}
 
+  preflight:
+    needs: [changes, version, source-audit, development-tools, frontend, rust]
+    if: "!cancelled()"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Evaluate preflight gate
+        env:
+          CI_GATE_JOBS: changes version source-audit development-tools frontend rust
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHANGES_REQUIRED: 'true'
+          VERSION_RESULT: ${{ needs.version.result }}
+          VERSION_REQUIRED: 'true'
+          SOURCE_AUDIT_RESULT: ${{ needs.source-audit.result }}
+          SOURCE_AUDIT_REQUIRED: 'true'
+          DEVELOPMENT_TOOLS_RESULT: ${{ needs.development-tools.result }}
+          DEVELOPMENT_TOOLS_REQUIRED: 'true'
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          FRONTEND_REQUIRED: ${{ needs.changes.outputs.desktop }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          RUST_REQUIRED: ${{ needs.changes.outputs.rust }}
+        run: bash .github/scripts/ci-gate.sh
+
   gate:
     if: always()
-    needs: [changes, source-audit, workflow-security, version, release-tooling, release-macos-tooling, development-tools, rust, integration-build, integration, frontend, desktop, desktop-windows-build, desktop-windows-check, desktop-windows, desktop-updater, android, google-messages-go, connector-bridge, swift-bindings, container-image, development-artifacts]
+    needs: [changes, source-audit, workflow-security, version, release-tooling, release-macos-tooling, development-tools, rust, integration-build, integration, frontend, desktop, desktop-windows-build, desktop-windows-check, desktop-windows, desktop-updater, android, google-messages-go, connector-bridge, swift-bindings, container-image, development-artifacts, preflight]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -895,6 +921,8 @@ jobs:
           persist-credentials: false
       - name: Evaluate CI gate
         env:
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          PREFLIGHT_REQUIRED: 'true'
           CHANGES_RESULT: ${{ needs.changes.result }}
           CHANGES_REQUIRED: 'true'
           REUSE_REUSED: ${{ needs.changes.outputs.reused }}

@@ -8,7 +8,7 @@ require 'tempfile'
 require 'yaml'
 
 ROOT = File.expand_path('..', __dir__)
-VALIDATION_JOBS = %w[changes source-audit workflow-security version release-tooling release-macos-tooling development-tools rust integration-build integration frontend desktop desktop-windows-build desktop-windows-check desktop-windows desktop-updater android google-messages-go connector-bridge swift-bindings container-image development-artifacts].freeze
+VALIDATION_JOBS = %w[changes source-audit workflow-security version release-tooling release-macos-tooling development-tools rust integration-build integration frontend desktop desktop-windows-build desktop-windows-check desktop-windows desktop-updater android google-messages-go connector-bridge swift-bindings container-image development-artifacts preflight].freeze
 PUBLICATION_JOBS = %w[publish-prerelease publish-prerelease-android publish-production-server publish-production-relay publish-production-mcp publish-production-connector notify-hosted-production stable-release].freeze
 FULL_MATRIX = [{ 'os' => 'ubuntu-24.04', 'index' => 1, 'count' => 1 }, { 'os' => 'macos-15', 'index' => 1, 'count' => 1 }].freeze
 LINUX_MATRIX = [{ 'os' => 'ubuntu-24.04', 'index' => 1, 'count' => 1 }].freeze
@@ -42,10 +42,50 @@ fail!('scope must use the reuse step output') unless scope.dig('env', 'REUSE_VER
 fail!('reuse output must only feed scope') unless changes.fetch('steps').count { |step| step.fetch('env', {}).values.include?('${{ steps.reuse.outputs.reused }}') } == 1
 fail!('CI job inventory changed without topology classification') unless jobs.keys.sort == (VALIDATION_JOBS + %w[gate timing-report] + PUBLICATION_JOBS).sort
 fail!('timing-report must follow gate') unless jobs.fetch('timing-report').fetch('needs') == ['gate']
+check_evaluator = lambda do |name, job, step|
+  steps = job.fetch('steps')
+  fail!("#{name} evaluator must run and enforce its result") unless step && steps.last == step && !job.key?('continue-on-error') && !step.key?('if') && steps.none? { |candidate| candidate.key?('continue-on-error') }
+end
+preflight = jobs.fetch('preflight')
+preflight_needs = %w[changes version source-audit development-tools frontend rust]
+fail!('preflight needs are incorrect') unless preflight.fetch('needs').sort == preflight_needs.sort
+preflight_steps = preflight.fetch('steps')
+preflight_step = preflight_steps.find { |step| step['name'] == 'Evaluate preflight gate' }
+check_evaluator.call('preflight', preflight, preflight_step)
+fail!('preflight configuration is incorrect') unless preflight['if'] == '!cancelled()' && preflight['runs-on'] == 'ubuntu-24.04' && preflight['timeout-minutes'] == 5 && preflight_steps.length == 2 && preflight_steps.first['uses'] == 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' && preflight_steps.first.dig('with', 'persist-credentials') == false && preflight_step && preflight_step['run'] == 'bash .github/scripts/ci-gate.sh'
+preflight_env = { 'CI_GATE_JOBS' => preflight_needs.join(' ') }
+preflight_needs.each do |name|
+  prefix = name.upcase.tr('-', '_')
+  preflight_env["#{prefix}_RESULT"] = "${{ needs.#{name}.result }}"
+  preflight_env["#{prefix}_REQUIRED"] = %w[frontend rust].include?(name) ? "${{ needs.changes.outputs.#{name == 'frontend' ? 'desktop' : 'rust'} }}" : 'true'
+end
+fail!('preflight environment is incorrect') unless preflight_step['env'] == preflight_env
+direct_jobs = {
+  'desktop' => [%w[changes frontend preflight], 'frontend', 'desktop'],
+  'desktop-updater' => [%w[changes frontend preflight], 'frontend', 'desktop'],
+  'swift-bindings' => [%w[changes preflight], nil, 'swift_bindings'],
+  'container-image' => [%w[changes version preflight], 'version', 'container_image'],
+  'development-artifacts' => [%w[changes version preflight], 'version', 'development_artifacts']
+}
+direct_jobs.each do |name, (needs, dependency, scope_name)|
+  condition = "!cancelled() && needs.preflight.result == 'success'"
+  condition += " && needs.#{dependency}.result == 'success'" if dependency
+  condition += " && needs.changes.outputs.#{scope_name} == 'true'"
+  fail!("#{name} preflight dependencies or condition are incorrect") unless jobs.fetch(name)['needs'].sort == needs.sort && jobs.fetch(name)['if'] == condition
+end
+depends_on = lambda do |name, target, seen = []|
+  return false if seen.include?(name)
+  needs = Array(jobs.fetch(name).fetch('needs', []))
+  needs.include?(target) || needs.any? { |dependency| depends_on.call(dependency, target, seen + [name]) }
+end
+jobs.each do |name, job|
+  next if name == 'gate' || depends_on.call(name, 'gate') || !depends_on.call(name, 'preflight')
+  fail!("#{name} must use !cancelled()") unless job.fetch('if', '').start_with?('!cancelled()')
+end
 integration = jobs.fetch('integration')
 integration_build = jobs.fetch('integration-build')
 fail!('integration-build must require the integration scope') unless integration_build['needs'] == 'changes' && integration_build['if'] == "needs.changes.outputs.integration == 'true'" && integration_build['runs-on'] == 'ubuntu-24.04' && integration_build['timeout-minutes'] == 60
-fail!('integration shards must require the build and integration scope') unless integration['needs'].sort == %w[changes integration-build] && integration['if'] == "needs.changes.outputs.integration == 'true'"
+fail!('integration shards must require the build and integration scope') unless integration['needs'].sort == %w[changes integration-build preflight] && integration['if'] == "!cancelled() && needs.preflight.result == 'success' && needs.integration-build.result == 'success' && needs.changes.outputs.integration == 'true'"
 build_steps = integration_build.fetch('steps')
 fail!('integration-build must archive workspace tests') unless build_steps.any? { |step| step['run'] == 'cargo nextest archive --workspace --locked --profile ci --config-file .config/nextest.toml --archive-file "$RUNNER_TEMP/workspace-tests.tar.zst"' }
 fail!('integration-build must run workspace doctests') unless build_steps.any? { |step| step['run'] == 'cargo test --workspace --locked --doc' }
@@ -57,22 +97,23 @@ fail!('integration shards must download the SHA-bound archive') unless archive_d
 fail!('integration shards must report archive download failure') unless archive_download['id'] == 'workspace_archive' && integration.fetch('steps').any? { |step| step['if'] == "failure() && steps.workspace_archive.outcome == 'failure'" && step.fetch('run', '').include?('Workspace test archive unavailable; it expires after one day. Re-run all jobs.') }
 fail!('root integration must use fail-fast false') unless integration.dig('strategy', 'fail-fast') == false
 fail!('root integration matrix must have only shard coverage') unless integration.fetch('strategy').fetch('matrix').keys == ['shard']
-fail!('root integration shards must be exactly 1..4') unless integration.dig('strategy', 'matrix', 'shard') == [1, 2, 3, 4]
+fail!('root integration shards must be exactly 1..8') unless integration.dig('strategy', 'matrix', 'shard') == [1, 2, 3, 4, 5, 6, 7, 8]
 integration_run = integration.fetch('steps').find { |step| step['name'] == 'Run workspace integration tests' }
 fail!('integration shards must run the downloaded archive') unless integration_run&.dig('env', 'PEPPY_NEXTEST_ARCHIVE') == '${{ runner.temp }}/workspace-tests.tar.zst'
 run = integration_run.fetch('run')
-fail!('root integration runner must use the literal four-way matrix') unless run.include?('run-rust-test-shard.sh workspace ${{ matrix.shard }} 4')
+shard_lines = run.lines.select { |line| line.include?('run-rust-test-shard.sh') }
+fail!('root integration runner must use the literal eight-way matrix') unless shard_lines.length == 1 && shard_lines.first.strip == 'bash .github/scripts/run-rust-test-shard.sh workspace ${{ matrix.shard }} 8'
 fail!('integration shards must not run doctests') if integration.fetch('steps').any? { |step| step.fetch('run', '').include?('cargo test --workspace --locked --doc') }
 desktop = jobs.fetch('desktop')
 fail!('desktop must use fail-fast false') unless desktop.dig('strategy', 'fail-fast') == false
 fail!('desktop must use the scoped partition matrix') unless desktop.dig('strategy', 'matrix', 'include') == '${{ fromJSON(needs.changes.outputs.desktop_matrix) }}'
-fail!('desktop must require frontend') unless desktop.fetch('needs').sort == %w[changes frontend]
+fail!('desktop must require frontend') unless desktop.fetch('needs').sort == %w[changes frontend preflight]
 desktop_run = desktop.fetch('steps').find { |step| step['run']&.include?('run-rust-test-shard.sh desktop') }.fetch('run')
 fail!('desktop runner must bind each matrix leg index and count') unless desktop_run.strip == 'bash .github/scripts/run-rust-test-shard.sh desktop ${{ matrix.index }} ${{ matrix.count }}'
 updater = jobs.fetch('desktop-updater')
 fail!('desktop-updater must use fail-fast false') unless updater.dig('strategy', 'fail-fast') == false
 fail!('desktop-updater must use the scoped OS matrix once per platform') unless updater.dig('strategy', 'matrix', 'os') == '${{ fromJSON(needs.changes.outputs.desktop_os_matrix) }}'
-fail!('desktop-updater must require frontend') unless updater.fetch('needs').sort == %w[changes frontend]
+fail!('desktop-updater must require frontend') unless updater.fetch('needs').sort == %w[changes frontend preflight]
 rust_cache_with = lambda do |job, name|
   step = job.fetch('steps').find { |candidate| candidate['uses']&.start_with?('Swatinem/rust-cache@') }
   fail!("#{name} must use Swatinem/rust-cache") unless step
@@ -128,9 +169,9 @@ fail!('desktop cargo-deny install and check must run only on Linux') unless deny
 windows_build = jobs.fetch('desktop-windows-build')
 windows_check = jobs.fetch('desktop-windows-check')
 windows = jobs.fetch('desktop-windows')
-fail!('Windows build scope and dependencies are incorrect') unless windows_build['needs'].sort == %w[changes frontend] && windows_build['if'] == "needs.changes.outputs.desktop_windows == 'true'" && windows_build['runs-on'] == 'windows-2025' && windows_build['timeout-minutes'] == 60
-fail!('Windows check scope and dependencies are incorrect') unless windows_check['needs'].sort == %w[changes frontend] && windows_check['if'] == "needs.changes.outputs.desktop_windows == 'true'" && windows_check['runs-on'] == 'windows-2025' && windows_check['timeout-minutes'] == 60
-fail!('Windows shard scope and dependencies are incorrect') unless windows['needs'].sort == %w[changes desktop-windows-build] && windows['if'] == "needs.changes.outputs.desktop_windows == 'true'" && windows['runs-on'] == 'windows-2025' && windows['timeout-minutes'] == 60
+fail!('Windows build scope and dependencies are incorrect') unless windows_build['needs'].sort == %w[changes frontend preflight] && windows_build['if'] == "!cancelled() && needs.preflight.result == 'success' && needs.frontend.result == 'success' && needs.changes.outputs.desktop_windows == 'true'" && windows_build['runs-on'] == 'windows-2025' && windows_build['timeout-minutes'] == 60
+fail!('Windows check scope and dependencies are incorrect') unless windows_check['needs'].sort == %w[changes frontend preflight] && windows_check['if'] == "!cancelled() && needs.preflight.result == 'success' && needs.frontend.result == 'success' && needs.changes.outputs.desktop_windows == 'true'" && windows_check['runs-on'] == 'windows-2025' && windows_check['timeout-minutes'] == 60
+fail!('Windows shard scope and dependencies are incorrect') unless windows['needs'].sort == %w[changes desktop-windows-build] && windows['if'] == "!cancelled() && needs.desktop-windows-build.result == 'success' && needs.changes.outputs.desktop_windows == 'true'" && windows['runs-on'] == 'windows-2025' && windows['timeout-minutes'] == 60
 fail!('Windows shards must cover four partitions') unless windows.dig('strategy', 'fail-fast') == false && windows.dig('strategy', 'matrix') == { 'index' => [1, 2, 3, 4] }
 windows_build_steps = windows_build.fetch('steps')
 windows_steps = windows.fetch('steps')
@@ -163,8 +204,13 @@ end
 fail!('Windows build must test nextest installer') unless windows_build_steps.any? { |step| step['shell'] == 'pwsh' && step.fetch('run', '').include?('install-cargo-nextest.Tests.ps1') }
 gate = jobs.fetch('gate')
 fail!('gate must need every validation job exactly once') unless gate.fetch('needs').sort == VALIDATION_JOBS.sort
-environment = gate.fetch('steps').find { |step| step['name'] == 'Evaluate CI gate' }.fetch('env')
+fail!('gate must always run') unless gate['if'] == 'always()'
+gate_step = gate.fetch('steps').find { |step| step['name'] == 'Evaluate CI gate' }
+check_evaluator.call('gate', gate, gate_step)
+fail!('main gate must not be narrowed') unless gate_step && gate_step['run'] == 'bash .github/scripts/ci-gate.sh' && !gate_step.fetch('env').key?('CI_GATE_JOBS') && !gate.key?('env') && !workflow.key?('env') && File.read(options[:workflow]).scan('CI_GATE_JOBS').length == 1
+environment = gate_step.fetch('env')
 VALIDATION_JOBS.each { |name| prefix = name.upcase.tr('-', '_'); fail!("gate result is missing for #{name}") unless environment["#{prefix}_RESULT"] == "${{ needs.#{name}.result }}" }
+fail!('gate must always require preflight') unless environment['PREFLIGHT_REQUIRED'] == 'true'
 required_scopes = {
   'rust' => 'rust',
   'integration-build' => 'integration',
