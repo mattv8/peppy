@@ -615,6 +615,8 @@ pub struct Session {
     pub attachment_retention_epoch: std::sync::atomic::AtomicU64,
     /// Serializes host maintenance triggered by the outbound and replay workers.
     pub attachment_retention_maintenance: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    pub(crate) attachment_retention_prepare_limit: std::sync::atomic::AtomicUsize,
     /// Weak entries keep waiting operations on the same draft coordinated without retaining idle drafts.
     pub(crate) draft_push_locks: Mutex<HashMap<DraftId, Weak<tokio::sync::Mutex<()>>>>,
     pub(crate) draft_push_evidence: Mutex<HashMap<DraftId, crate::sync::DraftPushEvidence>>,
@@ -1102,6 +1104,10 @@ pub(crate) fn open_session_with_progress(
         attachment_retention_replay_observed: AtomicBool::new(false),
         attachment_retention_epoch: std::sync::atomic::AtomicU64::new(0),
         attachment_retention_maintenance: tokio::sync::Mutex::new(()),
+        #[cfg(test)]
+        attachment_retention_prepare_limit: std::sync::atomic::AtomicUsize::new(
+            peppy_client_core::MAX_PREPARED_ATTACHMENT_RETENTION_OPERATIONS,
+        ),
         draft_push_locks: Mutex::new(HashMap::new()),
         draft_push_evidence: Mutex::new(HashMap::new()),
         draft_review_offset: std::sync::atomic::AtomicUsize::new(0),

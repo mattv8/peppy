@@ -19,6 +19,20 @@ use std::sync::{atomic::Ordering, Arc};
 
 const MAX_PREPARATION_PASSES: usize = 4;
 
+fn preparation_batch_limit(session: &Session) -> usize {
+    #[cfg(test)]
+    {
+        session
+            .attachment_retention_prepare_limit
+            .load(Ordering::Acquire)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = session;
+        peppy_client_core::MAX_PREPARED_ATTACHMENT_RETENTION_OPERATIONS
+    }
+}
+
 fn operation_request(
     operation: peppy_client_core::PendingAttachmentUseOperation,
 ) -> BridgeResult<codec::AttachmentRetentionRequest> {
@@ -236,6 +250,7 @@ async fn drain_due_operations_serial(
                 .store(false, Ordering::Release);
         }
     }
+    let batch_limit = preparation_batch_limit(session);
     for _ in 0..MAX_PREPARATION_PASSES {
         if !active(session, generation, epoch) {
             return Ok(());
@@ -243,9 +258,7 @@ async fn drain_due_operations_serial(
         let client = session.client.clone();
         let operations = blocking(move || {
             client
-                .prepare_attachment_retention_operations(
-                    peppy_client_core::MAX_PREPARED_ATTACHMENT_RETENTION_OPERATIONS,
-                )
+                .prepare_attachment_retention_operations(batch_limit)
                 .map_err(core_error)
         })
         .await?;
@@ -656,9 +669,15 @@ mod tests {
         let fixture = fixture_at(&origin);
         let session = Arc::new(open(&fixture, &fixture.binding, &[]));
         negotiate(&session).await.unwrap();
-        let count = MAX_PREPARATION_PASSES
-            * peppy_client_core::MAX_PREPARED_ATTACHMENT_RETENTION_OPERATIONS
-            + 1;
+        assert_eq!(
+            preparation_batch_limit(&session),
+            peppy_client_core::MAX_PREPARED_ATTACHMENT_RETENTION_OPERATIONS
+        );
+        let batch_limit = 8;
+        session
+            .attachment_retention_prepare_limit
+            .store(batch_limit, Ordering::Release);
+        let count = MAX_PREPARATION_PASSES * batch_limit + 1;
         let source = fixture.dir.path().join("budget.txt");
         fs::write(&source, b"attachment").unwrap();
         let attachment = session
