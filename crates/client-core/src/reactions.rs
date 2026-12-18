@@ -959,7 +959,7 @@ pub(crate) fn latest_failed_request_sql() -> String {
          WHERE r.conversation_id IN ({})
            AND r.requester_device_id=?2 AND r.state IN {OPEN_REQUEST_STATES}
            AND r.requested_at_ms + {FAILED_REACTION_SKEW_MS} > COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m
-             WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')),0)
+             WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id)),0)
          ORDER BY r.requested_at_ms DESC,r.rowid DESC",
         crate::conversation_pinning::canonical_members_sql("?1")
     )

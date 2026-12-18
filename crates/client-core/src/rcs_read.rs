@@ -1707,6 +1707,35 @@ mod tests {
             RcsReadAttemptDecision::Permit { accepted_latest_ids, .. } if accepted_latest_ids == vec!["newest-google".to_owned()]
         ));
     }
+    #[test]
+    fn legacy_unseen_effective_index_is_upgraded_on_reopen() {
+        let (fixture, _, _) = setup();
+        fixture.execute("DROP INDEX messages_rcs_read_unseen_effective");
+        fixture.execute(
+            "CREATE INDEX messages_rcs_read_unseen_effective ON messages(effective_conversation_id) WHERE seen=0",
+        );
+        let (_dir, reopened, _) = reopen_unlocked(fixture);
+        let sql: String = reopened
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='messages_rcs_read_unseen_effective'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("effective_conversation_id, id"), "{sql}");
+        // Already-current index: ensure_indexes must not write anything.
+        let store = reopened.lock().unwrap();
+        store.conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+        ensure_indexes(&store.conn).unwrap();
+        store
+            .conn
+            .execute_batch("PRAGMA query_only = OFF;")
+            .unwrap();
+    }
+
     const READ_ONLY_INDEXES: [&str; 4] = [
         "rcs_message_identities_google_conversation",
         "rcs_message_identities_membership",
@@ -1757,6 +1786,29 @@ mod tests {
         }
         let (_dir, reopened, _) = reopen_unlocked(fixture);
         assert_eq!(read_indexes_present(&reopened), 4);
+    }
+
+    #[test]
+    fn unseen_queries_run_without_the_optional_read_only_indexes() {
+        let fixture = Fixture::new();
+        assert_eq!(read_indexes_present(&fixture.client), 0);
+        let store = fixture.client.lock().unwrap();
+        store
+            .conn
+            .query_row(UNSEEN_EFFECTIVE_SQL, ["conversation".to_owned()], |row| {
+                row.get::<_, bool>(0)
+            })
+            .unwrap();
+        let sql = pending_effects_sql();
+        let mut statement = store.conn.prepare(&sql).unwrap();
+        let integers = vec![rusqlite::types::Value::Integer(10); statement.parameter_count()];
+        statement
+            .query_map(rusqlite::params_from_iter(integers), |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
     }
     fn report(marked: u32, more: bool) -> RcsReadMarkerReport {
         RcsReadMarkerReport {
@@ -3136,8 +3188,7 @@ const NEWER_INCOMING_SEEN_SQL: &str =
     WHERE i.google_conversation_id=? AND i.ownership_generation=? AND i.conversation_id=?
       AND m.seen=1 AND json_extract(m.payload,'$.direction')='incoming'
       AND (m.sort_at_ms,m.local_order)>(?,?))";
-const UNSEEN_EFFECTIVE_SQL: &str =
-    "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=? AND seen=0)";
+const UNSEEN_EFFECTIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM messages m WHERE m.effective_conversation_id=? AND m.seen=0 AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id))";
 const NEWEST_CHAT_MESSAGE_SQL: &str = "SELECT m.id FROM messages m WHERE m.conversation_id=?1
     AND (EXISTS(SELECT 1 FROM rcs_message_identities i
       WHERE i.message_id=m.id AND i.google_conversation_id=?2
@@ -3195,6 +3246,7 @@ fn pending_effects_sql() -> String {
            JOIN messages u ON u.effective_conversation_id=COALESCE(
              (SELECT target_id FROM conversation_merges WHERE source_id=lane.conversation_id),
              lane.conversation_id) AND u.seen=0
+             AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=u.id)
            WHERE lane.google_conversation_id=e.google_conversation_id)
          ORDER BY e.deferred_at_ms,e.created_at_ms,e.google_conversation_id LIMIT ?",
         rcs_receive::LINK_OWNED_LANES
@@ -4202,11 +4254,23 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
 /// on (on open and when it is saved); other devices never pay for them. Queries stay correct
 /// without them, only slower.
 pub(crate) fn ensure_indexes(conn: &Connection) -> Result<(), Error> {
+    // Older builds created the unseen-effective index without `id`. Replace it so upgraded DBs
+    // match fresh ones; when it is already current this only reads and writes nothing.
+    let outdated_unseen_effective: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='messages_rcs_read_unseen_effective'
+           AND instr(COALESCE(sql,''),'effective_conversation_id, id')=0
+           AND instr(COALESCE(sql,''),'effective_conversation_id,id')=0)",
+        [],
+        |row| row.get(0),
+    )?;
+    if outdated_unseen_effective {
+        conn.execute_batch("DROP INDEX IF EXISTS messages_rcs_read_unseen_effective;")?;
+    }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS rcs_message_identities_google_conversation ON rcs_message_identities(google_conversation_id);
          CREATE INDEX IF NOT EXISTS rcs_message_identities_membership ON rcs_message_identities(message_id, google_conversation_id, conversation_id, ownership_generation);
          CREATE INDEX IF NOT EXISTS messages_rcs_read_unseen_lane ON messages(conversation_id,local_order,actual_sent_at_ms) WHERE seen=0;
-         CREATE INDEX IF NOT EXISTS messages_rcs_read_unseen_effective ON messages(effective_conversation_id) WHERE seen=0;",
+         CREATE INDEX IF NOT EXISTS messages_rcs_read_unseen_effective ON messages(effective_conversation_id, id) WHERE seen=0;",
     )?;
     Ok(())
 }

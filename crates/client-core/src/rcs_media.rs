@@ -467,6 +467,7 @@ pub(crate) fn apply_echo_receipt(
             "INSERT INTO rcs_media_send_status(message_id,attachment_index,state,reason) VALUES(?,?, 'send_failed',NULL) ON CONFLICT(message_id,attachment_index) DO UPDATE SET state='send_failed',reason=NULL WHERE rcs_media_send_status.state IN ('sending','sent','outcome_unknown')",
             params![message.to_string(), index],
         )?;
+        crate::duplicate_suppression::invalidate_for_message(conn, message)?;
         if projection_changed != 0 {
             enqueue_state_checkpoint(conn, ctx, message, index)?;
         }
@@ -2439,6 +2440,7 @@ fn stage_state(
             "INSERT INTO pending_rcs_media_states(producer_device_id,message_id,attachment_index,metadata) VALUES(?,?,?,?)",
             params![producer.to_string(), message_id.to_string(), i64::from(attachment_index), metadata],
         )?;
+        crate::duplicate_suppression::invalidate_for_message(conn, message_id)?;
     }
     if existing.is_some() && metadata.is_some() {
         conn.execute(
@@ -2600,6 +2602,7 @@ fn apply_authorized_state(
         "INSERT INTO rcs_media_send_status(message_id,attachment_index,state,reason) VALUES(?,?,?,?) ON CONFLICT(message_id,attachment_index) DO UPDATE SET state=excluded.state,reason=excluded.reason",
         params![message_id.to_string(), i64::from(attachment_index), state.code(), reason.map(RcsMediaNotSentReason::code)],
     )?;
+    crate::duplicate_suppression::invalidate_for_message(conn, message_id)?;
     Ok(None)
 }
 
@@ -2838,6 +2841,7 @@ fn apply_receive_state(
             metadata.as_ref().map(|metadata| to_i64(metadata.plaintext_bytes)).transpose()?
         ],
     )?;
+    crate::duplicate_suppression::invalidate_for_message(conn, crate::parse(&message_id)?)?;
     Ok(None)
 }
 
@@ -2868,6 +2872,7 @@ fn attach_reference(
         "INSERT OR IGNORE INTO message_attachments(message_id,position,attachment_id) VALUES(?,?,?)",
         params![message_id, to_i64(u64::from(attachment_index))?, attachment_id.to_string()],
     )?;
+    crate::duplicate_suppression::invalidate_for_message(conn, message.record.message_id)?;
     // `MessageRecord.attachments` cannot represent sparse original indexes. Rebuild its compact
     // display order from the durable original-index bindings rather than requiring index zero to
     // have stored first.
@@ -3015,6 +3020,7 @@ pub(crate) fn record_receive_manifest(
             "INSERT OR IGNORE INTO rcs_media_receive(message_id,attachment_index,state,media_type,display_name,plaintext_bytes) VALUES(?,?,?,?,?,?)",
             params![message_id.to_string(), i64::from(item.original_index), state.code(), metadata.media_type, metadata.display_name, to_i64(metadata.plaintext_bytes)?],
         )?;
+        crate::duplicate_suppression::invalidate_for_message(tx, message_id)?;
         // The task row is gateway-local. A replay with the same descriptor is harmless, and an
         // unfinalized, unheld slot on the same gateway may upgrade its local `media_ref` (for
         // example from preview to full-size) without mutating replicated `rcs_media_receive`

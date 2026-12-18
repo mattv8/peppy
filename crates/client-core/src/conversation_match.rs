@@ -159,9 +159,12 @@ pub(crate) struct RosteredConversations(HashMap<String, RosteredConversation>);
 
 impl RosteredConversations {
     pub(crate) fn load(conn: &Connection, region: &str) -> Result<Self, Error> {
-        let mut statement = conn.prepare(
-            "SELECT conversation_id FROM conversation_group_members GROUP BY conversation_id HAVING COUNT(*) >= 2",
-        )?;
+        let sql = if table_exists(conn, "conversation_merges")? {
+            "SELECT conversation_id FROM conversation_group_members WHERE NOT EXISTS(SELECT 1 FROM conversation_merges cm WHERE cm.source_id = conversation_group_members.conversation_id) GROUP BY conversation_id HAVING COUNT(*) >= 2"
+        } else {
+            "SELECT conversation_id FROM conversation_group_members GROUP BY conversation_id HAVING COUNT(*) >= 2"
+        };
+        let mut statement = conn.prepare(sql)?;
         let ids = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -534,9 +537,14 @@ pub(crate) fn conversation_for_recipients_with_gateway(
             return Ok(Some(survivor));
         }
     }
-    let mut statement = conn.prepare(
-        "SELECT m.effective_conversation_id,m.payload FROM (SELECT DISTINCT effective_conversation_id FROM messages) c JOIN messages m ON m.local_order=(SELECT n.local_order FROM messages n WHERE n.effective_conversation_id=c.effective_conversation_id ORDER BY n.sort_at_ms DESC,n.local_order DESC LIMIT 1) ORDER BY m.sort_at_ms DESC,m.local_order DESC",
-    )?;
+    let suppressed_filter = if table_exists(conn, "suppressed_duplicate_messages")? {
+        " AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=n.id)"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare(&format!(
+        "SELECT m.effective_conversation_id,m.payload FROM (SELECT DISTINCT effective_conversation_id FROM messages) c JOIN messages m ON m.local_order=(SELECT n.local_order FROM messages n WHERE n.effective_conversation_id=c.effective_conversation_id{suppressed_filter} ORDER BY n.sort_at_ms DESC,n.local_order DESC LIMIT 1) ORDER BY m.sort_at_ms DESC,m.local_order DESC",
+    ))?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;

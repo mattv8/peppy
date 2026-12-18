@@ -51,6 +51,7 @@ pub use database_fault::{
 mod deferred_media;
 mod device_succession;
 mod draft_sync;
+mod duplicate_suppression;
 mod ephemeral;
 mod ephemeral_v2;
 mod ephemeral_v2_control;
@@ -1354,7 +1355,7 @@ pub struct ConversationPage {
 }
 /// One row per conversation with a message: its unread count and newest activity. This is the
 /// grouping `list_conversations` and `conversation_page` share.
-const NEWEST_CONVERSATIONS_SQL: &str = "SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') GROUP BY effective_conversation_id";
+const NEWEST_CONVERSATIONS_SQL: &str = "SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) GROUP BY effective_conversation_id";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conversation {
     pub conversation_id: ConversationId,
@@ -4637,42 +4638,46 @@ impl Store {
 fn list_conversations_sql() -> String {
     let members = conversation_pinning::canonical_members_sql("c.conversation_id");
     format!(
-        "WITH newest AS (SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') GROUP BY effective_conversation_id) SELECT c.conversation_id,c.unread,COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),{},{nickname} FROM newest c LEFT JOIN conversation_folders f ON f.conversation_id=({}) ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed')) DESC",
+        "WITH newest AS (SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE {visible_m} GROUP BY effective_conversation_id) SELECT c.conversation_id,c.unread,COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),{},{nickname} FROM newest c LEFT JOIN conversation_folders f ON f.conversation_id=({}) ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND {visible_n}) DESC",
         conversation_folders::effective_folder_sql("c.sort_at_ms"),
         conversation_folders::winner_sql("c.conversation_id"),
-        nickname = conversation_nicknames::winner_sql("c.conversation_id")
+        nickname = conversation_nicknames::winner_sql("c.conversation_id"),
+        visible_m = duplicate_suppression::VISIBLE_MESSAGE_SQL_M,
+        visible_n = duplicate_suppression::visible_message_sql("n")
     )
 }
 
 fn list_conversation_projections_sql() -> String {
     let members = conversation_pinning::canonical_members_sql("c.conversation_id");
     format!(
-        "WITH newest AS (SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') GROUP BY effective_conversation_id) \
+        "WITH newest AS (SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE {visible_m} GROUP BY effective_conversation_id) \
          SELECT c.conversation_id,c.unread,\
          COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),\
          {},\
          c.sort_at_ms,\
-         (SELECT n.payload FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed') ORDER BY n.local_order DESC LIMIT 1),\
+         (SELECT n.payload FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND {visible_n} ORDER BY n.local_order DESC LIMIT 1),\
          rcs.rcs_encryption,rcs.rcs_history_gap,rcs.logical_revision,rcs.writer_device_id,{nickname} \
          FROM newest c \
          LEFT JOIN conversation_folders f ON f.conversation_id=({}) \
          LEFT JOIN rcs_conversation_metadata rcs ON rcs.conversation_id=c.conversation_id \
-         ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed')) DESC",
+         ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND {visible_n}) DESC",
         conversation_folders::effective_folder_sql("c.sort_at_ms"),
         conversation_folders::winner_sql("c.conversation_id"),
-        nickname = conversation_nicknames::winner_sql("c.conversation_id")
+        nickname = conversation_nicknames::winner_sql("c.conversation_id"),
+        visible_m = duplicate_suppression::VISIBLE_MESSAGE_SQL_M,
+        visible_n = duplicate_suppression::visible_message_sql("n")
     )
 }
 
 fn single_conversation_projection_sql() -> String {
     let members = conversation_pinning::canonical_members_sql("?1");
     format!(
-        "WITH newest AS (SELECT ?1 AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms,COUNT(*) AS total FROM messages m WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')) \
+        "WITH newest AS (SELECT ?1 AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms,COUNT(*) AS total FROM messages m WHERE m.effective_conversation_id=?1 AND {visible_m}) \
          SELECT c.conversation_id,c.unread,\
          COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),\
          {},\
          c.sort_at_ms,\
-         (SELECT n.payload FROM messages n WHERE n.effective_conversation_id=?1 AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed') ORDER BY n.local_order DESC LIMIT 1),\
+         (SELECT n.payload FROM messages n WHERE n.effective_conversation_id=?1 AND n.sort_at_ms=c.sort_at_ms AND {visible_n} ORDER BY n.local_order DESC LIMIT 1),\
          rcs.rcs_encryption,rcs.rcs_history_gap,rcs.logical_revision,rcs.writer_device_id,{nickname} \
          FROM newest c \
          LEFT JOIN conversation_folders f ON f.conversation_id=({}) \
@@ -4680,7 +4685,9 @@ fn single_conversation_projection_sql() -> String {
          WHERE c.total>0",
         conversation_folders::effective_folder_sql("c.sort_at_ms"),
         conversation_folders::winner_sql("?1"),
-        nickname = conversation_nicknames::winner_sql("?1")
+        nickname = conversation_nicknames::winner_sql("?1"),
+        visible_m = duplicate_suppression::VISIBLE_MESSAGE_SQL_M,
+        visible_n = duplicate_suppression::visible_message_sql("n")
     )
 }
 
@@ -5005,6 +5012,13 @@ impl Client {
     /// Performs at most `budget` units of local conversation convergence work.
     pub fn converge_conversations(&self, budget: usize) -> Result<bool, Error> {
         let mut guard = self.lock()?;
+        // A settled store has nothing to converge; return without opening a write.
+        if get_meta(&guard.conn, "conversation_merge_rcs_repair_v1")?.as_deref() == Some("1")
+            && get_meta(&guard.conn, "conversation_merge_dirty")?.as_deref() == Some("0")
+            && !conversation_merge::has_work(&guard.conn)?
+        {
+            return Ok(false);
+        }
         if budget > 0 {
             set_meta(&guard.conn, "conversation_merge_dirty", "1")?;
         }
@@ -9230,7 +9244,8 @@ impl Client {
             |row| row.get(0),
         )?;
         let mut query = s.conn.prepare(&format!(
-            "WITH newest AS ({NEWEST_CONVERSATIONS_SQL}) SELECT c.conversation_id,c.unread FROM newest c ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed')) DESC,c.conversation_id DESC LIMIT ?1 OFFSET ?2"
+            "WITH newest AS ({NEWEST_CONVERSATIONS_SQL}) SELECT c.conversation_id,c.unread FROM newest c ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND {}) DESC,c.conversation_id DESC LIMIT ?1 OFFSET ?2",
+            duplicate_suppression::visible_message_sql("n")
         ))?;
         let rows = query
             .query_map(params![limit, offset], |r| {
@@ -9409,7 +9424,7 @@ impl Client {
         }
         let store = self.lock()?;
         let mut query = store.conn.prepare(
-            "SELECT m.payload,m.sort_at_ms,m.local_order,m.id,ma.position,ma.attachment_id FROM messages m JOIN message_attachments ma ON ma.message_id=m.id WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND (?2 IS NULL OR m.sort_at_ms < ?2 OR (m.sort_at_ms=?2 AND (m.local_order < ?3 OR (m.local_order=?3 AND (m.id < ?4 OR (m.id=?4 AND ma.position < ?5)))))) ORDER BY m.sort_at_ms DESC,m.local_order DESC,m.id DESC,ma.position DESC LIMIT ?6",
+            &format!("SELECT m.payload,m.sort_at_ms,m.local_order,m.id,ma.position,ma.attachment_id FROM messages m JOIN message_attachments ma ON ma.message_id=m.id WHERE m.effective_conversation_id=?1 AND {} AND (?2 IS NULL OR m.sort_at_ms < ?2 OR (m.sort_at_ms=?2 AND (m.local_order < ?3 OR (m.local_order=?3 AND (m.id < ?4 OR (m.id=?4 AND ma.position < ?5)))))) ORDER BY m.sort_at_ms DESC,m.local_order DESC,m.id DESC,ma.position DESC LIMIT ?6", duplicate_suppression::VISIBLE_MESSAGE_SQL_M),
         )?;
         let rows = query
             .query_map(
@@ -9650,11 +9665,13 @@ impl Client {
     pub fn unread_message_batches(&self) -> Result<Vec<Vec<MessageId>>, Error> {
         let store = self.lock()?;
         let sql = format!(
-            "SELECT msg.id FROM messages msg WHERE msg.seen=0 AND NOT EXISTS (SELECT 1 FROM conversation_folders f WHERE f.conversation_id=({}) AND ({})!='inbox') ORDER BY msg.local_order",
+            "SELECT msg.id FROM messages msg WHERE msg.seen=0 AND {} AND NOT EXISTS (SELECT 1 FROM conversation_folders f WHERE f.conversation_id=({}) AND ({})!='inbox') ORDER BY msg.local_order",
+            duplicate_suppression::not_suppressed_sql("msg.id"),
             conversation_folders::winner_sql("msg.effective_conversation_id"),
-            conversation_folders::effective_folder_sql(
-                "(SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=msg.effective_conversation_id)"
-            )
+            conversation_folders::effective_folder_sql(&format!(
+                "(SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=msg.effective_conversation_id AND {})",
+                duplicate_suppression::visible_message_sql("m")
+            ))
         );
         let mut query = store.conn.prepare_cached(&sql)?;
         let ids = query
@@ -9688,7 +9705,10 @@ impl Client {
             return Ok(Vec::new());
         };
         let mut query = store.conn.prepare(
-            "SELECT id FROM messages WHERE effective_conversation_id=?1 AND seen=0 AND (sort_at_ms<?2 OR (sort_at_ms=?2 AND local_order<=?3)) ORDER BY sort_at_ms,local_order",
+            &format!(
+                "SELECT id FROM messages WHERE effective_conversation_id=?1 AND seen=0 AND {} AND (sort_at_ms<?2 OR (sort_at_ms=?2 AND local_order<=?3)) ORDER BY sort_at_ms,local_order",
+                duplicate_suppression::not_suppressed_sql("messages.id")
+            ),
         )?;
         let ids = query
             .query_map(params![conversation, sort_at, local_order], |row| {
@@ -9737,16 +9757,17 @@ impl Client {
         let mut unread = Vec::with_capacity(message_ids.len());
         for &message_id in message_ids {
             if requested.insert(message_id) {
-                let seen = tx
+                let state = tx
                     .query_row(
-                        "SELECT seen FROM messages WHERE id=?",
+                        "SELECT m.seen, EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) FROM messages m WHERE m.id=?",
                         params![message_id.to_string()],
-                        |row| row.get::<_, bool>(0),
+                        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
                     )
                     .optional()?;
-                match seen {
-                    Some(false) => unread.push(message_id),
-                    None if strict => return Err(Error::NotFound),
+                match state {
+                    Some((false, false)) => unread.push(message_id),
+                    // A suppressed twin is not visible; its canonical message carries its read state.
+                    Some((_, true)) | None if strict => return Err(Error::NotFound),
                     _ => {}
                 }
             }
@@ -9778,7 +9799,10 @@ impl Client {
 
     pub fn unread_count(&self, conversation_id: ConversationId) -> Result<u64, Error> {
         let count: i64 = self.lock()?.conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE effective_conversation_id=? AND seen=0",
+            &format!(
+                "SELECT COUNT(*) FROM messages WHERE effective_conversation_id=? AND seen=0 AND {}",
+                duplicate_suppression::not_suppressed_sql("messages.id")
+            ),
             params![conversation_id.to_string()],
             |r| r.get(0),
         )?;
@@ -11218,7 +11242,7 @@ pub(crate) fn media_metadata_for(
     attachment_id: AttachmentId,
 ) -> Result<Option<MediaMetadata>, Error> {
     let row: Option<MediaMetaColumns> = conn.prepare_cached(
-        "SELECT width,height,duration_ms,thumbnail_attachment_id FROM message_media_meta WHERE message_id=? AND attachment_id=? AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=message_media_meta.message_id AND x.state='confirmed')",
+        &format!("SELECT width,height,duration_ms,thumbnail_attachment_id FROM message_media_meta WHERE message_id=? AND attachment_id=? AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=message_media_meta.message_id AND x.state='confirmed') AND {}", duplicate_suppression::not_suppressed_sql("message_media_meta.message_id")),
     )?.query_row(
         params![message_id.to_string(), attachment_id.to_string()],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -11430,22 +11454,22 @@ pub(crate) const MESSAGE_IDS_SELECT: &str = message_select!(
     "WHERE m.effective_conversation_id=?1 AND m.id IN (SELECT value FROM json_each(?2))"
 );
 const MESSAGE_FULL_SELECT: &str = message_select!(
-    "WHERE m.effective_conversation_id=? AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') ORDER BY m.sort_at_ms,m.local_order"
+    "WHERE m.effective_conversation_id=? AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) ORDER BY m.sort_at_ms,m.local_order"
 );
 const LATEST_MESSAGE_SELECT: &str = message_select!(
-    "WHERE m.effective_conversation_id=? AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') ORDER BY m.sort_at_ms DESC,m.local_order DESC LIMIT 1"
+    "WHERE m.effective_conversation_id=? AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) ORDER BY m.sort_at_ms DESC,m.local_order DESC LIMIT 1"
 );
 const MESSAGE_BY_ID_SELECT: &str = message_select!(
-    "WHERE m.id=? AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') LIMIT 1"
+    "WHERE m.id=? AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) LIMIT 1"
 );
 const MESSAGE_PAGE_SELECT: &str = message_select!(
-    "WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND (?2 IS NULL OR m.sort_at_ms < ?2 OR (m.sort_at_ms = ?2 AND m.local_order < ?3)) ORDER BY m.sort_at_ms DESC,m.local_order DESC LIMIT ?4"
+    "WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) AND (?2 IS NULL OR m.sort_at_ms < ?2 OR (m.sort_at_ms = ?2 AND m.local_order < ?3)) ORDER BY m.sort_at_ms DESC,m.local_order DESC LIMIT ?4"
 );
 const MESSAGE_SINCE_SELECT: &str = message_select!(
-    "WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND (m.sort_at_ms > ?2 OR (m.sort_at_ms = ?2 AND m.local_order >= ?3)) ORDER BY m.sort_at_ms,m.local_order"
+    "WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) AND (m.sort_at_ms > ?2 OR (m.sort_at_ms = ?2 AND m.local_order >= ?3)) ORDER BY m.sort_at_ms,m.local_order"
 );
 const MESSAGE_SINCE_BOUNDED_SELECT: &str = message_select!(
-    "WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND (m.sort_at_ms > ?2 OR (m.sort_at_ms = ?2 AND m.local_order >= ?3)) ORDER BY m.sort_at_ms,m.local_order LIMIT ?4"
+    "WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) AND (m.sort_at_ms > ?2 OR (m.sort_at_ms = ?2 AND m.local_order >= ?3)) ORDER BY m.sort_at_ms,m.local_order LIMIT ?4"
 );
 
 fn cancellation_state_code(state: SendCancellationState) -> &'static str {
@@ -13908,6 +13932,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
     install_conversation_query_indexes(conn)?;
     rcs_mapping::initialize_address_aliases(conn)?;
     conversation_merge::initialize_unresolved_counts(conn)?;
+    duplicate_suppression::initialize(conn)?;
     contact_resolution::install_dirty_triggers(conn)?;
     adopt_search_backfill_counter(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -13973,6 +13998,8 @@ fn install_conversation_query_indexes(conn: &Connection) -> Result<(), Error> {
            ON reaction_requests(conversation_id, requester_device_id, requested_at_ms DESC);
          CREATE INDEX IF NOT EXISTS addresses_by_conversation
            ON addresses(conversation_id);
+         CREATE INDEX IF NOT EXISTS mms_acquisitions_conversation_state
+           ON mms_acquisitions(conversation_id, state);
          CREATE INDEX IF NOT EXISTS conversation_counterpart_unresolved_conv_gen
            ON conversation_counterpart_messages(conversation_id, unresolved, generation);",
     )?;
@@ -16793,6 +16820,23 @@ enum Inserted {
     Conflict,
 }
 fn insert_message(conn: &Connection, message: &MessagePayload) -> Result<Inserted, Error> {
+    insert_message_inner(conn, message, true)
+}
+
+/// Inserts `message` without judging it as a duplicate yet. Use when its media bindings are
+/// written after the insert; those writes call `duplicate_suppression::invalidate_for_message`.
+fn insert_message_deferring_suppression(
+    conn: &Connection,
+    message: &MessagePayload,
+) -> Result<Inserted, Error> {
+    insert_message_inner(conn, message, false)
+}
+
+fn insert_message_inner(
+    conn: &Connection,
+    message: &MessagePayload,
+    suppress_now: bool,
+) -> Result<Inserted, Error> {
     let encoded = json(message)?;
     let id = message.record.message_id.to_string();
     let existing: Option<String> = conn
@@ -16870,6 +16914,9 @@ fn insert_message(conn: &Connection, message: &MessagePayload) -> Result<Inserte
                 reference.attachment_id.to_string()
             ])?;
         }
+    }
+    if suppress_now {
+        duplicate_suppression::on_message_inserted(conn, message)?;
     }
     let address = match message.direction {
         Direction::Incoming => message.sender_address.as_ref(),
@@ -17022,6 +17069,7 @@ fn record_seen(conn: &Connection, message_id: MessageId) -> Result<(), Error> {
         params![id],
     )?;
     conn.execute("UPDATE messages SET seen=1 WHERE id=?", params![id])?;
+    duplicate_suppression::cascade_seen(conn, message_id)?;
     Ok(())
 }
 
@@ -19162,7 +19210,7 @@ fn command_group_link_held(conn: &Connection, command_id: CommandId) -> Result<b
         return Ok(false);
     };
     let message: MessagePayload = decode(payload.as_bytes())?;
-    let conversation_id = message.record.conversation_id;
+    let conversation_id = conversation_merge::survivor(conn, message.record.conversation_id)?;
     group_metadata::link_held_elsewhere(
         conn,
         conversation_id,

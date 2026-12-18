@@ -68,7 +68,7 @@ pub(crate) fn pin_states_sql(count: usize) -> String {
         .map(|index| format!("(?{index})"))
         .collect::<Vec<_>>()
         .join(",");
-    let latest = "COALESCE((SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=ids.id),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=ids.id))";
+    let latest = "COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=ids.id AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id)),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=ids.id))";
     let members = canonical_members_sql("ids.id");
     format!(
         "WITH ids(id) AS (VALUES {values}) SELECT ids.id,COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),{} FROM ids LEFT JOIN conversation_folders f ON f.conversation_id=(SELECT f2.conversation_id FROM conversation_folders f2 WHERE f2.conversation_id IN ({members}) ORDER BY f2.logical_revision DESC,f2.writer_device_id DESC,f2.source_sequence DESC,f2.conversation_id DESC LIMIT 1)",
@@ -97,7 +97,7 @@ pub(crate) fn set_pinned_in(
     pinned: bool,
 ) -> Result<(), Error> {
     let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?1) OR EXISTS(SELECT 1 FROM network_conversations WHERE conversation_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM messages m WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id)) OR EXISTS(SELECT 1 FROM network_conversations WHERE conversation_id=?1)",
         [conversation_id.to_string()],
         |row| row.get(0),
     )?;

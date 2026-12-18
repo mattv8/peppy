@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{Client, ConversationId, Error, conversation_match};
 use rusqlite::params;
 
-const RECENT_SENDERS_SQL: &str = "SELECT json_extract(m.payload,'$.direction'),json_extract(m.payload,'$.sender_address') FROM messages m WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations c WHERE c.message_id=m.id AND c.state='confirmed') ORDER BY m.sort_at_ms DESC,m.local_order DESC LIMIT 200";
+const RECENT_SENDERS_SQL: &str = "SELECT json_extract(m.payload,'$.direction'),json_extract(m.payload,'$.sender_address') FROM messages m WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations c WHERE c.message_id=m.id AND c.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) ORDER BY m.sort_at_ms DESC,m.local_order DESC LIMIT 200";
 
 /// Current members and their recent incoming activity, retaining roster address spellings.
 #[derive(Clone, Debug, PartialEq, Eq)]

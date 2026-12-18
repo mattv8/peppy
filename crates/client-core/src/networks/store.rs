@@ -826,6 +826,7 @@ impl Client {
         let carrier = format!(
             "SELECT effective_conversation_id,MAX(sort_at_ms) FROM messages m WHERE effective_conversation_id IN ({list}) \
              AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') \
+             AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) \
              GROUP BY effective_conversation_id"
         );
         let network = format!(
