@@ -15,12 +15,25 @@ run = ->(workflow_path = workflow, scope_path = scope, gate_path = gate) { Open3
 _out, error, status = run.call
 abort(error) unless status.success?
 expected_errors = {
-  'missing-root-shard' => 'root integration shards must be exactly 1..4',
+  'missing-root-shard' => 'root integration shards must be exactly 1..8',
   'unrestricted-reuse' => 'reuse must run only on production push',
   'shared-nightly-concurrency' => 'nightly and dispatched runs must use their own concurrency groups',
   'shared-dispatch-concurrency' => 'nightly and dispatched runs must use their own concurrency groups',
   'root-excludes-shard' => 'root integration matrix must have only shard coverage',
-  'wrong-root-count' => 'root integration runner must use the literal four-way matrix',
+  'wrong-root-count' => 'root integration runner must use the literal eight-way matrix',
+  'root-count-suffix' => 'root integration runner must use the literal eight-way matrix',
+  'gate-evaluator-skipped' => 'gate evaluator must run and enforce its result',
+  'gate-evaluator-tolerated' => 'gate evaluator must run and enforce its result',
+  'preflight-evaluator-skipped' => 'preflight evaluator must run and enforce its result',
+  'preflight-evaluator-tolerated' => 'preflight evaluator must run and enforce its result',
+  'gate-job-tolerated' => 'gate evaluator must run and enforce its result',
+  'direct-missing-preflight' => 'integration shards must require the build and integration scope',
+  'direct-missing-result' => 'integration shards must require the build and integration scope',
+  'gate-missing-preflight' => 'gate must need every validation job exactly once',
+  'preflight-missing-job' => 'preflight needs are incorrect',
+  'direct-missing-cancelled' => 'integration must use !cancelled()',
+  'windows-scope-only' => 'desktop-windows must use !cancelled()',
+  'gate-narrowed' => 'main gate must not be narrowed',
   'literal-desktop-runner' => 'desktop runner must bind each matrix leg index and count',
   'duplicate-windows-leg' => 'Windows shards must cover four partitions',
   'duplicate-updater-windows' => 'full updater matrix must run once per desktop OS',
@@ -79,18 +92,31 @@ mutate = lambda do |name, workflow_change: nil, scope_change: nil, gate_change: 
     abort("topology mutation #{name} produced unexpected stderr: #{stderr}") unless stderr.include?(expected_errors.fetch(name))
   end
 end
-mutate.call('missing-root-shard', workflow_change: ->(text) { text.sub('shard: [1, 2, 3, 4]', 'shard: [1, 2, 3]') })
+mutate.call('missing-root-shard', workflow_change: ->(text) { text.sub('shard: [1, 2, 3, 4, 5, 6, 7, 8]', 'shard: [1, 2, 3, 4, 5, 6, 7]') })
 mutate.call('unrestricted-reuse', workflow_change: ->(text) { text.sub("if: github.event_name == 'push' && github.ref == 'refs/heads/production'", 'if: true') })
 mutate.call('shared-nightly-concurrency', workflow_change: ->(text) { text.sub("ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.ref) || github.ref }}", 'ci-${{ github.workflow }}-${{ github.ref }}') })
 mutate.call('shared-dispatch-concurrency', workflow_change: ->(text) { text.sub("ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.ref) || github.ref }}", "ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}") })
-mutate.call('root-excludes-shard', workflow_change: ->(text) { text.sub('shard: [1, 2, 3, 4]', "shard: [1, 2, 3, 4]\n        exclude:\n          - shard: 4") })
-mutate.call('wrong-root-count', workflow_change: ->(text) { text.sub('workspace ${{ matrix.shard }} 4', 'workspace ${{ matrix.shard }} 3') })
+mutate.call('root-excludes-shard', workflow_change: ->(text) { text.sub('shard: [1, 2, 3, 4, 5, 6, 7, 8]', "shard: [1, 2, 3, 4, 5, 6, 7, 8]\n        exclude:\n          - shard: 4") })
+mutate.call('wrong-root-count', workflow_change: ->(text) { text.sub('workspace ${{ matrix.shard }} 8', 'workspace ${{ matrix.shard }} 3') })
+mutate.call('root-count-suffix', workflow_change: ->(text) { text.sub('workspace ${{ matrix.shard }} 8', 'workspace ${{ matrix.shard }} 80') })
+mutate.call('gate-evaluator-skipped', workflow_change: ->(text) { text.sub("      - name: Evaluate CI gate\n", "      - name: Evaluate CI gate\n        if: false\n") })
+mutate.call('gate-evaluator-tolerated', workflow_change: ->(text) { text.sub("      - name: Evaluate CI gate\n", "      - name: Evaluate CI gate\n        continue-on-error: true\n") })
+mutate.call('preflight-evaluator-skipped', workflow_change: ->(text) { text.sub("      - name: Evaluate preflight gate\n", "      - name: Evaluate preflight gate\n        if: false\n") })
+mutate.call('preflight-evaluator-tolerated', workflow_change: ->(text) { text.sub("      - name: Evaluate preflight gate\n", "      - name: Evaluate preflight gate\n        continue-on-error: true\n") })
+mutate.call('gate-job-tolerated', workflow_change: ->(text) { text.sub("  gate:\n", "  gate:\n    continue-on-error: true\n") })
+mutate.call('direct-missing-preflight', workflow_change: ->(text) { text.sub('needs: [changes, integration-build, preflight]', 'needs: [changes, integration-build]') })
+mutate.call('direct-missing-result', workflow_change: ->(text) { text.sub("needs.preflight.result == 'success' && needs.integration-build.result", "needs.integration-build.result") })
+mutate.call('gate-missing-preflight', workflow_change: ->(text) { text.sub('container-image, development-artifacts, preflight]', 'container-image, development-artifacts]') })
+mutate.call('preflight-missing-job', workflow_change: ->(text) { text.sub('needs: [changes, version, source-audit, development-tools, frontend, rust]', 'needs: [changes, version, source-audit, development-tools, frontend]') })
+mutate.call('direct-missing-cancelled', workflow_change: ->(text) { text.sub('if: "!cancelled() && needs.preflight.result', 'if: "needs.preflight.result') })
+mutate.call('windows-scope-only', workflow_change: ->(text) { text.sub(%q(if: "!cancelled() && needs.desktop-windows-build.result == 'success' && needs.changes.outputs.desktop_windows == 'true'"), %q(if: needs.changes.outputs.desktop_windows == 'true')) })
+mutate.call('gate-narrowed', workflow_change: ->(text) { text.sub("      - name: Evaluate CI gate\n        env:\n", "      - name: Evaluate CI gate\n        env:\n          CI_GATE_JOBS: changes\n") })
 mutate.call('literal-desktop-runner', workflow_change: ->(text) { text.sub('desktop ${{ matrix.index }} ${{ matrix.count }}', 'desktop 1 4') })
 mutate.call('duplicate-windows-leg', workflow_change: ->(text) { text.sub('index: [1, 2, 3, 4]', 'index: [1, 2, 3, 3]') })
 mutate.call('duplicate-updater-windows', scope_change: ->(text) { text.sub("DESKTOP_OS_MATRIX='[\"ubuntu-24.04\",\"macos-15\",\"windows-2025\"]'", "DESKTOP_OS_MATRIX='[\"ubuntu-24.04\",\"macos-15\",\"windows-2025\",\"windows-2025\"]'") })
 mutate.call('missing-gate-need', workflow_change: ->(text) { text.sub(', frontend, desktop', ', desktop') })
 mutate.call('timing-report-before-gate', workflow_change: ->(text) { text.sub("  timing-report:\n    needs: [gate]", "  timing-report:\n    needs: [changes]") })
-mutate.call('missing-gate-env', workflow_change: ->(text) { text.sub("          FRONTEND_RESULT: ${{ needs.frontend.result }}\n", '') })
+mutate.call('missing-gate-env', workflow_change: ->(text) { text.sub("          FRONTEND_RESULT: ${{ needs.frontend.result }}\n          FRONTEND_REQUIRED: ${{ needs.changes.outputs.desktop }}\n          DESKTOP_RESULT:", "          FRONTEND_REQUIRED: ${{ needs.changes.outputs.desktop }}\n          DESKTOP_RESULT:") })
 mutate.call('missing-gate-job', gate_change: ->(text) { text.sub(' frontend', '') })
 mutate.call('frontend-overwrite', workflow_change: ->(text) { text.sub("          overwrite: true\n", '') })
 mutate.call('missing-shuffle', workflow_change: ->(text) { text.sub('--sequence.shuffle', '--sequence.concurrent') })

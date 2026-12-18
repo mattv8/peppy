@@ -3,6 +3,7 @@
 set -Eeuo pipefail
 
 unset GITHUB_STEP_SUMMARY
+unset CI_GATE_JOBS
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCOPE="$SCRIPT_DIR/ci-scope.sh"
@@ -23,6 +24,20 @@ expect_output() {
 expect_failure() {
   if "$@"; then
     echo "expected command to fail: $*" >&2
+    exit 1
+  fi
+}
+
+expect_failure_message() {
+  local expected="$1"
+  shift
+  if "$@" 2>"$temp_dir/stderr"; then
+    echo "expected command to fail: $*" >&2
+    exit 1
+  fi
+  if ! grep -Fq "$expected" "$temp_dir/stderr"; then
+    echo "missing error: $expected" >&2
+    cat "$temp_dir/stderr" >&2
     exit 1
   fi
 }
@@ -224,6 +239,7 @@ expect_output "$temp_dir/build" 'development_artifacts=true'
 expect_failure env GITHUB_OUTPUT="$temp_dir/invalid" FILTER_RUST_SHARED=invalid "$SCOPE"
 
 gate_env=(
+  PREFLIGHT_RESULT=success PREFLIGHT_REQUIRED=true
   CHANGES_RESULT=success CHANGES_REQUIRED=true
   SOURCE_AUDIT_RESULT=success SOURCE_AUDIT_REQUIRED=true
   WORKFLOW_SECURITY_RESULT=success WORKFLOW_SECURITY_REQUIRED=true
@@ -247,6 +263,19 @@ gate_env=(
   CONTAINER_IMAGE_RESULT=success CONTAINER_IMAGE_REQUIRED=true
   DEVELOPMENT_ARTIFACTS_RESULT=success DEVELOPMENT_ARTIFACTS_REQUIRED=true
 )
+
+env CI_GATE_JOBS='changes rust' CHANGES_RESULT=success CHANGES_REQUIRED=true RUST_RESULT=success RUST_REQUIRED=true /bin/bash "$GATE"
+expect_failure env CI_GATE_JOBS='changes rust' CHANGES_RESULT=success CHANGES_REQUIRED=true RUST_RESULT=failure RUST_REQUIRED=true /bin/bash "$GATE"
+env CI_GATE_JOBS=changes CHANGES_RESULT=success CHANGES_REQUIRED=true RUST_RESULT=failure /bin/bash "$GATE"
+expect_failure_message 'unknown CI gate job: unknown' env "${gate_env[@]}" CI_GATE_JOBS=unknown /bin/bash "$GATE"
+expect_failure_message 'duplicate CI gate job: changes' env CHANGES_RESULT=success CHANGES_REQUIRED=true CI_GATE_JOBS='changes changes' /bin/bash "$GATE"
+expect_failure_message 'CI gate job list must not be empty' env "${gate_env[@]}" CI_GATE_JOBS='   ' /bin/bash "$GATE"
+expect_failure_message 'unknown CI gate job: bogus' env CHANGES_RESULT=success CHANGES_REQUIRED=true CI_GATE_JOBS=$'changes\nbogus' /bin/bash "$GATE"
+expect_failure_message 'version returned failure' env CHANGES_RESULT=success CHANGES_REQUIRED=true RUST_RESULT=success RUST_REQUIRED=true VERSION_RESULT=failure VERSION_REQUIRED=true CI_GATE_JOBS=$'changes\trust\nversion' /bin/bash "$GATE"
+subset_summary="$temp_dir/subset-summary"
+env CI_GATE_JOBS=changes CHANGES_RESULT=success CHANGES_REQUIRED=true GITHUB_STEP_SUMMARY="$subset_summary" /bin/bash "$GATE"
+expect_output "$subset_summary" '| changes | true | success |'
+[[ $(wc -l < "$subset_summary") -eq 3 ]]
 
 env "${gate_env[@]}" "$GATE"
 env "${gate_env[@]}" RUST_RESULT=skipped RUST_REQUIRED=false "$GATE"

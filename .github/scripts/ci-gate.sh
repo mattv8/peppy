@@ -4,8 +4,35 @@ set -Eeuo pipefail
 
 JOBS=(
   changes source-audit workflow-security version release-tooling release-macos-tooling development-tools rust integration-build integration frontend desktop desktop-windows-build desktop-windows-check desktop-windows desktop-updater android
-  google-messages-go connector-bridge swift-bindings container-image development-artifacts
+  google-messages-go connector-bridge swift-bindings container-image development-artifacts preflight
 )
+
+EVALUATED_JOBS=("${JOBS[@]}")
+if [ -n "${CI_GATE_JOBS:-}" ]; then
+  if [[ ! "$CI_GATE_JOBS" =~ [^[:space:]] ]]; then
+    echo "CI gate job list must not be empty" >&2
+    exit 1
+  fi
+  EVALUATED_JOBS=()
+  requested_words="$(printf '%s' "$CI_GATE_JOBS" | tr '[:space:]' ' ')"
+  read -r -a requested_jobs <<< "$requested_words"
+  seen_jobs=' '
+  for requested in "${requested_jobs[@]}"; do
+    known=false
+    for job in "${JOBS[@]}"; do
+      [ "$requested" != "$job" ] || known=true
+    done
+    if [ "$known" != true ]; then
+      echo "unknown CI gate job: $requested" >&2
+      exit 1
+    fi
+    case "$seen_jobs" in
+      *" $requested "*) echo "duplicate CI gate job: $requested" >&2; exit 1 ;;
+    esac
+    seen_jobs="$seen_jobs$requested "
+    EVALUATED_JOBS+=("$requested")
+  done
+fi
 
 prefix_for() {
   printf '%s\n' "$1" | tr '[:lower:]-' '[:upper:]_'
@@ -55,7 +82,7 @@ write_summary() {
     fi
     printf '| job | required | result |\n'
     printf '| --- | --- | --- |\n'
-    for job in "${JOBS[@]}"; do
+    for job in "${EVALUATED_JOBS[@]}"; do
       prefix="$(prefix_for "$job")"
       result_var="${prefix}_RESULT"
       required_var="${prefix}_REQUIRED"
@@ -107,10 +134,10 @@ validate_job_result() {
 
 write_summary
 
-for job in "${JOBS[@]}"; do
+for job in "${EVALUATED_JOBS[@]}"; do
   validate_job_inputs "$job"
 done
 
-for job in "${JOBS[@]}"; do
+for job in "${EVALUATED_JOBS[@]}"; do
   validate_job_result "$job"
 done
