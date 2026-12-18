@@ -35,7 +35,7 @@ expected_errors = {
   'windows-scope-only' => 'desktop-windows must use !cancelled()',
   'gate-narrowed' => 'main gate must not be narrowed',
   'literal-desktop-runner' => 'desktop runner must bind each matrix leg index and count',
-  'duplicate-windows-leg' => 'Windows shards must cover four partitions',
+  'duplicate-windows-leg' => 'Windows shards must cover eight partitions',
   'duplicate-updater-windows' => 'full updater matrix must run once per desktop OS',
   'missing-gate-need' => 'gate must need every validation job exactly once',
   'timing-report-before-gate' => 'timing-report must follow gate',
@@ -112,7 +112,7 @@ mutate.call('direct-missing-cancelled', workflow_change: ->(text) { text.sub('if
 mutate.call('windows-scope-only', workflow_change: ->(text) { text.sub(%q(if: "!cancelled() && needs.desktop-windows-build.result == 'success' && needs.changes.outputs.desktop_windows == 'true'"), %q(if: needs.changes.outputs.desktop_windows == 'true')) })
 mutate.call('gate-narrowed', workflow_change: ->(text) { text.sub("      - name: Evaluate CI gate\n        env:\n", "      - name: Evaluate CI gate\n        env:\n          CI_GATE_JOBS: changes\n") })
 mutate.call('literal-desktop-runner', workflow_change: ->(text) { text.sub('desktop ${{ matrix.index }} ${{ matrix.count }}', 'desktop 1 4') })
-mutate.call('duplicate-windows-leg', workflow_change: ->(text) { text.sub('index: [1, 2, 3, 4]', 'index: [1, 2, 3, 3]') })
+mutate.call('duplicate-windows-leg', workflow_change: ->(text) { text.sub('index: [1, 2, 3, 4, 5, 6, 7, 8]', 'index: [1, 2, 3, 4, 5, 6, 7, 7]') })
 mutate.call('duplicate-updater-windows', scope_change: ->(text) { text.sub("DESKTOP_OS_MATRIX='[\"ubuntu-24.04\",\"macos-15\",\"windows-2025\"]'", "DESKTOP_OS_MATRIX='[\"ubuntu-24.04\",\"macos-15\",\"windows-2025\",\"windows-2025\"]'") })
 mutate.call('missing-gate-need', workflow_change: ->(text) { text.sub(', frontend, desktop', ', desktop') })
 mutate.call('timing-report-before-gate', workflow_change: ->(text) { text.sub("  timing-report:\n    needs: [gate]", "  timing-report:\n    needs: [changes]") })
@@ -142,7 +142,7 @@ mutate.call('windows-archive-env', workflow_change: ->(text) { text.sub("       
 mutate.call('windows-shard-cache', workflow_change: ->(text) { text.sub("      - name: Run Windows desktop tests\n", "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0\n      - name: Run Windows desktop tests\n") })
 mutate.call('windows-build-overwrite', workflow_change: ->(text) { text.sub("          name: desktop-tests-windows-${{ github.sha }}\n          path: ${{ runner.temp }}/desktop-tests.tar.zst\n          retention-days: 1\n          overwrite: true", "          name: desktop-tests-windows-${{ github.sha }}\n          path: ${{ runner.temp }}/desktop-tests.tar.zst\n          retention-days: 1\n          overwrite: false") })
 mutate.call('windows-build-cache-key', workflow_change: ->(text) { text.sub('shared-key: windows-2025-desktop', 'shared-key: wrong') })
-mutate.call('windows-shard-count', workflow_change: ->(text) { text.sub('desktop ${{ matrix.index }} 4', 'desktop ${{ matrix.index }} 3') })
+mutate.call('windows-shard-count', workflow_change: ->(text) { text.sub('desktop ${{ matrix.index }} 8', 'desktop ${{ matrix.index }} 7') })
 mutate.call('desktop-deny-all-platforms', workflow_change: ->(text) { text.sub("      - if: runner.os == 'Linux'\n        run: cargo install cargo-deny", "      - run: cargo install cargo-deny") })
 mutate.call('missing-windows-script-test', workflow_change: ->(text) { text.sub('tests/dev/windows-desktop.Tests.ps1', 'tests/dev/missing.Tests.ps1') })
 mutate.call('missing-windows-expiry-diagnostic', workflow_change: ->(text) { text.sub('Desktop test archive unavailable; it expires after one day. Re-run all jobs.', 'Archive unavailable.') })
