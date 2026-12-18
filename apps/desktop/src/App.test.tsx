@@ -6659,8 +6659,23 @@ describe("gateway routes", () => {
 
   it("keeps an unsupported iPhone route visible but disabled", async () => {
     host.gateways = [{ ...SMS_ONLY, name: "My iPhone", availability: "unsupported_platform" }];
+    host.drafts.set("aurora", storedDraft({ simId: SMS_ONLY.simId }));
     render(<App />);
-    fireEvent.click(await screen.findByRole("combobox", { name: "Phone" }));
+    await screen.findByDisplayValue("MMS reply");
+    const selector = document.getElementById("gateway-selector");
+    expect(selector).toHaveAttribute("data-route-mode", "static");
+    expect(selector?.querySelector('[data-route-badge="device"]')).toHaveTextContent("My iPhone");
+    expect(selector?.querySelector('[data-route-badge="status"]')).toHaveTextContent("Can't send SMS");
+    expect(screen.queryByRole("combobox", { name: "Phone" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(document.getElementById("composer-inline-status")).toHaveTextContent("Can't send SMS through Peppy on this iPhone");
+
+    cleanup();
+    host.gateways = [...host.gateways, { ...SMS_ONLY, id: "android", name: "Android" }];
+    render(<App />);
+    const trigger = await screen.findByRole("combobox", { name: "Phone" });
+    expect(document.getElementById("gateway-selector")).toHaveAttribute("data-route-mode", "picker");
+    fireEvent.click(trigger);
     const option = await screen.findByRole("option", { name: /My iPhone/, hidden: true });
     expect(option).toHaveAttribute("aria-disabled", "true");
     expect(option).toHaveAttribute("data-gateway-availability", "unsupported_platform");
@@ -6688,13 +6703,93 @@ describe("gateway routes", () => {
   it("does not create an empty draft when an implicit route is reselected", async () => {
     host.gateways = [SMS_ONLY];
     render(<App />);
-    await screen.findByRole("combobox", { name: "Phone" });
-
-    await chooseGateway(SMS_ONLY);
+    await screen.findByText("Hello from Aurora");
+    expect(document.getElementById("gateway-selector")).toHaveAttribute("data-route-mode", "static");
+    expect(screen.queryByRole("combobox", { name: "Phone" })).not.toBeInTheDocument();
     await act(async () => {});
 
     expect(bridge.save_draft).not.toHaveBeenCalled();
     expect(host.drafts.get("aurora")).toBeUndefined();
+  });
+
+  it("shows a single phone and status as static badges", async () => {
+    host.gateways = [SMS_ONLY];
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    const selector = document.getElementById("gateway-selector");
+    expect(selector).toHaveAttribute("data-route-mode", "static");
+    expect(selector?.querySelector('[data-route-badge="device"]')).toHaveTextContent(SMS_ONLY.name);
+    expect(selector?.querySelector('[data-route-badge="status"]')).toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "Phone" })).not.toBeInTheDocument();
+  });
+
+  it("hides the device in a single phone dual-SIM trigger but shows full options", async () => {
+    host.gateways = [SMS_ONLY, MMS_SIM];
+    host.drafts.set("aurora", storedDraft({ simId: SMS_ONLY.simId }));
+    render(<App />);
+    const trigger = await screen.findByRole("combobox", { name: "Phone" });
+    expect(document.getElementById("gateway-selector")).toHaveAttribute("data-route-mode", "picker");
+    expect(trigger.querySelector('[data-route-badge="device"]')).not.toBeInTheDocument();
+    expect(trigger.querySelector('[data-route-hidden="device"].sr-only')).toHaveTextContent(SMS_ONLY.name);
+    expect(trigger.querySelector('[data-route-badge="sim"]')).toHaveTextContent("SIM 1");
+    expect(trigger.querySelector('[data-route-badge="status"]')).toBeInTheDocument();
+    fireEvent.click(trigger);
+    const options = await screen.findAllByRole("option");
+    expect(options).toHaveLength(2);
+    expect(options[0].querySelector('[data-route-badge="device"]')).toHaveTextContent(SMS_ONLY.name);
+    expect(options[1]).toHaveTextContent("SIM 2");
+  });
+
+  it("shows two badges and switches between two phones", async () => {
+    const backup = { ...SMS_ONLY, id: "backup", name: "Backup phone" };
+    host.gateways = [SMS_ONLY, backup];
+    host.drafts.set("aurora", storedDraft({ simId: SMS_ONLY.simId }));
+    render(<App />);
+    const trigger = await screen.findByRole("combobox", { name: "Phone" });
+    expect(document.getElementById("gateway-selector")).toHaveAttribute("data-route-mode", "picker");
+    expect(trigger.querySelectorAll("[data-route-badge]")).toHaveLength(2);
+    expect(trigger.querySelector('[data-route-badge="device"]')).toHaveTextContent(SMS_ONLY.name);
+    expect(trigger.querySelector('[data-route-badge="status"]')).toBeInTheDocument();
+    await chooseGateway(backup);
+    await waitFor(() => expect(host.drafts.get("aurora")?.gatewayId).toBe(backup.id));
+  });
+
+  it("hides simulated text in a multi-phone dual-SIM trigger but not its option", async () => {
+    const simulated = { ...SMS_ONLY, simulated: true };
+    host.gateways = [simulated, MMS_SIM, { ...SMS_ONLY, id: "backup", name: "Backup phone" }];
+    host.drafts.set("aurora", storedDraft({ simId: SMS_ONLY.simId }));
+    render(<App />);
+    const trigger = await screen.findByRole("combobox", { name: "Phone" });
+    expect(document.getElementById("gateway-selector")).toHaveAttribute("data-route-mode", "picker");
+    expect(trigger.querySelectorAll("[data-route-badge]")).toHaveLength(3);
+    for (const badge of ["device", "sim", "status"]) expect(trigger.querySelector(`[data-route-badge="${badge}"]`)).toBeInTheDocument();
+    expect(trigger.querySelector('[data-route-hidden="simulated"].sr-only')).toHaveTextContent("Simulated");
+    fireEvent.click(trigger);
+    const option = (await screen.findAllByRole("option")).find((item) => item.getAttribute("data-gateway-choice") === routeValue(simulated));
+    expect(option?.querySelector('[data-route-badge="simulated"]')).toHaveTextContent("Simulated");
+  });
+
+  it("shows no phone and its inline status without a picker", async () => {
+    host.gateways = [];
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    const selector = document.getElementById("gateway-selector");
+    expect(selector).toHaveAttribute("data-route-mode", "static");
+    expect(selector).toHaveAttribute("data-route-empty", "true");
+    expect(selector).toHaveTextContent("No phone");
+    expect(document.getElementById("composer-inline-status")).not.toBeEmptyDOMElement();
+    expect(screen.queryByRole("combobox", { name: "Phone" })).not.toBeInTheDocument();
+  });
+
+  it("surfaces a single setting-up phone's refusal without a picker", async () => {
+    host.gateways = [{ ...SMS_ONLY, availability: "setting_up", settingUp: true }];
+    host.drafts.set("aurora", storedDraft({ simId: SMS_ONLY.simId }));
+    render(<App />);
+    await screen.findByDisplayValue("MMS reply");
+    expect(document.getElementById("gateway-selector")).toHaveAttribute("data-route-mode", "static");
+    expect(screen.queryByRole("combobox", { name: "Phone" })).not.toBeInTheDocument();
+    expect(document.getElementById("composer-inline-status")).toHaveTextContent(/setting up/i);
+    expect(document.getElementById("gateway-presence-hint")).toHaveTextContent(/setting up/i);
   });
 
 });
