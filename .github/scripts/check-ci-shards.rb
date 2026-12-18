@@ -172,7 +172,7 @@ windows = jobs.fetch('desktop-windows')
 fail!('Windows build scope and dependencies are incorrect') unless windows_build['needs'].sort == %w[changes frontend preflight] && windows_build['if'] == "!cancelled() && needs.preflight.result == 'success' && needs.frontend.result == 'success' && needs.changes.outputs.desktop_windows == 'true'" && windows_build['runs-on'] == 'windows-2025' && windows_build['timeout-minutes'] == 60
 fail!('Windows check scope and dependencies are incorrect') unless windows_check['needs'].sort == %w[changes frontend preflight] && windows_check['if'] == "!cancelled() && needs.preflight.result == 'success' && needs.frontend.result == 'success' && needs.changes.outputs.desktop_windows == 'true'" && windows_check['runs-on'] == 'windows-2025' && windows_check['timeout-minutes'] == 60
 fail!('Windows shard scope and dependencies are incorrect') unless windows['needs'].sort == %w[changes desktop-windows-build] && windows['if'] == "!cancelled() && needs.desktop-windows-build.result == 'success' && needs.changes.outputs.desktop_windows == 'true'" && windows['runs-on'] == 'windows-2025' && windows['timeout-minutes'] == 60
-fail!('Windows shards must cover four partitions') unless windows.dig('strategy', 'fail-fast') == false && windows.dig('strategy', 'matrix') == { 'index' => [1, 2, 3, 4] }
+fail!('Windows shards must cover eight partitions') unless windows.dig('strategy', 'fail-fast') == false && windows.dig('strategy', 'matrix') == { 'index' => [1, 2, 3, 4, 5, 6, 7, 8] }
 windows_build_steps = windows_build.fetch('steps')
 windows_steps = windows.fetch('steps')
 dist_index = windows_build_steps.index { |step| step['uses']&.start_with?('actions/download-artifact@') }
@@ -195,7 +195,7 @@ windows_download = windows_steps.find { |step| step['uses']&.start_with?('action
 fail!('Windows shards must download their SHA-bound archive') unless windows_download&.dig('with', 'name') == 'desktop-tests-windows-${{ github.sha }}' && windows_download.dig('with', 'path') == '${{ runner.temp }}'
 fail!('Windows shards must report archive download failure') unless windows_download['id'] == 'desktop_archive' && windows_steps.any? { |step| step['if'] == "failure() && steps.desktop_archive.outcome == 'failure'" && step.fetch('run', '').include?('Desktop test archive unavailable; it expires after one day. Re-run all jobs.') }
 windows_run = windows_steps.find { |step| step['run']&.include?('run-rust-test-shard.sh desktop') }
-fail!('Windows shards must run archive partitions') unless windows_run&.fetch('run') == 'bash .github/scripts/run-rust-test-shard.sh desktop ${{ matrix.index }} 4' && windows_run.dig('env', 'PEPPY_NEXTEST_ARCHIVE') == '${{ runner.temp }}/desktop-tests.tar.zst'
+fail!('Windows shards must run archive partitions') unless windows_run&.fetch('run') == 'bash .github/scripts/run-rust-test-shard.sh desktop ${{ matrix.index }} 8' && windows_run.dig('env', 'PEPPY_NEXTEST_ARCHIVE') == '${{ runner.temp }}/desktop-tests.tar.zst'
 fail!('Windows loader diagnostics must remain available') unless windows_steps.any? { |step| step['name'] == 'Diagnose Windows loader failure' && step['if'] == 'failure()' && step.fetch('run').include?("peppy_desktop_lib-*.exe") }
 %w[desktop-windows-build desktop-windows].each do |name|
   installer = jobs.fetch(name).fetch('steps').find { |step| step['name'] == 'Install cargo-nextest on Windows' }
