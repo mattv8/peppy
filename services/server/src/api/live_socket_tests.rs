@@ -2632,6 +2632,11 @@ async fn commit_forwarded_after_scaled_lease_expiry_is_inert_and_rejected() {
         exact_and_expired.1,
         "late COMMIT restored already-expired authority"
     );
+    bounded(server.state.live_ticket_work.wait_until_idle()).await;
+    sqlx::query("SELECT 1")
+        .execute(&server.state.db)
+        .await
+        .expect("proxy-backed pool must be warm before bounded revalidation");
 
     let role: String = sqlx::query_scalar(&format!(
         "SELECT role FROM {}.devices WHERE vault_id=$1 AND device_id=$2",
@@ -2658,7 +2663,7 @@ async fn commit_forwarded_after_scaled_lease_expiry_is_inert_and_rejected() {
             identity,
             false,
             TicketRevalidationSignals {
-                deadline: OperationDeadline::after(Duration::from_secs(1)),
+                deadline: OperationDeadline::after(LIVE_TICKET_OPERATION_BUDGET),
                 cancellation: None,
                 readiness: &mut readiness,
                 shutdown: &mut shutdown,
