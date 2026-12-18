@@ -886,7 +886,7 @@ fn roster_candidates(conn: &Connection) -> Result<Vec<Candidate>, Error> {
         .collect::<Result<_, _>>()?;
     let mut rosters: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for row in conn
-        .prepare("SELECT conversation_id,canonical_address FROM conversation_group_members")?
+        .prepare("SELECT conversation_id,canonical_address FROM conversation_group_members WHERE NOT EXISTS(SELECT 1 FROM conversation_merges cm WHERE cm.source_id=conversation_group_members.conversation_id)")?
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
@@ -898,7 +898,7 @@ fn roster_candidates(conn: &Connection) -> Result<Vec<Candidate>, Error> {
     let region = conversation_match::identity_region(conn)?;
     let mut own_cache = OwnAddressCache::new();
     let mut newest = conn.prepare(
-        "SELECT conversation_id,payload FROM (SELECT conversation_id,payload,ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY sort_at_ms DESC,local_order DESC) AS newest FROM messages) WHERE newest=1",
+        "SELECT conversation_id,payload FROM (SELECT conversation_id,payload,ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY sort_at_ms DESC,local_order DESC) AS newest FROM messages) WHERE newest=1 AND NOT EXISTS(SELECT 1 FROM conversation_merges cm WHERE cm.source_id=conversation_id)",
     )?;
     for row in newest.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -955,6 +955,7 @@ fn first_eligible(
         let conversation_id = crate::parse::<ConversationId>(&candidate.conversation_id)?;
         let blocked: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM rcs_group_mapping WHERE conversation_id=?1)
+                OR EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=?1)
                 OR EXISTS(SELECT 1 FROM rcs_conversation_mappings WHERE peppy_conversation_id=?1)
                 OR EXISTS(SELECT 1 FROM metadata WHERE k=?2)
                 OR EXISTS(SELECT 1 FROM rcs_group_create_ledger WHERE conversation_id=?1 AND state IN ('begun','pending','unknown'))",
@@ -1001,14 +1002,28 @@ pub(crate) fn receivable_mapping(
     Ok(group_mapping(conn, conversation_id)?.filter(|mapping| mapping.state.receives()))
 }
 
+fn is_merge_source(conn: &Connection, conversation_id: ConversationId) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=?1)",
+        [conversation_id.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
 /// Receivable group conversations whose current roster equals `participants` exactly.
 pub(crate) fn receivable_conversations_for_roster(
     conn: &Connection,
     participants: &BTreeSet<String>,
 ) -> Result<Vec<ConversationId>, Error> {
-    let mut statement = conn.prepare(
-        "SELECT g.conversation_id, m.canonical_address FROM rcs_group_mapping g LEFT JOIN conversation_group_members m ON m.conversation_id=g.conversation_id WHERE g.state IN ('live','paused','proving') ORDER BY g.conversation_id, m.canonical_address",
-    )?;
+    let has_merges = conversation_match::table_exists(conn, "conversation_merges")?;
+    let merged_filter = if has_merges {
+        "AND NOT EXISTS(SELECT 1 FROM conversation_merges cm WHERE cm.source_id=g.conversation_id)"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare(&format!(
+        "SELECT g.conversation_id, m.canonical_address FROM rcs_group_mapping g LEFT JOIN conversation_group_members m ON m.conversation_id=g.conversation_id WHERE g.state IN ('live','paused','proving') {merged_filter} ORDER BY g.conversation_id, m.canonical_address",
+    ))?;
     let mut rows = statement.query([])?;
     let mut matches = Vec::new();
     let mut current: Option<(String, ConversationId, BTreeSet<String>, bool)> = None;
@@ -1025,6 +1040,9 @@ pub(crate) fn receivable_conversations_for_roster(
             }
             let conversation_id: ConversationId = crate::parse(&id).map_err(|_| Error::Database)?;
             let canonical = conversation_id.to_string() == id;
+            if !canonical && has_merges && is_merge_source(conn, conversation_id)? {
+                continue;
+            }
             let members = if canonical {
                 BTreeSet::new()
             } else {
@@ -1074,6 +1092,37 @@ mod roster_query_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn noncanonical_mapping_of_a_merged_source_is_excluded() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::RCS_GROUP_MIGRATION_53).unwrap();
+        conn.execute_batch("CREATE TABLE conversation_merges(source_id TEXT, target_id TEXT)")
+            .unwrap();
+        let id: ConversationId = crate::parse("abcdefab-cdef-4abc-8def-abcdefabcdef").unwrap();
+        let canonical = id.to_string();
+        let noncanonical = canonical.to_uppercase();
+        conn.execute(
+            "INSERT INTO rcs_group_mapping VALUES (?, 'google', ?, 'live', 0, '', 0, '', 0, 0)",
+            params![noncanonical, DeviceId::new().to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_group_members VALUES (?, '+15550000001'), (?, '+15550000002')",
+            params![canonical, noncanonical],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_merges VALUES (?, ?)",
+            params![canonical, ConversationId::new().to_string()],
+        )
+        .unwrap();
+        let participants = ["+15550000001".to_owned()].into_iter().collect();
+        assert_eq!(
+            receivable_conversations_for_roster(&conn, &participants).unwrap(),
+            Vec::<ConversationId>::new()
+        );
     }
 
     #[test]

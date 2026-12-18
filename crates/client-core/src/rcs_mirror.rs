@@ -58,19 +58,39 @@ fn valid_mirror_id(id: &[u8]) -> bool {
 /// that field yields `None`; what follows the field is not read.
 fn field(mut message: &[u8], number: u64) -> Option<&[u8]> {
     while !message.is_empty() {
-        let key = varint(&mut message)?;
-        if key & 7 != LENGTH_DELIMITED || key >> 3 == 0 {
+        let Ok(key) = u32::try_from(varint(&mut message)?) else {
+            return None;
+        };
+        let wire_type = u64::from(key & 7);
+        let field_number = u64::from(key >> 3);
+        if field_number == 0 {
             return None;
         }
-        let length = usize::try_from(varint(&mut message)?).ok()?;
-        if length > message.len() {
+        match wire_type {
+            0 => {
+                varint(&mut message)?;
+            }
+            1 | 5 => {
+                let size = if wire_type == 1 { 8 } else { 4 };
+                message = message.get(size..)?;
+            }
+            LENGTH_DELIMITED => {
+                let length = usize::try_from(varint(&mut message)?).ok()?;
+                if length > message.len() {
+                    return None;
+                }
+                let (value, rest) = message.split_at(length);
+                if field_number == number {
+                    return Some(value);
+                }
+                message = rest;
+                continue;
+            }
+            _ => return None,
+        }
+        if field_number == number {
             return None;
         }
-        let (value, rest) = message.split_at(length);
-        if key >> 3 == number {
-            return Some(value);
-        }
-        message = rest;
     }
     None
 }
@@ -238,6 +258,30 @@ pub(crate) fn message(conn: &Connection, key: MirrorKey<'_>) -> Result<Option<Me
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn skips_supported_wire_types_and_rejects_bad_fields() {
+        for prefix in [
+            &[0x08, 0x96, 0x01][..],
+            &[0x0d, 0, 0, 0, 0][..],
+            &[0x09, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        ] {
+            let mut message = prefix.to_vec();
+            message.extend_from_slice(&[0x2a, 1, b'x']);
+            assert_eq!(super::field(&message, 5), Some(&b"x"[..]));
+        }
+        assert_eq!(super::field(&[0x28, 1], 5), None);
+        assert_eq!(super::field(&[0x0d, 0, 0, 0], 5), None);
+        assert_eq!(super::field(&[0x09, 0, 0, 0, 0, 0, 0, 0], 5), None);
+        assert_eq!(super::field(&[0x1a, 3, 0x0a, 1, b'x'], 2), None);
+    }
+
+    #[test]
+    fn a_key_beyond_the_32_bit_tag_space_ends_the_scan() {
+        // Varint for 2^32 + (5 << 3 | 2): a field number above the 29-bit protobuf limit.
+        let mut message = vec![0xaa, 0x80, 0x80, 0x80, 0x10];
+        message.extend_from_slice(&[0x2a, 1, b'x']);
+        assert_eq!(super::field(&message, 5), None);
+    }
     use super::*;
 
     fn length_delimited(number: u8, value: &[u8]) -> Vec<u8> {
@@ -298,6 +342,33 @@ pub(crate) mod tests {
             mirrored_message_id(&transaction_id).as_deref(),
             Some(id.as_str())
         );
+    }
+
+    #[test]
+    fn nested_mirror_fields_skip_non_length_delimited_values() {
+        let mut inner = vec![0x08, 0x96, 0x01, 0x1d, 0, 0, 0, 0, 0x21];
+        inner.extend([0; 8]);
+        inner.extend(length_delimited(5, b"message-id"));
+        let identity = length_delimited(2, &inner);
+        let mut envelope = length_delimited(1, GOOGLE_MESSAGES_PACKAGE.as_bytes());
+        envelope.extend(length_delimited(2, &identity));
+        let transaction_id = format!(
+            "proto:{}",
+            base64::engine::general_purpose::STANDARD.encode(length_delimited(1, &envelope))
+        );
+        assert_eq!(
+            mirrored_message_id(&transaction_id).as_deref(),
+            Some("message-id")
+        );
+
+        let carrier = length_delimited(3, &length_delimited(1, b"carrier"));
+        let mut envelope = length_delimited(1, GOOGLE_MESSAGES_PACKAGE.as_bytes());
+        envelope.extend(length_delimited(2, &carrier));
+        let transaction_id = format!(
+            "proto:{}",
+            base64::engine::general_purpose::STANDARD.encode(length_delimited(1, &envelope))
+        );
+        assert_eq!(mirrored_message_id(&transaction_id), None);
     }
 
     #[test]
