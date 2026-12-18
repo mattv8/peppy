@@ -8,6 +8,13 @@ use crate::{
 
 const MERGE_MOVE_ROWS: i64 = 256;
 const BACKFILL_ROWS: i64 = 64;
+/// Upper bound on already-summarized rows a single backfill step may skip over.
+const BACKFILL_SKIP_ROWS: i64 = 2_048;
+/// Generation stamped on roster rows whose classification cannot change: SMS, RCS, `rcs_capture`,
+/// and undecodable rows always classify as `(None, is_carrier)` regardless of `mms_own_addresses`
+/// and `contact_books`, so `generation < current_generation` stays false and stale-roster passes
+/// never re-decode them.
+const GROUP_ROSTER_INVARIANT_GENERATION: i64 = i64::MAX;
 const UNRESOLVED_RESUMMARIZE_ROWS: i64 = 64;
 const CONVERSATION_UNRESOLVED_COUNTS_SEEDED_META: &str = "conversation_unresolved_counts_v1";
 const CONVERSATION_UNMERGE_DIRTY_SEEDED_META: &str = "conversation_unmerge_dirty_v1";
@@ -78,11 +85,18 @@ fn dirty_group_for(conv: &str, roster_key: Option<&str>) -> String {
     )
 }
 
+/// Update-trigger guard for `conversation_group_rosters`: a bump of `message_count` alone (the
+/// common case while a group grows) does not change any merge decision, so it must not dirty.
+const GROUP_ROSTER_UPDATE_WHEN: &str = "OLD.conversation_id <> NEW.conversation_id OR OLD.roster_key IS NOT NEW.roster_key OR OLD.member_count <> NEW.member_count OR OLD.carrier_only <> NEW.carrier_only OR (OLD.message_count > 0) <> (NEW.message_count > 0) OR NEW.message_count < OLD.message_count";
+const GROUP_ROSTER_UPDATE_TRIGGER: &str =
+    "conversation_unmerge_dirty_group_conversation_group_rosters_update";
+
 fn create_group_unmerge_dirty_triggers(
     conn: &Connection,
     table: &str,
     id_column: &str,
     key_template: Option<&str>,
+    update_when: Option<&str>,
 ) -> Result<(), Error> {
     for (event, refs) in [
         ("insert", &["NEW"][..]),
@@ -96,8 +110,12 @@ fn create_group_unmerge_dirty_triggers(
                 dirty_group_for(&format!("{reference}.{id_column}"), key.as_deref())
             })
             .collect();
+        let when = match (event, update_when) {
+            ("update", Some(clause)) => format!(" WHEN {clause}"),
+            _ => String::new(),
+        };
         conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS conversation_unmerge_dirty_group_{table}_{event} AFTER {} ON {table} BEGIN {body} END;",
+            "CREATE TRIGGER IF NOT EXISTS conversation_unmerge_dirty_group_{table}_{event} AFTER {} ON {table}{when} BEGIN {body} END;",
             event.to_uppercase()
         ))?;
     }
@@ -107,24 +125,40 @@ fn create_group_unmerge_dirty_triggers(
 fn initialize_group_unmerge_dirty(conn: &Connection) -> Result<(), Error> {
     const ROSTER_KEY: &str = "{r}.roster_key";
     const ROSTER_OF_CONVERSATION: &str = "(SELECT roster_key FROM conversation_group_target_rosters WHERE conversation_group_target_rosters.conversation_id = {r}.conversation_id)";
+    // An unguarded update trigger from an earlier build must be replaced, not kept by IF NOT EXISTS.
+    let unguarded_roster_trigger: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+           WHERE type='trigger' AND name=?1
+             AND instr(COALESCE(sql,''),'OLD.roster_key IS NOT NEW.roster_key')=0)",
+        [GROUP_ROSTER_UPDATE_TRIGGER],
+        |row| row.get(0),
+    )?;
+    if unguarded_roster_trigger {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS conversation_unmerge_dirty_group_conversation_group_rosters_update;",
+        )?;
+    }
     create_group_unmerge_dirty_triggers(
         conn,
         "conversation_group_rosters",
         "conversation_id",
         Some(ROSTER_KEY),
+        Some(GROUP_ROSTER_UPDATE_WHEN),
     )?;
     create_group_unmerge_dirty_triggers(
         conn,
         "conversation_group_target_rosters",
         "conversation_id",
         Some(ROSTER_KEY),
+        None,
     )?;
-    create_group_unmerge_dirty_triggers(conn, "conversation_merge_kinds", "source_id", None)?;
+    create_group_unmerge_dirty_triggers(conn, "conversation_merge_kinds", "source_id", None, None)?;
     if conversation_match::table_exists(conn, "rcs_group_create_ledger")? {
         create_group_unmerge_dirty_triggers(
             conn,
             "rcs_group_create_ledger",
             "conversation_id",
+            None,
             None,
         )?;
     }
@@ -135,6 +169,7 @@ fn initialize_group_unmerge_dirty(conn: &Connection) -> Result<(), Error> {
                 table,
                 "conversation_id",
                 Some(ROSTER_OF_CONVERSATION),
+                None,
             )?;
         }
     }
@@ -688,16 +723,38 @@ pub(crate) fn summarize(conn: &Connection, message: &MessagePayload) -> Result<(
         return Ok(());
     }
     if conversation_match::table_exists(conn, "conversation_group_message_rosters")? {
-        let all_own = vault_own_addresses(conn, &region)?;
-        let generation = group_roster_generation(conn)?;
-        summarize_group_message(
-            conn,
-            message,
-            &region,
-            &mut conversation_match::OwnAddressCache::new(),
-            &all_own,
-            generation,
-        )?;
+        let message_id = message.record.message_id.to_string();
+        let conversation_id = message.record.conversation_id.to_string();
+        // Both return paths below mark the merge pass dirty, so roster writes skip their own mark.
+        if is_carrier_mms(message) {
+            let all_own = vault_own_addresses(conn, &region)?;
+            let generation = group_roster_generation(conn)?;
+            let (roster_key, is_carrier) = group_roster_for_message(
+                conn,
+                message,
+                &region,
+                &mut conversation_match::OwnAddressCache::new(),
+                &all_own,
+            )?;
+            record_group_message_roster(
+                conn,
+                &message_id,
+                &conversation_id,
+                roster_key.as_deref(),
+                is_carrier,
+                generation,
+            )?;
+        } else {
+            let is_carrier = message.transport != Transport::Rcs && !message.rcs_capture;
+            record_group_message_roster(
+                conn,
+                &message_id,
+                &conversation_id,
+                None,
+                is_carrier,
+                GROUP_ROSTER_INVARIANT_GENERATION,
+            )?;
+        }
     }
     let Some(participants) = participants else {
         crate::set_meta(conn, "conversation_merge_dirty", "1")?;
@@ -1678,50 +1735,86 @@ fn backfill_step(conn: &mut Connection) -> Result<bool, Error> {
     let cursor = crate::get_meta(&tx, "conversation_counterpart_cursor")?
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
-    let rows: Vec<(i64, String, String, String)> = {
-        let mut query = tx.prepare(
-            "SELECT local_order,payload,id,conversation_id FROM messages WHERE local_order>? ORDER BY local_order LIMIT ?",
+    // Metadata-only scan: summarized rows cost no payload read and do not count toward
+    // `BACKFILL_ROWS`, so a long summarized run cannot stall the cursor.
+    let mut last_order: Option<i64> = None;
+    let mut unsummarized_orders: Vec<i64> = Vec::new();
+    {
+        let mut scan = tx.prepare(
+            "SELECT m.local_order,
+                    EXISTS(SELECT 1 FROM conversation_counterpart_messages c WHERE c.message_id=m.id)
+             FROM messages m
+             WHERE m.local_order>?
+             ORDER BY m.local_order
+             LIMIT ?",
         )?;
-        let rows = query.query_map(params![cursor, BACKFILL_ROWS], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?;
-        rows.collect::<Result<_, _>>()?
-    };
-    if rows.is_empty() {
-        tx.commit()?;
-        return Ok(false);
-    }
-    let last_order = rows.last().map(|row| row.0).ok_or(Error::Database)?;
-    let group_rosters =
-        conversation_match::table_exists(&tx, "conversation_group_message_rosters")?;
-    let group_generation = group_roster_generation(&tx)?;
-    for (_, payload, message_id, conversation_id) in rows {
-        match crate::decode::<MessagePayload>(payload.as_bytes()) {
-            Ok(message) => summarize(&tx, &message)?,
-            Err(_) => {
-                if group_rosters {
-                    record_group_message_roster(
-                        &tx,
-                        &message_id,
-                        &conversation_id,
-                        None,
-                        false,
-                        group_generation,
-                    )?;
-                }
-                if tx.execute(
-                    "INSERT OR IGNORE INTO conversation_counterpart_messages(message_id,conversation_id) VALUES(?,?)",
-                    params![message_id, conversation_id],
-                )? != 0
-                {
-                    tx.execute(
-                        "INSERT INTO conversation_counterparts(conversation_id,canonical_address,counterparts,carrier_only,has_group,message_count) VALUES(?,NULL,0,0,1,1)
-                         ON CONFLICT(conversation_id) DO UPDATE SET carrier_only=0,has_group=1,message_count=message_count+1",
-                        [&conversation_id],
-                    )?;
+        let mut scanned = scan.query(params![cursor, BACKFILL_SKIP_ROWS])?;
+        while let Some(row) = scanned.next()? {
+            let local_order: i64 = row.get(0)?;
+            let summarized: bool = row.get(1)?;
+            last_order = Some(local_order);
+            if !summarized {
+                unsummarized_orders.push(local_order);
+                if unsummarized_orders.len() == BACKFILL_ROWS as usize {
+                    break;
                 }
             }
         }
+    }
+    let Some(last_order) = last_order else {
+        tx.commit()?;
+        return Ok(false);
+    };
+    let mut group_rosters: Option<bool> = None;
+    let mut dirtied = false;
+    if !unsummarized_orders.is_empty() {
+        // At most one payload is buffered at a time.
+        let mut load_row =
+            tx.prepare("SELECT payload, id, conversation_id FROM messages WHERE local_order=?1")?;
+        for order in unsummarized_orders {
+            let (payload, message_id, conversation_id): (String, String, String) =
+                load_row.query_row([order], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            match crate::decode::<MessagePayload>(payload.as_bytes()) {
+                Ok(message) => summarize(&tx, &message)?,
+                Err(_) => {
+                    let has_rosters = match group_rosters {
+                        Some(value) => value,
+                        None => {
+                            let value = conversation_match::table_exists(
+                                &tx,
+                                "conversation_group_message_rosters",
+                            )?;
+                            group_rosters = Some(value);
+                            value
+                        }
+                    };
+                    if has_rosters {
+                        dirtied |= record_group_message_roster(
+                            &tx,
+                            &message_id,
+                            &conversation_id,
+                            None,
+                            false,
+                            GROUP_ROSTER_INVARIANT_GENERATION,
+                        )?;
+                    }
+                    if tx.execute(
+                        "INSERT OR IGNORE INTO conversation_counterpart_messages(message_id,conversation_id) VALUES(?,?)",
+                        params![message_id, conversation_id],
+                    )? != 0
+                    {
+                        tx.execute(
+                            "INSERT INTO conversation_counterparts(conversation_id,canonical_address,counterparts,carrier_only,has_group,message_count) VALUES(?,NULL,0,0,1,1)
+                             ON CONFLICT(conversation_id) DO UPDATE SET carrier_only=0,has_group=1,message_count=message_count+1",
+                            [&conversation_id],
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    if dirtied {
+        crate::set_meta(&tx, "conversation_merge_dirty", "1")?;
     }
     crate::set_meta(
         &tx,
@@ -1842,8 +1935,10 @@ fn upsert_group_message_roster(
     Ok(())
 }
 
-/// Records one group MMS message. A new message updates the roster aggregate in O(1); an existing
-/// message is rewritten and the whole conversation roster is recomputed.
+/// Records one group roster row. A new message updates the roster aggregate in O(1); an existing
+/// message is rewritten and the whole conversation roster is recomputed. Returns `true` when the
+/// row was inserted or its classification changed, and `false` when only its generation moved.
+/// Callers mark `conversation_merge_dirty` themselves.
 fn record_group_message_roster(
     conn: &Connection,
     message_id: &str,
@@ -1851,7 +1946,7 @@ fn record_group_message_roster(
     roster_key: Option<&str>,
     is_carrier: bool,
     generation: i64,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let inserted = conn.execute(
         "INSERT OR IGNORE INTO conversation_group_message_rosters(message_id,conversation_id,roster_key,is_carrier,generation) VALUES(?1,?2,?3,?4,?5)",
         params![message_id, conversation_id, roster_key, is_carrier, generation],
@@ -1868,8 +1963,7 @@ fn record_group_message_roster(
                message_count = conversation_group_rosters.message_count + 1",
             params![conversation_id, roster_key, member_count, is_carrier],
         )?;
-        crate::set_meta(conn, "conversation_merge_dirty", "1")?;
-        return Ok(());
+        return Ok(true);
     }
     // A late SIM pass often rewrites a row to its current values; skip the aggregate scan then.
     let changed = conn.execute(
@@ -1886,13 +1980,14 @@ fn record_group_message_roster(
         ],
     )?;
     if changed != 0 {
-        return refresh_conversation_group_roster(conn, conversation_id);
+        refresh_conversation_group_roster(conn, conversation_id)?;
+        return Ok(true);
     }
     conn.execute(
         "UPDATE conversation_group_message_rosters SET generation=?2 WHERE message_id=?1 AND generation<>?2",
         params![message_id, generation],
     )?;
-    Ok(())
+    Ok(false)
 }
 
 fn refresh_conversation_group_roster(
@@ -1928,30 +2023,35 @@ fn refresh_conversation_group_roster(
             params![conversation_id, roster_key, member_count, carrier_only, total],
         )?;
     }
-    // A changed roster can change group eligibility, so the next pass must reevaluate merges.
-    crate::set_meta(conn, "conversation_merge_dirty", "1")?;
     Ok(())
 }
 
-fn summarize_group_message(
+/// Carrier MMS is the only group row kind whose roster depends on the vault's own addresses and
+/// contact books; every other kind classifies the same way for all time.
+fn is_carrier_mms(message: &MessagePayload) -> bool {
+    message.transport == Transport::Mms && !message.rcs_capture
+}
+
+/// Roster classification for a stored message: `(roster_key, is_carrier, invariant)`. `invariant`
+/// is true when the result cannot change with the vault's own addresses or contacts, so the row
+/// takes `GROUP_ROSTER_INVARIANT_GENERATION`. `all_own` is loaded only for carrier MMS.
+fn stored_group_roster(
     conn: &Connection,
     message: &MessagePayload,
     region: &str,
     own_cache: &mut conversation_match::OwnAddressCache,
-    all_own: &BTreeSet<String>,
-    generation: i64,
-) -> Result<(), Error> {
-    let (roster_key, is_carrier) =
-        group_roster_for_message(conn, message, region, own_cache, all_own)?;
-    let conversation_id = message.record.conversation_id.to_string();
-    record_group_message_roster(
-        conn,
-        &message.record.message_id.to_string(),
-        &conversation_id,
-        roster_key.as_deref(),
-        is_carrier,
-        generation,
-    )
+    all_own: &mut Option<BTreeSet<String>>,
+) -> Result<(Option<String>, bool, bool), Error> {
+    if !is_carrier_mms(message) {
+        let is_carrier = message.transport != Transport::Rcs && !message.rcs_capture;
+        return Ok((None, is_carrier, true));
+    }
+    if all_own.is_none() {
+        *all_own = Some(vault_own_addresses(conn, region)?);
+    }
+    let own = all_own.as_ref().ok_or(Error::Database)?;
+    let (roster_key, is_carrier) = group_roster_for_message(conn, message, region, own_cache, own)?;
+    Ok((roster_key, is_carrier, false))
 }
 
 fn dirty_target_rosters_pending(conn: &Connection) -> Result<bool, Error> {
@@ -2029,24 +2129,34 @@ fn group_roster_backfill_step(conn: &mut Connection) -> Result<bool, Error> {
     }
     let last_order = rows.last().map(|row| row.0).ok_or(Error::Database)?;
     let region = conversation_match::identity_region(&tx)?;
-    let all_own = vault_own_addresses(&tx, &region)?;
     let generation = group_roster_generation(&tx)?;
+    let mut all_own: Option<BTreeSet<String>> = None;
     let mut own_cache = conversation_match::OwnAddressCache::new();
+    let mut dirtied = false;
     for (_, payload, message_id, conversation_id) in rows {
-        let (roster_key, is_carrier) = match crate::decode::<MessagePayload>(payload.as_bytes()) {
-            Ok(message) => {
-                group_roster_for_message(&tx, &message, &region, &mut own_cache, &all_own)?
-            }
-            Err(_) => (None, false),
+        let (roster_key, is_carrier, invariant) =
+            match crate::decode::<MessagePayload>(payload.as_bytes()) {
+                Ok(message) => {
+                    stored_group_roster(&tx, &message, &region, &mut own_cache, &mut all_own)?
+                }
+                Err(_) => (None, false, true),
+            };
+        let row_generation = if invariant {
+            GROUP_ROSTER_INVARIANT_GENERATION
+        } else {
+            generation
         };
-        record_group_message_roster(
+        dirtied |= record_group_message_roster(
             &tx,
             &message_id,
             &conversation_id,
             roster_key.as_deref(),
             is_carrier,
-            generation,
+            row_generation,
         )?;
+    }
+    if dirtied {
+        crate::set_meta(&tx, "conversation_merge_dirty", "1")?;
     }
     crate::set_meta(
         &tx,
@@ -2100,7 +2210,7 @@ fn resummarize_stale_group_rosters(conn: &mut Connection) -> Result<bool, Error>
         return Ok(false);
     }
     let region = conversation_match::identity_region(&tx)?;
-    let all_own = vault_own_addresses(&tx, &region)?;
+    let mut all_own: Option<BTreeSet<String>> = None;
     let mut own_cache = conversation_match::OwnAddressCache::new();
     let mut touched = BTreeSet::new();
     for (message_id, conversation_id, payload) in rows {
@@ -2112,11 +2222,17 @@ fn resummarize_stale_group_rosters(conn: &mut Connection) -> Result<bool, Error>
             )?;
             continue;
         };
-        let (roster_key, is_carrier) = match crate::decode::<MessagePayload>(payload.as_bytes()) {
-            Ok(message) => {
-                group_roster_for_message(&tx, &message, &region, &mut own_cache, &all_own)?
-            }
-            Err(_) => (None, false),
+        let (roster_key, is_carrier, invariant) =
+            match crate::decode::<MessagePayload>(payload.as_bytes()) {
+                Ok(message) => {
+                    stored_group_roster(&tx, &message, &region, &mut own_cache, &mut all_own)?
+                }
+                Err(_) => (None, false, true),
+            };
+        let row_generation = if invariant {
+            GROUP_ROSTER_INVARIANT_GENERATION
+        } else {
+            generation
         };
         upsert_group_message_roster(
             &tx,
@@ -2124,7 +2240,7 @@ fn resummarize_stale_group_rosters(conn: &mut Connection) -> Result<bool, Error>
             &conversation_id,
             roster_key.as_deref(),
             is_carrier,
-            generation,
+            row_generation,
         )?;
     }
     let unmerge_dirty = conversation_match::table_exists(&tx, "conversation_unmerge_dirty")?
@@ -5832,5 +5948,330 @@ mod tests {
         assert!(!client.converge_conversations(8).unwrap());
         locker.execute_batch("ROLLBACK").unwrap();
         assert_eq!(data_version(&observer), version);
+    }
+
+    #[test]
+    fn non_carrier_roster_rows_survive_generation_bumps() {
+        let (_directory, client) = group_test_client("non-carrier-invariant.db");
+        let mut store = client.lock().unwrap();
+        let device = crate::DeviceId::new();
+        settle_group_prerequisites(&store.conn);
+        let conversation = ConversationId::new();
+        let mut sms = group_mms(
+            conversation,
+            device,
+            Direction::Incoming,
+            Some(GROUP_SENDER),
+            &[GROUP_SELF, GROUP_PEER],
+            "sim",
+        );
+        sms.transport = Transport::Sms;
+        sms.mms_context = None;
+        let mut rcs = group_mms(
+            conversation,
+            device,
+            Direction::Incoming,
+            Some(GROUP_SENDER),
+            &[GROUP_SELF, GROUP_PEER],
+            "sim",
+        );
+        rcs.transport = Transport::Rcs;
+        rcs.mms_context = None;
+        let mut capture = group_mms(
+            conversation,
+            device,
+            Direction::Incoming,
+            Some(GROUP_SENDER),
+            &[GROUP_SELF, GROUP_PEER],
+            "sim",
+        );
+        capture.rcs_capture = true;
+        record_group_message(&store.conn, &sms, 1);
+        record_group_message(&store.conn, &rcs, 2);
+        record_group_message(&store.conn, &capture, 3);
+
+        add_own_address(&store.conn, crate::DeviceId::new(), "sim-2", "+14155559999");
+        assert!(!stale_group_rosters_pending(&store.conn).unwrap());
+
+        let carrier = group_mms(
+            conversation,
+            device,
+            Direction::Incoming,
+            Some(GROUP_SENDER),
+            &[GROUP_SELF, GROUP_PEER],
+            "sim",
+        );
+        record_group_message(&store.conn, &carrier, 4);
+        add_own_address(&store.conn, crate::DeviceId::new(), "sim-3", "+14155559998");
+        assert!(stale_group_rosters_pending(&store.conn).unwrap());
+
+        // Legacy rows written at generation 0 by an older build: an SMS and an undecodable row.
+        let legacy_sms_message = {
+            let mut legacy = group_mms(
+                conversation,
+                device,
+                Direction::Incoming,
+                Some(GROUP_SENDER),
+                &[GROUP_SELF, GROUP_PEER],
+                "sim",
+            );
+            legacy.transport = Transport::Sms;
+            legacy.mms_context = None;
+            legacy
+        };
+        record_group_message(&store.conn, &legacy_sms_message, 5);
+        let legacy_sms_id = legacy_sms_message.record.message_id.to_string();
+        let undecodable_id = "undecodable-legacy";
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages(id,conversation_id,source_device_id,source_sequence,payload,seen) VALUES(?,?,?,?,?,0)",
+                params![undecodable_id, conversation.to_string(), device.to_string(), 6, "{}"],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO conversation_group_message_rosters(message_id,conversation_id,roster_key,is_carrier,generation) VALUES(?,?,NULL,0,0)",
+                params![undecodable_id, conversation.to_string()],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE conversation_group_message_rosters SET generation=0 WHERE message_id=?",
+                [&legacy_sms_id],
+            )
+            .unwrap();
+        crate::set_meta(&store.conn, "conversation_group_roster_generation", "2").unwrap();
+        assert!(stale_group_rosters_pending(&store.conn).unwrap());
+
+        assert!(resummarize_stale_group_rosters(&mut store.conn).unwrap());
+        let row_of = |message_id: &str| -> (Option<String>, bool, i64) {
+            store
+                .conn
+                .query_row(
+                    "SELECT roster_key,is_carrier,generation FROM conversation_group_message_rosters WHERE message_id=?",
+                    [message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            row_of(&legacy_sms_id),
+            (None, true, GROUP_ROSTER_INVARIANT_GENERATION)
+        );
+        assert_eq!(
+            row_of(undecodable_id),
+            (None, false, GROUP_ROSTER_INVARIANT_GENERATION)
+        );
+        assert!(!stale_group_rosters_pending(&store.conn).unwrap());
+    }
+
+    #[test]
+    fn roster_growth_without_classification_change_does_not_dirty_unmerge() {
+        let (_directory, client) = group_test_client("roster-update-guard.db");
+        let store = client.lock().unwrap();
+        settle_group_prerequisites(&store.conn);
+        let conversation = ConversationId::new();
+        let source = ConversationId::new();
+        store
+            .conn
+            .execute(
+                "INSERT INTO conversation_merges(source_id,target_id) VALUES(?,?)",
+                params![source.to_string(), conversation.to_string()],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO conversation_group_rosters(conversation_id,roster_key,member_count,carrier_only,message_count) VALUES(?,?,2,1,1)",
+                params![conversation.to_string(), "a,b"],
+            )
+            .unwrap();
+        let dirty_count = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM conversation_unmerge_dirty",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        store
+            .conn
+            .execute("DELETE FROM conversation_unmerge_dirty", [])
+            .unwrap();
+
+        for count in [2_i64, 3] {
+            store
+                .conn
+                .execute(
+                    "UPDATE conversation_group_rosters SET message_count=? WHERE conversation_id=?",
+                    params![count, conversation.to_string()],
+                )
+                .unwrap();
+        }
+        assert_eq!(dirty_count(&store.conn), 0);
+
+        for update in [
+            "UPDATE conversation_group_rosters SET roster_key='a,c' WHERE conversation_id=?",
+            "UPDATE conversation_group_rosters SET carrier_only=0 WHERE conversation_id=?",
+            "UPDATE conversation_group_rosters SET member_count=3 WHERE conversation_id=?",
+        ] {
+            store
+                .conn
+                .execute(update, [conversation.to_string()])
+                .unwrap();
+            assert!(dirty_count(&store.conn) > 0, "{update}");
+            store
+                .conn
+                .execute("DELETE FROM conversation_unmerge_dirty", [])
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn unguarded_roster_update_trigger_is_upgraded_then_idle_reopen_is_read_only() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("roster-trigger-upgrade.db");
+        let vault = crate::VaultId::new();
+        let device = crate::DeviceId::new();
+        let open = || {
+            crate::Client::open(
+                crate::ClientConfig {
+                    database_path: path.clone(),
+                    vault_id: vault,
+                    device_id: device,
+                },
+                crate::DatabaseKey::new(&[3; 32]).unwrap(),
+            )
+            .unwrap()
+        };
+        {
+            // Simulates a database written by a build whose roster update trigger had no guard.
+            let client = open();
+            let store = client.lock().unwrap();
+            settle_group_prerequisites(&store.conn);
+            store
+                .conn
+                .execute_batch(
+                    "DROP TRIGGER conversation_unmerge_dirty_group_conversation_group_rosters_update;",
+                )
+                .unwrap();
+            create_group_unmerge_dirty_triggers(
+                &store.conn,
+                "conversation_group_rosters",
+                "conversation_id",
+                Some("{r}.roster_key"),
+                None,
+            )
+            .unwrap();
+        }
+        {
+            let client = open();
+            let mut store = client.lock().unwrap();
+            let sql: String = store
+                .conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='conversation_unmerge_dirty_group_conversation_group_rosters_update'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                sql.contains("OLD.roster_key IS NOT NEW.roster_key"),
+                "{sql}"
+            );
+            while converge(&mut store.conn, 8).unwrap() {}
+        }
+
+        let client = open();
+        let key: String = [3u8; 32].iter().map(|byte| format!("{byte:02x}")).collect();
+        let observer = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        observer
+            .execute_batch(&format!(
+                "PRAGMA key = \"x'{key}'\"; PRAGMA cipher_compatibility = 4;"
+            ))
+            .unwrap();
+        let locker = rusqlite::Connection::open(&path).unwrap();
+        locker
+            .execute_batch(&format!(
+                "PRAGMA key = \"x'{key}'\"; PRAGMA cipher_compatibility = 4; PRAGMA busy_timeout=0; BEGIN IMMEDIATE;"
+            ))
+            .unwrap();
+        let version = data_version(&observer);
+        assert!(!client.converge_conversations(8).unwrap());
+        locker.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(data_version(&observer), version);
+
+        let mut store = client.lock().unwrap();
+        store.conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        let settled = converge(&mut store.conn, 8);
+        let changes_before = store.conn.total_changes();
+        initialize_group_unmerge_dirty(&store.conn).unwrap();
+        let changes_after = store.conn.total_changes();
+        store.conn.execute_batch("PRAGMA query_only = OFF").unwrap();
+        assert!(!settled.unwrap());
+        assert_eq!(changes_after, changes_before);
+    }
+
+    #[test]
+    fn backfill_step_skips_summarized_rows_beyond_batch_limit() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client = crate::Client::open(
+            crate::ClientConfig {
+                database_path: directory.path().join("backfill-skip.db"),
+                vault_id: crate::VaultId::new(),
+                device_id: crate::DeviceId::new(),
+            },
+            crate::DatabaseKey::new(&[3; 32]).unwrap(),
+        )
+        .unwrap();
+        let mut store = client.lock().unwrap();
+        let summarized = BACKFILL_ROWS + 20;
+        for index in 0..summarized {
+            let id = format!("summarized-{index}");
+            store
+                .conn
+                .execute(
+                    "INSERT INTO messages(id,conversation_id,source_device_id,source_sequence,payload,seen) VALUES(?,?,?,?,?,0)",
+                    params![id, "summarized-conversation", "device", index, "{}"],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO conversation_counterpart_messages(message_id,conversation_id) VALUES(?,?)",
+                    params![id, "summarized-conversation"],
+                )
+                .unwrap();
+        }
+        let unsummarized = BACKFILL_ROWS + 5;
+        for index in 0..unsummarized {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO messages(id,conversation_id,source_device_id,source_sequence,payload,seen) VALUES(?,?,?,?,?,0)",
+                    params![format!("message-{index}"), format!("conversation-{index}"), "device", summarized + index, "{}"],
+                )
+                .unwrap();
+        }
+        let has_group_count = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM conversation_counterparts WHERE carrier_only=0 AND has_group=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        assert!(backfill_step(&mut store.conn).unwrap());
+        assert_eq!(has_group_count(&store.conn), BACKFILL_ROWS);
+        assert!(backfill_step(&mut store.conn).unwrap());
+        assert_eq!(has_group_count(&store.conn), unsummarized);
     }
 }

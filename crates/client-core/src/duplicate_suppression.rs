@@ -356,10 +356,27 @@ fn has_merge(conn: &Connection, id: &str) -> Result<bool, Error> {
     )?)
 }
 
+/// Cheap pre-filter for `on_message_inserted` and `may_have_twin`: only text RCS or MMS messages
+/// without media, with a positive timestamp, and without an MMS subject can take part in a pair.
+fn eligible_text_candidate(message: &MessagePayload) -> bool {
+    matches!(message.transport, Transport::Rcs | Transport::Mms)
+        && message.record.attachments.is_empty()
+        && !message.body.is_empty()
+        && message.sent_at_ms.is_some_and(|t| t > 0)
+        && !(message.transport == Transport::Mms
+            && message
+                .subject
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+}
+
 pub(crate) fn on_message_inserted(
     conn: &Connection,
     message: &MessagePayload,
 ) -> Result<(), Error> {
+    if !eligible_text_candidate(message) {
+        return Ok(());
+    }
     let effective =
         crate::conversation_merge::survivor(conn, message.record.conversation_id)?.to_string();
     if !has_merge(conn, &effective)? {
@@ -383,10 +400,7 @@ fn may_have_twin(
     message: &MessagePayload,
     effective: &str,
 ) -> Result<bool, Error> {
-    if !matches!(message.transport, Transport::Rcs | Transport::Mms)
-        || !message.record.attachments.is_empty()
-        || message.body.is_empty()
-    {
+    if !eligible_text_candidate(message) {
         return Ok(false);
     }
     let message_id = message.record.message_id.to_string();
@@ -902,6 +916,61 @@ mod tests {
         let in_window = message(Transport::Mms, source, 200_000 + DUPLICATE_WINDOW_MS);
         insert(&conn, target, &in_window, false);
         assert!(may_have_twin(&conn, &rcs, &target.to_string()).unwrap());
+    }
+
+    #[test]
+    fn on_message_inserted_fast_exits_ineligible_messages_without_merge_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE metadata(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE messages(id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, effective_conversation_id TEXT NOT NULL, payload TEXT NOT NULL, actual_sent_at_ms INTEGER, seen INTEGER NOT NULL);
+             CREATE TABLE message_attachments(message_id TEXT NOT NULL);
+             CREATE TABLE send_cancellations(message_id TEXT NOT NULL, state TEXT NOT NULL);
+             CREATE TABLE banner_candidates(kind TEXT NOT NULL, id TEXT NOT NULL);
+             CREATE TABLE seen_messages(id TEXT PRIMARY KEY);
+             CREATE TABLE contact_books(body TEXT NOT NULL, forgotten INTEGER NOT NULL);",
+        )
+        .unwrap();
+        initialize(&conn).unwrap();
+        let conversation = ConversationId::new();
+        let sms = message(Transport::Sms, conversation, 200_000);
+        let mut attachment = message(Transport::Rcs, conversation, 200_000);
+        attachment.record.attachments.push(AttachmentReference {
+            attachment_id: AttachmentId::new(),
+            pending: false,
+        });
+        let mut empty_body = message(Transport::Rcs, conversation, 200_000);
+        empty_body.body = String::new();
+        let mut untimed = message(Transport::Mms, conversation, 200_000);
+        untimed.sent_at_ms = None;
+        let mut zero_time = message(Transport::Mms, conversation, 200_000);
+        zero_time.sent_at_ms = Some(0);
+        let mut subject = message(Transport::Mms, conversation, 200_000);
+        subject.subject = Some("subject".into());
+        for payload in [
+            &sms,
+            &attachment,
+            &empty_body,
+            &untimed,
+            &zero_time,
+            &subject,
+        ] {
+            on_message_inserted(&conn, payload).unwrap();
+        }
+    }
+
+    #[test]
+    fn on_message_inserted_suppresses_eligible_text_twin() {
+        let conn = fixture();
+        let target = ConversationId::new();
+        let source = ConversationId::new();
+        merge(&conn, source, target);
+        let rcs = message(Transport::Rcs, target, 200_000);
+        let mms = message(Transport::Mms, source, 200_000);
+        insert(&conn, target, &rcs, false);
+        insert(&conn, target, &mms, false);
+        on_message_inserted(&conn, &mms).unwrap();
+        assert!(is_suppressed(&conn, mms.record.message_id).unwrap());
     }
 
     #[test]
