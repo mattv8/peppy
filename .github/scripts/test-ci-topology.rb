@@ -68,7 +68,13 @@ expected_errors = {
   'missing-windows-script-test' => 'Windows build must test tests/dev/windows-desktop.Tests.ps1',
   'missing-windows-expiry-diagnostic' => 'Windows shards must report archive download failure',
   'windows-check-saves-cache' => 'Windows check cache must be restore-only and match the build cache',
-  'missing-windows-check' => 'Windows check must run cargo check instead of the build job'
+  'missing-windows-check' => 'Windows check must run cargo check instead of the build job',
+  'missing-windows-updater-check' => 'Windows checks must run exactly once unconditionally and consecutively',
+  'conditional-windows-updater-check' => 'Windows checks must run exactly once unconditionally and consecutively',
+  'duplicate-windows-updater-check' => 'Windows checks must run exactly once unconditionally and consecutively',
+  'reversed-windows-checks' => 'Windows checks must run exactly once unconditionally and consecutively',
+  'conditional-updater-test' => 'desktop-updater must run cargo check before cargo test',
+  'updater-check-excludes-macos' => 'desktop-updater must run cargo check before cargo test'
 }.freeze
 mutate = lambda do |name, workflow_change: nil, scope_change: nil, gate_change: nil|
   Dir.mktmpdir("ci-topology-#{name}") do |dir|
@@ -128,8 +134,8 @@ mutate.call('missing-posix-installer', workflow_change: ->(text) { text.gsub('ba
 mutate.call('missing-windows-installer-test', workflow_change: ->(text) { text.sub('install-cargo-nextest.Tests.ps1', 'missing-cargo-nextest.Tests.ps1') })
 updater_test_step = "      - run: 'bash .github/scripts/run-selected-tests.sh prefix updates:: -- cargo test --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins updates::'\n        shell: bash\n"
 guest_fetch_steps = "      # After the cache restore: a restored registry index would otherwise hide the fetched guest crates.\n      - run: cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml\n"
-mutate.call('updater-cache-saves', workflow_change: ->(text) { text.sub("save-if: false\n          cache-on-failure: true\n#{guest_fetch_steps}      - run: cargo check --locked --no-default-features", "save-if: true\n          cache-on-failure: true\n#{guest_fetch_steps}      - run: cargo check --locked --no-default-features") })
-mutate.call('missing-updater-check', workflow_change: ->(text) { text.sub("      - run: cargo check --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml\n", '') })
+mutate.call('updater-cache-saves', workflow_change: ->(text) { text.sub("save-if: false\n          cache-on-failure: true\n#{guest_fetch_steps}      - if: runner.os != 'Windows'", "save-if: true\n          cache-on-failure: true\n#{guest_fetch_steps}      - if: runner.os != 'Windows'") })
+mutate.call('missing-updater-check', workflow_change: ->(text) { text.sub("      - if: runner.os != 'Windows'\n        run: cargo check --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml\n", '') })
 mutate.call('updater-without-bins', workflow_change: ->(text) { text.sub(updater_test_step, updater_test_step.sub(' --bins', '')) })
 mutate.call('desktop-cache-saves-on-pr', workflow_change: ->(text) { text.sub("shared-key: ${{ matrix.os }}-desktop\n          workspaces: apps/desktop/src-tauri -> target\n          save-if: ${{ github.ref == 'refs/heads/production' }}", "shared-key: ${{ matrix.os }}-desktop\n          workspaces: apps/desktop/src-tauri -> target\n          save-if: true") })
 mutate.call('mismatched-updater-shared-key', workflow_change: ->(text) { text.sub("shared-key: ${{ matrix.os }}-desktop\n          workspaces: apps/desktop/src-tauri -> target\n          save-if: false", "shared-key: ${{ matrix.os }}-updater\n          workspaces: apps/desktop/src-tauri -> target\n          save-if: false") })
@@ -147,5 +153,13 @@ mutate.call('desktop-deny-all-platforms', workflow_change: ->(text) { text.sub("
 mutate.call('missing-windows-script-test', workflow_change: ->(text) { text.sub('tests/dev/windows-desktop.Tests.ps1', 'tests/dev/missing.Tests.ps1') })
 mutate.call('missing-windows-expiry-diagnostic', workflow_change: ->(text) { text.sub('Desktop test archive unavailable; it expires after one day. Re-run all jobs.', 'Archive unavailable.') })
 mutate.call('windows-check-saves-cache', workflow_change: ->(text) { text.sub("shared-key: windows-2025-desktop\n          workspaces: apps/desktop/src-tauri -> target\n          save-if: false", "shared-key: windows-2025-desktop\n          workspaces: apps/desktop/src-tauri -> target\n          save-if: true") })
-mutate.call('missing-windows-check', workflow_change: ->(text) { text.sub("      - run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml\n\n  desktop-windows:", "\n  desktop-windows:") })
+windows_default_step = "      - run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml\n"
+windows_updater_step = "      - run: cargo check --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml\n"
+mutate.call('missing-windows-check', workflow_change: ->(text) { text.sub(windows_default_step + windows_updater_step, windows_updater_step) })
+mutate.call('missing-windows-updater-check', workflow_change: ->(text) { text.sub(windows_default_step + windows_updater_step, windows_default_step) })
+mutate.call('conditional-windows-updater-check', workflow_change: ->(text) { text.sub(windows_default_step + windows_updater_step, windows_default_step + windows_updater_step.sub('- run:', "- if: false\n        run:")) })
+mutate.call('duplicate-windows-updater-check', workflow_change: ->(text) { text.sub(windows_default_step + windows_updater_step, windows_default_step + windows_updater_step * 2) })
+mutate.call('reversed-windows-checks', workflow_change: ->(text) { text.sub(windows_default_step + windows_updater_step, windows_updater_step + windows_default_step) })
+mutate.call('conditional-updater-test', workflow_change: ->(text) { text.sub(updater_test_step, updater_test_step.sub('- run:', "- if: runner.os != 'Windows'\n        run:")) })
+mutate.call('updater-check-excludes-macos', workflow_change: ->(text) { text.sub("if: runner.os != 'Windows'\n        run: cargo check", "if: runner.os == 'Linux'\n        run: cargo check") })
 puts 'CI topology mutation tests passed'
