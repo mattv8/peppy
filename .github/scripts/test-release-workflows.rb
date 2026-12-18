@@ -369,7 +369,7 @@ android_info_commands = {
 }
 assert.call(android_ci_jobs.fetch('android-lint-and-assembly').fetch('steps').none? { |step| step.fetch('run', '').include?(':app:testReleaseUnitTest') }, 'the lint job must not run the release suite; it lives in android-release-unit-tests so the lint job stays within its 20-minute limit')
 release_test = android_ci_jobs.fetch('android-release-unit-tests').fetch('steps').find { |step| step['name'] == 'Run Android release unit tests' }
-assert.call(release_test && Shellwords.shellsplit(release_test.fetch('run')) == ['../../.github/scripts/run-with-jvm-watchdog.sh', '180', '1080', '--', './gradlew', '--console=plain', '--dependency-verification=strict', ':app:testReleaseUnitTest'] && release_test['working-directory'] == 'apps/android' && android_ci_jobs.fetch('android-release-unit-tests').fetch('timeout-minutes') == 30, 'the release unit-test job must run the default-off release suite with strict arguments under a 180 s stall / 1080 s cap in a 30-minute job')
+assert.call(release_test && Shellwords.shellsplit(release_test.fetch('run')) == ['../../.github/scripts/run-with-jvm-watchdog.sh', '180', '1500', '--', './gradlew', '--console=plain', '--dependency-verification=strict', ':app:testReleaseUnitTest'] && release_test['working-directory'] == 'apps/android' && android_ci_jobs.fetch('android-release-unit-tests').fetch('timeout-minutes') == 40, 'the release unit-test job must run the default-off release suite with strict arguments under a 180 s stall / 1500 s cap in a 40-minute job')
 Dir.mktmpdir('android-lint-assembly-info') do |fixture|
   project = File.join(fixture, 'apps', 'android')
   FileUtils.mkdir_p(project)

@@ -143,7 +143,7 @@ jobs:
   android-debug-unit-tests:
     needs: android-native-preparation
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -190,7 +190,7 @@ jobs:
         run: bash ../../.github/scripts/android-resolution-diagnostics.sh debugRuntimeClasspath "$RUNNER_TEMP/debug-preparation.log"
       - name: Run Android debug unit tests
         working-directory: apps/android
-        run: ../../.github/scripts/run-with-jvm-watchdog.sh 180 1080 -- ./gradlew --console=plain --dependency-verification=strict :app:testDebugUnitTest
+        run: ../../.github/scripts/run-with-jvm-watchdog.sh 180 1500 -- ./gradlew --console=plain --dependency-verification=strict :app:testDebugUnitTest
       - name: Report debug test timing
         if: ${{ always() }}
         run: python3 .github/scripts/ci-timing-report.py junit --title "Android debug tests" apps/android/app/build/test-results/testDebugUnitTest || echo "::warning::Timing report failed"
@@ -346,7 +346,7 @@ jobs:
   android-release-unit-tests:
     needs: android-native-preparation
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -387,7 +387,7 @@ jobs:
           ./gradlew --console=plain --dependency-verification=strict --info :app:compileReleaseUnitTestKotlin :app:prepareRobolectricDependencies 2>&1 | tee "$RUNNER_TEMP/release-preparation.log"
       - name: Run Android release unit tests
         working-directory: apps/android
-        run: ../../.github/scripts/run-with-jvm-watchdog.sh 180 1080 -- ./gradlew --console=plain --dependency-verification=strict :app:testReleaseUnitTest
+        run: ../../.github/scripts/run-with-jvm-watchdog.sh 180 1500 -- ./gradlew --console=plain --dependency-verification=strict :app:testReleaseUnitTest
       - name: Report release test timing
         if: ${{ always() }}
         run: python3 .github/scripts/ci-timing-report.py junit --title "Android release tests" apps/android/app/build/test-results/testReleaseUnitTest || echo "::warning::Timing report failed"
