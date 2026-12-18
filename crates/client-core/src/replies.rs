@@ -63,7 +63,8 @@ fn stored_reply_targets(
     let mut statement = conn.prepare(
         "SELECT m.id,m.payload FROM messages m
          WHERE m.id IN (SELECT value FROM json_each(?1))
-           AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')",
+           AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')
+           AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id)",
     )?;
     let rows = statement
         .query_map([json], |row| {

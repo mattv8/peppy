@@ -146,7 +146,7 @@ pub(crate) fn current_folder(
     conn: &Connection,
     conversation_id: ConversationId,
 ) -> Result<ConversationFolder, Error> {
-    let latest = "COALESCE((SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?1),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=?1))";
+    let latest = "COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id)),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=?1))";
     let sql = format!(
         "SELECT {} FROM (SELECT 1) LEFT JOIN conversation_folders f ON f.conversation_id=({})",
         effective_folder_sql(latest),
@@ -168,7 +168,7 @@ fn write_folder(
     include_networks: bool,
 ) -> Result<(), Error> {
     let archived_through_ms: Option<i64> = tx.query_row(
-        "SELECT MAX(t) FROM (SELECT sort_at_ms AS t FROM messages WHERE effective_conversation_id=?1 UNION ALL SELECT sent_at_ms FROM network_messages WHERE conversation_id=?1 AND ?2)",
+        "SELECT MAX(t) FROM (SELECT m.sort_at_ms AS t FROM messages m WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) UNION ALL SELECT sent_at_ms FROM network_messages WHERE conversation_id=?1 AND ?2)",
         params![conversation_id.to_string(), include_networks],
         |row| row.get(0),
     )?;

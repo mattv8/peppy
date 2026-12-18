@@ -177,7 +177,7 @@ pub(crate) fn current_recipients(
     }
     let payload: String = conn
         .query_row(
-            "SELECT payload FROM messages WHERE effective_conversation_id=? ORDER BY sort_at_ms DESC,local_order DESC LIMIT 1",
+            "SELECT m.payload FROM messages m WHERE m.effective_conversation_id=? AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id) ORDER BY m.sort_at_ms DESC,m.local_order DESC LIMIT 1",
             [conversation_id.to_string()],
             |row| row.get(0),
         )

@@ -305,6 +305,64 @@ fn drop_post_v45_objects(conn: &Connection) {
     .unwrap();
 }
 
+/// Removes the group-merge and duplicate-suppression objects and their seed metadata, so reopening
+/// the fixture runs the real upgrade path instead of finding those objects already present.
+fn drop_group_merge_and_suppression_objects(conn: &Connection) {
+    const DROPPED_TRIGGER_FILTER: &str = "(name LIKE 'conversation_unmerge_dirty_group_%' OR name LIKE 'conversation_group_message_rosters_%' OR name LIKE 'conversation_group_roster_%' OR name LIKE 'conversation_group_target_roster_%' OR name LIKE 'suppressed_duplicate_messages_%' OR name LIKE 'duplicate_suppression_%')";
+    let triggers: Vec<String> = {
+        let mut query = conn
+            .prepare(&format!(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND {DROPPED_TRIGGER_FILTER}"
+            ))
+            .unwrap();
+        query
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for trigger in triggers {
+        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{trigger}\";"))
+            .unwrap();
+    }
+    // HEAD's meta search triggers share the `conversation_group_` prefix and must survive.
+    let search_triggers: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'conversation_group_meta_search_%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(search_triggers, 3);
+    let remaining_dropped: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND {DROPPED_TRIGGER_FILTER}"),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_dropped, 0);
+    for table in [
+        "conversation_group_message_rosters",
+        "conversation_group_rosters",
+        "conversation_group_target_rosters",
+        "conversation_group_target_roster_dirty",
+        "conversation_merge_kinds",
+        "conversation_merge_job_kinds",
+        "conversation_merge_moved_threads",
+        "suppressed_duplicate_messages",
+        "duplicate_suppression_dirty",
+    ] {
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))
+            .unwrap();
+    }
+    conn.execute(
+        "DELETE FROM metadata WHERE k IN ('conversation_group_rosters_v1','conversation_group_roster_backfill_done','conversation_group_roster_cursor','conversation_group_roster_generation','duplicate_suppression_v1')",
+        [],
+    )
+    .unwrap();
+}
+
 fn schema_shape(conn: &Connection) -> Vec<(String, Vec<String>)> {
     let mut tables = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
@@ -354,6 +412,7 @@ fn downgrade_union_fixture(conn: &Connection, version: i64, drop_rcs: bool, drop
                 .unwrap();
         }
     }
+    drop_group_merge_and_suppression_objects(conn);
     conn.execute_batch("DROP TABLE IF EXISTS vault_identity_state;")
         .unwrap();
     conn.execute("UPDATE schema_meta SET version=?", [version])
@@ -2376,6 +2435,7 @@ fn message_status_select_pairs_earliest_command_state_and_time() {
              CREATE TABLE commands(command_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, gateway_device_id TEXT NOT NULL); \
              CREATE TABLE send_status(command_id TEXT NOT NULL, producer_device_id TEXT NOT NULL, producer_sequence INTEGER NOT NULL, state TEXT NOT NULL, status_at_ms INTEGER, refusal_reason TEXT, PRIMARY KEY(command_id, producer_device_id)); \
              CREATE TABLE send_cancellations(message_id TEXT PRIMARY KEY, command_id TEXT NOT NULL, target_gateway_id TEXT NOT NULL, state TEXT NOT NULL); \
+             CREATE TABLE suppressed_duplicate_messages(message_id TEXT PRIMARY KEY, canonical_message_id TEXT NOT NULL, effective_conversation_id TEXT NOT NULL); \
              CREATE TABLE outbox(command_id TEXT UNIQUE, state TEXT NOT NULL);",
         )
         .unwrap();

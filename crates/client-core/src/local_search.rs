@@ -589,7 +589,7 @@ const MESSAGE_HITS_SQL: &str = "WITH scores AS (SELECT rowid,bm25(local_search_f
  candidates AS (
   SELECT m.id AS message_id,m.effective_conversation_id AS conversation_id,COALESCE(json_extract(m.payload,'$.subject'),'') AS title,COALESCE(json_extract(m.payload,'$.body'),'') AS body,m.sort_at_ms AS sort_at_ms,m.local_order AS local_order,s.score AS score,0 AS source
   FROM scores s JOIN messages m INDEXED BY messages_search_metadata ON m.local_order=s.rowid
-  WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')
+  WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS(SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id)
   UNION ALL
   SELECT n.message_id,n.conversation_id,COALESCE(n.sender_name,''),n.body,n.sent_at_ms,n.local_order,s.score,1
   FROM scores s JOIN network_messages n ON n.local_order=-s.rowid
@@ -657,7 +657,7 @@ fn conversation_hits(
 ) -> Result<Vec<(LocalSearchHit, String)>, Error> {
     let phone_digits = phone_query_digits(query);
     let mut statement = store.conn.prepare(&format!(
-        "SELECT x.cid,x.address,{},{},COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=x.cid AND NOT EXISTS (SELECT 1 FROM send_cancellations c WHERE c.message_id=m.id AND c.state='confirmed')),0),EXISTS (SELECT 1 FROM messages m WHERE m.effective_conversation_id=x.cid AND NOT EXISTS (SELECT 1 FROM send_cancellations c WHERE c.message_id=m.id AND c.state='confirmed')),EXISTS (SELECT 1 FROM messages m WHERE m.effective_conversation_id=x.cid) FROM (SELECT a.address,COALESCE(merge.target_id,a.conversation_id) AS cid FROM addresses a LEFT JOIN conversation_merges merge ON merge.source_id=a.conversation_id) x",
+        "SELECT x.cid,x.address,{},{},COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=x.cid AND NOT EXISTS (SELECT 1 FROM send_cancellations c WHERE c.message_id=m.id AND c.state='confirmed') AND NOT EXISTS (SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id)),0),EXISTS (SELECT 1 FROM messages m WHERE m.effective_conversation_id=x.cid AND NOT EXISTS (SELECT 1 FROM send_cancellations c WHERE c.message_id=m.id AND c.state='confirmed') AND NOT EXISTS (SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id)),EXISTS (SELECT 1 FROM messages m WHERE m.effective_conversation_id=x.cid) FROM (SELECT a.address,COALESCE(merge.target_id,a.conversation_id) AS cid FROM addresses a LEFT JOIN conversation_merges merge ON merge.source_id=a.conversation_id) x",
         winner_sql("x.cid"),
         group_name_sql("x.cid"),
     ))?;
@@ -747,7 +747,7 @@ fn conversation_hits(
            UNION
            SELECT COALESCE(merge.target_id,n.conversation_id) AS cid FROM conversation_nicknames n LEFT JOIN conversation_merges merge ON merge.source_id=n.conversation_id WHERE n.nickname IS NOT NULL
          )
-         SELECT c.cid,{},{},COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=c.cid AND NOT EXISTS (SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')),0)
+         SELECT c.cid,{},{},COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=c.cid AND NOT EXISTS (SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND NOT EXISTS (SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id=m.id)),0)
          FROM group_candidates c
          WHERE NOT EXISTS (SELECT 1 FROM network_conversations nc WHERE nc.conversation_id=c.cid)
             AND EXISTS (
@@ -757,6 +757,7 @@ fn conversation_hits(
                   SELECT 1 FROM send_cancellations x
                   WHERE x.message_id = m.id AND x.state = 'confirmed'
                 )
+                AND NOT EXISTS (SELECT 1 FROM suppressed_duplicate_messages sd WHERE sd.message_id = m.id)
             )",
         winner_sql("c.cid"),
         group_name_sql("c.cid"),
@@ -1302,8 +1303,9 @@ fn message_window(store: &Store, request: MessageWindowRequest) -> Result<Messag
             let placeholders = std::iter::repeat_n("?", message_ids.len())
                 .collect::<Vec<_>>()
                 .join(",");
+            let not_suppressed = crate::duplicate_suppression::not_suppressed_sql("messages.id");
             let sql = format!(
-                "SELECT id FROM messages WHERE effective_conversation_id=? AND id IN ({placeholders}) ORDER BY sort_at_ms,local_order,id"
+                "SELECT id FROM messages WHERE effective_conversation_id=? AND id IN ({placeholders}) AND {not_suppressed} ORDER BY sort_at_ms,local_order,id"
             );
             let values = std::iter::once(conversation_id.as_str())
                 .chain(message_ids.iter().map(String::as_str));
@@ -1366,8 +1368,9 @@ fn message_window(store: &Store, request: MessageWindowRequest) -> Result<Messag
             HISTORY_WINDOW_LIMIT / 2 + 1,
         ),
     };
+    let not_suppressed = crate::duplicate_suppression::not_suppressed_sql("messages.id");
     let sql = format!(
-        "SELECT id FROM messages WHERE effective_conversation_id=? AND {where_clause} ORDER BY {order} LIMIT {take}"
+        "SELECT id FROM messages WHERE effective_conversation_id=? AND {where_clause} AND {not_suppressed} ORDER BY {order} LIMIT {take}"
     );
     let mut ids = store
         .conn
@@ -1380,7 +1383,8 @@ fn message_window(store: &Store, request: MessageWindowRequest) -> Result<Messag
         ids.reverse();
     }
     if direction == "around" {
-        let newer = store.conn.prepare("SELECT id FROM messages WHERE effective_conversation_id=?1 AND (sort_at_ms>?2 OR (sort_at_ms=?2 AND local_order>?3)) ORDER BY sort_at_ms,local_order LIMIT ?4")?.query_map(params![conversation_id, sort_at_ms, local_order, (HISTORY_WINDOW_LIMIT - ids.len()) as i64], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let not_suppressed = crate::duplicate_suppression::not_suppressed_sql("messages.id");
+        let newer = store.conn.prepare(&format!("SELECT id FROM messages WHERE effective_conversation_id=?1 AND (sort_at_ms>?2 OR (sort_at_ms=?2 AND local_order>?3)) AND {not_suppressed} ORDER BY sort_at_ms,local_order LIMIT ?4"))?.query_map(params![conversation_id, sort_at_ms, local_order, (HISTORY_WINDOW_LIMIT - ids.len()) as i64], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
         ids.extend(newer);
     }
     let messages = load_messages(store, &conversation_id, &ids)?;
@@ -1400,8 +1404,9 @@ fn message_edge_flags(
 ) -> Result<(bool, bool), Error> {
     let edge_exists = |id: &str, newer: bool| -> Result<bool, Error> {
         let comparator = if newer { ">" } else { "<" };
+        let not_suppressed = crate::duplicate_suppression::not_suppressed_sql("candidate.id");
         let sql = format!(
-            "SELECT EXISTS(SELECT 1 FROM messages candidate JOIN messages anchor ON anchor.id=? AND anchor.effective_conversation_id=? WHERE candidate.effective_conversation_id=? AND (candidate.sort_at_ms {comparator} anchor.sort_at_ms OR (candidate.sort_at_ms=anchor.sort_at_ms AND candidate.local_order {comparator} anchor.local_order)))"
+            "SELECT EXISTS(SELECT 1 FROM messages candidate JOIN messages anchor ON anchor.id=? AND anchor.effective_conversation_id=? WHERE candidate.effective_conversation_id=? AND (candidate.sort_at_ms {comparator} anchor.sort_at_ms OR (candidate.sort_at_ms=anchor.sort_at_ms AND candidate.local_order {comparator} anchor.local_order)) AND {not_suppressed})"
         );
         Ok(store
             .conn
@@ -2103,6 +2108,102 @@ mod tests {
             }),
             Err(Error::KeysUnavailable)
         ));
+    }
+
+    #[test]
+    fn suppressed_duplicates_are_hidden_from_windows_and_edge_flags() {
+        use crate::reaction_tests::{Fixture, seed_message};
+        use crate::{Direction, Transport};
+        let fixture = Fixture::new();
+        let client = &fixture.client;
+        let conversation = ConversationId::new();
+        let ids: Vec<String> = (1..=8)
+            .map(|sort| {
+                let message = seed_message(
+                    &fixture,
+                    Transport::Sms,
+                    Direction::Incoming,
+                    "body",
+                    conversation,
+                );
+                fixture.execute(&format!(
+                    "UPDATE messages SET sort_at_ms={sort} WHERE id='{message}'"
+                ));
+                message.to_string()
+            })
+            .collect();
+        let (edge_oldest, middle, edge_newest) = (&ids[0], &ids[3], &ids[7]);
+        for hidden in [edge_oldest, middle, edge_newest] {
+            fixture.execute(&format!(
+                "INSERT INTO suppressed_duplicate_messages(message_id,canonical_message_id,effective_conversation_id) VALUES('{hidden}','canonical','{conversation}')"
+            ));
+        }
+        let visible = |window: &MessageWindow| -> Vec<String> {
+            window
+                .messages
+                .iter()
+                .map(|m| m.payload.record.message_id.to_string())
+                .collect()
+        };
+        let expected = |indexes: &[usize]| -> Vec<String> {
+            indexes.iter().map(|i| ids[*i].clone()).collect()
+        };
+        let conversation_id = conversation.to_string();
+
+        // Refresh with every id: suppressed rows vanish, and edge flags ignore hidden neighbours.
+        let refresh = client
+            .load_message_window(MessageWindowRequest::Refresh {
+                conversation_id: conversation_id.clone(),
+                message_ids: ids.clone(),
+            })
+            .unwrap();
+        assert_eq!(visible(&refresh), expected(&[1, 2, 4, 5, 6]));
+        assert!(!refresh.has_older);
+        assert!(!refresh.has_newer);
+
+        // Refresh whose oldest visible row has a visible older neighbour reports it.
+        let refresh = client
+            .load_message_window(MessageWindowRequest::Refresh {
+                conversation_id: conversation_id.clone(),
+                message_ids: vec![ids[2].clone(), ids[4].clone()],
+            })
+            .unwrap();
+        assert_eq!(visible(&refresh), expected(&[2, 4]));
+        assert!(refresh.has_older);
+        assert!(refresh.has_newer);
+
+        // Around the middle row skips the suppressed middle and both hidden edges.
+        let around = client
+            .load_message_window(MessageWindowRequest::Around {
+                conversation_id: conversation_id.clone(),
+                message_id: ids[4].clone(),
+            })
+            .unwrap();
+        assert_eq!(visible(&around), expected(&[1, 2, 4, 5, 6]));
+        assert!(!around.has_older);
+        assert!(!around.has_newer);
+
+        // Older from the row after the hidden middle returns only visible rows before it.
+        let older = client
+            .load_message_window(MessageWindowRequest::Older {
+                conversation_id: conversation_id.clone(),
+                message_id: ids[5].clone(),
+            })
+            .unwrap();
+        assert_eq!(visible(&older), expected(&[1, 2, 4]));
+        assert!(!older.has_older);
+        assert!(older.has_newer);
+
+        // Newer from the row before the hidden middle returns only visible rows after it.
+        let newer = client
+            .load_message_window(MessageWindowRequest::Newer {
+                conversation_id: conversation_id.clone(),
+                message_id: ids[1].clone(),
+            })
+            .unwrap();
+        assert_eq!(visible(&newer), expected(&[2, 4, 5, 6]));
+        assert!(newer.has_older);
+        assert!(!newer.has_newer);
     }
 
     const NICKNAME_WRITER: &str = "00000000-0000-4000-8000-0000000000aa";
