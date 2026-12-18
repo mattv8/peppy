@@ -542,6 +542,7 @@ jobs:
       # After the cache restore: a restored registry index would otherwise hide the fetched guest crates.
       - run: cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml
       - run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - run: cargo check --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml
 
   desktop-windows:
     needs: [changes, desktop-windows-build]
@@ -724,7 +725,8 @@ jobs:
           cache-on-failure: true
       # After the cache restore: a restored registry index would otherwise hide the fetched guest crates.
       - run: cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml
-      - run: cargo check --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - if: runner.os != 'Windows'
+        run: cargo check --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml
       - run: 'bash .github/scripts/run-selected-tests.sh prefix updates:: -- cargo test --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins updates::'
         shell: bash
 

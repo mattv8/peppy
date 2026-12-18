@@ -135,11 +135,10 @@ updater_cache = rust_cache_with.call(updater, 'desktop-updater')
 fail!('desktop and desktop-updater must share the desktop Rust cache key') unless desktop_cache['shared-key'] == '${{ matrix.os }}-desktop' && updater_cache['shared-key'] == '${{ matrix.os }}-desktop'
 fail!('desktop Rust caches must not set key alongside shared-key') if desktop_cache.key?('key') || updater_cache.key?('key')
 fail!('desktop-updater Rust cache must be restore-only') unless updater_cache['save-if'] == false
-updater_cargo_runs = updater.fetch('steps').map { |step| step['run'] }.compact.select { |run| run.include?('cargo ') && !run.start_with?('cargo fetch --locked --manifest-path crates/plugin-runtime/guest') }
-fail!('desktop-updater must run cargo check before cargo test covering the library, binaries and updates:: tests') unless updater_cargo_runs == [
-  'cargo check --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml',
-  'bash .github/scripts/run-selected-tests.sh prefix updates:: -- cargo test --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins updates::'
-]
+updater_cargo_steps = updater.fetch('steps').select { |step| step.fetch('run', '').include?('cargo ') && !step.fetch('run', '').start_with?('cargo fetch --locked --manifest-path crates/plugin-runtime/guest') }
+updater_check_command = 'cargo check --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml'
+updater_test_command = 'bash .github/scripts/run-selected-tests.sh prefix updates:: -- cargo test --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins updates::'
+fail!('desktop-updater must run cargo check before cargo test covering the library, binaries and updates:: tests') unless updater_cargo_steps.length == 2 && updater_cargo_steps[0]['run'] == updater_check_command && updater_cargo_steps[0]['if'] == "runner.os != 'Windows'" && updater_cargo_steps[1]['run'] == updater_test_command && !updater_cargo_steps[1].key?('if')
 fail!('desktop Rust cache must save only from production') unless desktop_cache['save-if'] == "${{ github.ref == 'refs/heads/production' }}"
 full_scope = scope_output(options[:scope], { 'FILTER_FORCE_FULL' => 'true' })
 linux_scope = scope_output(options[:scope], { 'FILTER_WEB' => 'true' })
@@ -180,6 +179,10 @@ fail!('Windows build must download dist immediately after checkout') unless dist
 fail!('Windows build must archive desktop tests and run doctests') unless windows_build_steps.any? { |step| step['run'] == 'cargo nextest archive --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --profile ci --config-file .config/nextest.toml --archive-file "$RUNNER_TEMP/desktop-tests.tar.zst"' } && windows_build_steps.any? { |step| step['run'] == 'cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --doc' }
 check_command = 'cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml'
 fail!('Windows check must run cargo check instead of the build job') unless windows_check.fetch('steps').any? { |step| step['run'] == check_command } && windows_build_steps.none? { |step| step['run'] == check_command }
+windows_check_steps = windows_check.fetch('steps')
+default_checks = windows_check_steps.select { |step| step['run'] == check_command }
+updater_checks = windows_check_steps.select { |step| step['run'] == updater_check_command }
+fail!('Windows checks must run exactly once unconditionally and consecutively') unless default_checks.length == 1 && updater_checks.length == 1 && !default_checks.first.key?('if') && !updater_checks.first.key?('if') && windows_check_steps.index(updater_checks.first) == windows_check_steps.index(default_checks.first) + 1 && windows_build_steps.none? { |step| step['run'] == updater_check_command }
 fail!('Windows check must download dist immediately after checkout') unless windows_check.fetch('steps').index { |step| step['uses']&.start_with?('actions/download-artifact@') } == 1
 %w[tests/dev/windows-desktop.Tests.ps1 .github/scripts/windows-loader-diagnostics.Tests.ps1].each do |script|
   fail!("Windows build must test #{script}") unless windows_build_steps.any? { |step| step['shell'] == 'pwsh' && step.fetch('run', '').include?(script) }
