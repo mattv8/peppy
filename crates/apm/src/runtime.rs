@@ -207,21 +207,19 @@ pub(crate) async fn child<F: Future, C: FnOnce(&F::Output) -> Outcome>(
     future: F,
     classify: C,
 ) -> F::Output {
-    if state().is_none() {
-        return future.await;
-    }
-    let start_ns = now_ns();
-    let start = Instant::now();
+    let timing = state().map(|_| (now_ns(), Instant::now()));
     let output = future.await;
-    let span = record(op, classify(&output), start_ns, start.elapsed());
-    let _ = CONTEXT.try_with(|context| {
-        if let Some(context) = context {
-            let mut spans = lock(context);
-            if spans.len() < MAX_CHILDREN {
-                spans.push(span);
+    if let Some((start_ns, start)) = timing {
+        let span = record(op, classify(&output), start_ns, start.elapsed());
+        let _ = CONTEXT.try_with(|context| {
+            if let Some(context) = context {
+                let mut spans = lock(context);
+                if spans.len() < MAX_CHILDREN {
+                    spans.push(span);
+                }
             }
-        }
-    });
+        });
+    }
     output
 }
 pub(crate) async fn root<F: Future, C: FnOnce(&F::Output) -> Outcome>(
