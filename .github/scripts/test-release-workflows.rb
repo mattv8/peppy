@@ -1280,9 +1280,10 @@ end
 
 dependabot = YAML.load_file(File.join(root, 'dependabot.yml'))
 dependabot_updates = dependabot.fetch('updates')
-%w[/ /apps/desktop/src-tauri /infra/release/manifest-verifier].each do |directory|
-  assert.call(dependabot_updates.count { |update| update['package-ecosystem'] == 'cargo' && update['directory'] == directory } == 1, "Dependabot must configure Cargo updates for #{directory}")
-end
+cargo_updates = dependabot_updates.select { |update| update['package-ecosystem'] == 'cargo' }
+assert.call(cargo_updates.length == 1, 'Dependabot must configure exactly one Cargo update')
+assert.call(cargo_updates.first['directories'] == %w[/ /apps/desktop/src-tauri /infra/release/manifest-verifier], 'Dependabot Cargo update must cover the root, desktop Tauri, and release manifest-verifier directories exactly')
+assert.call(!cargo_updates.first.key?('directory'), 'Dependabot Cargo update must use directories rather than a single directory')
 { 'gomod' => '/apps/android/googlemessages', 'docker' => '/infra/docker' }.each do |ecosystem, directory|
   assert.call(dependabot_updates.count { |update| update['package-ecosystem'] == ecosystem && update['directory'] == directory } == 1, "Dependabot must configure #{ecosystem} updates for #{directory}")
 end
