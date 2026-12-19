@@ -177,7 +177,7 @@ impl Fixture {
             .await
             .unwrap();
         let schema = format!("peppy_mcp_protocol_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -410,9 +410,12 @@ impl SchemaGuard {
             .execute(&mut *conn)
             .await
             .expect("terminate per-test MCP schema backends");
-            match sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema))
-                .execute(&mut *conn)
-                .await
+            match sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                self.schema
+            )))
+            .execute(&mut *conn)
+            .await
             {
                 Ok(_) => {
                     self.cleaned = true;
@@ -456,7 +459,7 @@ impl Drop for SchemaGuard {
                             .bind(&schema)
                             .execute(&mut conn)
                             .await?;
-                            sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE")))
                                 .execute(&mut conn)
                                 .await?;
                             Ok::<(), sqlx::Error>(())

@@ -100,9 +100,9 @@ pub async fn prune_replay_log(db: &PgPool, retention: Duration) -> Result<u64, s
         .bind(PRUNE_BATCH_VAULTS)
         .fetch_all(db)
         .await?;
-    let progressed: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let progressed: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT p.vault_id FROM (SELECT d.vault_id, {COUNTED_PROGRESS} AS progress FROM devices d LEFT JOIN device_cursors c ON c.vault_id=d.vault_id AND c.device_id=d.device_id GROUP BY d.vault_id) p JOIN vaults v ON v.vault_id=p.vault_id WHERE p.progress > v.replay_floor_cursor AND EXISTS (SELECT 1 FROM event_log e WHERE e.vault_id=v.vault_id) ORDER BY p.progress - v.replay_floor_cursor DESC LIMIT $2"
-    ))
+    )))
     .bind(retention)
     .bind(PRUNE_BATCH_VAULTS)
     .fetch_all(db)
@@ -145,9 +145,9 @@ pub async fn prune_replay_log(db: &PgPool, retention: Duration) -> Result<u64, s
             let age_cut = youngest.map_or(newest, |cursor| cursor - 1);
             // NULL (no counted device) means no progress cut. Never pass the newest
             // cursor here: that would prune rows nobody has received.
-            let progress_cut: Option<i64> = sqlx::query_scalar(&format!(
+            let progress_cut: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT {COUNTED_PROGRESS} FROM devices d LEFT JOIN device_cursors c ON c.vault_id=d.vault_id AND c.device_id=d.device_id WHERE d.vault_id=$2"
-            ))
+            )))
             .bind(retention)
             .bind(vault)
             .fetch_one(&mut *tx)

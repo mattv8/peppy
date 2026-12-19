@@ -45,7 +45,7 @@ mod tests {
             .await
             .unwrap();
         let schema = format!("peppy_live_ticket_reaper_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -97,9 +97,9 @@ mod tests {
         lease_until: &str,
         closed_at: &str,
     ) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO live_ticket_sessions(vault_id, device_id, session_id_hash, state, lease_until, closed_at) VALUES($1, $2, $3, $4, {lease_until}, {closed_at})"
-        ))
+        )))
         .bind(vault)
         .bind(device)
         .bind(session_hash)
@@ -143,12 +143,13 @@ mod tests {
     }
 
     async fn assert_reap_ticket_plan_is_indexed(pool: &PgPool) {
-        let plan: serde_json::Value =
-            sqlx::query_scalar(&format!("EXPLAIN (FORMAT JSON) {REAP_TICKETS_SQL}"))
-                .bind(1_000_i64)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {REAP_TICKETS_SQL}"
+        )))
+        .bind(1_000_i64)
+        .fetch_one(pool)
+        .await
+        .unwrap();
         assert!(
             includes_index(&plan, "live_tickets_expiry_reap_idx"),
             "exact ticket reaper plan did not use live_tickets_expiry_reap_idx: {plan}"
@@ -164,9 +165,9 @@ mod tests {
     }
 
     async fn assert_reap_admission_event_plan_is_indexed(pool: &PgPool) {
-        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (FORMAT JSON) {REAP_ADMISSION_EVENTS_SQL}"
-        ))
+        )))
         .bind(1_000_i64)
         .fetch_one(pool)
         .await
@@ -205,9 +206,9 @@ mod tests {
             ),
             (4_001, "now()+interval '1 hour'", "NULL"),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO live_tickets(ticket_digest, vault_id, device_id, session_id_hash, issued_at, expires_at, consumed_at) SELECT decode(lpad(to_hex(value), 64, '0'), 'hex'), $1, $2, $3, now()-interval '2 hours', {expires_at}, {consumed_at} FROM generate_series({start}, {start} + 1_999) AS value"
-            ))
+            )))
             .bind(vault)
             .bind(device)
             .bind(&session_hash)
@@ -216,9 +217,9 @@ mod tests {
             .unwrap();
         }
         for (state, start) in [("closed", 6_001), ("terminal", 8_001)] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO live_ticket_sessions(vault_id, device_id, session_id_hash, state, closed_at) SELECT $1, $2, decode(lpad(to_hex(value), 64, '0'), 'hex'), '{state}', now()-interval '6 minutes' FROM generate_series({start}, {start} + 1_999) AS value"
-            ))
+            )))
             .bind(vault)
             .bind(device)
             .execute(&pool)
@@ -245,7 +246,7 @@ mod tests {
         );
 
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();
@@ -296,7 +297,7 @@ mod tests {
             (cutoff, "60 seconds"),
             (retained, "30 seconds"),
         ] {
-            sqlx::query(&format!("INSERT INTO live_ticket_admission_events(event_id, vault_id, device_id, event_kind, created_at) VALUES($1, $2, $3, 'session_create', now()-interval '{age}')"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO live_ticket_admission_events(event_id, vault_id, device_id, event_kind, created_at) VALUES($1, $2, $3, 'session_create', now()-interval '{age}')")))
                 .bind(event_id)
                 .bind(vault)
                 .bind(device)
@@ -337,7 +338,7 @@ mod tests {
         held.rollback().await.unwrap();
 
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();
@@ -387,7 +388,7 @@ mod tests {
         assert_eq!(retained, 1);
 
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();
@@ -427,9 +428,9 @@ mod tests {
             ),
             (live.clone(), "now()+interval '1 hour'", "NULL"),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO live_tickets(ticket_digest, vault_id, device_id, session_id_hash, issued_at, expires_at, consumed_at) VALUES($1, $2, $3, $4, now()-interval '2 minutes', {expires_at}, {consumed_at})"
-            ))
+            )))
             .bind(digest)
             .bind(vault)
             .bind(device)
@@ -455,7 +456,7 @@ mod tests {
         locked.rollback().await.unwrap();
 
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();
@@ -491,9 +492,9 @@ mod tests {
             ),
             (vec![6_u8; 32], "now()+interval '1 hour'", "NULL"),
         ] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO live_tickets(ticket_digest, vault_id, device_id, session_id_hash, issued_at, expires_at, consumed_at) VALUES($1, $2, $3, $4, now()-interval '2 minutes', {expires_at}, {consumed_at})"
-            ))
+            )))
             .bind(digest)
             .bind(vault)
             .bind(device)
@@ -519,7 +520,7 @@ mod tests {
         assert_eq!(live, 1);
 
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();
@@ -641,7 +642,7 @@ mod tests {
         }
 
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();

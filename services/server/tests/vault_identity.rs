@@ -61,7 +61,7 @@ impl Server {
             .await
             .unwrap();
         let schema = format!("vault_identity_test_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -160,10 +160,13 @@ impl Server {
         let _ = self.task.await;
         self.pool.close().await;
         terminate_backends(&self.admin, &self.application_name).await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {} CASCADE",
+            self.schema
+        )))
+        .execute(&self.admin)
+        .await
+        .unwrap();
     }
 }
 
@@ -471,18 +474,18 @@ async fn vault_identity_http_and_rls_are_cross_vault_isolated() {
     let server = Server::start().await;
     let vault_b = server.create_vault().await;
     let role = format!("vault_identity_runtime_{}", Uuid::new_v4().simple());
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {role} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE; \
          GRANT USAGE ON SCHEMA {} TO {role}; \
          GRANT SELECT, INSERT ON TABLE {}.vault_identity_establishments TO {role}",
         server.schema, server.schema
-    ))
+    )))
     .execute(&server.admin)
     .await
     .unwrap();
 
     let mut own_insert = server.pool.begin().await.unwrap();
-    sqlx::query(&format!("SET LOCAL ROLE {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
         .execute(&mut *own_insert)
         .await
         .unwrap();
@@ -503,7 +506,7 @@ async fn vault_identity_http_and_rls_are_cross_vault_isolated() {
     own_insert.rollback().await.unwrap();
 
     let mut cross_vault_insert = server.pool.begin().await.unwrap();
-    sqlx::query(&format!("SET LOCAL ROLE {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
         .execute(&mut *cross_vault_insert)
         .await
         .unwrap();
@@ -569,7 +572,7 @@ async fn vault_identity_http_and_rls_are_cross_vault_isolated() {
     assert_eq!(stored_a.to_string(), request_a["operation_id"]);
 
     let mut scoped_select = server.pool.begin().await.unwrap();
-    sqlx::query(&format!("SET LOCAL ROLE {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
         .execute(&mut *scoped_select)
         .await
         .unwrap();
@@ -588,10 +591,12 @@ async fn vault_identity_http_and_rls_are_cross_vault_isolated() {
     assert_eq!(hidden_a, None);
     scoped_select.rollback().await.unwrap();
 
-    sqlx::raw_sql(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
-        .execute(&server.admin)
-        .await
-        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP OWNED BY {role}; DROP ROLE {role}"
+    )))
+    .execute(&server.admin)
+    .await
+    .unwrap();
     server.shutdown().await;
 }
 
@@ -851,10 +856,12 @@ async fn binary_database_restore_preserves_the_established_identity() {
     );
 
     let restore_schema = format!("vault_identity_restore_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {restore_schema}"))
-        .execute(&server.admin)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {restore_schema}"
+    )))
+    .execute(&server.admin)
+    .await
+    .unwrap();
     let database_url = std::env::var("TEST_DATABASE_URL").unwrap();
     let restore_application_name = format!("vault_identity_restore_{}", Uuid::new_v4().simple());
     let mut restore_url: url::Url = database_url.parse().unwrap();
@@ -916,10 +923,12 @@ async fn binary_database_restore_preserves_the_established_identity() {
     let _ = task.await;
     restore_pool.close().await;
     terminate_backends(&server.admin, &restore_application_name).await;
-    sqlx::query(&format!("DROP SCHEMA {restore_schema} CASCADE"))
-        .execute(&server.admin)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {restore_schema} CASCADE"
+    )))
+    .execute(&server.admin)
+    .await
+    .unwrap();
     server.shutdown().await;
 }
 

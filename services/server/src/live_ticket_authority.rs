@@ -76,7 +76,7 @@ async fn allocate(
          RETURNING {column}",
         column = counter.column(),
     );
-    sqlx::query_scalar(&query)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(vault_id)
         .bind(device_id)
         .bind(fresh_session)
@@ -103,7 +103,7 @@ mod tests {
             .await
             .unwrap();
         let schema = format!("peppy_ticket_authority_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -122,7 +122,7 @@ mod tests {
 
     async fn cleanup(pool: PgPool, admin: PgPool, schema: String) {
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();
@@ -454,9 +454,9 @@ mod tests {
         let suffix = Uuid::new_v4().simple();
         let role = format!("ticket_r_{suffix}");
         let password = format!("ticket_p_{suffix}");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE ROLE {role} LOGIN PASSWORD '{password}' NOSUPERUSER NOBYPASSRLS NOCREATEROLE"
-        ))
+        )))
         .execute(&admin)
         .await
         .unwrap();
@@ -513,11 +513,11 @@ mod tests {
         assert_eq!(counters(&pool, second_vault, second_device).await, (9, 0));
         runtime.close().await;
         pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();
-        sqlx::query(&format!("DROP ROLE {role}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
             .execute(&admin)
             .await
             .unwrap();

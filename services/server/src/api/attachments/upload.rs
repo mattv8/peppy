@@ -333,9 +333,9 @@ pub(in crate::api) async fn upload_attachment(
         .await
         .map_err(|error| database_unavailable(&error, "attachment_upload_lookup_begin"))?;
     removal_error(&mut tx, principal.vault, attachment_id).await?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT declared_bytes,declared_sha256 FROM upload_reservations WHERE {OPEN_RESERVATION}"
-    ))
+    )))
     .bind(principal.vault)
     .bind(attachment_id)
     .bind(principal.device)
@@ -420,7 +420,7 @@ async fn attach_upload(
     revalidate_principal(&mut tx, principal).await?;
     withdraw_legacy_retention_mutation(&mut tx, headers, vault, device).await?;
     removal_error(&mut tx, vault, attachment_id).await?;
-    let previous = sqlx::query(&format!("SELECT object_key,declared_bytes,declared_sha256,uploaded_at IS NOT NULL AS uploaded FROM upload_reservations WHERE {OPEN_RESERVATION} FOR UPDATE"))
+    let previous = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT object_key,declared_bytes,declared_sha256,uploaded_at IS NOT NULL AS uploaded FROM upload_reservations WHERE {OPEN_RESERVATION} FOR UPDATE")))
         .bind(vault)
         .bind(attachment_id)
         .bind(device)

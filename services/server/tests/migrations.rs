@@ -96,14 +96,18 @@ async fn migrations_round_trip_in_an_isolated_schema() {
     let schema = format!("migration_round_trip_{}", Uuid::new_v4().simple());
     let mut database = PgConnection::connect(&database_url).await.unwrap();
     let quoted_schema = quote_identifier(&schema);
-    sqlx::query(&format!("CREATE SCHEMA {quoted_schema}"))
-        .execute(&mut database)
-        .await
-        .unwrap();
-    sqlx::query(&format!("SET search_path TO {quoted_schema}"))
-        .execute(&mut database)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {quoted_schema}"
+    )))
+    .execute(&mut database)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO {quoted_schema}"
+    )))
+    .execute(&mut database)
+    .await
+    .unwrap();
 
     for (version, migration) in UP.iter().enumerate() {
         let predecessor = schema_fingerprint(&mut database, &schema).await;
@@ -151,10 +155,12 @@ async fn migrations_round_trip_in_an_isolated_schema() {
     assert_populated_draft_downgrade_refused(&mut database, &schema, &latest_schema).await;
     assert_connector_downgrade_safety(&mut database, &schema, &latest_schema).await;
 
-    sqlx::query(&format!("DROP SCHEMA {quoted_schema} CASCADE"))
-        .execute(&mut database)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {quoted_schema} CASCADE"
+    )))
+    .execute(&mut database)
+    .await
+    .unwrap();
 }
 
 const DRAFT_BASE_SEED: &str = "
@@ -456,7 +462,10 @@ async fn schema_fingerprint(database: &mut PgConnection, schema: &str) -> String
 }
 
 async fn run_result(database: &mut PgConnection, migration: &str) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(migration).execute(database).await.map(|_| ())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(migration.to_owned()))
+        .execute(database)
+        .await
+        .map(|_| ())
 }
 
 async fn table_exists(database: &mut PgConnection, table: &str) -> bool {
@@ -532,14 +541,18 @@ async fn device_cursor_backfill_keeps_predating_devices_counting() {
     let schema = format!("migration_cursor_backfill_{}", Uuid::new_v4().simple());
     let quoted_schema = quote_identifier(&schema);
     let mut database = PgConnection::connect(&database_url).await.unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {quoted_schema}"))
-        .execute(&mut database)
-        .await
-        .unwrap();
-    sqlx::query(&format!("SET search_path TO {quoted_schema}"))
-        .execute(&mut database)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {quoted_schema}"
+    )))
+    .execute(&mut database)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO {quoted_schema}"
+    )))
+    .execute(&mut database)
+    .await
+    .unwrap();
     for migration in &UP[..34] {
         run(&mut database, migration).await;
     }
@@ -629,8 +642,10 @@ async fn device_cursor_backfill_keeps_predating_devices_counting() {
     assert_eq!(floor, 0);
     pool.close().await;
 
-    sqlx::query(&format!("DROP SCHEMA {quoted_schema} CASCADE"))
-        .execute(&mut database)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {quoted_schema} CASCADE"
+    )))
+    .execute(&mut database)
+    .await
+    .unwrap();
 }

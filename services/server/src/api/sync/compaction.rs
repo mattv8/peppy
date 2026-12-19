@@ -333,7 +333,7 @@ impl SupersessionGraph {
 /// retry identity is copied to `compacted_records`, which ingest consults so a
 /// late retry stays a duplicate and a reused sequence stays a conflict.
 pub async fn compact_records(db: &PgPool) -> Result<u64, sqlx::Error> {
-    let vaults: Vec<Uuid> = sqlx::query_scalar(&format!("SELECT v.vault_id FROM vaults v WHERE v.replay_floor_cursor > 0 AND (v.last_compacted_at IS NULL OR v.last_compacted_at <= now()-interval '{COMPACTION_INTERVAL}') AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.vault_id=v.vault_id AND d.revoked_at IS NULL AND NOT d.compaction_generation_fence) ORDER BY v.last_compacted_at NULLS FIRST, v.vault_id LIMIT $1"))
+    let vaults: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT v.vault_id FROM vaults v WHERE v.replay_floor_cursor > 0 AND (v.last_compacted_at IS NULL OR v.last_compacted_at <= now()-interval '{COMPACTION_INTERVAL}') AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.vault_id=v.vault_id AND d.revoked_at IS NULL AND NOT d.compaction_generation_fence) ORDER BY v.last_compacted_at NULLS FIRST, v.vault_id LIMIT $1")))
         .bind(PRUNE_BATCH_VAULTS).fetch_all(db).await?;
     let mut removed = 0;
     for vault in vaults {
@@ -359,9 +359,9 @@ pub async fn compact_records(db: &PgPool) -> Result<u64, sqlx::Error> {
 
 /// One vault's pass in a single transaction (see `compact_records`).
 pub(super) async fn compact_vault(db: &PgPool, vault: Uuid) -> Result<u64, sqlx::Error> {
-    let has_candidates: bool = sqlx::query_scalar(&format!(
+    let has_candidates: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS(SELECT 1 FROM record_supersessions WHERE vault_id=$1) OR EXISTS(SELECT 1 FROM record_compaction WHERE vault_id=$1 AND terminal AND created_at <= now()-interval '{TERMINAL_RETENTION}')"
-    ))
+    )))
     .bind(vault)
     .fetch_one(db)
     .await?;
@@ -389,7 +389,7 @@ pub(super) async fn compact_vault(db: &PgPool, vault: Uuid) -> Result<u64, sqlx:
         tx.commit().await?;
         return Ok(0);
     }
-    let rows = sqlx::query(&format!("SELECT s.by_cursor, t.cursor AS target_cursor, (t.purpose='event' AND t.cursor<>s.by_cursor AND (CASE WHEN t.wire_flags IS NOT NULL THEN (t.wire_flags & {WIRE_FLAG_OWNER_ONLY}) = 0 ELSE t.envelope->'owner_only' IS DISTINCT FROM 'true'::jsonb END) AND (tm.cursor IS NOT NULL OR t.producer_device_id=r.producer_device_id)) AS eligible, (CASE WHEN t.cursor IS NULL THEN FALSE WHEN t.wire_flags IS NOT NULL THEN (t.wire_flags & {WIRE_FLAG_PUBLISHER_PIN}) <> 0 ELSE publisher_pin_marked(t.origin_tag, t.envelope) END) AS pin, (t.cursor<=$2 AND (tm.terminal IS DISTINCT FROM TRUE OR tm.created_at <= now()-interval '{TERMINAL_RETENTION}')) AS deletable, c.producer_sequence IS NOT NULL AS resolved FROM record_supersessions s JOIN encrypted_records r ON r.vault_id=s.vault_id AND r.cursor=s.by_cursor LEFT JOIN encrypted_records t ON t.vault_id=s.vault_id AND t.producer_device_id=s.target_producer_device_id AND t.producer_sequence=s.target_producer_sequence LEFT JOIN record_compaction tm ON tm.vault_id=t.vault_id AND tm.cursor=t.cursor LEFT JOIN compacted_records c ON c.vault_id=s.vault_id AND c.producer_device_id=s.target_producer_device_id AND c.producer_sequence=s.target_producer_sequence WHERE s.vault_id=$1 ORDER BY s.by_cursor LIMIT $3"))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT s.by_cursor, t.cursor AS target_cursor, (t.purpose='event' AND t.cursor<>s.by_cursor AND (CASE WHEN t.wire_flags IS NOT NULL THEN (t.wire_flags & {WIRE_FLAG_OWNER_ONLY}) = 0 ELSE t.envelope->'owner_only' IS DISTINCT FROM 'true'::jsonb END) AND (tm.cursor IS NOT NULL OR t.producer_device_id=r.producer_device_id)) AS eligible, (CASE WHEN t.cursor IS NULL THEN FALSE WHEN t.wire_flags IS NOT NULL THEN (t.wire_flags & {WIRE_FLAG_PUBLISHER_PIN}) <> 0 ELSE publisher_pin_marked(t.origin_tag, t.envelope) END) AS pin, (t.cursor<=$2 AND (tm.terminal IS DISTINCT FROM TRUE OR tm.created_at <= now()-interval '{TERMINAL_RETENTION}')) AS deletable, c.producer_sequence IS NOT NULL AS resolved FROM record_supersessions s JOIN encrypted_records r ON r.vault_id=s.vault_id AND r.cursor=s.by_cursor LEFT JOIN encrypted_records t ON t.vault_id=s.vault_id AND t.producer_device_id=s.target_producer_device_id AND t.producer_sequence=s.target_producer_sequence LEFT JOIN record_compaction tm ON tm.vault_id=t.vault_id AND tm.cursor=t.cursor LEFT JOIN compacted_records c ON c.vault_id=s.vault_id AND c.producer_device_id=s.target_producer_device_id AND c.producer_sequence=s.target_producer_sequence WHERE s.vault_id=$1 ORDER BY s.by_cursor LIMIT $3")))
         .bind(vault).bind(floor).bind(COMPACTION_EDGE_LIMIT).fetch_all(&mut *tx).await?;
     let incomplete_from = (rows.len() as i64 == COMPACTION_EDGE_LIMIT)
         .then(|| rows.last().map(|row| row.get::<i64, _>("by_cursor")))
@@ -420,7 +420,7 @@ pub(super) async fn compact_vault(db: &PgPool, vault: Uuid) -> Result<u64, sqlx:
             }
         })
         .collect();
-    let expired_roots: Vec<ExpiredRoot> = sqlx::query(&format!("SELECT m.cursor, ARRAY(SELECT o.cursor FROM record_compaction o WHERE o.vault_id=m.vault_id AND o.compaction_key=m.compaction_key AND o.cursor<>m.cursor ORDER BY o.cursor LIMIT $4) AS same_key FROM record_compaction m JOIN encrypted_records e ON e.vault_id=m.vault_id AND e.cursor=m.cursor WHERE m.vault_id=$1 AND m.terminal AND e.purpose='event' AND NOT (CASE WHEN e.wire_flags IS NOT NULL THEN (e.wire_flags & {WIRE_FLAG_PUBLISHER_PIN}) <> 0 ELSE publisher_pin_marked(e.origin_tag, e.envelope) END) AND m.cursor<=$2 AND m.created_at <= now()-interval '{TERMINAL_RETENTION}' ORDER BY m.cursor LIMIT $3"))
+    let expired_roots: Vec<ExpiredRoot> = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT m.cursor, ARRAY(SELECT o.cursor FROM record_compaction o WHERE o.vault_id=m.vault_id AND o.compaction_key=m.compaction_key AND o.cursor<>m.cursor ORDER BY o.cursor LIMIT $4) AS same_key FROM record_compaction m JOIN encrypted_records e ON e.vault_id=m.vault_id AND e.cursor=m.cursor WHERE m.vault_id=$1 AND m.terminal AND e.purpose='event' AND NOT (CASE WHEN e.wire_flags IS NOT NULL THEN (e.wire_flags & {WIRE_FLAG_PUBLISHER_PIN}) <> 0 ELSE publisher_pin_marked(e.origin_tag, e.envelope) END) AND m.cursor<=$2 AND m.created_at <= now()-interval '{TERMINAL_RETENTION}' ORDER BY m.cursor LIMIT $3")))
         .bind(vault)
         .bind(floor)
         .bind(COMPACTION_ROOT_LIMIT)
@@ -485,7 +485,7 @@ pub(super) async fn compact_vault(db: &PgPool, vault: Uuid) -> Result<u64, sqlx:
     }
     // Processed (even when nothing was eligible) so other vaults rotate in.
     // A saturated vault becomes due again after the backlog retry window.
-    sqlx::query(&format!("UPDATE vaults SET last_compacted_at=CASE WHEN $2 THEN now()-interval '{COMPACTION_INTERVAL}'+interval '{COMPACTION_BACKLOG_RETRY}' ELSE now() END WHERE vault_id=$1"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE vaults SET last_compacted_at=CASE WHEN $2 THEN now()-interval '{COMPACTION_INTERVAL}'+interval '{COMPACTION_BACKLOG_RETRY}' ELSE now() END WHERE vault_id=$1")))
         .bind(vault)
         .bind(saturated)
         .execute(&mut *tx)

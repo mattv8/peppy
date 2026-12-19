@@ -7,9 +7,9 @@ async fn snapshot_live_ticket_rows(server: &LiveTestServer) {
         "live_ticket_sessions",
         "live_ticket_device_authority",
     ] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE backup_{table} AS SELECT * FROM {table} WHERE vault_id=$1 AND device_id=$2"
-        ))
+        )))
         .bind(server.vault)
         .bind(server.owner_device)
         .execute(&server.pool)
@@ -25,9 +25,9 @@ async fn restore_live_ticket_rows(server: &LiveTestServer) {
         "live_ticket_device_authority",
         "live_ticket_admission_events",
     ] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE vault_id=$1 AND device_id=$2"
-        ))
+        )))
         .bind(server.vault)
         .bind(server.owner_device)
         .execute(&server.pool)
@@ -40,10 +40,12 @@ async fn restore_live_ticket_rows(server: &LiveTestServer) {
         "live_tickets",
         "live_ticket_admission_events",
     ] {
-        sqlx::query(&format!("INSERT INTO {table} SELECT * FROM backup_{table}"))
-            .execute(&server.pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table} SELECT * FROM backup_{table}"
+        )))
+        .execute(&server.pool)
+        .await
+        .unwrap();
     }
 }
 

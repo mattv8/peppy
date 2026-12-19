@@ -59,17 +59,17 @@ impl Fixture {
             .await
             .unwrap();
 
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE ROLE {migration_role} LOGIN PASSWORD '{migration_password}' NOSUPERUSER NOBYPASSRLS NOCREATEROLE; \
              CREATE ROLE {runtime_role} LOGIN PASSWORD '{runtime_password}' NOSUPERUSER NOBYPASSRLS NOCREATEROLE; \
              CREATE ROLE {maintenance_role} LOGIN PASSWORD '{maintenance_password}' NOSUPERUSER BYPASSRLS NOCREATEROLE"
-        ))
+        )))
         .execute(&admin)
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE DATABASE {database} OWNER {migration_role}"
-        ))
+        )))
         .execute(&admin)
         .await
         .unwrap();
@@ -159,14 +159,17 @@ impl Fixture {
             .connect(&self.admin_url)
             .await
             .unwrap();
-        sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.database))
-            .execute(&admin)
-            .await
-            .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {} WITH (FORCE)",
+            self.database
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP ROLE {}, {}, {}",
             self.runtime_role, self.maintenance_role, self.migration_role
-        ))
+        )))
         .execute(&admin)
         .await
         .unwrap();
@@ -1498,10 +1501,10 @@ async fn connector_cleanup_queue_is_maintenance_only() {
 async fn startup_validation_rejects_grant_policy_and_execute_drift() {
     let fixture = Fixture::new().await;
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT UPDATE ON vault_identity_establishments TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1513,10 +1516,10 @@ async fn startup_validation_rejects_grant_policy_and_execute_drift() {
     rls::grant_runtime_privileges(&fixture.migration, &fixture.runtime_role)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "REVOKE INSERT ON vault_identity_establishments FROM {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1529,10 +1532,10 @@ async fn startup_validation_rejects_grant_policy_and_execute_drift() {
         .await
         .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT INSERT ON vault_identity_establishments TO {}",
         fixture.maintenance_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1549,10 +1552,10 @@ async fn startup_validation_rejects_grant_policy_and_execute_drift() {
         .execute(&fixture.migration)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT SELECT ON unexpected_runtime_table TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1561,10 +1564,10 @@ async fn startup_validation_rejects_grant_policy_and_execute_drift() {
             .await
             .is_err()
     );
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "REVOKE ALL ON unexpected_runtime_table FROM {}; DROP TABLE unexpected_runtime_table",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1583,10 +1586,10 @@ async fn startup_validation_rejects_grant_policy_and_execute_drift() {
         .await
         .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT DELETE ON vault_owners TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1599,10 +1602,10 @@ async fn startup_validation_rejects_grant_policy_and_execute_drift() {
         .await
         .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT TRUNCATE ON vaults TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1611,18 +1614,18 @@ async fn startup_validation_rejects_grant_policy_and_execute_drift() {
             .await
             .is_err()
     );
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "REVOKE TRUNCATE ON vaults FROM {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT CREATE ON SCHEMA public TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1631,10 +1634,10 @@ async fn startup_validation_rejects_grant_policy_and_execute_drift() {
             .await
             .is_err()
     );
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "REVOKE CREATE ON SCHEMA public FROM {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1658,10 +1661,10 @@ async fn startup_validation_rejects_grant_policy_and_execute_drift() {
         .await
         .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "REVOKE UPDATE ON instance_admission_windows FROM {}",
         fixture.maintenance_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1677,10 +1680,10 @@ async fn startup_validation_rejects_grant_policy_and_execute_drift() {
         .await
         .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT TRUNCATE ON devices TO {}",
         fixture.maintenance_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1736,10 +1739,10 @@ async fn hosted_mode_missing_runtime_admission_grants_fails_closed_and_correct_g
     let fixture = Fixture::new().await;
     let admission_tables = "instance_admission_windows, instance_admission_sources";
 
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "REVOKE SELECT, INSERT, UPDATE ON TABLE {admission_tables} FROM {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1757,10 +1760,10 @@ async fn hosted_mode_missing_runtime_admission_grants_fails_closed_and_correct_g
             .contains("admission ledger grant")
     );
 
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "GRANT SELECT, INSERT, UPDATE ON TABLE {admission_tables} TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1774,10 +1777,10 @@ async fn hosted_mode_missing_runtime_admission_grants_fails_closed_and_correct_g
 
     drop(server);
 
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "REVOKE EXECUTE ON FUNCTION community_resolve_live_ticket_vault(bytea) FROM {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1794,10 +1797,10 @@ async fn hosted_mode_missing_runtime_admission_grants_fails_closed_and_correct_g
         .await
         .unwrap();
 
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "REVOKE DELETE ON TABLE live_tickets FROM {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1814,10 +1817,10 @@ async fn hosted_mode_missing_runtime_admission_grants_fails_closed_and_correct_g
         .await
         .unwrap();
 
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "REVOKE DELETE ON TABLE live_tickets FROM {}",
         fixture.maintenance_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1840,10 +1843,10 @@ async fn hosted_mode_missing_runtime_admission_grants_fails_closed_and_correct_g
 async fn hosted_mode_missing_maintenance_update_fails_closed() {
     let fixture = Fixture::new().await;
 
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "REVOKE UPDATE ON TABLE instance_admission_windows, instance_admission_sources FROM {}",
         fixture.maintenance_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -1864,10 +1867,10 @@ async fn hosted_mode_missing_maintenance_update_fails_closed() {
 async fn hosted_mode_rejects_runtime_delete_on_admission_tables() {
     let fixture = Fixture::new().await;
 
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "GRANT DELETE ON TABLE instance_admission_windows, instance_admission_sources TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -2004,10 +2007,10 @@ async fn live_ticket_admission_events_are_runtime_scoped_and_independent_of_tick
     assert_eq!(visible, 0);
     other_vault.commit().await.unwrap();
     for privilege in ["SELECT", "INSERT"] {
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "REVOKE {privilege} ON TABLE live_ticket_admission_events FROM {}",
             fixture.runtime_role
-        ))
+        )))
         .execute(&fixture.migration)
         .await
         .unwrap();
@@ -2021,10 +2024,10 @@ async fn live_ticket_admission_events_are_runtime_scoped_and_independent_of_tick
                 .await
                 .is_err()
         );
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "GRANT {privilege} ON TABLE live_ticket_admission_events TO {}",
             fixture.runtime_role
-        ))
+        )))
         .execute(&fixture.migration)
         .await
         .unwrap();
@@ -2086,10 +2089,10 @@ async fn extra_true_policy_fails_closed() {
 async fn column_privilege_drift_is_detected_and_repaired_by_grants() {
     let fixture = Fixture::new().await;
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT UPDATE (version) ON membership_versions TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -2106,10 +2109,10 @@ async fn column_privilege_drift_is_detected_and_repaired_by_grants() {
         .await
         .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT UPDATE (key_epoch) ON vault_identity_establishments TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -2126,10 +2129,10 @@ async fn column_privilege_drift_is_detected_and_repaired_by_grants() {
         .await
         .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT UPDATE (checksum) ON _sqlx_migrations TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -2146,10 +2149,10 @@ async fn column_privilege_drift_is_detected_and_repaired_by_grants() {
         .await
         .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT SELECT (vault_id) ON mcp_cleanup_jobs TO {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -2159,18 +2162,18 @@ async fn column_privilege_drift_is_detected_and_repaired_by_grants() {
             "unexpected public-table privilege"
         ))
     ));
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "REVOKE SELECT (vault_id) ON mcp_cleanup_jobs FROM {}",
         fixture.runtime_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT INSERT (recovery_record) ON vault_identity_establishments TO {}",
         fixture.maintenance_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -2187,10 +2190,10 @@ async fn column_privilege_drift_is_detected_and_repaired_by_grants() {
         .await
         .unwrap();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT UPDATE (version) ON membership_versions TO {}",
         fixture.maintenance_role
-    ))
+    )))
     .execute(&fixture.migration)
     .await
     .unwrap();
@@ -2576,7 +2579,10 @@ impl Fixture {
     }
 
     async fn run_owner(&self, sql: &str) {
-        sqlx::raw_sql(sql).execute(&self.migration).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&self.migration)
+            .await
+            .unwrap();
     }
 
     async fn token(&self, vault: Uuid) -> i64 {
@@ -2591,7 +2597,9 @@ impl Fixture {
             .bind(vault.to_string())
             .execute(&mut *transaction)
             .await?;
-        sqlx::raw_sql(sql).execute(&mut *transaction).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut *transaction)
+            .await?;
         transaction.commit().await
     }
 
@@ -2599,13 +2607,18 @@ impl Fixture {
     async fn token_delta_without(&self, vault: Uuid, dropped: &[(&str, &str)], sql: &str) -> i64 {
         let mut transaction = self.migration.begin().await.unwrap();
         for (trigger, table) in dropped {
-            sqlx::raw_sql(&format!("DROP TRIGGER {trigger} ON {table}"))
-                .execute(&mut *transaction)
-                .await
-                .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "DROP TRIGGER {trigger} ON {table}"
+            )))
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
         }
         let before = token_in(&mut transaction, vault).await;
-        sqlx::raw_sql(sql).execute(&mut *transaction).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
         let after = token_in(&mut transaction, vault).await;
         transaction.rollback().await.unwrap();
         after - before
@@ -2659,7 +2672,7 @@ async fn membership_vault_triggers_bump_and_discriminate() {
         .execute(&mut *transaction)
         .await
         .unwrap();
-    sqlx::raw_sql(&vault_insert(vault))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(vault_insert(vault)))
         .execute(&mut *transaction)
         .await
         .unwrap();
@@ -3097,11 +3110,11 @@ async fn membership_mutations_fail_closed_without_token_row_or_counter() {
     for (label, prelude) in &preludes {
         for mutation in [&device_mutation, &vault_mutation] {
             let mut transaction = fixture.migration.begin().await.unwrap();
-            sqlx::raw_sql(prelude)
+            sqlx::raw_sql(sqlx::AssertSqlSafe(prelude.clone()))
                 .execute(&mut *transaction)
                 .await
                 .unwrap();
-            let error = sqlx::raw_sql(mutation)
+            let error = sqlx::raw_sql(sqlx::AssertSqlSafe(mutation.clone()))
                 .execute(&mut *transaction)
                 .await
                 .expect_err(label);
@@ -3251,7 +3264,7 @@ async fn hosted_duplicate_equivalent_policies_pass() {
              USING (vault_id::text = nullif(current_setting('peppy.vault_id', true), '')) \
              WITH CHECK (vault_id::text = nullif(current_setting('peppy.vault_id', true), ''))"
         );
-        sqlx::query(&statement)
+        sqlx::query(sqlx::AssertSqlSafe(statement))
             .execute(&fixture.migration)
             .await
             .unwrap();
