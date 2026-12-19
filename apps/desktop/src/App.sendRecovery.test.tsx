@@ -1,7 +1,8 @@
 import "@testing-library/jest-dom/vitest";
 import { conversationWireDefaults } from "./test-support/conversationWireDefaults";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanupAndRestoreRealTimers, useFakeTimersAfterJsdomFrame } from "./test-support/jsdomTimers";
 import type { GatewayView, MessageView, SendRecovery } from "@peppy/desktop-ui/bridge-contracts";
 import { App, MessageMeta, sendAgainRouteLabel } from "./App";
 import { bridge } from "./bridge/bridge";
@@ -10,9 +11,8 @@ import { SendAgainStoreContext, type SendAgainStore } from "./messages/SendAgain
 import { SendAgainHost } from "./messages/SendAgainHost";
 
 afterEach(() => {
-  cleanup();
+  cleanupAndRestoreRealTimers();
   vi.restoreAllMocks();
-  vi.useRealTimers();
   window.history.replaceState({}, "", "/");
 });
 
@@ -405,7 +405,7 @@ describe("cross-conversation send again navigation", () => {
     mockConversations({ omitCopy: true });
     render(<App />);
     const show = await screen.findByRole("button", { name: peppyCopy.message_send_again_show_label });
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout"] });
     fireEvent.click(show);
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
@@ -430,7 +430,7 @@ describe("cross-conversation send again navigation", () => {
     });
     render(<App />);
     const show = await screen.findByRole("button", { name: peppyCopy.message_send_again_show_label });
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout"] });
     fireEvent.click(show);
     await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
     expect(loadState.mock.calls.some(([id, , options]) => id === "conv-missing" && !options?.conversationOnly)).toBe(true);
