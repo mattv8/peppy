@@ -610,7 +610,7 @@ dependencies {
     implementation("androidx.camera:camera-view:1.7.0")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
     // Optional at runtime without google-services.json; required to compile the content-free wake service.
-    implementation("com.google.firebase:firebase-messaging:26.0.2")
+    implementation("com.google.firebase:firebase-messaging:26.0.3")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui")
@@ -619,7 +619,7 @@ dependencies {
     // UniFFI-generated Kotlin uses JNA to load libpeppy_mobile_bindings.so
     // from this APK's jniLibs directory; never from an arbitrary filesystem path.
     implementation("net.java.dev.jna:jna:$jnaVersion@aar")
-    implementation("com.android.billingclient:billing:9.1.0")
+    implementation("com.android.billingclient:billing:9.2.1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.18.1")
