@@ -2,6 +2,11 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import QRCode from "qrcode";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  cleanupAndRestoreRealTimers,
+  restoreRealTimers,
+  useFakeTimersAfterJsdomFrame,
+} from "../test-support/jsdomTimers";
 import { bridge, type EnrollmentView, type HostedAccountView } from "../bridge/bridge";
 import * as bridgeModule from "../bridge/bridge";
 import { peppyCopy } from "../generated/peppyCopy";
@@ -73,8 +78,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "enrollment_approve").mockResolvedValue(view({ stage: "phone_connected", owner: true }));
   });
   afterEach(() => {
-    cleanup();
-    vi.useRealTimers();
+    cleanupAndRestoreRealTimers();
   });
 
   it("shows a chooser without starting an enrollment", async () => {
@@ -579,8 +583,8 @@ describe("SetupLanding", () => {
   });
 
   it.each(["setup", "signin"] as const)("rechecks a stale owner %s status until it can create a phone invitation", async (staleStage) => {
-    // Keep jsdom's focus-fixup rendering interval on the real clock.
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    // Drain jsdom's setTimeout-backed RenderingScheduler on both fake/real timer transitions.
+    await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.spyOn(bridge, "enrollment_status")
       .mockResolvedValueOnce(view({ stage: staleStage }))
       .mockResolvedValueOnce(view({ stage: staleStage }))
@@ -595,12 +599,12 @@ describe("SetupLanding", () => {
     expect(bridge.enrollment_status).toHaveBeenCalledTimes(3);
     expect(screen.getByRole("heading", { name: /connect your phone/i })).toBeInTheDocument();
     expect(bridge.enrollment_add_phone).toHaveBeenCalledWith("transfer");
-    vi.useRealTimers();
+    await restoreRealTimers();
     expect(await screen.findByRole("img", { name: /pairing qr/i })).toBeInTheDocument();
   });
 
   it("reports a retryable error when owner status stays stale", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.spyOn(bridge, "enrollment_status").mockResolvedValue(view({ stage: "setup" }));
     renderLanding({ enrolledWithoutPhone: true });
 
@@ -811,7 +815,7 @@ describe("SetupLanding", () => {
   });
 
   it("retries unknown gateway status until known absence before automatically creating a phone invitation", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.spyOn(bridge, "enrollment_status")
       .mockResolvedValueOnce(view({ stage: "ready", owner: true }))
       .mockResolvedValueOnce(view({ stage: "ready", owner: true }))
@@ -839,7 +843,7 @@ describe("SetupLanding", () => {
   });
 
   it("retries unknown gateway status until a connected gateway is known", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.spyOn(bridge, "enrollment_status")
       .mockResolvedValueOnce(view({ stage: "ready", owner: true }))
       .mockResolvedValueOnce(view({ stage: "ready", owner: true }))
@@ -854,7 +858,7 @@ describe("SetupLanding", () => {
   });
 
   it("ignores an older absent-gateway status after newer status finds a connected phone", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const olderStatus = deferred<EnrollmentView>();
     const newerStatus = deferred<EnrollmentView>();
     vi.spyOn(bridge, "enrollment_status")

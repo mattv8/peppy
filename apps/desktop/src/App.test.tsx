@@ -30,6 +30,11 @@ import {
   type GatewayView,
   type ContactBookView,
 } from "./bridge/bridge";
+import {
+  cleanupAndRestoreRealTimers,
+  restoreRealTimers,
+  useFakeTimersAfterJsdomFrame,
+} from "./test-support/jsdomTimers";
 import { renderApp } from "./test-support/renderApp";
 import { stubIntersectionObserver } from "./test-support/browserStubs";
 import { rowMenuItem, rowMoreButton } from "./test-support/rowMenu";
@@ -746,7 +751,7 @@ describe("setup landing routing", () => {
     render(<App hostKind="browser" fixedOrigin="https://community.example" />);
     expect(await screen.findByRole("button", { name: "Create server" })).toBeInTheDocument();
     // Keep jsdom's focus-fixup rendering interval on the real clock.
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       current = { ...current, connection: { state: "offline", origin: "https://community.example", errorCode: "connecting" } };
       await act(async () => hint?.());
@@ -760,7 +765,7 @@ describe("setup landing routing", () => {
       expect(screen.queryByRole("button", { name: "Create server" })).not.toBeInTheDocument();
       expect(screen.getByRole("heading", { name: /connect your phone/i })).toBeInTheDocument();
     } finally {
-      vi.useRealTimers();
+      cleanupAndRestoreRealTimers();
     }
   });
 
@@ -1286,7 +1291,7 @@ describe("MCP authorization routing", () => {
     try {
       render(<App hostKind="browser" fixedOrigin="https://community.example" />);
       await screen.findByRole("dialog", { name: "Unlock Peppy" });
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       fireEvent.change(screen.getByLabelText("Vault key phrase"), { target: { value: "phrase" } });
       await act(async () => { fireEvent.submit(document.getElementById("browser-unlock-modal-form")!); });
       expect(screen.getByText("Another unlock is in progress…")).toBeVisible();
@@ -1295,7 +1300,7 @@ describe("MCP authorization routing", () => {
       expect(screen.getByLabelText("Vault key phrase")).toBeEnabled();
       expect(screen.getByText("Not now")).toBeEnabled();
     } finally {
-      vi.useRealTimers();
+      cleanupAndRestoreRealTimers();
       delete bridge.unlock_with_passphrase;
     }
   });
@@ -1349,7 +1354,7 @@ describe("MCP authorization routing", () => {
     window.history.replaceState({}, "", "/?mcp_authorize=request-1");
     const snapshot = await fixtureBridge.load_state();
     vi.spyOn(bridge, "load_state").mockResolvedValue({ ...snapshot, deviceRole: "owner", sessionScopeId: undefined, encryption: { ...snapshot.encryption, state: "unlocked" } });
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       await act(async () => { render(<App />); });
       expect(screen.getByText("Loading the approval request…")).toBeInTheDocument();
@@ -1358,7 +1363,7 @@ describe("MCP authorization routing", () => {
       expect(document.getElementById("mcp-authorization-waiting")).toHaveAttribute("data-mcp-authorization-waiting", "timed-out");
       expect(document.getElementById("mcp-authorization-waiting")).toHaveAttribute("data-app-notice-severity", "warning");
     } finally {
-      vi.useRealTimers();
+      cleanupAndRestoreRealTimers();
     }
   });
   it("does not load a URL authorization request for a locked or nonowner session", async () => {
@@ -3871,7 +3876,7 @@ describe("draft durability", () => {
     retry.focus();
 
     host.failSaves = undefined;
-    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await useFakeTimersAfterJsdomFrame({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       fireEvent.click(retry);
 
@@ -3889,7 +3894,7 @@ describe("draft durability", () => {
       expect(screen.queryByText("Draft saved.")).not.toBeInTheDocument();
       expect(message()).toHaveFocus();
     } finally {
-      vi.useRealTimers();
+      cleanupAndRestoreRealTimers();
     }
   }, 10_000);
 
@@ -4971,7 +4976,7 @@ describe("draft durability", () => {
     await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("lock during send"));
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(bridge.send_draft).toHaveBeenCalled());
-    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await useFakeTimersAfterJsdomFrame({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       fireEvent.click(screen.getByRole("button", { name: "Settings" }));
       fireEvent.click(screen.getByRole("button", { name: "Lock now" }));
@@ -4980,7 +4985,7 @@ describe("draft durability", () => {
       expect(lock).not.toHaveBeenCalled();
       await act(async () => pending.resolve());
     } finally {
-      vi.useRealTimers();
+      cleanupAndRestoreRealTimers();
     }
   });
 
@@ -5013,7 +5018,7 @@ describe("draft durability", () => {
     await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("slow collapse"));
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(bridge.send_draft).toHaveBeenCalled());
-    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await useFakeTimersAfterJsdomFrame({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       await act(async () => lifecycle?.({ id: "slow-collapse", action: "close" }));
       await act(async () => vi.advanceTimersByTimeAsync(6000));
@@ -5022,7 +5027,7 @@ describe("draft durability", () => {
       expect(document.querySelector("[data-draft-notice='save-failed']")).toBeNull();
       await act(async () => pending.resolve());
     } finally {
-      vi.useRealTimers();
+      cleanupAndRestoreRealTimers();
     }
   });
 
@@ -5812,12 +5817,12 @@ describe("draft durability", () => {
     const local = host.drafts.get("aurora")!;
     const structuralRemote = { ...local, text: "remote structural", recipientIds: ["+18015550000"], revision: String(Number(local.revision) + 1) };
     host.drafts.set("aurora", structuralRemote);
-    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await useFakeTimersAfterJsdomFrame({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       await act(async () => draftHint?.(structuralRemote));
       expect(screen.getByRole("button", { name: "Copy text of retained draft" })).toBeInTheDocument();
       await act(async () => { await vi.advanceTimersByTimeAsync(4_250); });
-      vi.useRealTimers();
+      await restoreRealTimers();
 
       const copy = await screen.findByRole("button", { name: "Copy text of retained draft" });
       const clipboard = stubClipboard();
@@ -5827,7 +5832,7 @@ describe("draft durability", () => {
       await waitFor(() => expect(clipboard).toHaveBeenCalledWith("local retained text"));
       await waitFor(() => expect(message()).toHaveFocus());
     } finally {
-      vi.useRealTimers();
+      cleanupAndRestoreRealTimers();
     }
   }, 12_000);
 

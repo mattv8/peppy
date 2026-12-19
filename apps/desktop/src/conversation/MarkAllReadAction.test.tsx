@@ -1,13 +1,17 @@
 import "@testing-library/jest-dom/vitest";
 import { StrictMode } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  cleanupAndRestoreRealTimers,
+  flushJsdomRenderingFrame,
+  useFakeTimersAfterJsdomFrame,
+} from "../test-support/jsdomTimers";
 import { MarkAllReadAction, TOAST_DISMISS_MS } from "./MarkAllReadAction";
 
 describe("MarkAllReadAction", () => {
   afterEach(() => {
-    vi.useRealTimers();
-    cleanup();
+    cleanupAndRestoreRealTimers();
     vi.restoreAllMocks();
   });
   it("uses the full unread count, confirms once, and refreshes after acknowledgement", async () => {
@@ -156,12 +160,12 @@ describe("MarkAllReadAction", () => {
   });
 
   describe("toast dismissal timers", () => {
-    beforeEach(() => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    beforeEach(async () => {
+      await useFakeTimersAfterJsdomFrame({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     });
 
     afterEach(() => {
-      vi.useRealTimers();
+      cleanupAndRestoreRealTimers();
     });
 
     it("restarts the success dismissal timer after hover and focus leave", async () => {
@@ -181,7 +185,8 @@ describe("MarkAllReadAction", () => {
       act(() => { vi.advanceTimersByTime(TOAST_DISMISS_MS); });
       expect(toast).toHaveTextContent("Marked 1 message as read.");
       act(() => { screen.getByRole("button", { name: "Dismiss notification" }).blur(); });
-      await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+      // trackBlur defers via requestAnimationFrame, which runs on jsdom's setTimeout-backed RenderingScheduler under fake timers.
+      flushJsdomRenderingFrame();
       act(() => { vi.advanceTimersByTime(TOAST_DISMISS_MS); });
       expect(screen.getByRole("status")).toBeEmptyDOMElement();
     });
