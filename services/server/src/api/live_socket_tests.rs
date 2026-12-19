@@ -2824,6 +2824,7 @@ async fn c1_waiting_on_c2s_real_device_lock_cannot_renew_the_c2_successor() {
         .execute(&mut *advisory)
         .await
         .unwrap();
+    drop(advisory);
     let successor = bounded(c2).await.unwrap().unwrap();
     let before: (i64, i64) = sqlx::query_as("SELECT active_connection_id,(extract(epoch FROM lease_until)*1000000)::bigint FROM live_ticket_sessions WHERE session_id_hash=$1")
         .bind(&session_hash)
