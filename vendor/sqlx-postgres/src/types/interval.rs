@@ -17,6 +17,32 @@ pub struct PgInterval {
     pub microseconds: i64,
 }
 
+impl PgInterval {
+    pub const INFINITY: Self = Self {
+        months: i32::MAX,
+        days: i32::MAX,
+        microseconds: i64::MAX,
+    };
+
+    pub const NEG_INFINITY: Self = Self {
+        months: i32::MIN,
+        days: i32::MIN,
+        microseconds: i64::MIN,
+    };
+
+    pub fn is_infinite(&self) -> bool {
+        *self == Self::INFINITY || *self == Self::NEG_INFINITY
+    }
+
+    pub fn is_positive_infinity(&self) -> bool {
+        *self == Self::INFINITY
+    }
+
+    pub fn is_negative_infinity(&self) -> bool {
+        *self == Self::NEG_INFINITY
+    }
+}
+
 impl Type<Postgres> for PgInterval {
     fn type_info() -> PgTypeInfo {
         PgTypeInfo::INTERVAL
@@ -100,7 +126,7 @@ impl TryFrom<std::time::Duration> for PgInterval {
     /// This returns an error if there is a loss of precision using nanoseconds or if there is a
     /// microsecond overflow.
     fn try_from(value: std::time::Duration) -> Result<Self, BoxDynError> {
-        if value.as_nanos() % 1000 != 0 {
+        if !value.as_nanos().is_multiple_of(1000) {
             return Err("PostgreSQL `INTERVAL` does not support nanoseconds precision".into());
         }
 
@@ -231,7 +257,7 @@ fn test_encode_interval() {
         microseconds: 0,
     };
     assert!(matches!(
-        Encode::<Postgres>::encode(&interval, &mut buf),
+        Encode::<Postgres>::encode(interval, &mut buf),
         Ok(IsNull::No)
     ));
     assert_eq!(&**buf, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -243,7 +269,7 @@ fn test_encode_interval() {
         microseconds: 1_000,
     };
     assert!(matches!(
-        Encode::<Postgres>::encode(&interval, &mut buf),
+        Encode::<Postgres>::encode(interval, &mut buf),
         Ok(IsNull::No)
     ));
     assert_eq!(&**buf, [0, 0, 0, 0, 0, 0, 3, 232, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -255,7 +281,7 @@ fn test_encode_interval() {
         microseconds: 1_000_000,
     };
     assert!(matches!(
-        Encode::<Postgres>::encode(&interval, &mut buf),
+        Encode::<Postgres>::encode(interval, &mut buf),
         Ok(IsNull::No)
     ));
     assert_eq!(&**buf, [0, 0, 0, 0, 0, 15, 66, 64, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -267,7 +293,7 @@ fn test_encode_interval() {
         microseconds: 3_600_000_000,
     };
     assert!(matches!(
-        Encode::<Postgres>::encode(&interval, &mut buf),
+        Encode::<Postgres>::encode(interval, &mut buf),
         Ok(IsNull::No)
     ));
     assert_eq!(
@@ -282,7 +308,7 @@ fn test_encode_interval() {
         microseconds: 0,
     };
     assert!(matches!(
-        Encode::<Postgres>::encode(&interval, &mut buf),
+        Encode::<Postgres>::encode(interval, &mut buf),
         Ok(IsNull::No)
     ));
     assert_eq!(&**buf, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
@@ -294,7 +320,7 @@ fn test_encode_interval() {
         microseconds: 0,
     };
     assert!(matches!(
-        Encode::<Postgres>::encode(&interval, &mut buf),
+        Encode::<Postgres>::encode(interval, &mut buf),
         Ok(IsNull::No)
     ));
     assert_eq!(&**buf, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -328,6 +354,25 @@ fn test_pginterval_std() {
 
     // Case when microsecond overflow occurs
     assert!(PgInterval::try_from(std::time::Duration::from_secs(20_000_000_000_000)).is_err());
+}
+
+#[test]
+fn test_pginterval_infinity() {
+    assert!(PgInterval::INFINITY.is_infinite());
+    assert!(PgInterval::NEG_INFINITY.is_infinite());
+    assert!(PgInterval::INFINITY.is_positive_infinity());
+    assert!(!PgInterval::NEG_INFINITY.is_positive_infinity());
+    assert!(!PgInterval::INFINITY.is_negative_infinity());
+    assert!(PgInterval::NEG_INFINITY.is_negative_infinity());
+    assert!(!PgInterval::default().is_infinite());
+
+    // verify values match what PostgreSQL expects
+    assert_eq!(PgInterval::INFINITY.microseconds, i64::MAX);
+    assert_eq!(PgInterval::INFINITY.days, i32::MAX);
+    assert_eq!(PgInterval::INFINITY.months, i32::MAX);
+    assert_eq!(PgInterval::NEG_INFINITY.microseconds, i64::MIN);
+    assert_eq!(PgInterval::NEG_INFINITY.days, i32::MIN);
+    assert_eq!(PgInterval::NEG_INFINITY.months, i32::MIN);
 }
 
 #[test]

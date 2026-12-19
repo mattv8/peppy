@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use crate::decode::Decode;
 use crate::encode::{Encode, IsNull};
 use crate::error::BoxDynError;
-use crate::type_info::PgType;
 use crate::types::Oid;
 use crate::types::Type;
 use crate::{PgArgumentBuffer, PgTypeInfo, PgValueFormat, PgValueRef, Postgres};
@@ -156,39 +155,14 @@ where
     T: Encode<'q, Postgres> + Type<Postgres>,
 {
     fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        let type_info = self
-            .first()
-            .and_then(Encode::produces)
-            .unwrap_or_else(T::type_info);
-
-        buf.extend(&1_i32.to_be_bytes()); // number of dimensions
-        buf.extend(&0_i32.to_be_bytes()); // flags
-
-        // element type
-        match type_info.0 {
-            PgType::DeclareWithName(name) => buf.patch_type_by_name(&name),
-            PgType::DeclareArrayOf(array) => buf.patch_array_type(array),
-
-            ty => {
-                buf.extend(&ty.oid().0.to_be_bytes());
-            }
-        }
-
-        let array_len = i32::try_from(self.len()).map_err(|_| {
+        // do the length check early to avoid doing unnecessary work
+        i32::try_from(self.len()).map_err(|_| {
             format!(
                 "encoded array length is too large for Postgres: {}",
                 self.len()
             )
         })?;
-
-        buf.extend(array_len.to_be_bytes()); // len
-        buf.extend(&1_i32.to_be_bytes()); // lower bound
-
-        for element in self.iter() {
-            buf.encode(element)?;
-        }
-
-        Ok(IsNull::No)
+        crate::PgBindIterExt::bind_iter(self.iter()).encode(buf)
     }
 }
 
@@ -231,8 +205,8 @@ where
                 }
 
                 // appears to have been used in the past to communicate potential NULLS
-                // but reading source code back through our supported postgres versions (9.5+)
-                // this is never used for anything
+                // but reading source code back through our historically supported
+                // postgres versions (9.5+) this is never used for anything
                 let _flags = buf.get_i32();
 
                 // the OID of the element
@@ -295,6 +269,7 @@ where
                 let delimiter = ',';
                 let mut done = false;
                 let mut in_quotes = false;
+                let mut was_quoted = false;
                 let mut in_escape = false;
                 let mut value = String::with_capacity(10);
                 let mut chars = s.chars();
@@ -311,6 +286,7 @@ where
 
                                 '"' => {
                                     in_quotes = !in_quotes;
+                                    was_quoted = true;
                                 }
 
                                 '\\' => {
@@ -333,7 +309,7 @@ where
                         }
                     }
 
-                    let value_opt = if value == "NULL" {
+                    let value_opt = if !was_quoted && value == "NULL" {
                         None
                     } else {
                         Some(value.as_bytes())
@@ -347,10 +323,49 @@ where
                     })?);
 
                     value.clear();
+                    was_quoted = false;
                 }
 
                 Ok(elements)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::Decode;
+
+    #[test]
+    fn test_text_array_decode_quoted_null() {
+        let s = "{\"NULL\",NULL,null}";
+        let value_ref = PgValueRef {
+            value: Some(s.as_bytes()),
+            row: None,
+            type_info: PgTypeInfo::with_name("text[]"),
+            format: PgValueFormat::Text,
+        };
+
+        let decoded: Vec<Option<String>> =
+            <Vec<Option<String>> as Decode<Postgres>>::decode(value_ref).unwrap();
+        assert_eq!(
+            decoded,
+            vec![Some("NULL".to_string()), None, Some("null".to_string()),]
+        );
+    }
+
+    #[test]
+    fn test_text_array_decode_string_vec_quoted_null() {
+        let s = "{\"NULL\",\"foo\"}";
+        let value_ref = PgValueRef {
+            value: Some(s.as_bytes()),
+            row: None,
+            type_info: PgTypeInfo::with_name("text[]"),
+            format: PgValueFormat::Text,
+        };
+
+        let decoded: Vec<String> = <Vec<String> as Decode<Postgres>>::decode(value_ref).unwrap();
+        assert_eq!(decoded, vec!["NULL".to_string(), "foo".to_string(),]);
     }
 }
