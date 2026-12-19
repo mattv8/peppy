@@ -30,7 +30,7 @@ pub async fn begin_read_only_repeatable(
 async fn begin_transaction(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
     let connection = peppy_apm::child(
         peppy_apm::Operation::DbAcquire,
-        pool.acquire(),
+        Box::pin(pool.acquire()),
         peppy_apm::Outcome::from_result,
     )
     .await?;
