@@ -71,7 +71,7 @@ impl IsolatedHostedDatabase {
             .connect(&admin_url)
             .await
             .unwrap();
-        sqlx::query(&format!("CREATE DATABASE {database}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -104,14 +104,17 @@ impl Drop for IsolatedHostedDatabase {
                     .connect(&admin_url)
                     .await
                 {
-                    let _ =
-                        sqlx::query(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
-                            .execute(&admin)
-                            .await;
-                    let _ = sqlx::query(&format!("REVOKE {role} FROM CURRENT_USER"))
-                        .execute(&admin)
-                        .await;
-                    let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {role}"))
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
+                    )))
+                    .execute(&admin)
+                    .await;
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "REVOKE {role} FROM CURRENT_USER"
+                    )))
+                    .execute(&admin)
+                    .await;
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {role}")))
                         .execute(&admin)
                         .await;
                     admin.close().await;
@@ -134,7 +137,7 @@ async fn fixture_at(database_url: &str) -> (Router, PgPool, String, String, Stri
         .await
         .unwrap();
     let schema = format!("peppy_computer_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -236,21 +239,25 @@ async fn hosted_computer_owner_routes_use_the_rls_credential_resolver() {
     let (_, pool, schema, owner_token, gateway_token, vault, owner) =
         fixture_at(&isolated_database.database_url).await;
     let role = &isolated_database.role;
-    sqlx::query(&format!("CREATE ROLE {role} NOLOGIN NOSUPERUSER"))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {role} NOLOGIN NOSUPERUSER"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("GRANT {role} TO CURRENT_USER")))
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(&format!("GRANT {role} TO CURRENT_USER"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(&format!("GRANT USAGE ON SCHEMA {schema} TO {role}"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA {schema} TO {role}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {role}"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
@@ -258,32 +265,38 @@ async fn hosted_computer_owner_routes_use_the_rls_credential_resolver() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE OR REPLACE FUNCTION peppy.resolve_device_credential(token BYTEA) RETURNS TABLE(vault_id UUID, device_id UUID, role TEXT, token_digest BYTEA) LANGUAGE sql SECURITY DEFINER SET search_path = {schema}, pg_catalog AS $$ SELECT c.vault_id, c.device_id, d.role, c.token_digest FROM device_credentials c JOIN devices d ON d.vault_id = c.vault_id AND d.device_id = c.device_id WHERE c.token_digest = token AND c.revoked_at IS NULL AND d.revoked_at IS NULL $$"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(&format!("GRANT USAGE ON SCHEMA peppy TO {role}"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA peppy TO {role}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT EXECUTE ON FUNCTION peppy.resolve_device_credential(BYTEA) TO {role}"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
     for table in ["devices", "device_credentials"] {
-        sqlx::query(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(&format!("CREATE POLICY {table}_vault_scope ON {table} USING (vault_id::text = nullif(current_setting('peppy.vault_id', true), '')) WITH CHECK (vault_id::text = nullif(current_setting('peppy.vault_id', true), ''))"))
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} FORCE ROW LEVEL SECURITY"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE POLICY {table}_vault_scope ON {table} USING (vault_id::text = nullif(current_setting('peppy.vault_id', true), '')) WITH CHECK (vault_id::text = nullif(current_setting('peppy.vault_id', true), ''))")))
             .execute(&pool)
             .await
             .unwrap();
@@ -547,7 +560,7 @@ async fn real_enrollment_clients_complete_computer_admission() {
         .finish_computer_admission(complete.to_string())
         .unwrap();
     assert!(identity.into_activation().is_some());
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await
         .unwrap();
@@ -720,7 +733,7 @@ async fn computer_qr_flow_is_bearer_bound_immutable_and_idempotent() {
         .unwrap(),
         0
     );
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await
         .unwrap();
@@ -836,7 +849,7 @@ async fn computer_enrollment_rejects_mutation_revocation_expiry_and_cancellation
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(created["expires_in_seconds"], 300);
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await
         .unwrap();
@@ -955,7 +968,7 @@ async fn approve_rechecks_the_owner_credential_after_waiting_for_the_vault_lock(
         "P-5 POST /v1/enrollment/computers/{{id}}/approve status={} code={code} approved={approved}",
         status.as_u16()
     );
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await
         .unwrap();
@@ -988,7 +1001,7 @@ async fn approve_rechecks_the_owner_device_after_waiting_for_the_vault_lock() {
         .expect("blocked approve did not finish after the lock was released")
         .unwrap();
     let state = computer_state(&pool, id).await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await
         .unwrap();
@@ -1029,7 +1042,7 @@ async fn create_rechecks_the_owner_credential_after_waiting_for_the_vault_lock()
         .expect("blocked create did not finish after the lock was released")
         .unwrap();
     let count = computer_count(&pool, vault).await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&pool)
         .await
         .unwrap();

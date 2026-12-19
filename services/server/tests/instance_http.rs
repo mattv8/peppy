@@ -48,7 +48,7 @@ impl Fixture {
             .await
             .expect("disposable PostgreSQL fixture must be available");
         let schema = format!("peppy_instance_http_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -108,10 +108,10 @@ impl Fixture {
         let runtime_password = Uuid::new_v4().simple().to_string();
         let maintenance_role = format!("instance_http_maintenance_{}", Uuid::new_v4().simple());
         let maintenance_password = Uuid::new_v4().simple().to_string();
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE ROLE {runtime_role} LOGIN PASSWORD '{runtime_password}' NOSUPERUSER NOBYPASSRLS NOCREATEROLE; \
              CREATE ROLE {maintenance_role} LOGIN PASSWORD '{maintenance_password}' NOSUPERUSER BYPASSRLS NOCREATEROLE"
-        ))
+        )))
         .execute(&self.pool)
         .await
         .unwrap();
@@ -162,13 +162,13 @@ impl Fixture {
     }
 
     async fn drop_runtime_role(&self, role: &str) {
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA {} FROM {role}; \
              REVOKE ALL PRIVILEGES ON ALL FUNCTIONS IN SCHEMA {} FROM {role}; \
              REVOKE ALL PRIVILEGES ON SCHEMA {} FROM {role}; \
              DROP ROLE {role}",
             self.schema, self.schema, self.schema
-        ))
+        )))
         .execute(&self.admin)
         .await
         .unwrap();
@@ -176,10 +176,13 @@ impl Fixture {
 
     async fn cleanup(self) {
         self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {} CASCADE",
+            self.schema
+        )))
+        .execute(&self.admin)
+        .await
+        .unwrap();
         self.admin.close().await;
     }
 }

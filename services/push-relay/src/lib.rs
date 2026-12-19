@@ -1675,11 +1675,15 @@ mod tests {
         let schema = format!("relay_test_{}", Uuid::new_v4().simple());
         let mut admin = PgConnection::connect(&url).await.unwrap();
         admin
-            .execute(sqlx::query(&format!("CREATE SCHEMA {schema}")))
+            .execute(sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE SCHEMA {schema}"
+            ))))
             .await
             .unwrap();
         admin
-            .execute(sqlx::query(&format!("SET search_path TO {schema}")))
+            .execute(sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SET search_path TO {schema}"
+            ))))
             .await
             .unwrap();
         sqlx::migrate!().run(&mut admin).await.unwrap();
@@ -1690,7 +1694,7 @@ mod tests {
             .after_connect(move |conn, _| {
                 let s = schema_for_pool.clone();
                 Box::pin(async move {
-                    sqlx::query(&format!("SET search_path TO {s}"))
+                    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {s}")))
                         .execute(&mut *conn)
                         .await?;
                     Ok(())
@@ -1706,7 +1710,9 @@ mod tests {
         let url = std::env::var("TEST_DATABASE_URL").unwrap();
         let mut admin = PgConnection::connect(&url).await.unwrap();
         admin
-            .execute(sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA {schema} CASCADE"
+            ))))
             .await
             .unwrap();
     }

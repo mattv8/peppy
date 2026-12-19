@@ -798,7 +798,7 @@ async fn prepare_request(router: Router, owner_token: String, session_token: Str
 
 async fn wait_for_count(
     pool: &PgPool,
-    sql: &str,
+    sql: &'static str,
     id: Uuid,
     description: &str,
     expected: fn(i64) -> bool,

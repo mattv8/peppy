@@ -345,10 +345,13 @@ mod tests {
                 .connect(&fixture.database_url)
                 .await
                 .unwrap();
-            sqlx::query(&format!("CREATE SCHEMA {}", fixture.schema))
-                .execute(&admin)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE SCHEMA {}",
+                fixture.schema
+            )))
+            .execute(&admin)
+            .await
+            .unwrap();
             admin.close().await;
             fixture
         }
@@ -374,9 +377,11 @@ mod tests {
                                 sqlx::query("SET lock_timeout = '5s'")
                                     .execute(&admin)
                                     .await?;
-                                sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
-                                    .execute(&admin)
-                                    .await?;
+                                sqlx::query(sqlx::AssertSqlSafe(format!(
+                                    "DROP SCHEMA IF EXISTS {schema} CASCADE"
+                                )))
+                                .execute(&admin)
+                                .await?;
                                 Ok::<(), sqlx::Error>(())
                             })
                             .await

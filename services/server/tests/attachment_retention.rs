@@ -15,7 +15,7 @@ async fn status_keeps_unpurged_removal_debt_and_reports_protection() {
         .await
         .unwrap();
     let schema = format!("peppy_retention_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -53,7 +53,7 @@ async fn status_keeps_unpurged_removal_debt_and_reports_protection() {
     assert!(facts.cleanup_pending);
 
     drop(connection);
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
         .unwrap();
@@ -130,7 +130,7 @@ async fn missing_cleanup_queue_is_repaired_without_clearing_debt() {
         .await
         .unwrap();
     let schema = format!("peppy_retention_repair_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -170,7 +170,7 @@ async fn missing_cleanup_queue_is_repaired_without_clearing_debt() {
     .unwrap();
     assert!(debt_retained);
     pool.close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
         .unwrap();
@@ -300,7 +300,7 @@ async fn storage_facts_protection_matrix_matches_quota_policy() {
         .await
         .unwrap();
     let schema = format!("peppy_retention_matrix_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -339,7 +339,7 @@ async fn storage_facts_protection_matrix_matches_quota_policy() {
             Hold::Expired => Some("now()-interval '1 second'"),
         };
         if let Some(expires_at) = hold_expiry {
-            sqlx::query(&format!("INSERT INTO draft_attachment_holds(vault_id,draft_id,attachment_id,kind,expires_at) VALUES($1,$2,$3,'draft',{expires_at})"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO draft_attachment_holds(vault_id,draft_id,attachment_id,kind,expires_at) VALUES($1,$2,$3,'draft',{expires_at})")))
                 .bind(vault).bind(Uuid::new_v4()).bind(attachment)
                 .execute(&pool).await.unwrap();
         }
@@ -359,7 +359,7 @@ async fn storage_facts_protection_matrix_matches_quota_policy() {
     }
 
     pool.close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
         .unwrap();

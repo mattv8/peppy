@@ -7172,7 +7172,7 @@ async fn legacy_local_schema_upgrades_without_losing_records_or_identity() {
         .await
         .unwrap();
     let schema = format!("peppy_server_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -7345,7 +7345,7 @@ async fn legacy_local_schema_upgrades_without_losing_records_or_identity() {
     task.abort();
     let _ = task.await;
     pool.close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
         .unwrap();

@@ -64,7 +64,7 @@ pub(super) async fn fetch_budgeted(
     );
     let rows = peppy_apm::child(
         peppy_apm::Operation::DbQuery,
-        sqlx::query(&query)
+        sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(vault)
             .bind(after)
             .bind(upper)

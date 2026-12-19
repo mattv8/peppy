@@ -2615,9 +2615,11 @@ mod real_server {
                                     .max_connections(1)
                                     .connect(&database_url)
                                     .await?;
-                                sqlx::query(&format!("DROP SCHEMA IF EXISTS {name} CASCADE"))
-                                    .execute(&pool)
-                                    .await?;
+                                sqlx::query(sqlx::AssertSqlSafe(format!(
+                                    "DROP SCHEMA IF EXISTS {name} CASCADE"
+                                )))
+                                .execute(&pool)
+                                .await?;
                                 Ok::<_, sqlx::Error>(())
                             })
                             .await
@@ -2646,7 +2648,7 @@ mod real_server {
             .await
             .unwrap();
         let schema = format!("peppy_desktop_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -2761,10 +2763,10 @@ mod real_server {
         async fn shutdown(mut self) {
             self.task.abort();
             let _ = self.task.await;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP SCHEMA IF EXISTS {} CASCADE",
                 self.schema.name
-            ))
+            )))
             .execute(&self.pool)
             .await
             .unwrap();

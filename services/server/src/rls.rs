@@ -164,6 +164,13 @@ fn qualified_tables(schema: &str, tables: &[&str]) -> String {
         .join(", ")
 }
 
+async fn execute_raw(pool: &PgPool, sql: String) -> Result<(), RlsError> {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Grants only scoped tenant DML and the two pre-scope resolver capabilities.
 /// Invoke with the migration owner after migration 0021; never from a request.
 pub async fn grant_runtime_privileges(pool: &PgPool, role: &str) -> Result<(), RlsError> {
@@ -176,72 +183,82 @@ pub async fn grant_runtime_privileges(pool: &PgPool, role: &str) -> Result<(), R
     let control_plane_tables = qualified_tables(&schema, CONTROL_PLANE_TABLES);
     let membership_version_table = qualified_tables(&schema, &[MEMBERSHIP_VERSION_TABLE]);
     let vault_identity_table = qualified_tables(&schema, &[VAULT_IDENTITY_TABLE]);
-    sqlx::raw_sql(&format!(
-        "GRANT USAGE ON SCHEMA {schema_identifier} TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT USAGE ON SCHEMA {schema_identifier} TO {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {tenant_tables} TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {tenant_tables} TO {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "REVOKE TRUNCATE, TRIGGER ON TABLE {tenant_tables} FROM {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("REVOKE TRUNCATE, TRIGGER ON TABLE {tenant_tables} FROM {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT ON TABLE {membership_version_table} TO {role}; REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {membership_version_table} FROM {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!(
+            "GRANT SELECT ON TABLE {membership_version_table} TO {role}; REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {membership_version_table} FROM {role}"
+        ),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT, INSERT ON TABLE {vault_identity_table} TO {role}; REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {vault_identity_table} FROM {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!(
+            "GRANT SELECT, INSERT ON TABLE {vault_identity_table} TO {role}; REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {vault_identity_table} FROM {role}"
+        ),
+    )
     .await?;
     // Admission counters are control-plane rate-limit state, not vault rows.
     // They remain deliberately outside tenant RLS but need explicit runtime DML.
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT, INSERT, UPDATE ON TABLE {admission_tables} TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT SELECT, INSERT, UPDATE ON TABLE {admission_tables} TO {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {admission_tables} FROM {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!(
+            "REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {admission_tables} FROM {role}"
+        ),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "REVOKE ALL ON TABLE {schema_identifier}.peppy_schema_marker, {schema_identifier}._sqlx_migrations FROM {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!(
+            "REVOKE ALL ON TABLE {schema_identifier}.peppy_schema_marker, {schema_identifier}._sqlx_migrations FROM {role}"
+        ),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT ON TABLE {schema_identifier}.peppy_schema_marker TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT SELECT ON TABLE {schema_identifier}.peppy_schema_marker TO {role}"),
+    )
     .await?;
     let resolver_functions = COMMUNITY_RESOLVERS
         .iter()
         .map(|signature| format!("{schema_identifier}.{signature}"))
         .collect::<Vec<_>>()
         .join(", ");
-    sqlx::raw_sql(&format!(
-        "GRANT EXECUTE ON FUNCTION {resolver_functions} TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT EXECUTE ON FUNCTION {resolver_functions} TO {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT, INSERT, UPDATE ON TABLE {control_plane_tables} TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT SELECT, INSERT, UPDATE ON TABLE {control_plane_tables} TO {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {control_plane_tables} FROM {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!(
+            "REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {control_plane_tables} FROM {role}"
+        ),
+    )
     .await?;
     Ok(())
 }
@@ -258,50 +275,54 @@ pub async fn grant_maintenance_privileges(pool: &PgPool, role: &str) -> Result<(
     let membership_version_table = qualified_tables(&schema, &[MEMBERSHIP_VERSION_TABLE]);
     let vault_identity_table = qualified_tables(&schema, &[VAULT_IDENTITY_TABLE]);
     let cleanup_maintenance_tables = qualified_tables(&schema, CLEANUP_MAINTENANCE_TABLES);
-    sqlx::raw_sql(&format!(
-        "GRANT USAGE ON SCHEMA {schema_identifier} TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT USAGE ON SCHEMA {schema_identifier} TO {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT ON TABLE {membership_version_table} TO {role}; REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {membership_version_table} FROM {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!(
+            "GRANT SELECT ON TABLE {membership_version_table} TO {role}; REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {membership_version_table} FROM {role}"
+        ),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT ON TABLE {vault_identity_table} TO {role}; REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {vault_identity_table} FROM {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!(
+            "GRANT SELECT ON TABLE {vault_identity_table} TO {role}; REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE {vault_identity_table} FROM {role}"
+        ),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {tenant_tables} TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {tenant_tables} TO {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "REVOKE TRUNCATE, TRIGGER ON TABLE {tenant_tables} FROM {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("REVOKE TRUNCATE, TRIGGER ON TABLE {tenant_tables} FROM {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT, DELETE ON TABLE {control_plane_tables} TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT SELECT, DELETE ON TABLE {control_plane_tables} TO {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT, UPDATE, DELETE ON TABLE {admission_tables} TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT SELECT, UPDATE, DELETE ON TABLE {admission_tables} TO {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT SELECT, UPDATE, DELETE ON TABLE {cleanup_maintenance_tables} TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT SELECT, UPDATE, DELETE ON TABLE {cleanup_maintenance_tables} TO {role}"),
+    )
     .await?;
-    sqlx::raw_sql(&format!(
-        "GRANT EXECUTE ON FUNCTION {schema_identifier}.mcp_sweep_oauth() TO {role}"
-    ))
-    .execute(pool)
+    execute_raw(
+        pool,
+        format!("GRANT EXECUTE ON FUNCTION {schema_identifier}.mcp_sweep_oauth() TO {role}"),
+    )
     .await?;
     Ok(())
 }

@@ -39,7 +39,7 @@ impl Fixture {
             .await
             .unwrap();
         let schema = format!("peppy_instance_events_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -89,10 +89,13 @@ impl Fixture {
 
     async fn cleanup(self) {
         self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {} CASCADE",
+            self.schema
+        )))
+        .execute(&self.admin)
+        .await
+        .unwrap();
         self.admin.close().await;
     }
 }
@@ -277,9 +280,9 @@ async fn sse_rechecks_revoked_and_expired_sessions() {
         let mut stream = sse(&client, address, &admin).await;
         assert_eq!(stream.status(), StatusCode::OK);
         next_sse(&mut stream).await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE instance_sessions SET {column} WHERE token_digest=$1"
-        ))
+        )))
         .bind(peppy_server::instance::digest(admin.as_bytes()).as_slice())
         .execute(&fixture.pool)
         .await
