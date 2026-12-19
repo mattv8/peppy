@@ -9,6 +9,31 @@ export function isRecipientPosition(value: unknown): value is RecipientPosition 
     && Number.isFinite((value as RecipientPosition).x) && (value as RecipientPosition).x >= 0
     && Number.isFinite((value as RecipientPosition).y) && (value as RecipientPosition).y >= 0;
 }
+/** Pointer capture throws NotFoundError for inactive or synthetic pointer IDs. */
+function isNotFoundDomError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "name" in error
+    && (error as { name?: unknown }).name === "NotFoundError";
+}
+
+function trySetPointerCapture(target: HTMLElement, pointerId: number): void {
+  try {
+    target.setPointerCapture?.(pointerId);
+  } catch (error) {
+    if (!isNotFoundDomError(error)) throw error;
+  }
+}
+
+function tryReleasePointerCapture(target: HTMLElement, pointerId: number): void {
+  if (typeof target.hasPointerCapture === "function" && !target.hasPointerCapture(pointerId)) {
+    return;
+  }
+  try {
+    target.releasePointerCapture?.(pointerId);
+  } catch (error) {
+    if (!isNotFoundDomError(error)) throw error;
+  }
+}
+
 /** Escape from the rail's grip, close control, or its recipient input closes it; a chip's remove button or any other control does not. */
 function railEscapeOwner(element: Element): boolean {
   if (element.closest('[data-rail-escape="ignore"]')) return false;
@@ -167,7 +192,7 @@ export function RecipientPanel({
     const boundary = boundaryForPanel(panel);
     if (!panel || !boundary) return;
     boundaryRef.current = boundary;
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    trySetPointerCapture(event.currentTarget, event.pointerId);
     dragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -191,7 +216,7 @@ export function RecipientPanel({
     drag.clientX = event.clientX;
     drag.clientY = event.clientY;
     const next = clamp({ x: drag.startPosition.x + drag.clientX - drag.startX, y: drag.startPosition.y + drag.clientY - drag.startY }, currentBounds());
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    tryReleasePointerCapture(event.currentTarget, event.pointerId);
     dragRef.current = null;
     setDragging(false);
     setLivePosition(null);
