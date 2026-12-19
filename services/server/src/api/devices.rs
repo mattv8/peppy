@@ -492,10 +492,12 @@ pub async fn delete_vault_in_transaction(
         "device_credentials",
         "devices",
     ] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE vault_id=$1"))
-            .bind(vault_id)
-            .execute(&mut **tx)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE vault_id=$1"
+        )))
+        .bind(vault_id)
+        .execute(&mut **tx)
+        .await?;
     }
     sqlx::query("DELETE FROM vaults WHERE vault_id=$1")
         .bind(vault_id)

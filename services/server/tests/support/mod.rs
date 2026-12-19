@@ -45,10 +45,13 @@ impl SchemaFixture {
             retry_deadlock,
             cleaned: false,
         };
-        sqlx::query(&format!("CREATE SCHEMA {}", fixture.schema))
-            .execute(&fixture.admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA {}",
+            fixture.schema
+        )))
+        .execute(&fixture.admin)
+        .await
+        .unwrap();
         fixture.pool = Some(
             PgPoolOptions::new()
                 .max_connections(pool_connections)
@@ -67,14 +70,16 @@ impl SchemaFixture {
     pub async fn cleanup(mut self) {
         self.pool().close().await;
         let drop_schema = format!("DROP SCHEMA {} CASCADE", self.schema);
-        let first = sqlx::query(&drop_schema).execute(&self.admin).await;
+        let first = sqlx::query(sqlx::AssertSqlSafe(drop_schema.clone()))
+            .execute(&self.admin)
+            .await;
         if self.retry_deadlock
             && matches!(
                 &first,
                 Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("40P01")
             )
         {
-            sqlx::query(&drop_schema)
+            sqlx::query(sqlx::AssertSqlSafe(drop_schema))
                 .execute(&self.admin)
                 .await
                 .unwrap();
@@ -116,7 +121,7 @@ impl Drop for SchemaFixture {
                         if terminated.contains(&false) {
                             return Err("failed to terminate a fixture backend".to_owned());
                         }
-                        sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE")))
                             .execute(&mut conn)
                             .await
                             .map_err(|error| error.to_string())?;

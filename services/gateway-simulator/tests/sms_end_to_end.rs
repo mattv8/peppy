@@ -68,7 +68,7 @@ impl Server {
             .await
             .unwrap();
         let schema = format!("peppy_simulator_test_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -142,8 +142,11 @@ impl Server {
         let _ = self.task.await;
         network(
             "E06-cleanup",
-            sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema))
-                .execute(&self.admin),
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                self.schema
+            )))
+            .execute(&self.admin),
         )
         .await
         .unwrap();

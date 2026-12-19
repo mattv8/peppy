@@ -54,9 +54,13 @@ pub(crate) fn websocket_connector_with(
             certificate.to_vec(),
         ))
         .map_err(|_| configuration_error())?;
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| configuration_error())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Ok(Some(tokio_tungstenite::Connector::Rustls(
         std::sync::Arc::new(config),
     )))

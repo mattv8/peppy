@@ -151,9 +151,9 @@ pub(in crate::api) async fn auth_with_mode(
     } else {
         "community_resolve_device_credential"
     };
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT vault_id,device_id,role,token_digest FROM {resolver}($1)"
-    ))
+    )))
     .bind(digest.as_slice())
     .fetch_optional(&s.db)
     .await

@@ -1070,9 +1070,11 @@ mod tests {
                                     .max_connections(1)
                                     .connect_with(options)
                                     .await?;
-                                sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
-                                    .execute(&admin)
-                                    .await?;
+                                sqlx::query(sqlx::AssertSqlSafe(format!(
+                                    "DROP SCHEMA IF EXISTS {schema} CASCADE"
+                                )))
+                                .execute(&admin)
+                                .await?;
                                 Ok::<(), sqlx::Error>(())
                             })
                             .await
@@ -1110,10 +1112,13 @@ mod tests {
             admin,
             schema: format!("peppy_cleanup_test_{}", Uuid::new_v4().simple()),
         };
-        sqlx::query(&format!("CREATE SCHEMA {}", guard.schema))
-            .execute(&guard.admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA {}",
+            guard.schema
+        )))
+        .execute(&guard.admin)
+        .await
+        .unwrap();
         let mut url: url::Url = database_url.parse().unwrap();
         url.query_pairs_mut()
             .append_pair("options", &format!("-csearch_path={}", guard.schema));

@@ -1571,7 +1571,7 @@ mod tests {
             "peppy_release_resolve_test_{}",
             uuid::Uuid::new_v4().simple()
         );
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -1707,7 +1707,7 @@ mod tests {
         task.await.unwrap().unwrap();
         upstream_task.abort();
         db.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();
@@ -1739,7 +1739,7 @@ mod tests {
             .expect("TEST_DATABASE_URL is required for the release asset integration test");
         let admin = PgPoolOptions::new().connect(&fixture).await.unwrap();
         let schema = format!("peppy_release_asset_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -1861,7 +1861,7 @@ mod tests {
         task.await.unwrap().unwrap();
         upstream_task.abort();
         db.close().await;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
             .unwrap();

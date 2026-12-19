@@ -495,7 +495,7 @@ impl LiveTestServer {
             .await
             .unwrap();
         let schema = format!("peppy_live_test_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -737,10 +737,13 @@ impl LiveTestServer {
         self.task.abort();
         let _ = self.task.await;
         self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {} CASCADE",
+            self.schema
+        )))
+        .execute(&self.admin)
+        .await
+        .unwrap();
         self.admin.close().await;
     }
 
@@ -2614,10 +2617,10 @@ async fn commit_forwarded_after_scaled_lease_expiry_is_inert_and_rejected() {
     proxy.release_commit();
     bounded(proxy.wait_for_acknowledgement()).await;
 
-    let exact_and_expired: (bool, bool) = sqlx::query_as(&format!(
+    let exact_and_expired: (bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT lease_until=$2::timestamptz+($3*interval '1 millisecond'),lease_until<=clock_timestamp() FROM {}.live_ticket_sessions WHERE session_id_hash=$1",
         server.schema
-    ))
+    )))
     .bind(&session_hash)
     .bind(&sampled_at)
     .bind(i64::try_from(lease_duration.as_millis()).unwrap())
@@ -2638,10 +2641,10 @@ async fn commit_forwarded_after_scaled_lease_expiry_is_inert_and_rejected() {
         .await
         .expect("proxy-backed pool must be warm before bounded revalidation");
 
-    let role: String = sqlx::query_scalar(&format!(
+    let role: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT role FROM {}.devices WHERE vault_id=$1 AND device_id=$2",
         server.schema
-    ))
+    )))
     .bind(server.vault)
     .bind(server.owner_device)
     .fetch_one(&server.admin)
@@ -2765,9 +2768,9 @@ async fn c1_waiting_on_c2s_real_device_lock_cannot_renew_the_c2_successor() {
         .execute(&mut *advisory)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION block_c2_live_ticket_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock({key_one},{key_two}); RETURN NEW; END $$"
-    ))
+    )))
     .execute(&server.pool)
     .await
     .unwrap();
@@ -2821,6 +2824,7 @@ async fn c1_waiting_on_c2s_real_device_lock_cannot_renew_the_c2_successor() {
         .execute(&mut *advisory)
         .await
         .unwrap();
+    drop(advisory);
     let successor = bounded(c2).await.unwrap().unwrap();
     let before: (i64, i64) = sqlx::query_as("SELECT active_connection_id,(extract(epoch FROM lease_until)*1000000)::bigint FROM live_ticket_sessions WHERE session_id_hash=$1")
         .bind(&session_hash)
@@ -3221,9 +3225,9 @@ async fn ticket_socket_recheck_closes_closed_or_expired_lease() {
         let ticket = issue_ticket(&server, session_id.clone()).await;
         let (mut socket, _) = server.connect_with_ticket(&session_id, &ticket).await;
         expect_strict_hello(&mut socket).await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE live_ticket_sessions SET {update} WHERE vault_id=$1 AND device_id=$2"
-        ))
+        )))
         .bind(server.vault)
         .bind(server.owner_device)
         .execute(&server.pool)
@@ -3870,9 +3874,9 @@ async fn live_ticket_consume_rejects_closed_or_expired_leases_and_unknown_secret
         let server = LiveTestServer::start(FakeLiveBackend::immediate(), true).await;
         let session = URL_SAFE_NO_PAD.encode([value; 16]);
         let ticket = issue_ticket(&server, session.clone()).await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE live_ticket_sessions SET {mutation} WHERE vault_id=$1 AND device_id=$2"
-        ))
+        )))
         .bind(server.vault)
         .bind(server.owner_device)
         .execute(&server.pool)
@@ -4341,7 +4345,7 @@ async fn live_ticket_refusals_do_not_touch_presence_for_a_fresh_bearer() {
         (&terminal, 2_i64, "terminal", "NULL"),
     ] {
         bounded(
-            sqlx::query(&format!("INSERT INTO live_ticket_sessions(vault_id,device_id,session_id_hash,session_incarnation,state,lease_until,closed_at) VALUES($1,$2,$3,$4,'{state}',{lease},CASE WHEN '{state}'='terminal' THEN now() END)"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO live_ticket_sessions(vault_id,device_id,session_id_hash,session_incarnation,state,lease_until,closed_at) VALUES($1,$2,$3,$4,'{state}',{lease},CASE WHEN '{state}'='terminal' THEN now() END)")))
                 .bind(server.vault)
                 .bind(server.peer_device)
                 .bind(Sha256::digest(URL_SAFE_NO_PAD.decode(id).unwrap()).to_vec())

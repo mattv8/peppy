@@ -124,7 +124,7 @@ pub(in crate::api) async fn locked_operation_state(
         "SELECT state FROM {} WHERE id=$1 AND vault_id=$2 AND owner_device_id=$3 FOR UPDATE",
         tables.operations_table
     );
-    sqlx::query_scalar::<_, String>(&sql)
+    sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
         .bind(operation_id)
         .bind(vault_id)
         .bind(owner_device_id)
@@ -146,7 +146,7 @@ pub(in crate::api) async fn ensure_no_other_live_device(
         "SELECT EXISTS(SELECT 1 FROM {} c JOIN devices d ON d.vault_id=c.vault_id AND d.device_id=c.device_id WHERE c.vault_id=$1 AND c.device_id<>$2 AND c.cleanup_pending=FALSE AND d.revoked_at IS NULL)",
         tables.devices_table
     );
-    let live_device: bool = sqlx::query_scalar(&sql)
+    let live_device: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(principal.vault)
         .bind(device_id)
         .fetch_one(&mut **tx)

@@ -49,7 +49,10 @@ async fn index_metadata_lookup_survives_a_stale_snapshot_after_sibling_schema_dr
             "CREATE INDEX catalog_noise_{index} ON {noise_schema}.catalog_noise(value);"
         ));
     }
-    sqlx::raw_sql(&noise_ddl).execute(&admin).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(noise_ddl))
+        .execute(&admin)
+        .await
+        .unwrap();
     let (schema, pool) = migrated_schema(&admin, &database_url).await;
 
     let mut snapshot = pool.begin().await.unwrap();
@@ -61,15 +64,17 @@ async fn index_metadata_lookup_survives_a_stale_snapshot_after_sibling_schema_dr
         .fetch_one(&mut *snapshot)
         .await
         .unwrap();
-    sqlx::query(&format!("DROP SCHEMA {noise_schema} CASCADE"))
-        .execute(&admin)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {noise_schema} CASCADE"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
 
     let lookup = retention_device_index_columns(&mut *snapshot).await;
     snapshot.rollback().await.unwrap();
     pool.close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
         .unwrap();
@@ -103,19 +108,21 @@ async fn attachment_retention_migration_preserves_legacy_vault_delete_contract()
 
     pool.close().await;
     control_pool.close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
         .unwrap();
-    sqlx::query(&format!("DROP SCHEMA {control_schema} CASCADE"))
-        .execute(&admin)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {control_schema} CASCADE"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
 }
 
 async fn migrated_schema(admin: &PgPool, database_url: &str) -> (String, PgPool) {
     let schema = format!("migration_compat_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(admin)
         .await
         .unwrap();
@@ -371,10 +378,12 @@ async fn legacy_delete_vault(
         .execute(&mut **transaction)
         .await?;
     for table in LEGACY_DELETE_TABLES {
-        sqlx::query(&format!("DELETE FROM {table} WHERE vault_id=$1"))
-            .bind(vault)
-            .execute(&mut **transaction)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE vault_id=$1"
+        )))
+        .bind(vault)
+        .execute(&mut **transaction)
+        .await?;
     }
     sqlx::query("DELETE FROM vaults WHERE vault_id=$1")
         .bind(vault)

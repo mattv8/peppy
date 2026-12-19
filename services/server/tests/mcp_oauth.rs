@@ -38,7 +38,7 @@ impl Fixture {
             .await
             .unwrap();
         let schema = format!("mcp_oauth_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -121,10 +121,13 @@ impl Fixture {
 
     async fn cleanup(self) {
         self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {} CASCADE",
+            self.schema
+        )))
+        .execute(&self.admin)
+        .await
+        .unwrap();
         self.admin.close().await;
     }
 }
@@ -904,9 +907,9 @@ async fn concurrent_refresh_rotation_and_reuse_revokes_the_entire_family() {
         .unwrap()
         .to_owned();
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION mcp_block_rotated_token() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.family_id = '{family}'::uuid THEN PERFORM pg_advisory_xact_lock(42719, 1); END IF; RETURN NEW; END $$"
-    ))
+    )))
         .execute(&fixture.pool)
         .await
         .unwrap();
@@ -1879,9 +1882,9 @@ async fn refresh_rotation_then_oauth_revoke_serializes_without_live_descendants(
         .fetch_one(&fixture.pool)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION mcp_block_refresh_rotation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.family_id = '{family}'::uuid THEN PERFORM pg_advisory_xact_lock(42720, 1); END IF; RETURN NEW; END $$"
-    ))
+    )))
     .execute(&fixture.pool)
     .await
     .unwrap();
@@ -1973,9 +1976,9 @@ async fn oauth_revoke_then_refresh_rotation_serializes_without_live_descendants(
         .fetch_one(&fixture.pool)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION mcp_block_family_revoke() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.family_id = '{family}'::uuid THEN PERFORM pg_advisory_xact_lock(42721, 1); END IF; RETURN NEW; END $$"
-    ))
+    )))
     .execute(&fixture.pool)
     .await
     .unwrap();

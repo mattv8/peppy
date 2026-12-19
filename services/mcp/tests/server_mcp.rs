@@ -50,7 +50,7 @@ async fn run_owner_enrollment_smoke() {
         .await
         .unwrap();
     let schema = format!("peppy_mcp_e2e_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -808,10 +808,13 @@ impl SchemaGuard {
         .execute(&mut *conn)
         .await
         .expect("terminate per-run MCP schema backends");
-        sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema))
-            .execute(&mut *conn)
-            .await
-            .expect("drop per-run MCP schema");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE",
+            self.schema
+        )))
+        .execute(&mut *conn)
+        .await
+        .expect("drop per-run MCP schema");
         self.cleaned = true;
     }
 }
@@ -842,7 +845,7 @@ impl Drop for SchemaGuard {
                             .bind(&schema)
                             .execute(&mut conn)
                             .await?;
-                            sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE")))
                                 .execute(&mut conn)
                                 .await?;
                             Ok::<(), sqlx::Error>(())
