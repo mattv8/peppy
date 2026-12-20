@@ -115,11 +115,6 @@ fn media_page_around_row(
             .len()
             .saturating_sub(newer_count)
             .min(capacity - newer_count - older_count);
-    let older_count = older_count
-        + older
-            .len()
-            .saturating_sub(older_count)
-            .min(capacity - newer_count - older_count);
     let has_more_newer = newer.len() > newer_count;
     let has_more_older = older.len() > older_count;
     let newer = newer
