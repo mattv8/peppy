@@ -23,8 +23,11 @@ for submission inspection.
 After a desktop release publishes, `release.yml` dispatches `testflight.yml` on production
 to build and upload the App Store package for the internal group configured to receive all builds.
 The TestFlight workflow can also be dispatched manually on production with a version and its
-release commit SHA, to re-upload a released version. The `v<version>` tag must resolve to that SHA,
-and the SHA must already be in production's history. Configure
+release commit SHA. If the initial App Store Connect lookup finds the build, the script skips
+upload and polls its processing state; otherwise, it attempts an upload. A build not yet visible
+to the lookup may therefore trigger another upload attempt. An `INVALID` or `FAILED` build cannot
+be retried under the same number: work with the release owners to obtain a new eligible release/build number.
+The `v<version>` tag must resolve to that SHA, and the SHA must already be in production's history. Configure
 `APPLE_ASC_KEY_ID`, `APPLE_ASC_ISSUER_ID`, and `APPLE_ASC_PRIVATE_KEY` (the p8 text) in the
 protected `mac-app-store` environment, alongside the `APPLE_MAS_*` signing secrets.
 
