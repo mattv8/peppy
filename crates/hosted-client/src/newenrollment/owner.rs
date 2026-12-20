@@ -149,7 +149,8 @@ impl EnrollmentClient {
             .to_string())
     }
 
-    /// Returns whether this client has an accepted request that may be used to create a vault.
+    /// Returns whether the server has acknowledged this request, not whether it is approved.
+    /// A matching status response also records acknowledgement, including terminal statuses.
     pub fn vault_request_accepted(&self) -> bool {
         self.vault_request
             .as_ref()
@@ -161,6 +162,7 @@ impl EnrollmentClient {
         self.owner.is_some()
     }
 
+    /// Parses a matching status and records request acknowledgement regardless of its state.
     pub fn parse_vault_request_status(
         &self,
         status_json: String,
