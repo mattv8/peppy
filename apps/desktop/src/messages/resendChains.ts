@@ -40,6 +40,7 @@ export function resendChains(messages: readonly MessageView[], options: {
     if (link(messages[cursor]) !== undefined) {
       // A unique static suffix has the same unresolved endpoint from every start.
       const next = messages[cursor + 1];
+      // The loop increment revisits the endpoint; a duplicate next ID may be valid from a later start.
       if (!usedTransient && (!next || !seen.has(next.id))) index = cursor - 1;
       continue;
     }
