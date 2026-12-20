@@ -55,10 +55,17 @@ export function linkReactions(messages: readonly MessageView[]): LinkedReactions
   const normalizedBodies = messages.map((message, index) => (parsed[index] ? "" : normalizeReactionText(message.body)));
   const notices = new Map<string, ReactionNoticeInfo>();
   const targets = new Map<string, EmojiActors>();
+  const latestByBody = new Map<string, string>();
   messages.forEach((message, index) => {
     const reaction = parsed[index];
-    if (!reaction) return;
-    const targetId = findTarget(messages, normalizedBodies, index, reaction, notices);
+    if (!reaction) {
+      if (normalizedBodies[index]) latestByBody.set(normalizedBodies[index], message.id);
+      return;
+    }
+    const latest = latestByBody.get(reaction.quotedText);
+    const targetId = reaction.truncated || (latest !== undefined && notices.has(latest))
+      ? findTarget(messages, normalizedBodies, index, reaction, notices)
+      : latest;
     notices.set(message.id, { ...reaction, reactionId: message.id, targetId });
     if (!targetId) return;
     const state = targets.get(targetId) ?? new Map<string, Map<string, ActorReaction>>();

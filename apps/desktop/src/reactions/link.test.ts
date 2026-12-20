@@ -5,6 +5,36 @@ import { linkReactions, NO_REACTIONS } from "./link";
 const message = (id: string, body: string, overrides: Partial<MessageView> = {}): MessageView => ({ id, revision: "1", sender: "other", senderAddress: "+15550001", body, timestamp: String(1000 + Number(id.replace(/\D/g, "") || 0)), attachments: [], ...overrides });
 
 describe("linkReactions", () => {
+  it("handles duplicate ids, removals, prefixes and unmatched quotes", () => {
+    const messages = [
+      message("old", "hello world"), message("dup", "hello world"),
+      message("dup", "Loved “missing”"), message("r1", "Loved “hello world”"),
+      message("r2", "Removed a heart from “hello world”"), message("r3", "Loved “hello…”"),
+      message("r4", "Loved “missing”"), message("", "hello world"), message("r5", "Loved “hello world”"),
+    ];
+    const linked = linkReactions(messages);
+    expect(new Map([...linked.notices].map(([id, notice]) => [id, notice.targetId]))).toEqual(new Map([
+      ["dup", undefined], ["r1", "old"], ["r2", "old"], ["r3", "old"], ["r4", undefined], ["r5", ""],
+    ]));
+    expect(linked.badges.has("old")).toBe(true);
+  });
+
+  it("does linear message-index work for unmatched exact quotes", () => {
+    const reads = (size: number) => {
+      let count = 0;
+      const items = Array.from({ length: size }, (_, index) =>
+        message(String(index), index % 2 ? `Loved “missing${index}”` : `body${index}`));
+      const observed = new Proxy(items, { get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) count += 1;
+        return Reflect.get(target, key, receiver);
+      } });
+      linkReactions(observed);
+      return count;
+    };
+    const small = reads(4000);
+    const large = reads(8000);
+    expect(large).toBeLessThanOrEqual(small * 2 + 2);
+  });
   it("links to the most recent earlier matching non-reaction", () => {
     const linked = linkReactions([message("m1", "hi"), message("m2", "hi", { sender: "self", senderAddress: undefined }), message("m3", "Reacted 😆 to “hi”")]);
     expect(linked.notices.get("m3")).toMatchObject({ reactionId: "m3", targetId: "m2", emoji: "😆" });

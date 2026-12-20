@@ -7,6 +7,59 @@ const message = (id: string, changes: Partial<MessageView> = {}): MessageView =>
 });
 
 describe("resendChains", () => {
+  it("retains a valid suffix after a duplicate-id break", () => {
+    const a = message("a", { sentAgain: { messageId: "b" } });
+    const b = message("b", { sentAgain: { messageId: "a" } });
+    const duplicate = message("a");
+    const result = resendChains([a, b, duplicate], {});
+    expect([...result.hidden]).toEqual(["b"]);
+    expect(result.byLatest.get("a")).toEqual({ attempts: [b, duplicate], earlierRisk: "possible" });
+  });
+
+  it("preserves stateful transient callback calls and results", () => {
+    const fixture = [message("a"), message("b"), message("c")];
+    const calls: string[] = [];
+    const result = resendChains(fixture, { transientLink: (id) => {
+      calls.push(id);
+      return id === "a" ? "b" : id === "b" ? "c" : calls.length < 8 ? "missing" : undefined;
+    } });
+    expect(calls).toEqual(["a", "a", "b", "b", "c", "c", "b", "b", "c", "c"]);
+    expect([...result.hidden]).toEqual(["b"]);
+    expect(result.byLatest.get("c")).toEqual({ attempts: fixture.slice(1), earlierRisk: "possible" });
+  });
+
+  it("does not skip a suffix when the endpoint uses a transient fallback", () => {
+    const calls: string[] = [];
+    const items = [
+      message("a", { sentAgain: { messageId: "b" } }),
+      message("b", { sentAgain: { messageId: "c" } }),
+      message("c"),
+    ];
+    const result = resendChains(items, { transientLink: (id) => { calls.push(id); return "missing"; } });
+    expect(calls).toEqual(["c", "c", "c", "c", "c"]);
+    expect(result.hidden.size).toBe(0);
+    expect(result.byLatest.size).toBe(0);
+  });
+
+  it("uses linear message-index reads for a static unresolved chain", () => {
+    const reads = (size: number) => {
+      let count = 0;
+      const items = Array.from({ length: size }, (_, index) => message(String(index), {
+        sentAgain: { messageId: index + 1 === size ? "missing" : String(index + 1) },
+      }));
+      const observed = new Proxy(items, { get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) count += 1;
+        return Reflect.get(target, key, receiver);
+      } });
+      const calls: string[] = [];
+      expect(resendChains(observed, { transientLink: (id) => { calls.push(id); return undefined; } }).hidden.size).toBe(0);
+      expect(calls).toEqual([]);
+      return count;
+    };
+    const small = reads(100);
+    expect(reads(200)).toBeLessThanOrEqual(small * 2 + 20);
+    expect(reads(400)).toBeLessThanOrEqual(small * 4 + 60);
+  });
   it("groups an explicit adjacent three-attempt chain and classifies risk", () => {
     const a = message("a", { status: "failed-confirmed", sentAgain: { messageId: "b" } });
     const b = message("b", { status: "sent", sentAgain: { messageId: "c" } });
