@@ -197,18 +197,18 @@ class NotificationDismissalPolicyTest : GatewayTestBase() {
         capture("$key:A", 1)
         capture("$key:B", 2)
         val bLifetime = client.notificationSnapshot().notifications.single().target.lifetime
-        NotificationRemovalExecutor.remove(client, key, "$key:A", mapOf(key to "$key:B"))
+        NotificationRemovalExecutor.remove(client, key, "$key:A", true)
         assertEquals(bLifetime, client.notificationSnapshot().notifications.single().target.lifetime)
 
         // B may be coalesced and not captured yet: its active OS lifetime still permits retiring A.
         client.removeNotification(key, "$key:B")
         capture("$key:A", 1)
-        NotificationRemovalExecutor.remove(client, key, "$key:A", mapOf(key to "$key:B"))
+        NotificationRemovalExecutor.remove(client, key, "$key:A", true)
         assertTrue(client.notificationSnapshot().notifications.isEmpty())
         capture("$key:B", 2)
         assertEquals(1, client.notificationSnapshot().notifications.size)
 
-        NotificationRemovalExecutor.remove(client, key, "$key:B", emptyMap())
+        NotificationRemovalExecutor.remove(client, key, "$key:B", false)
         assertTrue(client.notificationSnapshot().notifications.isEmpty())
     }
 
@@ -347,14 +347,14 @@ class NotificationDismissalPolicyTest : GatewayTestBase() {
         val client = enrollAndUnlock()
         val key = "0|example.chat|enqueue"
         val instance = "$key:1"
-        assertFalse(NotificationRemovalExecutor.remove(client, key, instance, emptyMap()))
+        assertFalse(NotificationRemovalExecutor.remove(client, key, instance, false))
         client.captureNotification(NativeNotificationCapture(key, instance, "example.chat", "Chat", "Ada", "body", null, 1, true, null, false))
 
-        assertFalse("a stale instance is fenced and leaves the row", NotificationRemovalExecutor.remove(client, key, "$key:2", mapOf(key to "$key:2")))
+        assertFalse("a stale instance is fenced and leaves the row", NotificationRemovalExecutor.remove(client, key, "$key:2", true))
         assertEquals(1, client.notificationSnapshot().notifications.size)
-        assertTrue(NotificationRemovalExecutor.remove(client, key, instance, emptyMap()))
+        assertTrue(NotificationRemovalExecutor.remove(client, key, instance, false))
         assertTrue(client.notificationSnapshot().notifications.isEmpty())
-        assertFalse(NotificationRemovalExecutor.remove(client, key, instance, emptyMap()))
+        assertFalse(NotificationRemovalExecutor.remove(client, key, instance, false))
     }
 
     private fun enqueuedCauses(events: List<String>): List<Long> = events.map { line ->
