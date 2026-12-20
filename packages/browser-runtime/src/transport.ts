@@ -84,8 +84,8 @@ export class OriginTransport {
     }
     const call = await this.request(path, request.method, body, request.signal, JSON_DEADLINE_MS, body === undefined ? undefined : "application/json", request.headers, request.includeMutationProtocolHeader ?? true);
     return completeResponse(call, async () => {
-      await assertSuccess(call.response, call.signal, request.expectedSuccessStatus);
-      const bytes = await readBounded(call.response, limit, call.signal, request.signal);
+      await assertSuccess(call.response, request.expectedSuccessStatus);
+      const bytes = await readBounded(call.response, limit, request.signal);
       try {
         return JSON.parse(new TextDecoder().decode(bytes)) as T;
       } catch {
@@ -105,8 +105,8 @@ export class OriginTransport {
     if (body === undefined && request.body !== undefined) throw new TransportError("invalid");
     const call = await this.request(path, request.method, body, request.signal, JSON_DEADLINE_MS, body === undefined ? undefined : "application/json", request.headers, request.includeMutationProtocolHeader ?? true);
     await completeResponse(call, async () => {
-      await assertSuccess(call.response, call.signal, request.expectedSuccessStatus);
-      await readBounded(call.response, MAX_ERROR_BODY_BYTES, call.signal, request.signal);
+      await assertSuccess(call.response, request.expectedSuccessStatus);
+      await readBounded(call.response, MAX_ERROR_BODY_BYTES, request.signal);
     });
   }
 
@@ -117,8 +117,8 @@ export class OriginTransport {
     if (body !== undefined && new TextEncoder().encode(body).byteLength > MAX_ATTACHMENT_RETENTION_RESPONSE_JSON_BYTES) throw new TransportError("too-large");
     const call = await this.request(request.relativePath, method, body, signal, JSON_DEADLINE_MS, body === undefined ? undefined : "application/json", headers, false);
     return completeResponse(call, async () => {
-      await assertSuccess(call.response, call.signal, request.expectedSuccessStatus);
-      const bytes = await readBounded(call.response, ATTACHMENT_RETENTION_RESPONSE_READ_LIMIT_BYTES, call.signal, signal);
+      await assertSuccess(call.response, request.expectedSuccessStatus);
+      const bytes = await readBounded(call.response, ATTACHMENT_RETENTION_RESPONSE_READ_LIMIT_BYTES, signal);
       if (request.expectedSuccessStatus === 204) {
         if (bytes.byteLength !== 0) throw new TransportError("invalid");
         return "";
@@ -136,8 +136,8 @@ export class OriginTransport {
     if (bytes.byteLength > MAX_ATTACHMENT_CIPHERTEXT_BYTES) throw new TransportError("too-large");
     const call = await this.request(path, "PUT", bytes as unknown as BodyInit, request.signal, TRANSFER_DEADLINE_MS, "application/octet-stream");
     await completeResponse(call, async () => {
-      await assertSuccess(call.response, call.signal);
-      await readBounded(call.response, MAX_ERROR_BODY_BYTES, call.signal, request.signal);
+      await assertSuccess(call.response);
+      await readBounded(call.response, MAX_ERROR_BODY_BYTES, request.signal);
     });
   }
 
@@ -146,8 +146,8 @@ export class OriginTransport {
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_ATTACHMENT_CIPHERTEXT_BYTES || !/^[A-Za-z0-9_.-]{1,128}$/.test(request.fileName)) throw new TransportError("invalid");
     const call = await this.request(path, "POST", bytes as unknown as BodyInit, request.signal, TRANSFER_DEADLINE_MS, "application/octet-stream", { "X-File-Name": request.fileName });
     return completeResponse(call, async () => {
-      await assertSuccess(call.response, call.signal);
-      const response = await readBounded(call.response, MAX_JSON_BYTES, call.signal, request.signal);
+      await assertSuccess(call.response);
+      const response = await readBounded(call.response, MAX_JSON_BYTES, request.signal);
       try { return JSON.parse(new TextDecoder().decode(response)) as T; } catch { throw new TransportError("invalid"); }
     });
   }
@@ -156,8 +156,8 @@ export class OriginTransport {
     const limit = boundedLimit(request.limit, MAX_ATTACHMENT_CIPHERTEXT_BYTES, MAX_ATTACHMENT_CIPHERTEXT_BYTES);
     const call = await this.request(path, "GET", undefined, request.signal, TRANSFER_DEADLINE_MS);
     return completeResponse(call, async () => {
-      await assertSuccess(call.response, call.signal);
-      return await readBounded(call.response, limit, call.signal, request.signal);
+      await assertSuccess(call.response);
+      return await readBounded(call.response, limit, request.signal);
     });
   }
 
@@ -173,13 +173,9 @@ export class OriginTransport {
     if (token === undefined || !DEVICE_TOKEN.test(token)) throw new TransportError("invalid");
     const controller = new AbortController();
     let requestStarted = false;
-    let deadlineExpired = false;
     const abortFromCaller = () => controller.abort();
     signal?.addEventListener("abort", abortFromCaller, { once: true });
-    const timer = setTimeout(() => {
-      deadlineExpired = true;
-      controller.abort();
-    }, deadline);
+    const timer = setTimeout(() => controller.abort(), deadline);
     try {
       const headers = new Headers({ Authorization: `Bearer ${token}` });
       if (contentType !== undefined) headers.set("Content-Type", contentType);
@@ -200,11 +196,10 @@ export class OriginTransport {
         throw new TransportError("invalid");
       }
       requestStarted = true;
-      return { response, signal: controller.signal, finish: () => { clearTimeout(timer); signal?.removeEventListener("abort", abortFromCaller); } };
+      return { response, finish: () => { clearTimeout(timer); signal?.removeEventListener("abort", abortFromCaller); } };
     } catch (error: unknown) {
       if (error instanceof TransportError) throw error;
       if (signal?.aborted) throw new TransportError("cancelled");
-      if (deadlineExpired) throw new TransportError("offline");
       throw new TransportError("offline");
     } finally { if (!requestStarted) { clearTimeout(timer); signal?.removeEventListener("abort", abortFromCaller); } }
   }
@@ -212,7 +207,6 @@ export class OriginTransport {
 
 interface ActiveRequest {
   response: Response;
-  signal: AbortSignal;
   finish: () => void;
 }
 
@@ -281,10 +275,10 @@ function boundedLimit(limit: number | undefined, fallback: number, maximum: numb
   return value;
 }
 
-async function assertSuccess(response: Response, deadlineSignal: AbortSignal, expectedStatus?: number): Promise<void> {
+async function assertSuccess(response: Response, expectedStatus?: number): Promise<void> {
   if (response.ok && (expectedStatus === undefined || response.status === expectedStatus)) return;
   if (response.status === 401) throw new TransportError("revoked");
-  const status = await readBounded(response, MAX_ERROR_BODY_BYTES, deadlineSignal)
+  const status = await readBounded(response, MAX_ERROR_BODY_BYTES)
     .then(statusDetails)
     .catch(() => ({ code: undefined, body: "other" as const }));
   throw new TransportError("status", response.status, status.code, status.body);
@@ -310,7 +304,7 @@ function serverCode(bytes: Uint8Array): string | undefined {
   }
 }
 
-async function readBounded(response: Response, limit: number, deadlineSignal: AbortSignal, callerSignal?: AbortSignal): Promise<Uint8Array> {
+async function readBounded(response: Response, limit: number, callerSignal?: AbortSignal): Promise<Uint8Array> {
   if (response.body === null) return new Uint8Array();
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -332,7 +326,7 @@ async function readBounded(response: Response, limit: number, deadlineSignal: Ab
       // Cancellation is best-effort and must not replace the transport error.
     }
     if (error instanceof TransportError) throw error;
-    throw new TransportError(callerSignal?.aborted ? "cancelled" : deadlineSignal.aborted ? "offline" : "offline");
+    throw new TransportError(callerSignal?.aborted ? "cancelled" : "offline");
   } finally {
     reader.releaseLock();
   }
