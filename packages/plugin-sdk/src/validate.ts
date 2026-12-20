@@ -694,13 +694,6 @@ function checkNodeContent(report: Report, node: Record<string, unknown>, path: s
       checkString(report, node.text, `${path}.text`, { min: 1, max: 40 });
       checkOptionalEnum(report, node.tone, TONES, `${path}.tone`);
       return;
-    default:
-      checkInteractiveNode(report, node, path, depth, state, inForm);
-  }
-}
-
-function checkInteractiveNode(report: Report, node: Record<string, unknown>, path: string, depth: number, state: TreeState, inForm: boolean): void {
-  switch (node.type) {
     case "button":
       checkKeys(report, node, ["type", "id", "label", "variant", "disabled"], path);
       checkNodeId(report, node.id, `${path}.id`, state);
@@ -737,13 +730,6 @@ function checkInteractiveNode(report: Report, node: Record<string, unknown>, pat
       }
       checkOptionalString(report, node.description, `${path}.description`, { max: 280 });
       return;
-    default:
-      checkContainerOrDisplayNode(report, node, path, depth, state, inForm);
-  }
-}
-
-function checkContainerOrDisplayNode(report: Report, node: Record<string, unknown>, path: string, depth: number, state: TreeState, inForm: boolean): void {
-  switch (node.type) {
     case "form":
       checkKeys(report, node, ["type", "id", "submitLabel", "children"], path);
       if (inForm) {

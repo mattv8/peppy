@@ -35,43 +35,34 @@ function isImage(file: PackageFile): boolean {
 }
 
 function readRegularFile(
+  fd: number,
   path: string,
   absolutePath: string,
   stats: ReturnType<typeof lstatSync>,
   unpacked: number,
-  record: (result: PackageFile | string) => void,
-): void {
-  const fd = openSync(absolutePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-  try {
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.dev !== stats.dev || opened.ino !== stats.ino) {
-      record(`${path}: file changed while opening`);
-      return;
-    }
-    if (opened.nlink !== 1) {
-      record(`${path}: hard links are not allowed`);
-      return;
-    }
-    if (opened.size > LIMITS.fileBytes || unpacked + opened.size > LIMITS.unpackedBytes) {
-      record(`${path}: package size limit exceeded`);
-      return;
-    }
-    const buffer = Buffer.alloc(opened.size + 1);
-    let length = 0;
-    while (length < buffer.length) {
-      const count = readSync(fd, buffer, length, buffer.length - length, null);
-      if (count === 0) break;
-      length += count;
-    }
-    const after = fstatSync(fd);
-    if (length !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || after.nlink !== 1) {
-      record(`${path}: file changed while reading`);
-      return;
-    }
-    record({ path, absolutePath, size: length, bytes: buffer.subarray(0, length) });
-  } finally {
-    closeSync(fd);
+): PackageFile | string {
+  const opened = fstatSync(fd);
+  if (!opened.isFile() || opened.dev !== stats.dev || opened.ino !== stats.ino) {
+    return `${path}: file changed while opening`;
   }
+  if (opened.nlink !== 1) {
+    return `${path}: hard links are not allowed`;
+  }
+  if (opened.size > LIMITS.fileBytes || unpacked + opened.size > LIMITS.unpackedBytes) {
+    return `${path}: package size limit exceeded`;
+  }
+  const buffer = Buffer.alloc(opened.size + 1);
+  let length = 0;
+  while (length < buffer.length) {
+    const count = readSync(fd, buffer, length, buffer.length - length, null);
+    if (count === 0) break;
+    length += count;
+  }
+  const after = fstatSync(fd);
+  if (length !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || after.nlink !== 1) {
+    return `${path}: file changed while reading`;
+  }
+  return { path, absolutePath, size: length, bytes: buffer.subarray(0, length) };
 }
 
 /** Lists the regular files under `root`, rejecting links and special files. */
@@ -114,14 +105,18 @@ export function collectFiles(root: string): { files: PackageFile[]; issues: stri
               issues.push("package: file count exceeds the limit");
               return { files, issues };
             }
-            readRegularFile(path, absolutePath, stats, unpacked, (file) => {
+            const fd = openSync(absolutePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+            try {
+              const file = readRegularFile(fd, path, absolutePath, stats, unpacked);
               if (typeof file === "string") {
                 issues.push(file);
               } else {
                 unpacked += file.size;
                 files.push(file);
               }
-            });
+            } finally {
+              closeSync(fd);
+            }
           } else {
             issues.push(`${path}: only regular files are allowed`);
           }
