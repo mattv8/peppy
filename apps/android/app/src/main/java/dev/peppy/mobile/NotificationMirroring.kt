@@ -109,8 +109,8 @@ data class ObservedNotificationApp(val packageName: String, val label: String)
 /** The listener's production removal boundary; OS facts select the core's lifetime-safe operation. */
 internal object NotificationRemovalExecutor {
     /** True exactly when core enqueued a removal envelope. */
-    fun remove(client: NativeClientInterface, key: String, instance: String, activeInstances: Map<String, String>): Boolean {
-        return if (key in activeInstances) {
+    fun remove(client: NativeClientInterface, key: String, instance: String, keyIsActive: Boolean): Boolean {
+        return if (keyIsActive) {
             client.removeNotificationIfCurrentInstance(key, instance)
         } else {
             client.removeNotification(key, instance)
@@ -250,7 +250,7 @@ class NotificationMirrorService : NotificationListenerService() {
         // requested only when core actually enqueued a removal for this lifetime.
         val session = NativeGateway.session(applicationContext) ?: return
         val enqueued = try {
-            NotificationRemovalExecutor.remove(session.client, key, instance, active.associate { it.key to "${it.key}:${it.postTime}" })
+            NotificationRemovalExecutor.remove(session.client, key, instance, active.any { it.key == key })
         } catch (_: MobileBindingsException) { return }
         if (enqueued) GatewayWork.enqueueUrgent(applicationContext, GatewayEnqueueCause.NOTIFICATION_REMOVED)
         // Default-SMS notifications have no core row, so without this their removal would not reach the phone-read phase.
