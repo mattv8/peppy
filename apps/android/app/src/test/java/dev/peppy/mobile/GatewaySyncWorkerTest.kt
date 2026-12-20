@@ -139,6 +139,5 @@ class GatewaySyncWorkerTest : GatewayTestBase() {
 
     @After fun resetCaptureScheduling() {
         SmsCaptureWork.takeHintCount()
-        GatewayWork.finishPass()
     }
 }

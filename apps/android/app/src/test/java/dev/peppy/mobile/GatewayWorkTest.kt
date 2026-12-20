@@ -13,7 +13,6 @@ import com.google.common.util.concurrent.SettableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import org.junit.After
 import org.junit.Assert.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -332,13 +331,8 @@ class GatewayWorkTest {
         override fun getResult(): com.google.common.util.concurrent.ListenableFuture<Operation.State.SUCCESS> = future
     }
 
-    @After fun finishCoalescedPass() {
-        GatewayWork.finishPass()
-    }
-
     private fun testContext(): Context {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        GatewayWork.finishPass()
         context.getSharedPreferences("peppy-gateway-sync-coalesce", Context.MODE_PRIVATE).edit().clear().commit()
         WorkManagerTestInitHelper.initializeTestWorkManager(
             context,

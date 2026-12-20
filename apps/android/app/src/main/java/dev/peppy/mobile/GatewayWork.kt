@@ -202,10 +202,6 @@ object GatewayWork {
         }
     }
 
-    /** Preserves the finishing fence so a concurrent wake appends one bounded successor. */
-    internal fun finishPass() {
-    }
-
     /**
      * Commands queued on other devices have no push wake in this checkpoint, so a 15-minute
      * (platform minimum) network-constrained periodic pass picks them up; Doze may defer it.
@@ -221,7 +217,7 @@ object GatewayWork {
     }
 }
 
-/** In-process companion to the durable dirty bit; it proves one active pass gets one successor. */
+/** Process-wide state appends at most one successor between pass beginnings. */
 internal class GatewaySyncCoalescer {
     private var running = false
     private var successorQueued = false

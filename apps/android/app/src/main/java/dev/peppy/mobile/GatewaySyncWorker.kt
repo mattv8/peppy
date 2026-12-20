@@ -99,9 +99,7 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
         stateStore.migrateRejectionPolicy(System.currentTimeMillis())
         stateStore.clearStaleSetupProgress()
         val captureHint = GatewayWork.beginPass(applicationContext)
-        val result = pass(captureHint, job, stateStore)
-        if (result == Result.success()) GatewayWork.finishPass()
-        return result
+        return pass(captureHint, job, stateStore)
     }
 
     private fun pass(captureHint: Boolean, job: kotlinx.coroutines.Job?, stateStore: GatewayStateStore): Result {
