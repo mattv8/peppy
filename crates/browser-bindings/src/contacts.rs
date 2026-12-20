@@ -466,7 +466,7 @@ impl BrowserCore {
         let sort = shared::list_sort(args.get("sort").filter(|sort| !sort.is_null()))
             .map_err(contact_error)?;
         let raw = parse(self.client()?.contact_book_view(&json!({"schema_version": 1, "book_id": book_id, "search": query, "limit": shared::PAGE_LIMIT, "offset": offset, "sort": sort}).to_string()))?;
-        self.contact_list_view(book_id, &raw)
+        self.contact_list_view(book_id, &raw).map(Value::Array)
     }
 
     fn list_contacts_page(&self, args: Value) -> Result<Value, Failure> {
@@ -474,35 +474,31 @@ impl BrowserCore {
         let request = args.get("request").unwrap_or(&Value::Null);
         let input = shared::contact_page_input(book_id, request).map_err(contact_error)?;
         let raw = parse(self.client()?.contact_book_view(&input.to_string()))?;
-        let Value::Array(contacts) = self.contact_list_view(book_id, &raw)? else {
-            return Err(core(CoreError::Database));
-        };
+        let contacts = self.contact_list_view(book_id, &raw)?;
         shared::contact_page_view(&raw, contacts).map_err(contact_error)
     }
 
-    fn contact_list_view(&self, book_id: &str, raw: &Value) -> Result<Value, Failure> {
+    fn contact_list_view(&self, book_id: &str, raw: &Value) -> Result<Vec<Value>, Failure> {
         let contacts = raw
             .get("contacts")
             .and_then(Value::as_array)
             .ok_or_else(|| core(CoreError::Database))?;
         let badges = shared::contact_badges(&self.ledger(Some(book_id))?, now_seconds());
         let mut no_avatar = |_| None;
-        Ok(Value::Array(
-            contacts
-                .iter()
-                .filter_map(|contact| {
-                    let mut view = shared::contact_view(contact, book_id, &mut no_avatar)?;
-                    if let Some(edit) = view
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .and_then(|id| badges.get(id))
-                    {
-                        shared::apply_badge(&mut view, edit);
-                    }
-                    Some(view)
-                })
-                .collect(),
-        ))
+        Ok(contacts
+            .iter()
+            .filter_map(|contact| {
+                let mut view = shared::contact_view(contact, book_id, &mut no_avatar)?;
+                if let Some(edit) = view
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| badges.get(id))
+                {
+                    shared::apply_badge(&mut view, edit);
+                }
+                Some(view)
+            })
+            .collect())
     }
 
     fn prepare_browser_contact_photo(&self, bytes: &[u8]) -> Result<AttachmentId, Failure> {
@@ -1127,6 +1123,78 @@ mod tests {
         assert_eq!(page["total"], 3);
         assert_eq!(page["throughFound"], true);
         assert_eq!(page["contacts"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn contact_projection_preserves_badges_filtering_and_photo_state() {
+        let mut fixture = ContactFixture::new();
+        let contacts = fixture.command("list_contacts", json!({"bookId": BOOK_ID}));
+        let first = contacts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == "c1")
+            .unwrap();
+        let submitted = fixture.command(
+            "submit_contact_edit",
+            json!({
+                "targetBookId": BOOK_ID,
+                "kind": "update",
+                "contactId": "c1",
+                "baseRevision": first["revision"],
+                "patches": [{"field": "givenName", "expectedOld": first["givenName"], "value": "Updated"}],
+                "photo": {"kind": "keep"},
+            }),
+        );
+        let competing = fixture.command(
+            "submit_contact_edit",
+            json!({
+                "targetBookId": BOOK_ID,
+                "kind": "update",
+                "contactId": "c1",
+                "baseRevision": first["revision"],
+                "patches": [{"field": "givenName", "expectedOld": first["givenName"], "value": "Another"}],
+                "photo": {"kind": "keep"},
+            }),
+        );
+        let raw = json!({"contacts": [
+            {"id": "c2", "display_name": "Grace",
+             "photo": {"attachment_id": "0190a5b2-7c1f-7e4a-9b1e-123456789abc", "available": false}},
+            {"display_name": "invalid"},
+            {"id": "c1", "display_name": "Ada"}
+        ]});
+        let browser = Value::Array(fixture.browser.contact_list_view(BOOK_ID, &raw).unwrap());
+        let ledger = fixture.browser.ledger(Some(BOOK_ID)).unwrap();
+        assert_eq!(ledger.len(), 2);
+        assert_ne!(submitted["requestId"], competing["requestId"]);
+        assert!(
+            ledger[0]["requestId"] == submitted["requestId"]
+                || ledger[0]["requestId"] == competing["requestId"]
+        );
+        let expected = json!([
+            {
+                "id": "c2", "bookId": BOOK_ID, "displayName": "Grace",
+                "phones": [], "emails": [], "addresses": [], "photoPending": true,
+            },
+            {
+                "id": "c1", "bookId": BOOK_ID, "displayName": "Ada",
+                "phones": [], "emails": [], "addresses": [],
+                "pendingEditId": ledger[0]["requestId"], "pendingEditState": "pending",
+                "pendingEditSummary": "Name",
+            }
+        ]);
+        assert_eq!(
+            serde_json::to_vec(&browser).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(
+            fixture
+                .browser
+                .contact_list_view(BOOK_ID, &json!({}))
+                .unwrap_err()
+                .code,
+            "core"
+        );
     }
 
     #[test]
