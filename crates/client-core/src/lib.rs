@@ -13616,6 +13616,20 @@ fn apply_database_key(conn: &Connection, key: &DatabaseKey) -> Result<(), Error>
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const DESKTOP_AND_BROWSER_CACHE_KIB: i64 = 32 * 1024;
 
+fn apply_schema_tail(conn: &Connection, version: i64) -> Result<(), Error> {
+    if version < 67 {
+        networks::schema::migrate_67(conn)?;
+    }
+    if version < 68 {
+        networks::schema::migrate_68(conn)?;
+    }
+    if version < 69 {
+        conn.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
+    }
+    conn.execute_batch(CONVERSATION_NICKNAME_AND_GROUP_NAME_MIGRATION_70)?;
+    Ok(())
+}
+
 fn initialize(store: &mut Store) -> Result<(), Error> {
     let conn = &mut store.conn;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -13709,10 +13723,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             gateway_settings::seed(&tx, false)?;
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
-            networks::schema::migrate_67(&tx)?;
-            networks::schema::migrate_68(&tx)?;
-            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
-            tx.execute_batch(CONVERSATION_NICKNAME_AND_GROUP_NAME_MIGRATION_70)?;
+            apply_schema_tail(&tx, 66)?;
             tx.execute(
                 "INSERT INTO schema_meta(version) VALUES(?)",
                 params![SCHEMA_VERSION],
@@ -13891,16 +13902,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
                     &tx,
                 )?;
             }
-            if version < 67 {
-                networks::schema::migrate_67(&tx)?;
-            }
-            if version < 68 {
-                networks::schema::migrate_68(&tx)?;
-            }
-            if version < 69 {
-                tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
-            }
-            tx.execute_batch(CONVERSATION_NICKNAME_AND_GROUP_NAME_MIGRATION_70)?;
+            apply_schema_tail(&tx, version)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
