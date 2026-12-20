@@ -172,7 +172,7 @@ class GoogleMessagesLinkService : Service() {
         createNotificationChannel(this)
         // Created before this service becomes the active target, so targeted requests never see it uninitialized.
         targetedBootstrap = RcsTargetedBootstrapDrain(
-            executor = Executor { },
+            executor = CALLER_DRIVEN_BOOTSTRAP_EXECUTOR,
             alive = { isCurrent(lifecycleGeneration) },
             run = ::runTargetedBootstrap,
         )
@@ -1655,6 +1655,8 @@ class GoogleMessagesLinkService : Service() {
         private val READ_PASS = RcsNativeCommand("rcs_reads", "", "")
         private val READ_MARKER_PASS = RcsNativeCommand("read_markers", "", "")
         private val NATIVE_RCS_SEND_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-rcs-send")
+        // Readiness calls drainNow; offer and kick only arm keys in this service.
+        private val CALLER_DRIVEN_BOOTSTRAP_EXECUTOR = Executor { }
         private val BLOCKED_SEND_RETRY_SCHEDULER = idleTimeoutScheduledExecutor("peppy-rcs-retry")
         /** Never run Go media I/O on a gmlink callback thread. Shared with future receive transfers. */
         private val NATIVE_RCS_MEDIA_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-rcs-media")

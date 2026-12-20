@@ -11,6 +11,26 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RcsTargetedBootstrapDrainTest {
+    @Test fun `caller driven drain waits for readiness and leaves transient keys parked`() {
+        val runs = mutableListOf<String>()
+        val drain = newDrain(Executor {}) { key ->
+            runs += key
+            if (key == "parked") RcsBootstrapResult.TRANSIENT else RcsBootstrapResult.COMPLETE
+        }
+
+        drain.offer("complete")
+        drain.offer("parked")
+        assertTrue(runs.isEmpty())
+        drain.drainNow()
+        assertEquals(listOf("complete", "parked"), runs)
+        drain.drainNow()
+        assertEquals(listOf("complete", "parked"), runs)
+        drain.kick()
+        assertEquals(listOf("complete", "parked"), runs)
+        drain.drainNow()
+        assertEquals(listOf("complete", "parked", "parked"), runs)
+    }
+
     @Test fun `offers coalesce and run once as one key`() {
         val executor = QueueExecutor()
         val runs = mutableListOf<String>()
