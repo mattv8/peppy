@@ -28,6 +28,27 @@ const deferred = <T,>() => {
 };
 
 describe("createPluginStore", () => {
+  it("returns the current list from an invalidated refresh, not the old result", async () => {
+    const old = deferred<PluginSummary[]>();
+    const pluginsList = vi.fn().mockReturnValueOnce(old.promise).mockResolvedValueOnce([summary("new")]);
+    const store = createPluginStore(() => ({ plugins_list: pluginsList }));
+    const pending = store.refresh();
+    store.invalidate();
+    await store.refresh();
+    old.resolve([summary("old")]);
+    await expect(pending).resolves.toEqual([summary("new")]);
+    expect(store.getState().plugins).toEqual([summary("new")]);
+  });
+
+  it("returns a stale outcome for an action that finishes after invalidation", async () => {
+    const pendingAction = deferred<Awaited<ReturnType<NonNullable<PluginBridge["plugin_action"]>>>>();
+    const store = createPluginStore(() => ({ plugin_action: () => pendingAction.promise }));
+    const pending = store.action({ pluginId: "a.one", surface: { kind: "view", id: "inbox" } });
+    store.invalidate();
+    pendingAction.resolve({ status: "error", code: "unavailable", message: "" });
+    await expect(pending).resolves.toEqual({ status: "stale" });
+  });
+
   it("reports unsupported hosts with an empty list and makes no calls", async () => {
     const store = createPluginStore(() => ({}));
     expect(store.getState().supported).toBe(false);

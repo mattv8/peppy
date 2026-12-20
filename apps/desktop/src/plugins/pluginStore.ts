@@ -66,8 +66,9 @@ const NATIVE_STALE_CODE = "plugin-stale";
 
 /**
  * Store over the plugin bridge methods. A session change calls `invalidate`, which drops the
- * list and turns every in-flight result into `{ status: "stale" }`, so a late answer never
- * shows another account's plugin output.
+ * list. In-flight render and action calls return `{ status: "stale" }`, mutations reject
+ * with a stale error, and refresh returns the current list rather than its old result.
+ * Late answers therefore do not show another account's plugin output.
  */
 export function createPluginStore(getBridge: () => PluginBridge) {
   let epoch = 0;
