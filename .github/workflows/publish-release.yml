@@ -148,11 +148,19 @@ jobs:
           else
             tag="$TAG_PREFIX$VERSION"
             remote_tags=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
-            releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) | .id')
-            if [ -n "$remote_tags" ] || [ -n "$releases" ]; then
+            releases_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+            printf '%s\n' "$releases_json" | jq -e -s 'length > 0 and all(.[]; type == "array")' >/dev/null
+            published_releases=$(printf '%s\n' "$releases_json" | jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag and (.draft | not)) | .id')
+            draft_releases=$(printf '%s\n' "$releases_json" | jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag and .draft == true) | .id')
+            if [ -n "$remote_tags" ] || [ -n "$published_releases" ]; then
               bash .github/scripts/release-component-state.sh verify "$COMPONENT" "$VERSION" "$SHA"
               echo 'skip=true' >> "$GITHUB_OUTPUT"
               exit 0
+            fi
+            if [ -n "$draft_releases" ]; then
+              draft_ids=$(printf '%s\n' "$draft_releases" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+              echo "orphaned unpublished draft release(s) exist for $tag without a remote tag or published release ($draft_ids); inspect release state and delete any incomplete draft before rerunning" >&2
+              exit 1
             fi
           fi
           echo 'skip=false' >> "$GITHUB_OUTPUT"
@@ -258,65 +266,47 @@ jobs:
           VERSION: ${{ inputs.version }}
           TRUSTED_UPDATE_BUILD: ${{ inputs.trusted_update_build }}
         run: infra/release/release-notes.sh "$VERSION" --component android > dist/notes.md
-      - if: steps.guard.outputs.skip != 'true' && inputs.component == 'desktop'
+      - id: create-draft
+        if: steps.guard.outputs.skip != 'true'
         env:
           CHANNEL: ${{ inputs.channel }}
+          COMPONENT: ${{ inputs.component }}
           SHA: ${{ inputs.sha }}
           VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          prerelease=()
-          if [ "$CHANNEL" = staging ]; then prerelease=(--prerelease); fi
-          gh release create "v$VERSION" --draft --target "$SHA" --title "Peppy v$VERSION" --notes-file dist/notes.md "${prerelease[@]}" dist/release/*
-      - if: steps.guard.outputs.skip != 'true' && inputs.component == 'android'
-        env:
-          CHANNEL: ${{ inputs.channel }}
-          SHA: ${{ inputs.sha }}
-          VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          prerelease=()
-          if [ "$CHANNEL" = staging ]; then prerelease=(--prerelease); fi
-          gh release create "${TAG_PREFIX}$VERSION" --draft --latest=false --target "$SHA" --title "Peppy Android v$VERSION" --notes-file dist/notes.md "${prerelease[@]}" dist/release/*
+        run: bash .github/scripts/publish-github-release.sh create-draft "$COMPONENT" "$CHANNEL" "$VERSION" "$SHA" dist/notes.md dist/release
       - if: steps.guard.outputs.skip != 'true' && inputs.channel == 'staging'
         env:
           VERSION: ${{ inputs.version }}
         run: |
           git fetch --tags --force origin
-          if [ "$(infra/release/prerelease-guard.sh --prefix "$TAG_PREFIX" "$VERSION")" = skip=true ]; then
-            echo "a matching or newer tag appeared during publish" >&2
+          guard=$(infra/release/prerelease-guard.sh --prefix "$TAG_PREFIX" "$VERSION")
+          if [ "$guard" != 'skip=false' ]; then
+            echo "staging prerelease guard blocked finalization: ${guard:-empty output}" >&2
             exit 1
           fi
-      - if: steps.guard.outputs.skip != 'true' && inputs.component == 'desktop'
+      - id: finalize-release
+        if: steps.guard.outputs.skip != 'true'
         env:
           CHANNEL: ${{ inputs.channel }}
+          COMPONENT: ${{ inputs.component }}
           VERSION: ${{ inputs.version }}
+          RELEASE_ID: ${{ steps.create-draft.outputs.release_id }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "$CHANNEL" = stable ]; then
-            gh release edit "v$VERSION" --draft=false --latest
-          else
-            gh release edit "v$VERSION" --draft=false --prerelease --latest=false
-          fi
-      - if: steps.guard.outputs.skip != 'true' && inputs.component == 'android'
+        run: bash .github/scripts/publish-github-release.sh finalize "$COMPONENT" "$CHANNEL" "$VERSION" "$RELEASE_ID"
+      - if: failure() && steps.guard.outputs.skip != 'true' && inputs.channel == 'staging' && steps.create-draft.outputs.release_id != ''
         env:
-          CHANNEL: ${{ inputs.channel }}
+          COMPONENT: ${{ inputs.component }}
           VERSION: ${{ inputs.version }}
+          RELEASE_ID: ${{ steps.create-draft.outputs.release_id }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "$CHANNEL" = stable ]; then
-            gh release edit "${TAG_PREFIX}$VERSION" --draft=false --latest=false
-          else
-            gh release edit "${TAG_PREFIX}$VERSION" --draft=false --prerelease --latest=false
-          fi
-      - if: failure() && steps.guard.outputs.skip != 'true' && inputs.channel == 'staging'
+        run: bash .github/scripts/publish-github-release.sh cleanup-draft "$COMPONENT" "$VERSION" "$RELEASE_ID"
+      - if: failure() && steps.guard.outputs.skip != 'true' && inputs.channel == 'stable' && steps.create-draft.outputs.release_id != ''
         env:
           VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.create-draft.outputs.release_id }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases" --paginate | jq -r --arg tag "${TAG_PREFIX}$VERSION" '.[] | select(.tag_name == $tag and .draft) | .id' | while IFS= read -r id; do
-            [ -z "$id" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
-          done
+          echo "::error::Stable release $RELEASE_ID for ${TAG_PREFIX}$VERSION did not complete cleanly; inspect release state and, if it remains an incomplete draft, delete it before rerunning"
       - if: steps.guard.outputs.skip != 'true' && inputs.channel == 'staging'
         env:
           GH_TOKEN: ${{ github.token }}

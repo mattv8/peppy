@@ -1052,25 +1052,38 @@ publisher_stage = publisher_steps.find { |step| step['run'] == 'infra/release/st
 publisher_desktop_stage = publisher_steps.find { |step| step['run'] == 'infra/release/stage-assets.sh --group desktop "$VERSION" "$CHANNEL" dist/download dist/release' }
 publisher_updater_sign = publisher_steps.find { |step| step['run'] == 'infra/release/sign-update-assets.sh "$VERSION" "$CHANNEL" dist/release' }
 publisher_checksums = publisher_steps.find { |step| step['run'] == 'infra/release/write-checksums.sh dist/release' }
-publisher_android_create = publisher_steps.find { |step| step['run']&.include?('gh release create "${TAG_PREFIX}$VERSION"') }
-publisher_android_edit = publisher_steps.find { |step| step['run']&.include?('gh release edit "${TAG_PREFIX}$VERSION"') }
-publisher_desktop_create = publisher_steps.find { |step| step['run']&.include?('gh release create "v$VERSION"') }
-publisher_desktop_edit = publisher_steps.find { |step| step['run']&.include?('gh release edit "v$VERSION" --draft=false --latest') }
+publisher_create = publisher_steps.find { |step| step['id'] == 'create-draft' }
+publisher_finalize = publisher_steps.find { |step| step['id'] == 'finalize-release' }
+publisher_staging_guard = publisher_steps.find { |step| step['run']&.include?('staging prerelease guard blocked finalization') }
 publisher_context_guard = publisher_steps.find { |step| step['run'] == 'bash .github/scripts/release-context-guard.sh' }
 publisher_existing_guard = publisher_steps.find { |step| step['id'] == 'guard' }
-assert.call(!publisher_stage.nil? && !publisher_desktop_stage.nil? && !publisher_updater_sign.nil? && !publisher_checksums.nil? && !publisher_android_create.nil? && !publisher_desktop_create.nil?, 'publisher must retain component staging, desktop updater signing, checksums, and release creation')
+assert.call(!publisher_stage.nil? && !publisher_desktop_stage.nil? && !publisher_updater_sign.nil? && !publisher_checksums.nil? && !publisher_create.nil? && !publisher_finalize.nil?, 'publisher must retain component staging, desktop updater signing, checksums, and release creation')
 assert.call(publisher_stage.fetch('if').include?("inputs.component == 'android'") && publisher_desktop_stage.fetch('if').include?("inputs.component == 'desktop'"), 'publisher must stage the selected component only')
-assert.call(publisher_steps.index(publisher_context_guard) < publisher_steps.index(publisher_stage) && publisher_steps.index(publisher_stage) < publisher_steps.index(verify_step) && publisher_steps.index(verify_step) < publisher_steps.index(publisher_checksums) && publisher_steps.index(verify_step) < publisher_steps.index(publisher_android_create), 'publisher must verify Android assets after Android staging and before checksums or Android release creation')
-assert.call(publisher_steps.index(publisher_desktop_stage) < publisher_steps.index(publisher_updater_sign) && publisher_steps.index(publisher_updater_sign) < publisher_steps.index(publisher_desktop_create), 'desktop publisher must sign update assets before desktop release creation')
-assert.call(publisher_android_create.fetch('run').include?('--latest=false') && publisher_android_edit.fetch('run').scan('--latest=false').length == 2, 'Android release creation and edits must never mark Android as latest')
-assert.call(publisher_android_create.fetch('run').include?('"${TAG_PREFIX}$VERSION"') && publisher_android_edit.fetch('run').include?('"${TAG_PREFIX}$VERSION"'), 'Android release commands must use the android-v tag prefix')
+assert.call([publisher_context_guard, publisher_stage, verify_step, publisher_checksums, publisher_create, publisher_finalize].map { |step| publisher_steps.index(step) }.each_cons(2).all? { |a, b| a < b }, 'Android verification and checksums must precede draft creation and finalization')
+assert.call(publisher_steps.index(publisher_desktop_stage) < publisher_steps.index(publisher_updater_sign) && publisher_steps.index(publisher_updater_sign) < publisher_steps.index(publisher_create), 'desktop publisher must sign update assets before release creation')
+assert.call(publisher_steps.index(publisher_create) < publisher_steps.index(publisher_staging_guard) && publisher_steps.index(publisher_staging_guard) < publisher_steps.index(publisher_finalize), 'staging guard must run between draft and finalization')
+assert.call(publisher_staging_guard.fetch('run').include?('guard=$(infra/release/prerelease-guard.sh --prefix "$TAG_PREFIX" "$VERSION")') && publisher_staging_guard.fetch('run').include?(%q[if [ "$guard" != 'skip=false' ]; then]), 'staging guard must require explicit skip=false')
+Dir.mktmpdir('peppy-prerelease-finalize-guard') do |fixture|
+  FileUtils.mkdir_p(File.join(fixture, 'infra', 'release'))
+  FileUtils.mkdir_p(File.join(fixture, 'bin'))
+  File.write(File.join(fixture, 'infra', 'release', 'prerelease-guard.sh'), "#!/usr/bin/env bash\nexit 1\n")
+  File.write(File.join(fixture, 'bin', 'git'), "#!/usr/bin/env bash\nexit 0\n")
+  [File.join(fixture, 'infra', 'release', 'prerelease-guard.sh'), File.join(fixture, 'bin', 'git')].each { |path| File.chmod(0o755, path) }
+  env = { 'PATH' => "#{fixture}/bin:#{ENV.fetch('PATH')}", 'TAG_PREFIX' => 'v', 'VERSION' => '1.2.3-staging.1' }
+  _, _, status = Open3.capture3(env, 'bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', publisher_staging_guard.fetch('run'), chdir: fixture)
+  assert.call(!status.success?, 'staging guard must fail closed when prerelease guard exits with an error')
+end
+assert.call(publisher_create.fetch('run').include?('publish-github-release.sh create-draft') && publisher_finalize.fetch('run').include?('publish-github-release.sh finalize'), 'publisher must create and finalize by draft ID')
+assert.call(publisher_steps.none? { |step| step['run']&.include?('gh release edit') }, 'publisher must not finalize by tag lookup')
 assert.call(publisher.fetch('jobs').fetch('publish').dig('env', 'TAG_PREFIX') == "${{ inputs.component == 'android' && 'android-v' || 'v' }}", 'Android release commands must resolve to android-v tags')
-assert.call(publisher_desktop_create.fetch('run').include?('"v$VERSION"') && publisher_desktop_edit.fetch('run').include?('--latest'), 'desktop release create/edit commands must retain the desktop tag and stable latest flag')
 assert.call(publisher_existing_guard.fetch('run').include?('release-component-state.sh verify "$COMPONENT" "$VERSION" "$SHA"'), 'serialized stable publisher must revalidate an existing component before skipping writes')
-assert.call(publisher_existing_guard.fetch('run').include?('remote_tags=$(git ls-remote --tags origin') && publisher_existing_guard.fetch('run').include?('releases=$(gh api --paginate'), 'serialized stable publisher must distinguish absent remote state from an existing invocation before verification')
+assert.call(publisher_existing_guard.fetch('run').include?('remote_tags=$(git ls-remote --tags origin') && publisher_existing_guard.fetch('run').include?('releases_json=$(gh api --paginate'), 'serialized stable publisher must distinguish absent remote state from an existing invocation before verification')
 assert.call(publisher_existing_guard.fetch('run').include?('if [ "$CHANNEL" = staging ]; then') && publisher_existing_guard.fetch('run').include?('gh api -X DELETE'), 'staging draft recovery must remain isolated from stable existing-release handling')
-stable_cleanup = publisher_steps.find { |step| step['if'] == "failure() && steps.guard.outputs.skip != 'true' && inputs.channel == 'staging'" }
-assert.call(!stable_cleanup.nil?, 'only staging may retain draft cleanup after a failed publish')
+staging_cleanup = publisher_steps.find { |step| step['if'] == "failure() && steps.guard.outputs.skip != 'true' && inputs.channel == 'staging' && steps.create-draft.outputs.release_id != ''" }
+stable_failure = publisher_steps.find { |step| step['if'] == "failure() && steps.guard.outputs.skip != 'true' && inputs.channel == 'stable' && steps.create-draft.outputs.release_id != ''" }
+assert.call(!staging_cleanup.nil? && staging_cleanup.fetch('run').include?('publish-github-release.sh cleanup-draft "$COMPONENT" "$VERSION" "$RELEASE_ID"') && staging_cleanup.dig('env', 'RELEASE_ID') == '${{ steps.create-draft.outputs.release_id }}', 'staging failure cleanup must use this run’s draft ID')
+assert.call(!stable_failure.nil? && stable_failure.fetch('run').include?('::error::') && !stable_failure.fetch('run').include?('cleanup-draft') && stable_failure.dig('env', 'RELEASE_ID') == '${{ steps.create-draft.outputs.release_id }}', 'stable failure must report the draft without deletion')
+assert.call(publisher_steps.count { |step| step['run']&.include?('publish-github-release.sh cleanup-draft') } == 1, 'only staging may invoke draft cleanup')
 Dir.mktmpdir('peppy-stable-publish-guard') do |fixture|
   bin = File.join(fixture, 'bin')
   FileUtils.mkdir_p(bin)
@@ -1079,27 +1092,52 @@ Dir.mktmpdir('peppy-stable-publish-guard') do |fixture|
     set -euo pipefail
     [ "$1" = ls-remote ] || exit 97
     printf '%s\n' "$*" >> "$GIT_LOG"
+    [ "${REMOTE_TAG:-false}" = false ] || echo 'abc refs/tags/v1.2.3'
   SH
   File.write(File.join(bin, 'gh'), <<~'SH')
     #!/usr/bin/env bash
     set -euo pipefail
     printf '%s\n' "$*" >> "$GH_LOG"
+    if [ "$*" = 'api -X DELETE repos/example/peppy/releases/123' ]; then exit 0; fi
     [ "$1" = api ] && [ "$2" = --paginate ] && [ "$3" = "repos/example/peppy/releases?per_page=100" ] && [ "$#" -eq 3 ] || exit 98
-    [ "${GH_MODE:-empty}" = empty ] || exit 99
-    printf '[]\n'
+    case "${GH_MODE:-fresh}" in
+      fresh) echo '[]' ;;
+      published) echo '[{"id":123,"tag_name":"v1.2.3","draft":false}]' ;;
+      draft) echo '[{"id":123,"tag_name":"v1.2.3","draft":true}]' ;;
+      multipage) echo '[{"id":123,"tag_name":"v1.2.3","draft":true}][{"id":124,"tag_name":"v1.2.3","draft":false}]' ;;
+      empty) ;;
+      *) exit 99 ;;
+    esac
   SH
   [File.join(bin, 'git'), File.join(bin, 'gh')].each { |path| File.chmod(0o755, path) }
+  FileUtils.mkdir_p(File.join(fixture, '.github', 'scripts'))
+  File.write(File.join(fixture, '.github', 'scripts', 'release-component-state.sh'), "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$VERIFY_LOG\"\n[ \"${VERIFY_FAIL:-false}\" = false ]\n")
   output = File.join(fixture, 'github-output')
   environment = {
-    'PATH' => "#{bin}:#{ENV.fetch('PATH')}", 'GIT_LOG' => File.join(fixture, 'git.log'), 'GH_LOG' => File.join(fixture, 'gh.log'),
-    'GITHUB_OUTPUT' => output, 'GITHUB_REPOSITORY' => 'example/peppy', 'CHANNEL' => 'stable', 'VERSION' => '1.2.3',
+    'PATH' => "#{bin}:#{ENV.fetch('PATH')}", 'GIT_LOG' => File.join(fixture, 'git.log'), 'GH_LOG' => File.join(fixture, 'gh.log'), 'VERIFY_LOG' => File.join(fixture, 'verify.log'),
+    'GITHUB_OUTPUT' => output, 'GITHUB_REPOSITORY' => 'example/peppy', 'CHANNEL' => 'stable', 'VERSION' => '1.2.3', 'TAG_PREFIX' => 'v',
     'COMPONENT' => 'desktop', 'SHA' => 'a' * 40, 'GH_TOKEN' => 'fixture-token'
   }
-  _, stderr, status = Open3.capture3(environment, 'bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', publisher_existing_guard.fetch('run'), chdir: root)
-  assert.call(status.success? && File.read(output) == "skip=false\n", "fresh stable publisher guard must use the strict GH CLI contract: #{stderr}")
-  assert.call(!File.read(File.join(fixture, 'gh.log')).include?('--arg'), 'stable publisher guard must pass jq arguments only to standalone jq')
-  _, _, failed_status = Open3.capture3(environment.merge('GH_MODE' => 'api-error'), 'bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', publisher_existing_guard.fetch('run'), chdir: root)
-  assert.call(!failed_status.success?, 'stable publisher guard must fail closed on release API errors')
+  [['fresh', false, false, false, false], ['published', false, true, true, false], ['draft', true, true, true, false], ['multipage', false, true, true, false]].each do |mode, remote, skip, verify, delete|
+    [output, environment['GH_LOG'], environment['VERIFY_LOG']].each { |path| FileUtils.rm_f(path) }
+    _, stderr, status = Open3.capture3(environment.merge('GH_MODE' => mode, 'REMOTE_TAG' => remote.to_s), 'bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', publisher_existing_guard.fetch('run'), chdir: fixture)
+    log = File.read(environment['GH_LOG'])
+    assert.call(status.success? && File.read(output) == "skip=#{skip}\n", "stable guard #{mode}/#{remote}: status=#{status.exitstatus} output=#{File.exist?(output) ? File.read(output).inspect : 'missing'} #{stderr}")
+    assert.call(File.exist?(environment['VERIFY_LOG']) == verify && log.include?('DELETE') == delete, "stable guard must verify/delete correctly for #{mode}/#{remote}")
+    assert.call(!log.include?('--arg'), 'stable publisher guard must pass jq arguments only to standalone jq')
+  end
+  [output, environment['GH_LOG'], environment['VERIFY_LOG']].each { |path| FileUtils.rm_f(path) }
+  _, stderr, status = Open3.capture3(environment.merge('GH_MODE' => 'draft'), 'bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', publisher_existing_guard.fetch('run'), chdir: fixture)
+  assert.call(!status.success? && stderr.include?('123') && stderr.include?('v1.2.3') && !File.exist?(environment['VERIFY_LOG']) && !File.read(environment['GH_LOG']).include?('DELETE'), 'orphaned stable draft must fail closed without verification or deletion')
+  [['published', false], ['draft', true]].each do |mode, remote|
+    [output, environment['GH_LOG'], environment['VERIFY_LOG']].each { |path| FileUtils.rm_f(path) }
+    _, _, status = Open3.capture3(environment.merge('GH_MODE' => mode, 'REMOTE_TAG' => remote.to_s, 'VERIFY_FAIL' => 'true'), 'bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', publisher_existing_guard.fetch('run'), chdir: fixture)
+    assert.call(!status.success? && File.exist?(environment['VERIFY_LOG']) && !File.read(environment['GH_LOG']).include?('DELETE'), 'verification failure must fail closed without deletion')
+  end
+  %w[api-error empty].each do |mode|
+    _, _, failed_status = Open3.capture3(environment.merge('GH_MODE' => mode), 'bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', publisher_existing_guard.fetch('run'), chdir: fixture)
+    assert.call(!failed_status.success?, "stable publisher guard must fail closed on #{mode}")
+  end
 end
 publisher_prune = publisher_steps.find { |step| step['run']&.include?('prune-prereleases.sh') }
 assert.call(publisher_prune.fetch('run').include?('--prefix "$TAG_PREFIX"'), 'prerelease pruning must stay scoped to the component tag prefix')
@@ -1313,5 +1351,7 @@ assert.call(!android_gradle_properties.key?(repository_backoff_key) && !android_
 component_state_test = File.join(__dir__, 'test-release-component-state.sh')
 _, stderr, status = Open3.capture3('bash', component_state_test)
 assert.call(status.success?, "component-state fixtures must pass through the maintained helper: #{stderr}")
+_, stderr, status = Open3.capture3('bash', File.join(__dir__, 'test-publish-github-release.sh'))
+assert.call(status.success?, "release publishing fixtures must pass: #{stderr}")
 
 puts 'release workflow tests passed'
