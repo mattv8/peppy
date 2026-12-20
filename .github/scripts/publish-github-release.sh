@@ -64,14 +64,14 @@ case "$command" in
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail 'invalid sha'
     reject_symlink_target "$notes_file" 'notes file'
     reject_symlink_target "$assets_dir" 'assets directory'
-    [ -f "$notes_file" ] && [ -r "$notes_file" ] || fail 'invalid notes file'
+    if [ ! -f "$notes_file" ] || [ ! -r "$notes_file" ]; then fail 'invalid notes file'; fi
     [ -d "$assets_dir" ] || fail 'invalid assets directory'
     export LC_ALL=C
     shopt -s nullglob dotglob
     assets=("$assets_dir"/*)
     [ "${#assets[@]}" -gt 0 ] || fail 'empty assets directory'
     for asset in "${assets[@]}"; do
-      [ -f "$asset" ] && [ ! -L "$asset" ] || fail 'invalid asset'
+      if [ ! -f "$asset" ] || [ -L "$asset" ]; then fail 'invalid asset'; fi
       base=${asset##*/}
       [[ "$base" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || fail 'invalid asset name'
     done
