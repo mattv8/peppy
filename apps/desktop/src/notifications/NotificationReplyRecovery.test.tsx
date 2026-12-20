@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, expect, it, vi } from "vitest";
 import { peppyCopy } from "../generated/peppyCopy";
 import { NotificationReplyRecovery } from "./NotificationReplyRecovery";
+import { replyAppend } from "./replyAppend";
 import { UPDATE_REPLY_REASON } from "@peppy/desktop-ui";
 
 afterEach(cleanup);
@@ -15,6 +16,15 @@ const bridge = () => ({
   release: vi.fn().mockResolvedValue(undefined),
   acknowledge: vi.fn().mockResolvedValue(undefined),
   discard: vi.fn().mockResolvedValue(undefined),
+});
+
+it.each([
+  ["", "reply", "reply"],
+  ["draft", "", "draft"],
+  ["draft", "reply", "draft\nreply"],
+  ["", "", ""],
+])("combines draft and reply with a newline only when both are nonempty", (draft, reply, text) => {
+  expect(replyAppend(draft, reply)).toEqual({ text, fits: true });
 });
 
 it("explains an unsent reply interrupted by an update", async () => {
@@ -56,6 +66,26 @@ it("does not claim an overflowing combined draft", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Add to draft" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("too long to combine");
   expect(native.claim).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["", "é".repeat(32768), true],
+  ["x", "é".repeat(32767), true],
+  ["xx", "é".repeat(32767), false],
+  ["x", "é".repeat(32768), false],
+])("checks the UTF-8 limit for draft and reply", async (draftText, body, fits) => {
+  const native = bridge();
+  native.load.mockResolvedValue({ sessionGeneration: "generation-1", items: [{ ...recovery, body }] });
+  const append = vi.fn().mockResolvedValue(undefined);
+  render(<NotificationReplyRecovery bridge={native} conversationId="conversation-1" sessionKey="session-1" unlocked draftText={draftText} onAppend={append} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Unsent replies (1)" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add to draft" }));
+  if (fits) {
+    await waitFor(() => expect(append).toHaveBeenCalledWith(body));
+  } else {
+    expect(await screen.findByRole("alert")).toHaveTextContent("too long to combine");
+    expect(native.claim).not.toHaveBeenCalled();
+  }
 });
 
 it("keeps Add disabled after a reload reports a claimed reply", async () => {

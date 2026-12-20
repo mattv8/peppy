@@ -99,6 +99,7 @@ import { createNotificationActivationDrain, nativeNotificationActivation, type A
 import type { NotificationActivation, NotificationActivationTarget } from "@peppy/generated/notification-activation";
 
 import { DefinitivePreEditRefusal, NotificationReplyRecovery } from "./notifications/NotificationReplyRecovery";
+import { replyAppend } from "./notifications/replyAppend";
 import { ContactsView, type ContactNavigationGuard, type ContactTarget } from "./contacts/Contacts";
 import { COMPACT_BOOK_LIST_QUERY, useMediaMatch } from "./contacts/useMediaMatch";
 import { findContactTarget } from "./contacts/contact-target";
@@ -6426,8 +6427,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
                 const session = renderedSearchSessionKey;
                 if (!slotKey || deletingId === slotKey || resolvingDraftConflict || appLockRef.current?.locked || snapshotRef.current?.encryption.state !== "unlocked" || session !== currentSearchSessionKey()) throw new Error("Draft is unavailable.");
                 const currentDraft = store.get(slotKey);
-                const text = currentDraft?.content.text && body ? `${currentDraft.content.text}\n${body}` : `${currentDraft?.content.text ?? ""}${body}`;
-                if (new TextEncoder().encode(text).byteLength > 64 * 1024) throw new DefinitivePreEditRefusal();
+                const { text, fits } = replyAppend(currentDraft?.content.text ?? "", body);
+                if (!fits) throw new DefinitivePreEditRefusal();
                 autoAcknowledgeDraftSyncNotice();
                 const outcome = await editDraft(slotKey, { text });
                 if (!outcome.ok) throw new Error(outcome.error);
