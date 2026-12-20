@@ -16,6 +16,12 @@ updates:
       interval: monthly
     cooldown:
       default-days: 7
+    # packages/typescript-ast pins the JavaScript compiler-API TypeScript line
+    # for AST policy tests; workspace typechecking already tracks TypeScript 7
+    # via pnpm-workspace.yaml while TypeScript 7's default export drops the JS API.
+    ignore:
+      - dependency-name: "typescript"
+        versions: [">=7.0.0"]
     groups:
       javascript-dependencies:
         patterns:

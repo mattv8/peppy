@@ -1291,7 +1291,14 @@ android_gradle_updates = dependabot_updates.select { |update| update['package-ec
 assert.call(android_gradle_updates.length == 1, 'Dependabot must configure exactly one Android Gradle update')
 android_gradle_ignore = android_gradle_updates.first.fetch('ignore', nil)
 assert.call(android_gradle_ignore == [{ 'dependency-name' => 'org.robolectric:android-all-instrumented' }], 'Android Gradle Dependabot must ignore only the exact android-all-instrumented SDK fixture dependency, without version or update-type filters')
-assert.call(dependabot_updates.all? { |update| update['package-ecosystem'] == 'gradle' || !update.key?('ignore') }, 'Dependabot must not add ignore rules outside the Android Gradle update')
+npm_updates = dependabot_updates.select { |update| update['package-ecosystem'] == 'npm' && update['directory'] == '/' }
+assert.call(npm_updates.length == 1, 'Dependabot must configure exactly one root npm update')
+assert.call(npm_updates.first.fetch('ignore', nil) == [{ 'dependency-name' => 'typescript', 'versions' => ['>=7.0.0'] }], 'Root npm Dependabot must ignore only typescript >=7.0.0')
+typescript_ast_manifest = JSON.parse(File.read(File.join(root, '..', 'packages', 'typescript-ast', 'package.json')))
+typescript_ast_pin = (typescript_ast_manifest.fetch('dependencies', {})['typescript'] || typescript_ast_manifest.fetch('devDependencies', {})['typescript']).to_s
+assert.call(typescript_ast_pin.match?(/\A\d+\.\d+\.\d+\z/) && typescript_ast_pin.split('.').first.to_i < 7, 'packages/typescript-ast must pin a TypeScript version below 7 for the JavaScript compiler API')
+assert.call(File.read(File.join(root, '..', 'pnpm-workspace.yaml')).match?(/^\s*typescript:\s*\^7\./), 'pnpm-workspace.yaml catalog must keep tracking TypeScript 7')
+assert.call(dependabot_updates.all? { |update| (update['package-ecosystem'] == 'gradle' && update['directory'] == '/apps/android') || (update['package-ecosystem'] == 'npm' && update['directory'] == '/') || !update.key?('ignore') }, 'Dependabot must not add ignore rules outside the Android Gradle and root npm updates')
 assert.call(android_gradle_ignore.none? { |entry| File.fnmatch?(entry.fetch('dependency-name'), 'org.robolectric:robolectric') }, 'Dependabot must keep automatic updates for the Robolectric library')
 android_build_text = File.read(File.join(root, '..', 'apps', 'android', 'app', 'build.gradle.kts'))
 robolectric_sdk_fixtures = android_build_text.scan(/"org\.robolectric:android-all-instrumented:([^"]+)"/).flatten
