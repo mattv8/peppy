@@ -119,6 +119,7 @@ def development_tls_enabled(values: dict[str, str]) -> bool:
 
 
 def strict_boolean(name: str, value: Optional[str], default: bool) -> bool:
+    """Treat explicit false values like an absent value, returning the default."""
     if value is None or value == "" or value in {"false", "0"}:
         return default
     if value in {"true", "1"}:
