@@ -2,16 +2,31 @@ import os
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "infra/dev/dev_port.py"
+sys.path.insert(0, str(ROOT / "infra/dev"))
+from dev_port import strict_boolean
 
 
 class DevelopmentPortTests(unittest.TestCase):
+    def test_strict_boolean_preserves_false_default_contract(self):
+        for default in (False, True):
+            for value in (None, "", "false", "0"):
+                with self.subTest(default=default, value=value):
+                    self.assertIs(strict_boolean("DEBUG", value, default), default)
+            for value in ("true", "1"):
+                with self.subTest(default=default, value=value):
+                    self.assertIs(strict_boolean("DEBUG", value, default), True)
+            for value in ("TRUE", "False", "yes", "2", " false "):
+                with self.subTest(default=default, value=value):
+                    with self.assertRaisesRegex(ValueError, "DEBUG must be true, false, 1, or 0"):
+                        strict_boolean("DEBUG", value, default)
+
     def run_helper(self, command, dotenv, **environment):
         env = os.environ.copy()
         for name in ("API_HOST_PORT", "PUBLIC_API_URL", "WEB_UI_ENABLED"):
