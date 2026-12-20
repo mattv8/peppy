@@ -178,6 +178,26 @@ describe("App conversation switching performance & caching", () => {
     return clone;
   };
 
+  it("rechecks the current draft after a reply claim completes", async () => {
+    const claim = deferred<boolean>();
+    vi.spyOn(bridge, "load_state").mockResolvedValue(buildFullSnapshot());
+    vi.mocked(bridge.notification_reply_recoveries!).mockResolvedValue({
+      sessionGeneration: "gen-1",
+      items: [{ id: "reply-1", conversationId: "conv-a", body: "é", reason: "needs-route-choice", state: "ready" }],
+    });
+    vi.spyOn(bridge, "claim_notification_reply_restore").mockReturnValue(claim.promise);
+    const release = vi.spyOn(bridge, "release_notification_reply_restore").mockResolvedValue();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Unsent replies (1)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add to draft" }));
+    const composer = document.getElementById("composer-textarea") as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: "x".repeat(64 * 1024) } });
+    await act(async () => claim.resolve(true));
+    await waitFor(() => expect(release).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole("alert")).toHaveTextContent("too long to combine");
+    expect(composer.value).toBe("x".repeat(64 * 1024));
+  });
+
   it("waits for both startup listeners before reading the current draft", async () => {
     const stateReady = deferred<void>();
     const draftReady = deferred<void>();

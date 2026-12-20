@@ -2,11 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { Modal } from "@peppy/desktop-ui";
 import type { NotificationReplyRecoveries } from "@peppy/desktop-ui/bridge-contracts";
 import { peppyCopy } from "../generated/peppyCopy";
+import { replyAppend } from "./replyAppend";
 import "./notificationReplyRecovery.css";
 
-const MAX_DRAFT_BYTES = 64 * 1024;
-const utf8Bytes = (value: string) => new TextEncoder().encode(value).byteLength;
-const combinedText = (draft: string, reply: string) => draft && reply ? `${draft}\n${reply}` : `${draft}${reply}`;
 const reasonText = (reason: string) => reason === "needs-route-choice"
   ? "Choose a phone or SIM in your draft before sending."
   : reason === "update-in-progress" ? UPDATE_REPLY_REASON
@@ -101,7 +99,7 @@ export function NotificationReplyRecovery({ bridge, conversationId, sessionKey, 
   const add = async () => {
     const value = recoveries;
     if (!bridge || !active || !value || active.state !== "ready" || inFlight.current) return;
-    if (utf8Bytes(combinedText(draftText, active.body)) > MAX_DRAFT_BYTES) {
+    if (!replyAppend(draftText, active.body).fits) {
       setError("Your draft and this reply are too long to combine. Shorten your draft, then try again.");
       return;
     }
