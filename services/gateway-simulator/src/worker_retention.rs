@@ -43,6 +43,7 @@ pub enum RetentionNegotiationState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkerCapabilityState {
     pub retention: RetentionNegotiationState,
+    /// The compaction probe completed; 403–405 also count, so this does not imply acceptance.
     pub compaction_declared: bool,
 }
 
@@ -506,5 +507,77 @@ mod tests {
         );
         assert_eq!(legacy_fake.lock().unwrap().retention_readiness, vec![false]);
         assert_eq!(legacy_fake.lock().unwrap().compaction_calls, 1);
+
+        // A completed forbidden or unsupported compaction probe is cached too.
+        for status in [StatusCode::FORBIDDEN, StatusCode::METHOD_NOT_ALLOWED] {
+            {
+                let mut fake = legacy_fake.lock().unwrap();
+                fake.compaction_status = status;
+                fake.compaction_calls = 0;
+            }
+            let mut cap = WorkerCapabilityState {
+                retention: RetentionNegotiationState::Unsupported,
+                compaction_declared: false,
+            };
+            for _ in 0..2 {
+                assert!(
+                    !negotiate_if_needed(&legacy_transport, &client, "token", &mut cap)
+                        .await
+                        .unwrap()
+                );
+                assert!(cap.compaction_declared, "status {status}");
+                assert_eq!(
+                    legacy_fake.lock().unwrap().compaction_calls,
+                    1,
+                    "status {status}"
+                );
+            }
+        }
+
+        // Authentication and transient errors leave the probe retryable.
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::INTERNAL_SERVER_ERROR] {
+            {
+                let mut fake = legacy_fake.lock().unwrap();
+                fake.compaction_status = status;
+                fake.compaction_calls = 0;
+            }
+            let mut cap = WorkerCapabilityState {
+                retention: RetentionNegotiationState::Unsupported,
+                compaction_declared: false,
+            };
+            assert!(matches!(
+                negotiate_if_needed(&legacy_transport, &client, "token", &mut cap).await,
+                Err(RetentionError::Transport)
+            ));
+            assert!(!cap.compaction_declared, "status {status}");
+            assert_eq!(
+                legacy_fake.lock().unwrap().compaction_calls,
+                1,
+                "status {status}"
+            );
+
+            legacy_fake.lock().unwrap().compaction_status = StatusCode::NO_CONTENT;
+            assert!(
+                !negotiate_if_needed(&legacy_transport, &client, "token", &mut cap)
+                    .await
+                    .unwrap()
+            );
+            assert!(cap.compaction_declared, "status {status}");
+            assert_eq!(
+                legacy_fake.lock().unwrap().compaction_calls,
+                2,
+                "status {status}"
+            );
+            assert!(
+                !negotiate_if_needed(&legacy_transport, &client, "token", &mut cap)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                legacy_fake.lock().unwrap().compaction_calls,
+                2,
+                "status {status}"
+            );
+        }
     }
 }
