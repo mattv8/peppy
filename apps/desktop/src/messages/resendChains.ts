@@ -14,10 +14,16 @@ export function resendChains(messages: readonly MessageView[], options: {
 }): ResendChains {
   const hidden = new Set<string>();
   const byLatest = new Map<string, ResendChain>();
-  const link = (message: MessageView) =>
-    message.sentAgain?.messageId ?? message.sendRecovery?.sentAgain?.messageId ?? options.transientLink?.(message.id);
+  let usedTransient = false;
+  const link = (message: MessageView) => {
+    const staticLink = message.sentAgain?.messageId ?? message.sendRecovery?.sentAgain?.messageId;
+    if (staticLink !== undefined && staticLink !== null) return staticLink;
+    usedTransient = true;
+    return options.transientLink?.(message.id);
+  };
 
   for (let index = 0; index < messages.length; index += 1) {
+    usedTransient = false;
     const attempts = [messages[index]];
     const seen = new Set([messages[index].id]);
     let cursor = index;
@@ -30,7 +36,13 @@ export function resendChains(messages: readonly MessageView[], options: {
       cursor += 1;
     }
     // Keep the chain expanded while its latest link is pending or unmatched.
-    if (attempts.length < 2 || link(messages[cursor]) !== undefined) continue;
+    if (attempts.length < 2) continue;
+    if (link(messages[cursor]) !== undefined) {
+      // A unique static suffix has the same unresolved endpoint from every start.
+      const next = messages[cursor + 1];
+      if (!usedTransient && (!next || !seen.has(next.id))) index = cursor - 1;
+      continue;
+    }
     index = cursor;
     const earlier = attempts.slice(0, -1);
     if (earlier.some((message) => options.keepVisible?.(message))) continue;
