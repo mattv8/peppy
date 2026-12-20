@@ -75,10 +75,24 @@ test "$(find "$relative_stable" -maxdepth 1 -type f -name '*.sig' | wc -l | tr -
 grep -Fq 'linux-x86_64-appimage' "$root/stable/latest.json"
 grep -Fq '"signature"' "$root/stable/latest.json"
 cp "$root/stable/latest.json" "$root/latest.json"
+# The publisher's seven targets must all be independently required by the
+# signature verifier, and the manifest verifier must enforce their exact keys.
+test "$(release_update_targets 0.2.0 | wc -l | tr -d ' ')" = 7
+while IFS='|' read -r target asset; do
+  cp "$root/latest.json" "$root/stable/latest.json"
+  mv "$root/stable/$asset" "$root/missing-target-asset"
+  if err=$(cargo run --quiet --locked --manifest-path "$script_dir/manifest-verifier/Cargo.toml" -- 0.2.0 "$root/stable" 2>&1); then printf 'expected missing signed asset failure: %s\n' "$target" >&2; exit 1; fi
+  grep -Fq "cannot read $root/stable/$asset:" <<<"$err"
+  mv "$root/missing-target-asset" "$root/stable/$asset"
+  jq --arg key "$target" 'del(.platforms[$key])' "$root/latest.json" > "$root/stable/latest.json"
+  if "$script_dir/verify-update-assets.sh" 0.2.0 stable "$root/stable" >/dev/null 2>&1; then printf 'expected missing manifest target failure: %s\n' "$target" >&2; exit 1; fi
+  jq --arg key "$target" '.platforms[$key + "-renamed"] = .platforms[$key] | del(.platforms[$key])' "$root/latest.json" > "$root/stable/latest.json"
+  if "$script_dir/verify-update-assets.sh" 0.2.0 stable "$root/stable" >/dev/null 2>&1; then printf 'expected renamed manifest target failure: %s\n' "$target" >&2; exit 1; fi
+done < <(release_update_targets 0.2.0)
+jq '.platforms["extra-target"] = .platforms["linux-x86_64-appimage"]' "$root/latest.json" > "$root/stable/latest.json"
+if "$script_dir/verify-update-assets.sh" 0.2.0 stable "$root/stable" >/dev/null 2>&1; then printf 'expected extra manifest target failure\n' >&2; exit 1; fi
 jq '.platforms["linux-x86_64-appimage"].url = "https://invalid.example/payload"' "$root/latest.json" > "$root/stable/latest.json"
 if "$script_dir/verify-update-assets.sh" 0.2.0 stable "$root/stable" >/dev/null 2>&1; then printf 'expected invalid manifest URL failure\n' >&2; exit 1; fi
-jq 'del(.platforms["linux-x86_64-rpm"])' "$root/latest.json" > "$root/stable/latest.json"
-if "$script_dir/verify-update-assets.sh" 0.2.0 stable "$root/stable" >/dev/null 2>&1; then printf 'expected missing manifest target failure\n' >&2; exit 1; fi
 jq '.version = "0.2.1"' "$root/latest.json" > "$root/stable/latest.json"
 if "$script_dir/verify-update-assets.sh" 0.2.0 stable "$root/stable" >/dev/null 2>&1; then printf 'expected invalid manifest version failure\n' >&2; exit 1; fi
 jq '.platforms["linux-x86_64-appimage"].signature = "invalid"' "$root/latest.json" > "$root/stable/latest.json"
