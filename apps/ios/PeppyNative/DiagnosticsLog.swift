@@ -132,6 +132,8 @@ public actor DiagnosticsLog {
         }
     }
 
+    /// Changes sharing without checking or advancing the controller generation.
+    /// Setting it to false clears the spool, even if a newer controller generation owns it.
     public func setAutoShareActive(_ value: Bool) {
         autoShareActive = value
         if !value { clearSpool() }
@@ -219,6 +221,7 @@ public actor DiagnosticsLog {
             spoolHead = 0
         }
     }
+    /// Clears the spool without checking or advancing the controller generation.
     public func clearSpool() { spool.removeAll(); spoolHead = 0; spoolBytes = 0; peekedCount = 0; peekedEvicted = 0 }
 
     public func record(event: Int, fields: [DiagnosticField: Int64] = [:], trace: UInt64 = 0) throws {
