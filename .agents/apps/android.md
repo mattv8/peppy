@@ -14,7 +14,7 @@ For verified `https://peppy.pro` enrollment, background-update registration is a
 
 SMS provider changes use a one-second quiet period, capped at three seconds awake per notification burst. Observer work has no extra initial delay. Foreground and gateway follow-up scans retain a 15-second delay. Unique-work coalescing, retries, and Android scheduling still apply; do not add expedited uploads, polling loops, or a persistent service for the observer path.
 
-Diagnostics are off by default. **Settings → Advanced → Diagnostics** records bounded numeric timing and counter records locally. **Share log** creates a bounded private snapshot. Neither logcat collection nor a Gradle property enables recording. For an already configured HTTPS local development stack, the native development helper sets the local CA automatically. Before invoking Gradle directly from `apps/android`, set this from the repository root:
+Diagnostics are always on, recording bounded numeric timing and counter records locally; **Settings → Advanced → Diagnostics → Share log** creates a bounded private snapshot. Neither logcat collection nor a Gradle property disables recording. For an already configured HTTPS local development stack, the native development helper sets the local CA automatically. Before invoking Gradle directly from `apps/android`, set this from the repository root:
 
 ```sh
 export DEBUG=true
