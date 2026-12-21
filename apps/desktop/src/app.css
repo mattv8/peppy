@@ -230,7 +230,7 @@ mark { background: var(--peppy-warning-surface); color: var(--peppy-text-primary
 .notification-phone-blocker-list { display: grid; flex: 0 0 100%; max-height: 190px; margin: 4px 0 0; padding: 0; overflow-y: auto; list-style: none; }
 .notification-phone-blocker-list[hidden] { display: none; }
 .notification-phone-blocker-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 8px; padding: 6px 0; border-top: 1px solid var(--peppy-border); }
-.notification-phone-blocker-item > svg { margin-top: 2px; }
+.notification-phone-blocker-item > svg { margin-top: 1px; }
 .notification-phone-blocker-item-text { display: grid; gap: 2px; min-width: 0; }
 .notification-phone-blocker-item-text > span { overflow-wrap: anywhere; }
 .notification-phone-blocker-meta { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -444,18 +444,19 @@ mark { background: var(--peppy-warning-surface); color: var(--peppy-text-primary
   flex: 0 0 auto;
   gap: 8px;
   align-items: flex-start;
-  padding: 7px 12px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--peppy-warning-border);
   background: var(--peppy-warning-surface);
   color: var(--peppy-warning-text);
   font-size: 12px;
+  line-height: 16px;
 }
 .system-ribbon[data-system-ribbon-severity="error"] {
   border-bottom: 2px solid var(--peppy-error);
   background: var(--peppy-error-surface);
   color: var(--peppy-text-primary);
 }
-.system-ribbon > svg { flex: 0 0 auto; margin-top: 2px; }
+.system-ribbon > svg { flex: 0 0 auto; }
 .system-ribbon[data-system-ribbon-severity="error"] > svg { color: var(--peppy-error); }
 .system-ribbon[data-system-ribbon-severity="info"] {
   border-bottom: 1px solid var(--peppy-border-strong);
@@ -467,7 +468,7 @@ mark { background: var(--peppy-warning-surface); color: var(--peppy-text-primary
 .system-ribbon-open-failed { flex: 1 0 100%; }
 .system-ribbon strong { color: var(--peppy-text-strong); }
 .system-ribbon .secondary-button { font-size: 12px; }
-.system-ribbon-strip { padding: 4px 10px; min-width: 0; overflow: hidden; white-space: nowrap; }
+.system-ribbon-strip { align-items: center; padding: 4px 10px; min-width: 0; overflow: hidden; white-space: nowrap; }
 .system-ribbon-strip > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #app-notice-banner {
   display: grid;
@@ -518,6 +519,7 @@ mark { background: var(--peppy-warning-surface); color: var(--peppy-text-primary
 }
 @media (max-width: 480px) {
   .system-ribbon { flex-wrap: wrap; }
+  .system-ribbon-strip { flex-wrap: nowrap; }
   .system-ribbon-text { flex: 1 1 calc(100% - 24px); }
   .system-ribbon .app-notice-actions { margin-left: auto; }
 }
