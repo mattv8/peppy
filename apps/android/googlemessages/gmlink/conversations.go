@@ -36,6 +36,7 @@ const (
 	conversationProbeMaxGap = 15 * time.Second
 	// conversationFullScanMaxAge bounds re-adoption without a complete scan.
 	conversationFullScanMaxAge = 2 * time.Hour
+	liveUnknownRescanCooldown  = 5 * time.Minute
 	// sessionEvidenceRequestInterval bounds how often one run asks the phone to resend its settings.
 	sessionEvidenceRequestInterval = 30 * time.Second
 	sessionEvidenceRequestTimeout  = 10 * time.Second
@@ -117,12 +118,13 @@ type conversationLastActivityResult struct {
 type conversationPageLoader func(context.Context, *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error)
 
 type conversationProbeBasis struct {
-	records      map[string]*gmproto.Conversation
-	unidentified []*gmproto.Conversation
-	generation   uint64
-	capturedAt   time.Time
-	fullScanAt   time.Time
-	retiredAt    bool
+	records                map[string]*gmproto.Conversation
+	postFullScanBlockedIDs map[string]struct{}
+	unidentified           []*gmproto.Conversation
+	generation             uint64
+	capturedAt             time.Time
+	fullScanAt             time.Time
+	retiredAt              bool
 }
 
 func conversationJSON(code string) string {
@@ -161,8 +163,12 @@ func (link *Link) ConversationCandidateSnapshot() string {
 
 // conversationIndexCurrentLocked reports whether the index is complete for the current owner generation and stream.
 func (link *Link) conversationIndexCurrentLocked() bool {
+	return link.conversationIndexPublishedLocked() && link.pendingConversationEvents == 0
+}
+
+func (link *Link) conversationIndexPublishedLocked() bool {
 	return link.hasIndexVerificationLocked() && link.conversationIndexComplete && link.conversationIndexGeneration == link.generation &&
-		link.conversationIndexStreamEpoch == link.streamEpoch && link.runGeneration == link.generation && link.pendingConversationEvents == 0
+		link.conversationIndexStreamEpoch == link.streamEpoch && link.runGeneration == link.generation
 }
 
 // maxLastActivityIDs bounds one ConversationLastActivity request.
@@ -668,6 +674,17 @@ func (link *Link) replaceConversationIndexForContext(ctx context.Context, genera
 		link.mu.Unlock()
 		return false
 	}
+	link.fullScanBlockedIDs = nil
+	link.postFullScanPoisonDeferred = false
+	link.poisonDeferredRetiredAt = time.Time{}
+	for id, conversation := range link.conversationRecords {
+		if conversationBlocksCompleteAbsence(conversation) {
+			if link.fullScanBlockedIDs == nil {
+				link.fullScanBlockedIDs = make(map[string]struct{})
+			}
+			link.fullScanBlockedIDs[id] = struct{}{}
+		}
+	}
 	link.conversationFullScanAt = link.nowForTicketLocked()
 	link.clearConversationProbeBasisLocked()
 	link.mu.Unlock()
@@ -709,10 +726,22 @@ func (link *Link) replaceProbedConversationIndexForContext(ctx context.Context, 
 	return probeAdopted
 }
 
+// elapsedSince accounts for wall time advancing while the monotonic clock is suspended.
+func elapsedSince(start, now time.Time) time.Duration {
+	return maxElapsed(now.Sub(start), now.Round(0).Sub(start.Round(0)))
+}
+
+func maxElapsed(mono, wall time.Duration) time.Duration {
+	if wall > mono {
+		return wall
+	}
+	return mono
+}
+
 // fullScanWithinCeiling reports whether a full scan at fullScanAt is still inside conversationFullScanMaxAge at now.
 // A zero or future fullScanAt is never within the ceiling.
 func fullScanWithinCeiling(fullScanAt, now time.Time) bool {
-	age := now.Sub(fullScanAt)
+	age := elapsedSince(fullScanAt, now)
 	return !fullScanAt.IsZero() && age >= 0 && age < conversationFullScanMaxAge
 }
 
@@ -742,9 +771,40 @@ func (link *Link) publishConversationIndexLocked(ctx context.Context, generation
 	return true
 }
 
+func (link *Link) postFullScanBlockedIDsLocked() map[string]struct{} {
+	var blocked map[string]struct{}
+	for id, conversation := range link.conversationRecords {
+		if _, existed := link.fullScanBlockedIDs[id]; !existed && conversationBlocksCompleteAbsence(conversation) {
+			if blocked == nil {
+				blocked = make(map[string]struct{})
+			}
+			blocked[id] = struct{}{}
+		}
+	}
+	return blocked
+}
+
+func (link *Link) liveAbsenceRescanAllowedLocked(now time.Time) bool {
+	if link.lastLiveAbsenceRescanAt.IsZero() {
+		return true
+	}
+	age := elapsedSince(link.lastLiveAbsenceRescanAt, now)
+	return age < 0 || age >= liveUnknownRescanCooldown
+}
+
 func (link *Link) captureConversationProbeBasisLocked(retiredAt bool) *conversationProbeBasis {
 	if !link.conversationIndexCurrentLocked() || len(link.conversationEvents) == 1 && link.conversationEvents[0].Code == "conversation_resync" {
 		return nil
+	}
+	postBlocked := link.postFullScanBlockedIDsLocked()
+	if len(postBlocked) > 0 {
+		now := link.nowForTicketLocked()
+		if link.liveAbsenceRescanAllowedLocked(now) {
+			link.lastLiveAbsenceRescanAt = now
+			link.postFullScanPoisonDeferred = false
+			link.poisonDeferredRetiredAt = time.Time{}
+			return nil
+		}
 	}
 	records := make(map[string]*gmproto.Conversation, len(link.conversationRecords))
 	for id, conversation := range link.conversationRecords {
@@ -754,7 +814,7 @@ func (link *Link) captureConversationProbeBasisLocked(retiredAt bool) *conversat
 	for _, conversation := range link.unidentifiedConversationRecords {
 		unidentified = append(unidentified, cloneConversation(conversation))
 	}
-	return &conversationProbeBasis{records: records, unidentified: unidentified, generation: link.generation, capturedAt: link.nowForTicketLocked(), fullScanAt: link.conversationFullScanAt, retiredAt: retiredAt}
+	return &conversationProbeBasis{records: records, postFullScanBlockedIDs: postBlocked, unidentified: unidentified, generation: link.generation, capturedAt: link.nowForTicketLocked(), fullScanAt: link.conversationFullScanAt, retiredAt: retiredAt}
 }
 
 func (link *Link) conversationProbeBasisUsableLocked() bool {
@@ -763,11 +823,11 @@ func (link *Link) conversationProbeBasisUsableLocked() bool {
 		return false
 	}
 	now := link.nowForTicketLocked()
-	if now.Sub(basis.capturedAt) < 0 || !fullScanWithinCeiling(basis.fullScanAt, now) {
+	if elapsedSince(basis.capturedAt, now) < 0 || !fullScanWithinCeiling(basis.fullScanAt, now) {
 		return false
 	}
 	// A reopen that lands inside the gap keeps the basis; until the stream reopens, the gap is still open.
-	return !basis.retiredAt || link.streamOpen || now.Sub(basis.capturedAt) <= conversationProbeMaxGap
+	return !basis.retiredAt || link.streamOpen || elapsedSince(basis.capturedAt, now) <= conversationProbeMaxGap
 }
 
 func (link *Link) clearConversationProbeBasisLocked() {
@@ -793,6 +853,16 @@ const (
 
 // classifyConversationProbeMiss names the first rejected row in page order, or returns "" on a match.
 func classifyConversationProbeMiss(basis *conversationProbeBasis, response *gmproto.ListConversationsResponse) string {
+	return classifyConversationProbeMissIgnoring(basis, response, nil)
+}
+
+func probeMissedOnlyOnPostFullScanBlocked(basis *conversationProbeBasis, response *gmproto.ListConversationsResponse) bool {
+	return basis != nil && response != nil && len(response.GetConversations()) > 0 &&
+		len(basis.postFullScanBlockedIDs) > 0 &&
+		classifyConversationProbeMissIgnoring(basis, response, basis.postFullScanBlockedIDs) == ""
+}
+
+func classifyConversationProbeMissIgnoring(basis *conversationProbeBasis, response *gmproto.ListConversationsResponse, ignored map[string]struct{}) string {
 	conversations := response.GetConversations()
 	if len(conversations) == 0 {
 		if len(basis.records) == 0 && len(basis.unidentified) == 0 {
@@ -831,6 +901,9 @@ func classifyConversationProbeMiss(basis *conversationProbeBasis, response *gmpr
 		baseline := basis.records[id]
 		if baseline == nil {
 			return probeMissIdentifiedMissing
+		}
+		if _, ok := ignored[id]; ok {
+			continue
 		}
 		projection := conversationCandidateRecordFor(id, conversation)
 		baselineProjection := conversationCandidateRecordFor(id, baseline)
@@ -889,6 +962,13 @@ func visibleOtherParticipants(conversation *gmproto.Conversation) []*gmproto.Par
 }
 
 func conversationBlocksCompleteAbsence(conversation *gmproto.Conversation) bool {
+	if conversation == nil {
+		return true
+	}
+	t, s := conversation.GetType(), conversation.GetStatus()
+	if (t != gmproto.ConversationType_SMS && t != gmproto.ConversationType_RCS) || s < gmproto.ConversationStatus_ACTIVE || s > gmproto.ConversationStatus_TRASH_FOLDER {
+		return true
+	}
 	classification := classifyConversation(conversation)
 	if classification == conversationClassificationUnknown {
 		return true
@@ -918,12 +998,20 @@ func (link *Link) indexBlocksCompleteAbsenceLocked() bool {
 	return false
 }
 
+func isNonActiveRcsScope(c *gmproto.Conversation) bool {
+	if c == nil {
+		return false
+	}
+	t, s := c.GetType(), c.GetStatus()
+	return (t == gmproto.ConversationType_SMS && s >= gmproto.ConversationStatus_ACTIVE && s <= gmproto.ConversationStatus_TRASH_FOLDER) ||
+		(t == gmproto.ConversationType_RCS && s >= gmproto.ConversationStatus_ARCHIVED && s <= gmproto.ConversationStatus_TRASH_FOLDER)
+}
+
 func unidentifiedConversationBlocksCompleteAbsence(c *gmproto.Conversation) bool {
 	if c == nil {
 		return true
 	}
-	if c.GetType() == gmproto.ConversationType_SMS && c.GetStatus() >= gmproto.ConversationStatus_ACTIVE && c.GetStatus() <= gmproto.ConversationStatus_TRASH_FOLDER ||
-		c.GetType() == gmproto.ConversationType_RCS && c.GetStatus() >= gmproto.ConversationStatus_ARCHIVED && c.GetStatus() <= gmproto.ConversationStatus_TRASH_FOLDER {
+	if isNonActiveRcsScope(c) {
 		return false
 	}
 	if c.GetType() != gmproto.ConversationType_RCS || c.GetStatus() != gmproto.ConversationStatus_ACTIVE {
@@ -1079,6 +1167,9 @@ func classifyConversation(conversation *gmproto.Conversation) string {
 			}
 		}
 		if len(visibleOthers) == 0 {
+			if isNonActiveRcsScope(conversation) {
+				return conversationClassificationUnsupported
+			}
 			return conversationClassificationUnknown
 		}
 		return conversationClassificationUnsupported
@@ -1146,12 +1237,28 @@ func (link *Link) recordQueuedConversationEventFor(generation uint64, source lib
 		link.signalConversationEventsDrainedLocked()
 	}
 	id := conversation.GetConversationID()
-	routingChanged := conversationRoutingChanged(id, link.conversationRecords[id], conversation)
+	previous := link.conversationRecords[id]
+	previousBlocked := previous != nil && conversationBlocksCompleteAbsence(previous)
+	nextBlocked := conversationBlocksCompleteAbsence(conversation)
+	routingChanged := conversationRoutingChanged(id, previous, conversation)
 	if routingChanged {
 		link.pendingRoutingUpdate = true
 	}
 	link.applyConversationsLocked([]*gmproto.Conversation{conversation})
-	resyncRequired := link.hasIndexVerificationLocked() && link.recordConversationEventLocked(id)
+	now := link.nowForTicketLocked()
+	livePoisonResync := link.conversationIndexPublishedLocked() && !previousBlocked && nextBlocked &&
+		link.liveAbsenceRescanAllowedLocked(now)
+	resyncRequired := false
+	if livePoisonResync {
+		link.lastLiveAbsenceRescanAt = now
+		link.clearConversationProbeBasisLocked()
+		link.invalidateConversationCompletenessLocked()
+		link.indexRevision++
+		link.conversationEvents = []conversationEvent{{Code: "conversation_resync"}}
+		resyncRequired = true
+	} else {
+		resyncRequired = link.hasIndexVerificationLocked() && link.recordConversationEventLocked(id)
+	}
 	notifyUpdate := false
 	if resyncRequired {
 		link.pendingRoutingUpdate = false

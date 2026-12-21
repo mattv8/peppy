@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -262,6 +263,238 @@ func TestConversationProbeBasisExpires(t *testing.T) {
 	link.conversationProbeBasis = &conversationProbeBasis{generation: 7, capturedAt: now, fullScanAt: now.Add(-conversationFullScanMaxAge)}
 	if link.conversationProbeBasisUsableLocked() {
 		t.Fatal("two-hour-old full scan basis remained usable")
+	}
+}
+
+func TestProbeFullScanBlockersAndLaterPoison(t *testing.T) {
+	blocked := &gmproto.Conversation{ConversationID: "a", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE}
+	other := syntheticRcsChat("b", "+12025550123")
+	t.Run("full scan blocker may be adopted", func(t *testing.T) {
+		link, host, clock := probeLink(t, blocked)
+		retireAndReopen(link, clock)
+		loader := &probeLoader{answer: inboxAnswer(blocked)}
+		if code := ensureWith(link, loader); code != "ok" {
+			t.Fatal(code)
+		}
+		assertListRequests(t, loader, probeInboxShape)
+		if got := refreshEventCount(host, "probe_adopted"); got != 1 {
+			t.Fatalf("adoptions = %d", got)
+		}
+	})
+	t.Run("different post-scan blocker forces scan", func(t *testing.T) {
+		link, host, clock := probeLink(t, blocked, other)
+		poison := &gmproto.Conversation{ConversationID: "b", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE}
+		if !link.indexConversationsFor(link.generation, link.streamEpoch, []*gmproto.Conversation{poison}) {
+			t.Fatal("point update refused")
+		}
+		retireAndReopen(link, clock)
+		loader := &probeLoader{answer: inboxAnswer(blocked, other)}
+		if code := ensureWith(link, loader); code != "ok" {
+			t.Fatal(code)
+		}
+		assertListRequests(t, loader, probeScanShapes...)
+		if got := refreshEventCount(host, "probe_adopted"); got != 0 {
+			t.Fatalf("adoptions = %d", got)
+		}
+	})
+}
+
+func TestProbeRecurringLivePoisonRespectsCooldown(t *testing.T) {
+	first := syntheticRcsChat("a", "+12025550123")
+	second := syntheticRcsChat("b", "+12025550456")
+	poison := &gmproto.Conversation{ConversationID: "b", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE}
+	link, host, clock := probeLink(t, first, second)
+	deliver(link, poison)
+	loader := &probeLoader{answer: inboxAnswer(first, second)}
+	if code := ensureWith(link, loader); code != "ok" {
+		t.Fatal(code)
+	}
+	assertListRequests(t, loader, probeScanShapes...)
+	deliver(link, poison)
+	retireAndReopen(link, clock)
+	loader = &probeLoader{answer: inboxAnswer(first)}
+	if code := ensureWith(link, loader); code != "ok" {
+		t.Fatal(code)
+	}
+	assertListRequests(t, loader, probeInboxShape)
+	if got := refreshEventCount(host, "probe_adopted"); got != 1 {
+		t.Fatalf("adoptions = %d", got)
+	}
+	link.mu.Lock()
+	blocked := link.indexBlocksCompleteAbsenceLocked()
+	link.mu.Unlock()
+	if !blocked {
+		t.Fatal("adopted basis lost the absence blocker")
+	}
+	clock.Advance(liveUnknownRescanCooldown)
+	retireAndReopen(link, clock)
+	loader = &probeLoader{answer: inboxAnswer(first, second)}
+	if code := ensureWith(link, loader); code != "ok" {
+		t.Fatal(code)
+	}
+	assertListRequests(t, loader, probeScanShapes...)
+	if got := refreshEventCount(host, "probe_adopted"); got != 1 {
+		t.Fatalf("adoptions after cooldown = %d", got)
+	}
+}
+
+func TestProbeRecurringOnPageLivePoisonReconnectsStayBounded(t *testing.T) {
+	chat := syntheticRcsChat("chat", "+12025550123")
+	poison := &gmproto.Conversation{ConversationID: "chat", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE}
+	link, host, clock := probeLink(t, chat)
+	deliver(link, poison)
+	if stale := indexStaleSignals(host); stale != 1 {
+		t.Fatalf("initial stale signals = %d", stale)
+	}
+	loader := &probeLoader{answer: inboxAnswer(chat)}
+	if code := ensureWith(link, loader); code != "ok" {
+		t.Fatalf("initial scan = %s", code)
+	}
+	assertListRequests(t, loader, probeScanShapes...)
+	deliver(link, poison)
+	if stale := indexStaleSignals(host); stale != 1 {
+		t.Fatalf("stale signals during cooldown = %d", stale)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		retireAndReopen(link, clock)
+		loader = &probeLoader{answer: inboxAnswer(chat)}
+		if code := ensureWith(link, loader); code != "conversation_lookup_incomplete" {
+			t.Fatalf("attempt %d = %s", attempt, code)
+		}
+		if attempt == 0 {
+			assertListRequests(t, loader, probeInboxShape)
+		} else if len(loader.requests) != 0 {
+			t.Fatalf("second attempt requests = %+v", loader.requests)
+		}
+		var snapshot conversationCandidateSnapshot
+		if err := json.Unmarshal([]byte(link.ConversationCandidateSnapshot()), &snapshot); err != nil || snapshot.Complete || snapshot.Code != "conversation_candidate_snapshot_unavailable" {
+			t.Fatalf("attempt %d snapshot = %+v, error = %v", attempt, snapshot, err)
+		}
+	}
+	if count := refreshEventCount(host, "probe_missed"); count != 1 {
+		t.Fatalf("probe misses = %d", count)
+	}
+	clock.Advance(liveUnknownRescanCooldown)
+	loader = &probeLoader{answer: inboxAnswer(chat)}
+	if code := ensureWith(link, loader); code != "ok" {
+		t.Fatalf("post-cooldown scan = %s", code)
+	}
+	assertListRequests(t, loader, probeScanShapes...)
+	link.mu.Lock()
+	defer link.mu.Unlock()
+	if !link.conversationIndexCurrentLocked() || link.indexBlocksCompleteAbsenceLocked() {
+		t.Fatal("post-cooldown scan did not publish a clean index")
+	}
+}
+
+func TestProbeContinuityLostDuringPoisonOnlyMissDoesNotRestoreDeferral(t *testing.T) {
+	chat := syntheticRcsChat("chat", "+12025550123")
+	poison := &gmproto.Conversation{ConversationID: "chat", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE}
+	link, _, clock := probeLink(t, chat)
+	deliver(link, poison)
+	if code := ensureWith(link, &probeLoader{answer: inboxAnswer(chat)}); code != "ok" {
+		t.Fatal(code)
+	}
+	deliver(link, poison)
+	retireAndReopen(link, clock)
+	loader := &probeLoader{answer: func(call int, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+		deliver(link, &libgm.ContinuityLost{Source: probeSource})
+		return inboxAnswer(chat)(call, request)
+	}}
+	if code := ensureWith(link, loader); code != "conversation_lookup_stale" {
+		t.Fatalf("in-flight probe = %s", code)
+	}
+	link.mu.Lock()
+	deferred := link.postFullScanPoisonDeferred
+	link.mu.Unlock()
+	if deferred {
+		t.Fatal("stale probe restored deferral")
+	}
+	deliver(link, &libgm.StreamOpened{Source: probeSource})
+	loader = &probeLoader{answer: inboxAnswer(chat)}
+	if code := ensureWith(link, loader); code != "ok" {
+		t.Fatalf("replacement scan = %s", code)
+	}
+	assertListRequests(t, loader, probeScanShapes...)
+}
+
+func TestPoisonReconnectBeyondGapScans(t *testing.T) {
+	for _, afterMiss := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after_miss_%t", afterMiss), func(t *testing.T) {
+			chat := syntheticRcsChat("chat", "+12025550123")
+			poison := &gmproto.Conversation{ConversationID: "chat", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE}
+			link, _, clock := probeLink(t, chat)
+			deliver(link, poison)
+			if code := ensureWith(link, &probeLoader{answer: inboxAnswer(chat)}); code != "ok" {
+				t.Fatal(code)
+			}
+			deliver(link, poison)
+			if afterMiss {
+				retireAndReopen(link, clock)
+				if code := ensureWith(link, &probeLoader{answer: inboxAnswer(chat)}); code != "conversation_lookup_incomplete" {
+					t.Fatal(code)
+				}
+			}
+			deliver(link, &libgm.StreamRetired{Source: probeSource})
+			clock.Advance(conversationProbeMaxGap + time.Second)
+			deliver(link, &libgm.StreamOpened{Source: probeSource})
+			loader := &probeLoader{answer: inboxAnswer(chat)}
+			if code := ensureWith(link, loader); code != "ok" {
+				t.Fatalf("ensure = %s", code)
+			}
+			assertListRequests(t, loader, probeScanShapes...)
+		})
+	}
+}
+
+func TestPoisonProbeWithUnrelatedChangeScans(t *testing.T) {
+	chat := syntheticRcsChat("chat", "+12025550123")
+	other := syntheticRcsChat("other", "+12025550456")
+	poison := &gmproto.Conversation{ConversationID: "chat", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE}
+	link, _, clock := probeLink(t, chat, other)
+	deliver(link, poison)
+	if code := ensureWith(link, &probeLoader{answer: inboxAnswer(chat, other)}); code != "ok" {
+		t.Fatal(code)
+	}
+	deliver(link, poison)
+	retireAndReopen(link, clock)
+	changed := cloneConversation(other)
+	changed.Status = gmproto.ConversationStatus_ARCHIVED
+	loader := &probeLoader{answer: inboxAnswer(chat, changed)}
+	if code := ensureWith(link, loader); code != "ok" {
+		t.Fatalf("ensure = %s", code)
+	}
+	assertListRequests(t, loader, append([]probeShape{probeInboxShape}, probeScanShapes...)...)
+}
+
+func TestMaxElapsedAndFutureCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mono, wall time.Duration
+		want       time.Duration
+	}{
+		{"sleep", time.Second, time.Hour, time.Hour},
+		{"backward wall", time.Second, -time.Hour, time.Second},
+		{"future", -time.Hour, -time.Second, -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := maxElapsed(tc.mono, tc.wall); got != tc.want {
+				t.Fatalf("elapsed = %s, want %s", got, tc.want)
+			}
+		})
+	}
+	if fullScanWithinCeiling(probeEpoch.Add(time.Second), probeEpoch) {
+		t.Fatal("future scan is within ceiling")
+	}
+	chat := syntheticRcsChat("a", "+12025550123")
+	link, _, clock := probeLink(t, chat)
+	poison := &gmproto.Conversation{ConversationID: "a", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE}
+	link.lastLiveAbsenceRescanAt = clock.Now().Add(time.Hour)
+	deliver(link, poison)
+	link.mu.Lock()
+	defer link.mu.Unlock()
+	if !link.lastLiveAbsenceRescanAt.Equal(clock.Now()) || link.conversationIndexComplete {
+		t.Fatal("future cooldown did not trigger and reset rescan")
 	}
 }
 

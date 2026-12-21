@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
@@ -62,7 +63,7 @@ func (link *Link) conversationIndexUsable() bool {
 	link.mu.Lock()
 	defer link.mu.Unlock()
 	now := link.nowForTicketLocked()
-	age := now.Sub(link.conversationIndexScannedAt)
+	age := elapsedSince(link.conversationIndexScannedAt, now)
 	return !link.closed && link.running && link.runGeneration == link.generation &&
 		link.conversationIndexComplete && link.conversationIndexGeneration == link.generation &&
 		link.conversationIndexStreamEpoch == link.streamEpoch && link.pendingConversationEvents == 0 &&
@@ -114,6 +115,7 @@ func (link *Link) ensureConversationIndexWithResult(runCtx context.Context, gene
 	if usable {
 		ctx, cancel := context.WithTimeout(runCtx, conversationPageTimeout)
 		response, err := load(ctx, &gmproto.ListConversationsRequest{Count: conversationPageSize, Folder: gmproto.ListConversationsRequest_INBOX})
+		expired := false
 		if err == nil && response != nil && link.conversationProbeMatches(basis, response) {
 			outcome := link.replaceProbedConversationIndexForContext(ctx, generation, streamEpoch, indexRevision, basis, link.probeConversations(basis, response))
 			cancel()
@@ -126,12 +128,59 @@ func (link *Link) ensureConversationIndexWithResult(runCtx context.Context, gene
 				return conversationIndexEnsureResult{code: "conversation_lookup_stale"}
 			}
 			// probeExpired: the page matched, but the ceiling passed before publication.
+			expired = true
 			link.emitProbeMissReason(probeMissCeilingExpired)
 		} else {
 			cancel()
 			link.emitProbeMiss(basis, response, err)
 		}
 		link.emit("conversation_refresh", "probe_missed", 0)
+		if expired {
+			return conversationIndexEnsureResult{code: link.refreshConversationIndexWith(runCtx, generation, streamEpoch, load), index: "scanned"}
+		}
+		poisonOnlyMiss := err == nil && response != nil && probeMissedOnlyOnPostFullScanBlocked(basis, response)
+		link.mu.Lock()
+		current := !link.closed && generation == link.generation && link.runGeneration == generation &&
+			streamEpoch == link.streamEpoch && indexRevision == link.indexRevision &&
+			link.pendingConversationEvents == 0 && link.conversationProbeBasis == basis
+		if !current {
+			link.mu.Unlock()
+			link.emit("conversation_refresh", "publication_stale", 0)
+			return conversationIndexEnsureResult{code: "conversation_lookup_stale"}
+		}
+		now := link.nowForTicketLocked()
+		deferScan := poisonOnlyMiss && fullScanWithinCeiling(link.conversationFullScanAt, now) && !link.liveAbsenceRescanAllowedLocked(now)
+		link.postFullScanPoisonDeferred = deferScan
+		link.poisonDeferredRetiredAt = time.Time{}
+		if poisonOnlyMiss && !deferScan {
+			link.lastLiveAbsenceRescanAt = now
+		}
+		link.mu.Unlock()
+		if deferScan {
+			return conversationIndexEnsureResult{code: "conversation_lookup_incomplete"}
+		}
+	} else {
+		link.mu.Lock()
+		current := !link.closed && generation == link.generation && link.runGeneration == generation &&
+			streamEpoch == link.streamEpoch && indexRevision == link.indexRevision
+		if !current {
+			link.mu.Unlock()
+			link.emit("conversation_refresh", "publication_stale", 0)
+			return conversationIndexEnsureResult{code: "conversation_lookup_stale"}
+		}
+		now := link.nowForTicketLocked()
+		deferScan := link.postFullScanPoisonDeferred &&
+			fullScanWithinCeiling(link.conversationFullScanAt, now) &&
+			!link.liveAbsenceRescanAllowedLocked(now)
+		if link.postFullScanPoisonDeferred && !deferScan {
+			link.postFullScanPoisonDeferred = false
+			link.poisonDeferredRetiredAt = time.Time{}
+			link.lastLiveAbsenceRescanAt = now
+		}
+		link.mu.Unlock()
+		if deferScan {
+			return conversationIndexEnsureResult{code: "conversation_lookup_incomplete"}
+		}
 	}
 	// The full scan drops any basis in the critical section that begins it.
 	return conversationIndexEnsureResult{code: link.refreshConversationIndexWith(runCtx, generation, streamEpoch, load), index: "scanned"}
@@ -141,7 +190,7 @@ func (link *Link) ensureConversationIndexWithResult(runCtx context.Context, gene
 // captures nothing once the full-scan ceiling has passed, so an expired index cannot become a usable basis.
 func (link *Link) retainAgedConversationProbeBasisLocked() {
 	now := link.nowForTicketLocked()
-	if !link.conversationIndexCurrentLocked() || now.Sub(link.conversationIndexScannedAt) < conversationIndexMaxAge || !fullScanWithinCeiling(link.conversationFullScanAt, now) {
+	if !link.conversationIndexCurrentLocked() || elapsedSince(link.conversationIndexScannedAt, now) < conversationIndexMaxAge || !fullScanWithinCeiling(link.conversationFullScanAt, now) {
 		return
 	}
 	if basis := link.captureConversationProbeBasisLocked(false); basis != nil {

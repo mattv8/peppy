@@ -36,6 +36,12 @@ func (link *Link) queueEventFor(generation uint64, event any) {
 		if link.conversationProbeBasis != nil && link.conversationProbeBasis.retiredAt && !link.conversationProbeBasisUsableLocked() {
 			link.clearConversationProbeBasisLocked()
 		}
+		if !link.poisonDeferredRetiredAt.IsZero() {
+			if elapsedSince(link.poisonDeferredRetiredAt, link.nowForTicketLocked()) > conversationProbeMaxGap {
+				link.postFullScanPoisonDeferred = false
+			}
+			link.poisonDeferredRetiredAt = time.Time{}
+		}
 		link.streamSource = value.Source
 		link.streamOpen = true
 		link.clearConversationIndexLocked()
@@ -80,12 +86,17 @@ func (link *Link) queueEventFor(generation uint64, event any) {
 	}
 	switch event.(type) {
 	case *libgm.StreamRetired:
+		if link.postFullScanPoisonDeferred {
+			link.poisonDeferredRetiredAt = link.nowForTicketLocked()
+		}
 		basis := link.captureConversationProbeBasisLocked(true)
 		link.retirePhysicalSourceLocked()
 		if basis != nil {
 			link.conversationProbeBasis = basis
 		}
 	case *libgm.ContinuityLost:
+		link.postFullScanPoisonDeferred = false
+		link.poisonDeferredRetiredAt = time.Time{}
 		link.retirePhysicalSourceLocked()
 	default:
 		if invalidatesAtIngress(event) {

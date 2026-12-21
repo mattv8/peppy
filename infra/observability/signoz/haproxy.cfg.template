@@ -28,6 +28,11 @@ defaults
     timeout http-keep-alive 5s
     timeout queue 10s
 
+resolvers docker_dns
+    nameserver docker 127.0.0.11:53
+    hold valid 5s
+    hold nx 2s
+
 # Per-token stick table (token = digest of the Authorization header).
 # gpc_rate(1,86400s) is the 24-hour byte reservation. HAProxy estimates it from two buckets:
 # the current window and the previous one, whose weight decays linearly over 86,400 seconds.
@@ -135,14 +140,14 @@ frontend diagnostics_in
     default_backend deny_all
 
 backend edge_authenticated
-    server otelcol_edge otelcol-edge:4318 check
+    server otelcol_edge otelcol-edge:4318 check resolvers docker_dns init-addr last,libc,none
 
 backend edge_report
     # Strip the grant token: the anonymous report route must never see credentials.
     http-request del-header Authorization
     http-request del-header Cookie
     http-request set-path /v1/logs
-    server otelcol_edge_report otelcol-edge:4319 check
+    server otelcol_edge_report otelcol-edge:4319 check resolvers docker_dns init-addr last,libc,none
 
 backend deny_all
     http-request return status 404 content-type text/plain string "not found\n"

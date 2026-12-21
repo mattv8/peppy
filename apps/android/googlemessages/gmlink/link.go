@@ -94,6 +94,10 @@ type Link struct {
 	pendingAbsenceEvents            []absenceEvent
 	conversationIndexScannedAt      time.Time
 	conversationFullScanAt          time.Time
+	fullScanBlockedIDs              map[string]struct{}
+	postFullScanPoisonDeferred      bool
+	poisonDeferredRetiredAt         time.Time
+	lastLiveAbsenceRescanAt         time.Time
 	conversationProbeBasis          *conversationProbeBasis
 	conversationIndexGeneration     uint64
 	conversationIndexStreamEpoch    uint64
@@ -799,6 +803,10 @@ func (link *Link) streamSourceMatchesLocked(source libgm.StreamSource) bool {
 
 func (link *Link) revokeLocked() {
 	link.generation++
+	link.fullScanBlockedIDs = nil
+	link.postFullScanPoisonDeferred = false
+	link.poisonDeferredRetiredAt = time.Time{}
+	link.lastLiveAbsenceRescanAt = time.Time{}
 	link.reportedReadThrough, link.pendingReadMarkers, link.readMarkersDirty = nil, nil, false
 	link.ownerVerification = nil
 	link.retirePhysicalSourceLocked()

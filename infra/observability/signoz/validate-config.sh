@@ -28,7 +28,7 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/signoz-validate.XXXXXX")"
 RUNTIME_PREFIX="signoz-validate-$$"
 cleanup() {
     local name
-    for name in sink edge echo client haproxy haproxy-probe untrusted; do
+    for name in sink edge edge-hold edge-next echo client haproxy haproxy-probe untrusted; do
         docker rm -f "$RUNTIME_PREFIX-$name" >/dev/null 2>&1 || true
     done
     docker network rm "$RUNTIME_PREFIX-net" "$RUNTIME_PREFIX-net2" >/dev/null 2>&1 || true
@@ -154,6 +154,10 @@ check_invariants() {
     assert_contains "$SCRIPT_DIR/.env.example" 'HAPROXY_CFG_PATH=./haproxy.cfg'
 
     assert_contains "$haproxy" 'return status 421'
+    assert_contains "$haproxy" 'resolvers docker_dns'
+    assert_contains "$haproxy" 'nameserver docker 127.0.0.11:53'
+    assert_contains "$haproxy" 'server otelcol_edge otelcol-edge:4318 check resolvers docker_dns init-addr last,libc,none'
+    assert_contains "$haproxy" 'server otelcol_edge_report otelcol-edge:4319 check resolvers docker_dns init-addr last,libc,none'
     assert_contains "$haproxy" 'nbthread 1'
     assert_contains "$haproxy" 'gpc(1),gpc_rate(1,86400s),http_req_rate(60s)'
     assert_contains "$haproxy" 'expire 2d'
@@ -1033,6 +1037,46 @@ PY
     expect_cors_answer "429 answer" 429 \
         -X POST -H "$host" -H "$allowed_origin" -H "$budget_token" \
         --data-binary @/tmp/body.bin "$probe_base/v1/logs"
+
+    # Hold the old address without the edge alias while testing a complete backend outage.
+    local edge_replacement old_ip new_ip log_lines new_logs
+    edge_replacement="$(runtime_name edge-next)"
+    old_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$edge")"
+    [[ -n "$old_ip" ]] || fail "edge has no IP address"
+    docker rm -f "$edge" >/dev/null
+    docker run -d --name "$(runtime_name edge-hold)" --network "$net" --ip "$old_ip" \
+        "$NODE_IMAGE" sleep 3600 >/dev/null
+    wait_for_status "report route during edge outage" 503 client_status --max-time 5 -H "$host" \
+        -H "Content-Type: application/json" --data-binary '{"resourceLogs":[]}' "$base/report/v1/logs"
+    wait_for_status "authenticated route during edge outage" 503 client_status --max-time 5 -H "$host" -H "$token" \
+        -H "Content-Type: application/json" --data-binary '{"resourceLogs":[]}' "$base/v1/logs"
+
+    docker create --name "$edge_replacement" --network "$net" --network-alias otelcol-edge --env-file "$ENV_FILE" \
+        "$OTELCOL_CONTRIB_IMAGE" --config /etc/otelcol-contrib/config.yaml >/dev/null
+    copy_and_start "$edge_replacement" "$SCRIPT_DIR/otelcol-edge.yaml" /etc/otelcol-contrib/config.yaml
+    new_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$edge_replacement")"
+    [[ -n "$old_ip" && -n "$new_ip" && "$old_ip" != "$new_ip" ]] \
+        || fail "edge replacement must have a different IP (old=$old_ip new=$new_ip)"
+    info "edge recreation: old_ip=$old_ip new_ip=$new_ip"
+    wait_for_status "report route after edge recreation" 200 client_status --max-time 5 -H "$host" \
+        -H "Content-Type: application/json" --data-binary '{"resourceLogs":[]}' "$base/report/v1/logs"
+    info "report route after edge recreation -> 200"
+    wait_for_status "authenticated route after edge recreation" 401 client_status --max-time 5 -H "$host" -H "$token" \
+        -H "Content-Type: application/json" --data-binary '{"resourceLogs":[]}' "$base/v1/logs"
+    info "authenticated route after edge recreation -> 401"
+    log_lines="$(docker logs "$haproxy" 2>&1 | wc -l)"
+    expect_status 200 "final report after edge recreation" --max-time 5 -H "$host" \
+        -H "Content-Type: application/json" --data-binary '{"resourceLogs":[]}' "$base/report/v1/logs"
+    expect_status 401 "final authenticated request after edge recreation" --max-time 5 -H "$host" -H "$token" \
+        -H "Content-Type: application/json" --data-binary '{"resourceLogs":[]}' "$base/v1/logs"
+    new_logs="$(docker logs "$haproxy" 2>&1 | tail -n +"$((log_lines + 1))")"
+    grep -F 'edge_report/otelcol_edge_report' <<<"$new_logs" | grep -F ' 200 ' \
+        | grep -F '"POST /report/v1/logs HTTP/1.1"' >/dev/null \
+        || fail "HAProxy log does not show the recovered report backend returning 200"
+    grep -F 'edge_authenticated/otelcol_edge' <<<"$new_logs" | grep -F ' 401 ' \
+        | grep -F '"POST /v1/logs HTTP/1.1"' >/dev/null \
+        || fail "HAProxy log does not show the recovered authenticated backend returning 401"
+    info "HAProxy access logs confirm both recovered backend responses"
 }
 
 run_docker_checks() {
