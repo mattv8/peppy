@@ -74,6 +74,92 @@ func TestAppliedConversationEventKeepsCompleteIndexSendReady(t *testing.T) {
 	}
 }
 
+func TestLiveUnknownConversationRequestsRescan(t *testing.T) {
+	link, host := sendReadyIndexedLink(t, syntheticRcsChat("chat", "+12025550123"))
+	link.mu.Lock()
+	link.conversationProbeBasis = link.captureConversationProbeBasisLocked(false)
+	link.mu.Unlock()
+	link.queueEventFor(link.generation, &gmproto.Conversation{ConversationID: "chat", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE})
+	link.consumeQueuedEvent(<-link.changes)
+	if reason := nativePrepareReadiness(link); reason != "index_incomplete" {
+		t.Fatalf("readiness = %s", reason)
+	}
+	if stale := indexStaleSignals(host); stale != 1 {
+		t.Fatalf("stale signals = %d", stale)
+	}
+	link.mu.Lock()
+	defer link.mu.Unlock()
+	if link.conversationProbeBasis != nil || len(link.conversationEvents) != 1 || link.conversationEvents[0].Code != "conversation_resync" {
+		t.Fatal("poisoned index did not clear basis and request resync")
+	}
+	if !conversationBlocksCompleteAbsence(link.conversationRecords["chat"]) {
+		t.Fatal("live unknown conversation was not applied")
+	}
+}
+
+func TestQueuedBurstWithUnknownConversationRequestsRescan(t *testing.T) {
+	link, host := sendReadyIndexedLink(t, syntheticRcsChat("chat", "+12025550123"))
+	link.queueEventFor(link.generation, &gmproto.Conversation{ConversationID: "chat", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE})
+	link.queueEventFor(link.generation, syntheticRcsChat("other", "+12025550456"))
+	link.consumeQueuedEvent(<-link.changes)
+	link.consumeQueuedEvent(<-link.changes)
+	if reason := nativePrepareReadiness(link); reason != "index_incomplete" {
+		t.Fatalf("readiness = %s", reason)
+	}
+	if events := link.DrainConversationEvents(); !strings.Contains(events, `"conversation_resync"`) {
+		t.Fatalf("events = %s", events)
+	}
+	if stale := indexStaleSignals(host); stale != 1 {
+		t.Fatalf("stale signals = %d", stale)
+	}
+}
+
+func TestFullScanBlockedRecordDoesNotRequestLiveRescan(t *testing.T) {
+	blocked := &gmproto.Conversation{ConversationID: "chat", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE}
+	link, host := sendReadyIndexedLink(t, blocked)
+	link.queueEventFor(link.generation, blocked)
+	link.consumeQueuedEvent(<-link.changes)
+	if stale := indexStaleSignals(host); stale != 0 {
+		t.Fatalf("stale signals = %d", stale)
+	}
+	link.mu.Lock()
+	defer link.mu.Unlock()
+	if _, ok := link.fullScanBlockedIDs["chat"]; !ok || link.captureConversationProbeBasisLocked(false) == nil {
+		t.Fatal("blocked full scan should allow a probe basis")
+	}
+}
+
+func TestLiveUnknownRescanCooldown(t *testing.T) {
+	clean := syntheticRcsChat("chat", "+12025550123")
+	link, host := sendReadyIndexedLink(t, clean)
+	now := time.Now()
+	link.mu.Lock()
+	link.lastLiveAbsenceRescanAt = now
+	link.mu.Unlock()
+	blocked := &gmproto.Conversation{ConversationID: "chat", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE}
+	link.queueEventFor(link.generation, blocked)
+	link.consumeQueuedEvent(<-link.changes)
+	if stale := indexStaleSignals(host); stale != 0 {
+		t.Fatalf("stale signals during cooldown = %d", stale)
+	}
+	if countHostEvent(host, "index", "absence_blocked") != 1 {
+		t.Fatal("cooldown must still report blocked absence")
+	}
+	link.mu.Lock()
+	if link.captureConversationProbeBasisLocked(false) == nil {
+		t.Fatal("cooldown should allow a fail-closed poisoned basis")
+	}
+	link.lastLiveAbsenceRescanAt = now.Add(-liveUnknownRescanCooldown)
+	link.mu.Unlock()
+	link.queueEventFor(link.generation, clean)
+	link.consumeQueuedEvent(<-link.changes)
+	link.queueEventFor(link.generation, blocked)
+	link.consumeQueuedEvent(<-link.changes)
+	if stale := indexStaleSignals(host); stale != 1 {
+		t.Fatalf("stale signals after cooldown = %d", stale)
+	}
+}
+
 func TestConversationEventOverflowAsksHostToRescan(t *testing.T) {
 	link, host := sendReadyIndexedLink(t)
 

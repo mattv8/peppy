@@ -73,6 +73,38 @@ func TestUnidentifiedAbsenceAndGroupGates(t *testing.T) {
 	}
 }
 
+func TestEmptyNonActiveConversationsDoNotBlockAbsence(t *testing.T) {
+	for _, typ := range []gmproto.ConversationType{gmproto.ConversationType_SMS, gmproto.ConversationType_RCS} {
+		for status := gmproto.ConversationStatus_ACTIVE; status <= gmproto.ConversationStatus_TRASH_FOLDER; status++ {
+			if typ == gmproto.ConversationType_RCS && status == gmproto.ConversationStatus_ACTIVE {
+				continue
+			}
+			c := &gmproto.Conversation{Type: typ, Status: status}
+			if got := classifyConversation(c); got != conversationClassificationUnsupported {
+				t.Errorf("type %v status %v: classification = %s", typ, status, got)
+			}
+			if conversationBlocksCompleteAbsence(c) {
+				t.Errorf("type %v status %v blocks absence", typ, status)
+			}
+		}
+	}
+}
+
+func TestUncertainConversationsBlockAbsence(t *testing.T) {
+	for name, c := range map[string]*gmproto.Conversation{
+		"active RCS without participants": {Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE},
+		"unknown type":                    {Status: gmproto.ConversationStatus_ACTIVE},
+		"unknown status":                  {Type: gmproto.ConversationType_SMS},
+		"missing peer number":             {Type: gmproto.ConversationType_SMS, Status: gmproto.ConversationStatus_ACTIVE, Participants: []*gmproto.Participant{{IsVisible: true}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := classifyConversation(c); got != conversationClassificationUnknown || !conversationBlocksCompleteAbsence(c) {
+				t.Fatalf("classification = %s, blocked = %t", got, conversationBlocksCompleteAbsence(c))
+			}
+		})
+	}
+}
+
 func TestMissingIDShapePriorities(t *testing.T) {
 	bot := syntheticRcsChat("", "bot@example.com")
 	bot.Participants[0].ID.Type = gmproto.IdentifierType_EMAIL
