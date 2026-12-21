@@ -28,6 +28,16 @@ fn private_trace_contains_only_typed_fields() {
                 .route("/v1/instance", axum::routing::get(handler))
                 .route("/hosted/private", axum::routing::get(handler))
                 .route("/healthz", axum::routing::get(handler))
+                .route(
+                    "/v1/events",
+                    axum::routing::get(|| async {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Extension(peppy_apm::FailureReason::PoolTimedOut),
+                            "CANARY-private",
+                        )
+                    }),
+                )
                 .layer(axum::middleware::from_fn(peppy_apm::http));
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -44,6 +54,16 @@ fn private_trace_contains_only_typed_fields() {
                 assert_eq!(reply.status(), 500);
                 assert_eq!(reply.text().await.unwrap(), "CANARY-private");
             }
+            let reply = client
+                .get(format!("http://{address}/v1/events"))
+                .header(
+                    "traceparent",
+                    "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01",
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), 503);
             // Keep the child alive until the parent sees its batch.
             tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
                 .await
@@ -101,12 +121,18 @@ fn private_trace_contains_only_typed_fields() {
         ));
         assert!(!payload.to_string().contains("CANARY"));
         let spans = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"];
-        assert_eq!(spans.as_array().unwrap().len(), 2);
+        assert_eq!(spans.as_array().unwrap().len(), 3);
         assert_ne!(spans[0]["traceId"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert_eq!(spans[0]["name"], "http_api");
         assert_eq!(spans[1]["name"], "db_query");
         assert_eq!(spans[0]["traceId"].as_str().unwrap().len(), 32);
         assert_eq!(spans[0]["spanId"], spans[1]["parentSpanId"]);
         assert_eq!(spans[0]["status"]["code"], 2);
+        assert_eq!(spans[2]["name"], "http_sync");
+        assert_ne!(spans[2]["traceId"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(
+            spans[2]["attributes"][1],
+            serde_json::json!({"key":"peppy.failure_reason","value":{"stringValue":"pool_timed_out"}})
+        );
     });
 }
