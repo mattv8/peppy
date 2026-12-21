@@ -470,6 +470,10 @@ mark { background: var(--peppy-warning-surface); color: var(--peppy-text-primary
 .system-ribbon .secondary-button { font-size: 12px; }
 .system-ribbon-strip { align-items: center; padding: 4px 10px; min-width: 0; overflow: hidden; white-space: nowrap; }
 .system-ribbon-strip > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@media (min-width: 481px) {
+  #system-ribbon:not(.system-ribbon-strip):not([data-system-ribbon-actions]) { justify-content: center; }
+  #system-ribbon:not(.system-ribbon-strip):not([data-system-ribbon-actions]) > .system-ribbon-text { flex: 0 1 auto; }
+}
 #app-notice-banner {
   display: grid;
   flex: 0 0 auto;

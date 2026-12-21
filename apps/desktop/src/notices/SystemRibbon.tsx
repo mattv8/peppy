@@ -11,14 +11,15 @@ type SystemRibbonProps = {
 };
 
 export function SystemRibbon({ model, openFailed = false, onAction, onDismiss }: SystemRibbonProps) {
-  return <section id="system-ribbon" className="system-ribbon" data-system-ribbon-kind={model.kind} data-system-ribbon-severity={model.severity}>
+  const hasActions = Boolean((model.actionLabel !== null && onAction) || (model.dismissible && onDismiss));
+  return <section id="system-ribbon" className="system-ribbon" data-system-ribbon-kind={model.kind} data-system-ribbon-severity={model.severity} data-system-ribbon-actions={hasActions || undefined}>
     <TriangleAlert size={16} aria-hidden />
     <div className="system-ribbon-text" data-system-ribbon-text>
       <strong>{model.title}</strong>
       <span>{model.body}</span>
       {openFailed && model.actionLabel !== null && <span className="system-ribbon-open-failed" data-system-ribbon-open-failed>{model.actionTarget === "appStore" ? peppyCopy.store_manage_failed : peppyCopy.toggle_android_link_unavailable}</span>}
     </div>
-    {(model.actionLabel !== null && onAction) || (model.dismissible && onDismiss) ? <div className="app-notice-actions">
+    {hasActions ? <div className="app-notice-actions">
       {model.actionLabel !== null && onAction && <button
         id="system-ribbon-action"
         type="button"
