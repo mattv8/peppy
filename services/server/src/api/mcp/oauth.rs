@@ -959,11 +959,12 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 fn oauth_error(error: ApiError) -> Response {
-    let code = if error.0 == StatusCode::SERVICE_UNAVAILABLE && error.1 == "database_unavailable" {
-        "temporarily_unavailable"
-    } else {
-        error.1
-    };
+    let code =
+        if error.0 == StatusCode::SERVICE_UNAVAILABLE && error.code() == "database_unavailable" {
+            "temporarily_unavailable"
+        } else {
+            error.code()
+        };
     no_store((error.0, Json(serde_json::json!({"error":code}))).into_response())
 }
 fn bearer_error(state: &ApiState, status: StatusCode, error: &str) -> Response {

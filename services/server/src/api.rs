@@ -1021,9 +1021,57 @@ fn build_router_with_live_backend(
 
 #[derive(Debug)]
 pub(super) struct ApiError(pub(super) StatusCode, pub(super) &'static str);
+// Preserve the tuple interface while carrying this typed SQLx cause to IntoResponse.
+const POOL_TIMEOUT_CODE: &str = "__internal_pool_timeout";
+
+impl ApiError {
+    fn code(&self) -> &'static str {
+        if self.1 == POOL_TIMEOUT_CODE {
+            "database_unavailable"
+        } else {
+            self.1
+        }
+    }
+}
+
+#[cfg(test)]
+mod pool_timeout_response_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pool_timeout_response_preserves_wire_code_and_marks_reason() {
+        let response = database_unavailable(&sqlx::Error::PoolTimedOut, "test").into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.extensions().get::<peppy_apm::FailureReason>(),
+            Some(&peppy_apm::FailureReason::PoolTimedOut)
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"code": "database_unavailable"})
+        );
+        let _recovered = database_unavailable(&sqlx::Error::PoolTimedOut, "recovered");
+        let other = database_unavailable(&sqlx::Error::PoolClosed, "test").into_response();
+        assert!(
+            other
+                .extensions()
+                .get::<peppy_apm::FailureReason>()
+                .is_none()
+        );
+    }
+}
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
-        (self.0, Json(json!({"code":self.1}))).into_response()
+        let mut response = (self.0, Json(json!({"code":self.code()}))).into_response();
+        if self.1 == POOL_TIMEOUT_CODE {
+            response
+                .extensions_mut()
+                .insert(peppy_apm::FailureReason::PoolTimedOut);
+        }
+        response
     }
 }
 pub(super) type ApiResult<T> = Result<T, ApiError>;
@@ -1772,7 +1820,12 @@ pub(super) fn database_unavailable(error: &sqlx::Error, operation: &'static str)
         kind = database_error_kind(error),
         "database operation failed"
     );
-    ApiError(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable")
+    let code = if matches!(error, sqlx::Error::PoolTimedOut) {
+        POOL_TIMEOUT_CODE
+    } else {
+        "database_unavailable"
+    };
+    ApiError(StatusCode::SERVICE_UNAVAILABLE, code)
 }
 
 fn insert_error(error: sqlx::Error, operation: &'static str) -> ApiError {

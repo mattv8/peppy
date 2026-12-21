@@ -235,6 +235,52 @@ mod tests {
     }
 
     #[test]
+    fn sync_failure_warning_uses_the_hosted_json_contract() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let output = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .event_format(super::JsonEvent)
+            .with_writer(move || capture.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                target: "peppy_server::api::sync",
+                failure_reason = "pool_timed_out",
+                trace_id = "00000000000000000000000000000001",
+                span_id = "0000000000000002",
+                "sync.failed"
+            );
+        });
+        let bytes = output.0.lock().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["level"], "WARN");
+        assert_eq!(value["target"], "peppy_server::api::sync");
+        assert_eq!(
+            value["fields"],
+            serde_json::json!({
+                "message": "sync.failed",
+                "failure_reason": "pool_timed_out",
+                "trace_id": "00000000000000000000000000000001",
+                "span_id": "0000000000000002"
+            })
+        );
+    }
+
+    #[test]
     fn log_format_selection_defaults_to_text() {
         assert!(super::json_log_format(Some("json")));
         assert!(!super::json_log_format(None));
