@@ -192,6 +192,7 @@ describe("SystemRibbon", () => {
     const ribbon = container.querySelector("#system-ribbon");
     expect(ribbon).toHaveAttribute("data-system-ribbon-kind", "server_offline");
     expect(ribbon).toHaveAttribute("data-system-ribbon-severity", "warning");
+    expect(ribbon).not.toHaveAttribute("data-system-ribbon-actions");
     expect(ribbon).toHaveTextContent(peppyCopy.server_offline_body);
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
@@ -200,6 +201,7 @@ describe("SystemRibbon", () => {
     const onAction = vi.fn();
     const { container } = render(<SystemRibbon model={accountRibbonModel(notice(), NOW, websiteAllowed)} onAction={onAction} />);
     expect(container.querySelector("#system-ribbon")).toHaveAttribute("data-system-ribbon-severity", "error");
+    expect(container.querySelector("#system-ribbon")).toHaveAttribute("data-system-ribbon-actions");
     fireEvent.click(screen.getByRole("button", { name: `${peppyCopy.account_read_only_past_due_action}, ${peppyCopy.system_banner_opens_in_browser}` }));
     expect(onAction).toHaveBeenCalledTimes(1);
   });
@@ -219,6 +221,11 @@ describe("SystemRibbon", () => {
     expect(text.querySelector("strong")).toHaveTextContent(peppyCopy.account_payment_failed_grace_title);
     expect(text.querySelector(".app-notice-actions")).toBeNull();
     expect(container.querySelector(".system-ribbon > .app-notice-actions")).not.toBeNull();
+  });
+
+  it("has no actions hook for an account notice without handlers", () => {
+    const { container } = render(<SystemRibbon model={accountRibbonModel(notice(), NOW, websiteAllowed)} />);
+    expect(container.querySelector("#system-ribbon")).not.toHaveAttribute("data-system-ribbon-actions");
   });
 
   it("gives the head-panel strip the full body as a tooltip", () => {
