@@ -165,8 +165,8 @@ impl Exporter {
 }
 
 fn append_trace(spans: &mut Vec<Value>, trace: Trace) {
-    let trace_id = format!("{:032x}", rand::random::<u128>().max(1));
-    let root_id = format!("{:016x}", rand::random::<u64>().max(1));
+    let trace_id = trace.trace_id;
+    let root_id = trace.root_id;
     let encode = |span: Span, id: &str| {
         let name = span.op.as_str();
         json!({"traceId":trace_id, "spanId":id, "name":name,
@@ -175,7 +175,14 @@ fn append_trace(spans: &mut Vec<Value>, trace: Trace) {
             "attributes":[attribute("outcome",span.outcome.as_str())],
             "status":{"code":if span.outcome==Outcome::Error {2} else {0}}})
     };
-    spans.push(encode(trace.root, &root_id));
+    let mut root = encode(trace.root, &root_id);
+    if trace.failure_reason.is_some() {
+        root["attributes"]
+            .as_array_mut()
+            .unwrap()
+            .push(attribute("peppy.failure_reason", "pool_timed_out"));
+    }
+    spans.push(root);
     for child in trace.children {
         let mut span = encode(child, &format!("{:016x}", rand::random::<u64>().max(1)));
         span["parentSpanId"] = json!(root_id);
@@ -247,6 +254,49 @@ fn metrics(data: Snapshot, revision: &str, started: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timeout_reason_is_on_root_only_and_ids_are_preserved() {
+        let span = Span {
+            op: crate::Operation::HttpSync,
+            outcome: Outcome::Error,
+            start_ns: 1,
+            end_ns: 2,
+        };
+        let trace = Trace {
+            root: span.clone(),
+            children: vec![span],
+            trace_id: "00000000000000000000000000000001".into(),
+            root_id: "0000000000000002".into(),
+            failure_reason: Some(crate::FailureReason::PoolTimedOut),
+        };
+        let mut spans = Vec::new();
+        append_trace(&mut spans, trace);
+        assert_eq!(spans[0]["traceId"], "00000000000000000000000000000001");
+        assert_eq!(spans[0]["spanId"], "0000000000000002");
+        assert_eq!(spans[1]["parentSpanId"], "0000000000000002");
+        assert_eq!(
+            spans[0]["attributes"][1],
+            attribute("peppy.failure_reason", "pool_timed_out")
+        );
+        assert_eq!(spans[1]["attributes"].as_array().unwrap().len(), 1);
+        let mut ordinary = Vec::new();
+        append_trace(
+            &mut ordinary,
+            Trace {
+                root: Span {
+                    op: crate::Operation::HttpSync,
+                    outcome: Outcome::Error,
+                    start_ns: 1,
+                    end_ns: 2,
+                },
+                children: Vec::new(),
+                trace_id: "00000000000000000000000000000003".into(),
+                root_id: "0000000000000004".into(),
+                failure_reason: None,
+            },
+        );
+        assert_eq!(ordinary[0]["attributes"].as_array().unwrap().len(), 1);
+    }
     #[test]
     fn exporter_is_local_and_has_no_extra_url_fields() {
         assert!(local_endpoint("http://127.0.0.1:4341").is_some());

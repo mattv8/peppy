@@ -203,7 +203,7 @@ async fn send_grant_fence(
                 .bind(grant_id).bind(vault_id).bind(delay).execute(&mut **tx).await?;
             tracing::warn!(
                 category = "mcp_cleanup",
-                code = error.1,
+                code = error.code(),
                 attempt = attempts.saturating_add(1),
                 retry_delay_seconds = delay,
                 "MCP grant fence will retry"

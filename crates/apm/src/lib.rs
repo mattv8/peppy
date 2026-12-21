@@ -46,6 +46,12 @@ pub enum Outcome {
     Error,
     Rejected,
 }
+
+/// Internal response metadata; never serialized to the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureReason {
+    PoolTimedOut,
+}
 impl Outcome {
     pub fn from_result<T, E>(result: &Result<T, E>) -> Self {
         if result.is_ok() {
@@ -127,6 +133,9 @@ pub(crate) struct Span {
 pub(crate) struct Trace {
     pub(crate) root: Span,
     pub(crate) children: Vec<Span>,
+    pub(crate) trace_id: String,
+    pub(crate) root_id: String,
+    pub(crate) failure_reason: Option<FailureReason>,
 }
 pub(crate) struct Snapshot {
     pub(crate) counts: Vec<(Operation, Outcome, u64)>,
@@ -185,22 +194,45 @@ pub async fn http(
     let Some(op) = route else {
         return next.run(request).await;
     };
-    root(op, next.run(request), |response| {
-        let status = response.status();
-        if status.is_server_error() {
-            Outcome::Error
-        } else if status.is_client_error() {
-            Outcome::Rejected
-        } else {
-            Outcome::Ok
-        }
-    })
-    .await
+    runtime::root_with_reason(op, next.run(request), classify_response).await
+}
+
+fn classify_response(response: &axum::response::Response) -> (Outcome, Option<FailureReason>) {
+    let status = response.status();
+    let outcome = if status.is_server_error() {
+        Outcome::Error
+    } else if status.is_client_error() {
+        Outcome::Rejected
+    } else {
+        Outcome::Ok
+    };
+    let reason = if status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+        response.extensions().get::<FailureReason>().copied()
+    } else {
+        None
+    };
+    (outcome, reason)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Operation, classify_route};
+    use super::{FailureReason, Operation, Outcome, classify_response, classify_route};
+
+    #[test]
+    fn reason_requires_the_final_503_response_extension() {
+        let mut response = axum::response::Response::new(axum::body::Body::empty());
+        response
+            .extensions_mut()
+            .insert(FailureReason::PoolTimedOut);
+        assert_eq!(classify_response(&response), (Outcome::Ok, None));
+        *response.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+        assert_eq!(
+            classify_response(&response),
+            (Outcome::Error, Some(FailureReason::PoolTimedOut))
+        );
+        response.extensions_mut().remove::<FailureReason>();
+        assert_eq!(classify_response(&response), (Outcome::Error, None));
+    }
 
     #[test]
     fn only_matched_safe_operations_can_produce_http_traces() {
