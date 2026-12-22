@@ -49,6 +49,7 @@ type Conn struct {
 	requests chan *outgoing // requests from Call
 	replies  chan *outgoing // replies and busy replies
 	control  chan *outgoing // cancels, best effort
+	work     chan inboundWork
 
 	timeoutOnce sync.Once
 
@@ -57,6 +58,7 @@ type Conn struct {
 	err        error
 	inbound    map[string]*inboundRequest // active requests by id; a cancelled request is removed
 	occupied   int                        // incoming slots: active handlers plus cancelled ones still running
+	workers    int                        // reusable inbound workers
 	busyQueued int                        // busy replies queued but not yet written
 	outbound   map[string]chan Envelope
 
@@ -69,6 +71,12 @@ type Conn struct {
 // finished handler only ever touches its own entry, even when the peer reuses the id.
 type inboundRequest struct {
 	cancel context.CancelFunc
+}
+
+type inboundWork struct {
+	ctx  context.Context
+	self *inboundRequest
+	env  Envelope
 }
 
 // outgoing is one encoded frame waiting for the writer. state moves queued → writing → written,
@@ -115,6 +123,7 @@ func NewConn(nc net.Conn, opts Options) *Conn {
 	c.requests = make(chan *outgoing, c.maxInFlight)
 	c.replies = make(chan *outgoing, 2*c.maxInFlight)
 	c.control = make(chan *outgoing, c.maxInFlight)
+	c.work = make(chan inboundWork, c.maxInFlight)
 	c.connCtx, c.connCancel = context.WithCancel(context.Background())
 	go c.readLoop()
 	go c.writeLoop()
@@ -277,8 +286,28 @@ func (c *Conn) handleRequest(e Envelope) {
 	self := &inboundRequest{cancel: cancel}
 	c.inbound[e.ID] = self
 	c.occupied++
+	if c.workers < c.occupied {
+		c.workers++
+		go c.workerLoop()
+	}
 	c.mu.Unlock()
-	go c.serve(ctx, self, e)
+	c.work <- inboundWork{ctx: ctx, self: self, env: e}
+}
+
+func (c *Conn) workerLoop() {
+	for {
+		select {
+		case <-c.done:
+			return
+		default:
+		}
+		select {
+		case <-c.done:
+			return
+		case w := <-c.work:
+			c.serve(w.ctx, w.self, w.env)
+		}
+	}
 }
 
 // queueBusy queues the busy reply for an over-limit request. The reader never waits: the queue

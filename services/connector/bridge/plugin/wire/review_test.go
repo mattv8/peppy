@@ -190,6 +190,7 @@ func TestOversizeRequestIsNotSent(t *testing.T) {
 // and checks the peak goroutine count against the baseline plus MaxInFlight.
 func TestGoroutinesStayBoundedWhenPeerNeverReads(t *testing.T) {
 	const slack = 8
+	runtime.GC()
 	t.Run("handlers finish at once", func(t *testing.T) {
 		fa, fb := socketPair(t)
 		defer fb.Close()
@@ -211,6 +212,7 @@ func TestGoroutinesStayBoundedWhenPeerNeverReads(t *testing.T) {
 	})
 
 	t.Run("handlers ignore cancellation", func(t *testing.T) {
+		runtime.GC()
 		var entered atomic.Int32
 		release := make(chan struct{})
 		releaseOnce := sync.OnceFunc(func() { close(release) })
