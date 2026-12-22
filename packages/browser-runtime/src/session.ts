@@ -282,7 +282,6 @@ export class BrowserSession {
   public async mutate(command: string, args: Record<string, unknown>): Promise<CoreResult> {
     this.requireReady();
     const indexOnly = command === "advance_search_index";
-    let capturedFrom = this.generationValue;
     let checkpoint: CheckpointInput | undefined;
     try {
       const result = await this.runtime.mutate({
@@ -291,16 +290,12 @@ export class BrowserSession {
           if (draftMediaMutation(command)) await this.hydrateDraftMediaInRuntime();
           return this.options.core.invoke({ command, args });
         },
-        capture: async generation => {
-          capturedFrom = generation;
-          checkpoint = await this.capture(generation);
-          return checkpoint;
-        },
+        capture: async generation => checkpoint = await this.capture(generation),
       });
-      this.applyCheckpoint(checkpoint, result.generation, indexOnly ? result.generation - capturedFrom : 0);
+      this.applyCheckpoint(checkpoint, result.generation, indexOnly ? 1 : 0);
       return result.value;
     } catch (error: unknown) {
-      this.applyHandledCheckpoint(checkpoint, error, capturedFrom, indexOnly);
+      this.applyHandledCheckpoint(checkpoint, error, indexOnly);
       throw error;
     }
   }
@@ -827,8 +822,10 @@ export class BrowserSession {
     }
   }
 
-  private applyHandledCheckpoint(checkpoint: CheckpointInput | undefined, error: unknown, capturedFrom?: number, indexOnly = false): void {
-    if (checkpoint && error instanceof CoreRejectedError) this.applyCheckpoint(checkpoint, Math.max(this.generationValue, (capturedFrom ?? this.generationValue) + 1), indexOnly ? 1 : 0);
+  private applyHandledCheckpoint(checkpoint: CheckpointInput | undefined, error: unknown, indexOnly = false): void {
+    if (checkpoint && error instanceof CoreRejectedError) {
+      this.applyCheckpoint(checkpoint, checkpoint.expectedGeneration + 1, indexOnly ? 1 : 0);
+    }
   }
 
   private applyCheckpoint(checkpoint: CheckpointInput | undefined, generation: number, searchIndexDelta = 0): void {
