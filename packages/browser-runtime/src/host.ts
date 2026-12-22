@@ -639,6 +639,7 @@ export class BrowserWorkerHost {
         case "enrollment_cancel_computer": value = await network.enrollmentCancelComputer(); break;
         case "enrollment_status": value = await network.enrollmentStatus(); break;
         case "enrollment_approve": value = await network.enrollmentApprove(); break;
+        case "enrollment_promote_owner": if (passphrase && network.enrollmentPromoteOwner) value = await network.enrollmentPromoteOwner(passphrase); break;
         case "enrollment_cancel": value = await network.enrollmentCancel(waitingOnly === true ? { waitingOnly: true } : undefined); break;
         case "enrollment_sign_out": await network.enrollmentSignOut(); await this.diagnostics().wipeOnLifecycleEnd(); break;
         case "enrollment_generate_secret": value = { passphrase: await network.enrollmentGenerateSecret() }; break;

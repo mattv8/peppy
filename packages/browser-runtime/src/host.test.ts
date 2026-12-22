@@ -3336,6 +3336,22 @@ describe("browser host RPC", () => {
     expect(enrollmentApprove).toHaveBeenCalledWith();
   });
 
+  it("routes owner promotion through the private secret RPC", async () => {
+    const enrollmentPromoteOwner = vi.fn(async (_passphrase: string) => ({ outcome: "promoted" as const }));
+    const host = new BrowserWorkerHost({
+      locks: locks(),
+      boot: async () => new FakeSession(),
+      network: { start: async () => undefined, stop: async () => undefined, enrollmentPromoteOwner } as unknown as import("./host.js").BrowserNetwork,
+    });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "enrollment_promote_owner", args: { passphrase: "private phrase" } });
+    await eventually(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
+    expect(enrollmentPromoteOwner).toHaveBeenCalledWith("private phrase");
+    expect(attached.messages).toContainEqual({ id: 1, ok: true, value: { outcome: "promoted" } });
+    expect(JSON.stringify(attached.messages)).not.toContain("private phrase");
+  });
+
   it("clears remembered recovery before sending hosted sign-out", async () => {
     const session = new FakeSession();
     const events: string[] = [];

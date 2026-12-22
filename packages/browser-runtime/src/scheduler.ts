@@ -709,6 +709,7 @@ export class BrowserScheduler {
     const contextArgs: Record<string, unknown> = {
       devices,
       capabilities,
+      ownerPromotionSupported: this.protocol?.ownerPromotionSupported ?? false,
       connection,
       outboxRejected: this.outboxRejected,
       syncCurrent: connection === "connected" && await this.serverHeadApplied(),
@@ -743,6 +744,7 @@ export class BrowserScheduler {
       const contextArgs: Record<string, unknown> = {
         devices,
         capabilities,
+        ownerPromotionSupported: this.protocol?.ownerPromotionSupported ?? false,
         connection: "connected",
         snapshotTooLarge: true,
       };
@@ -781,6 +783,7 @@ export class BrowserScheduler {
       outboxRejected: contextArgs.outboxRejected === true,
       syncCurrent: contextArgs.syncCurrent === true,
       snapshotTooLarge: contextArgs.snapshotTooLarge === true,
+      ownerPromotionSupported: contextArgs.ownerPromotionSupported === true,
       hasRoster: contextArgs.devices !== null && contextArgs.devices !== undefined,
       roster: bucketPresenceAges(contextArgs.devices ?? null),
       context: bucketPresenceAges(result),

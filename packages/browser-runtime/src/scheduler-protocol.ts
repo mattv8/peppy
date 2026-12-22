@@ -52,6 +52,7 @@ export type RotateEpoch = (profile: unknown, header: unknown, passphrase: string
 export class SchedulerProtocol {
   private pendingEpoch?: { epoch: string; fingerprint: string; profile: unknown; header: unknown };
   private repairAttempted = false;
+  public ownerPromotionSupported = false;
   public constructor(
     private readonly session: ProtocolSession,
     private readonly transport: ProtocolTransport,
@@ -81,6 +82,8 @@ export class SchedulerProtocol {
   private async refreshVault(signal: AbortSignal): Promise<VaultRefresh> {
     const vault = object(await this.transport.json("/v1/vault", { method: "GET", signal }));
     if (requiredString(vault.vault_id) !== this.binding.vaultId || requiredString(vault.device_id) !== this.binding.deviceId) throw new TransportError("invalid");
+    if (vault.owner_promotion !== undefined && typeof vault.owner_promotion !== "boolean") throw new TransportError("invalid");
+    this.ownerPromotionSupported = vault.owner_promotion === true;
     const epoch = canonicalEpoch(vault.key_epoch);
     const fingerprint = requiredString(vault.profile_fingerprint);
     const status = object(await this.session.query("key_status", {}));

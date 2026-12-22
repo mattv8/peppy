@@ -408,6 +408,8 @@ export class IndexedDbCheckpointStore {
 }
 
 export interface Mutation<T> {
+  /** Read-only validation performed under the same fence before any mutation. */
+  preflight?(): Promise<void>;
   invoke(): Promise<T>;
   capture(expectedGeneration: number): Promise<CheckpointInput>;
 }
@@ -449,6 +451,16 @@ export class SerializedRuntime {
 
   public mutate<T>(mutation: Mutation<T>): Promise<MutationResult<T>> {
     return this.schedule(async () => {
+      if (mutation.preflight) {
+        try {
+          await mutation.preflight();
+        } catch (error: unknown) {
+          if (error instanceof CoreRejectedError) throw error;
+          const failure = error instanceof BrowserCoreError || error instanceof CheckpointError ? error : new RuntimeCoreError();
+          this.poison(failure);
+          throw failure;
+        }
+      }
       let value!: T;
       let coreFailure: Error | undefined;
       try {

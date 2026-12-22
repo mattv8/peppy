@@ -35,11 +35,14 @@ export interface EnrollmentSession {
   unlock(passphrase: string): Promise<void>;
   publicIdentity(): EnrollmentIdentity | undefined;
   tokenForTransport(): string;
+  query?(command: string, args: Record<string, unknown>): Promise<unknown>;
+  commitOwnerPromotion?(responseJson: string): Promise<unknown>;
+  clearRememberedUnlock?(): Promise<void>;
 }
 
 /** Worker-private enrollment transport. Rust owns every credential, proof, and QR key. */
 export class BrowserEnrollment {
-  private viewValue: EnrollmentView = { mode: "community", stage: "server" };
+  private viewValue: EnrollmentView;
   private csrf?: string;
   private invitationId?: string;
   private approvedInvitationId?: string;
@@ -58,11 +61,41 @@ export class BrowserEnrollment {
   private computerConfirmEndpoint?: string;
   private setupCodeRequired = true;
   private readonly fetchBase: string;
+  private promotionPending = false;
 
   /** `origin` is the durable API identity; browser fetches remain on the app-origin proxy. */
-  public constructor(private readonly core: EnrollmentCore, private readonly session: EnrollmentSession, private readonly origin: string, private readonly fetcher: typeof fetch = fetch.bind(globalThis), fetchBase = origin, private readonly signal?: AbortSignal) { this.fetchBase = fetchBase; }
+  public constructor(private readonly core: EnrollmentCore, private readonly session: EnrollmentSession, private readonly origin: string, private readonly fetcher: typeof fetch = fetch.bind(globalThis), fetchBase = origin, private readonly signal?: AbortSignal, private readonly transportMode: DeploymentMode = "community") { this.fetchBase = fetchBase; this.viewValue = { mode: transportMode, stage: "server" }; }
 
   public view(): EnrollmentView { return { ...this.viewValue }; }
+
+  public async promoteOwner(passphrase: string): Promise<{ outcome: "promoted" | "already_owner" }> {
+    if (this.promotionPending || !this.session.query || !this.session.commitOwnerPromotion) throw { code: "unavailable" };
+    this.promotionPending = true;
+    try {
+      const prepared = await this.session.query("_worker_prepare_owner_promotion", { passphrase });
+      try {
+        const body: unknown = JSON.parse(required(prepared, "requestJson"));
+        const responseJson = await this.request<string>("/v1/enrollment/promote-owner", "POST", body, true, {}, MAX_JSON_BYTES, { raw200: true });
+        const result = record(await this.session.commitOwnerPromotion(responseJson));
+        if (result.outcome !== "promoted" && result.outcome !== "already_owner") throw { code: "unavailable" };
+        this.viewValue = { ...this.viewValue, owner: true };
+        await this.session.clearRememberedUnlock?.().catch(() => undefined);
+        return { outcome: result.outcome };
+      } catch (error) {
+        await this.session.query("_worker_abort_owner_promotion", {}).catch(() => undefined);
+        if (error instanceof HttpStatusError) {
+          if (error.status === 401) throw { code: error.code === "invalid_bearer" ? "revoked" : "hosted-session-required" };
+          if (error.status === 403 && error.code === "invalid_admission_proof") throw { code: "wrong-passphrase" };
+          if (error.code && ["operation_not_permitted", "device_not_eligible", "stale_device_epoch", "admission_key_unavailable", "promotion_limited"].includes(error.code)) throw { code: error.code };
+          throw { code: "unavailable" };
+        }
+        if (error instanceof TypeError || error instanceof Error && error.message === "enrollment-timeout") throw { code: "offline" };
+        throw error;
+      }
+    } finally {
+      this.promotionPending = false;
+    }
+  }
 
   public async discover(origin = this.origin): Promise<EnrollmentView> {
     const restoreGeneration = this.mcpAttemptGeneration;
@@ -911,10 +944,10 @@ export class BrowserEnrollment {
     }
   }
 
-  private async request<T = Record<string, unknown>>(path: string, method: "GET" | "POST" | "PUT" | "DELETE", body?: unknown, authenticated = false, extraHeaders: Record<string, string> = {}, maxResponseBytes = MAX_JSON_BYTES, options: { timeoutMs?: number } = {}): Promise<T> {
+  private async request<T = Record<string, unknown>>(path: string, method: "GET" | "POST" | "PUT" | "DELETE", body?: unknown, authenticated = false, extraHeaders: Record<string, string> = {}, maxResponseBytes = MAX_JSON_BYTES, options: { timeoutMs?: number; raw200?: boolean } = {}): Promise<T> {
     if (this.signal?.aborted) throw new Error("enrollment-cancelled");
     const token = authenticated ? this.session.tokenForTransport() : undefined;
-    const csrfHeader = this.viewValue.mode === "hosted" ? "X-Peppy-CSRF" : "X-Peppy-CSRF-Token";
+    const csrfHeader = this.transportMode === "hosted" ? "X-Peppy-CSRF" : "X-Peppy-CSRF-Token";
     const controller = new AbortController();
     let abort!: (error: Error) => void;
     const cancelled = new Promise<never>((_resolve, reject) => {
@@ -940,7 +973,7 @@ export class BrowserEnrollment {
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
-      return await Promise.race([readResponse<T>(pending, cancelled, maxResponseBytes), cancelled]);
+      return await Promise.race([readResponse<T>(pending, cancelled, maxResponseBytes, options.raw200), cancelled]);
     } finally {
       clearTimeout(timeout);
       this.signal?.removeEventListener("abort", cancel);
@@ -1174,9 +1207,13 @@ function privateRequest(value: unknown): Record<string, unknown> {
   return record(JSON.parse(required(value, "request")) as unknown);
 }
 
-async function readResponse<T>(pending: Promise<Response>, interrupted: Promise<never>, maxBytes: number): Promise<T> {
+async function readResponse<T>(pending: Promise<Response>, interrupted: Promise<never>, maxBytes: number, raw200 = false): Promise<T> {
   const response = await pending;
   if (!response.ok) throw await HttpStatusError.fromResponse(response, interrupted);
+  if (raw200) {
+    if (response.status !== 200) throw new HttpStatusError(response.status);
+    return await readBoundedText(response, interrupted, maxBytes) as T;
+  }
   if (response.status === 204) return {} as T;
   return JSON.parse(await readBoundedText(response, interrupted, maxBytes)) as T;
 }

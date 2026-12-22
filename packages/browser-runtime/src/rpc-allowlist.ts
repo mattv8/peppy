@@ -104,6 +104,7 @@ type Invocation = { coreCommand: string; mutation: boolean };
 
 /** Rejection codes the renderer may see; any other core or server code is reported as `unavailable`. */
 export const BROWSER_ERROR_CODES: ReadonlySet<string> = new Set([
+  "wrong-passphrase", "invalid-profile", "hosted-session-required", "revoked", "offline", "operation_not_permitted", "device_not_eligible", "stale_device_epoch", "admission_key_unavailable", "promotion_limited",
   "diagnostics-storage", "diagnostics-upload", "diagnostics-auto-share", "diagnostics-revocation-unpersisted",
   "already-open", "attachment-invalid", "attachment-local", "busy", "core", "database-key-mismatch", "gateway-offline", "gateway-unavailable", "gateway-unsupported", "gateways-unknown", "group-route-not-owner", "invalid-request", "locked", "not-found", "request-too-large", "stale-draft", "draft-moved", "draft-not-discardable", "recipientless-draft-exists", "draft-merge-overflow", "unknown-command", "unlock-failed", "update-in-progress", "invalid-contact-edit", "contact-book-read-only", "contact-book-deleted", "contact-book-not-deletable", "contact-field-read-only", "contact-photo-invalid", "identity-exists", "identity-unavailable", "epoch-mismatch", "invalid-rotation", "unavailable", "invalid-draft", "invalid-route", "invalid-recipient", "invalid-attachment", "empty-message", "message-too-long", "already-sent-again", "route-unavailable", "attachments-unavailable", "mms-unsupported", "mms-too-many-recipients", "mms-too-large", "media-pending", "public-copy-unsupported", "public-copy-too-large", "host-state", "device-revoked", "unsupported", "http-401", "http-403", "invalid_setup_token", "instance_already_claimed", "setup_window_closed",
 ]);
@@ -184,6 +185,7 @@ export const ENROLLMENT_MUTATIONS = new Set([
   "enrollment_confirm_computer",
   "enrollment_cancel_computer",
   "enrollment_approve",
+  "enrollment_promote_owner",
   "enrollment_cancel",
   "enrollment_sign_out",
   "enrollment_revoke_device",

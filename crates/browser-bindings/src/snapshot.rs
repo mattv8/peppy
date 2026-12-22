@@ -522,6 +522,7 @@ impl BrowserCore {
             }),
             rcs_status,
             writes_paused: false,
+            owner_promotion_supported: Some(self.context.owner_promotion_supported),
         })
         .map_err(|_| core(CoreError::Database))
     }

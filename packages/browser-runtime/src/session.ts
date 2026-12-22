@@ -297,6 +297,29 @@ export class BrowserSession {
     }
   }
 
+  public async commitOwnerPromotion(responseJson: string): Promise<CoreResult> {
+    this.requireReady();
+    let checkpoint: CheckpointInput | undefined;
+    let verified = false;
+    try {
+      const result = await this.runtime.mutate({
+        preflight: async () => {
+          this.requireReady();
+          await this.options.core.invoke({ command: "_worker_verify_owner_promotion_response", args: { responseJson } });
+          verified = true;
+        },
+        invoke: () => this.options.core.invoke({ command: "_worker_commit_owner_promotion", args: { responseJson } }),
+        capture: async generation => checkpoint = await this.capture(generation),
+      });
+      this.applyCheckpoint(checkpoint, result.generation);
+      if (isRecord(result.value) && (result.value.outcome === "promoted" || result.value.outcome === "already_owner")) this.publicIdentityValue = { role: "owner" };
+      return result.value;
+    } catch (error: unknown) {
+      if (verified) this.applyHandledCheckpoint(checkpoint, error);
+      throw error;
+    }
+  }
+
   /** Worker-private storage primitive; it is not an installation authorization. */
   public async storePluginArchive(input: { pluginId: string; sha256: string; bytes: Uint8Array; signing: ArchiveSigning }): Promise<{ installId: string; objectId: string; ciphertextBytes: number }> {
     this.requireReady();

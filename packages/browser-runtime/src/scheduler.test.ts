@@ -146,7 +146,7 @@ describe("BrowserScheduler", () => {
       download: async () => new Uint8Array(),
     };
     await new BrowserScheduler(session, transport).poll();
-    expect(contexts).toEqual([{ devices, capabilities, connection: "connected", outboxRejected: false, syncCurrent: false }]);
+    expect(contexts).toEqual([{ devices, capabilities, connection: "connected", outboxRejected: false, syncCurrent: false, ownerPromotionSupported: false }]);
   });
 
   it("publishes sync currency only while the last pull is at the server head with every row applied", async () => {
@@ -1279,12 +1279,13 @@ describe("BrowserScheduler", () => {
   });
 });
 
-it("replays and applies server events after a photo reference request fails", async () => {
+it.each([true, undefined])("forwards owner promotion support %s while replaying after a photo reference request fails", async ownerPromotion => {
   const mutations: string[] = [];
+  const contexts: Record<string, unknown>[] = [];
   let photoStateCalls = 0;
   const session = {
     hydrate: async () => undefined,
-    query: async (command: string) => {
+    query: async (command: string, args: Record<string, unknown>) => {
       if (command === "_worker_identity_metadata") return { vaultId: "vault", deviceId: "device" };
       if (command === "key_status") return { activeEpoch: "1", unlockedEpochs: ["1"] };
       if (command === "compaction_status") return { server_supported: true, server_active: true, backfill_complete: true };
@@ -1301,7 +1302,7 @@ it("replays and applies server events after a photo reference request fails", as
       if (command === "_worker_draft_pending_pushes") return { pushes: [] };
       if (command === "_worker_draft_pending_discards") return { draftIds: [] };
       if (command === "receive_cursor") return { cursor: "0" };
-      if (command === "_worker_apply_server_context") return {};
+      if (command === "_worker_apply_server_context") { contexts.push(args); return {}; }
       throw new Error(command);
     },
     mutate: async (command: string) => {
@@ -1315,7 +1316,7 @@ it("replays and applies server events after a photo reference request fails", as
       if (path.endsWith("/references")) throw new (await import("./transport.js")).TransportError("status", 503, "busy");
     },
     json: async (path: string) => {
-      if (path === "/v1/vault") return { vault_id: "vault", device_id: "device", key_epoch: 1, profile_fingerprint: "fingerprint" };
+      if (path === "/v1/vault") return { vault_id: "vault", device_id: "device", key_epoch: 1, profile_fingerprint: "fingerprint", ...(ownerPromotion === undefined ? {} : { owner_promotion: ownerPromotion }) };
       if (path === "/v1/snapshot") return { compaction_supported: true, compaction_active: true, compaction_generation: "1" };
       if (path.startsWith("/v1/events")) return { events: [{ cursor: "1", envelope: {} }], next_after: null };
       if (path === "/v1/devices") return { devices: [] };
@@ -1329,6 +1330,7 @@ it("replays and applies server events after a photo reference request fails", as
   await expect(new BrowserScheduler(session, transport).poll()).resolves.toEqual({ connection: "connected" });
   expect(mutations).toContain("ingest_batch");
   expect(mutations).toContain("apply_pending");
+  expect(contexts.at(-1)).toMatchObject({ ownerPromotionSupported: ownerPromotion === true });
 });
 
 it("replays and applies server events when a photo release proof requests resync", async () => {
@@ -3455,6 +3457,7 @@ describe("idle poll replay head observation", () => {
     const serverErrorStatus = 500;
     let draftSyncFailing = false;
     let replayFailing = false;
+    let ownerPromotion = false;
     const contexts: Record<string, unknown>[] = [];
     const rosterDevices = [
       {
@@ -3498,6 +3501,7 @@ describe("idle poll replay head observation", () => {
             device_id: "11111111-1111-4111-8111-111111111111",
             key_epoch: 1,
             profile_fingerprint: "fp-1",
+            owner_promotion: ownerPromotion,
             public_key_profile: { key_epoch: 1 },
             encrypted_vault_check_header: btoa("{}"),
           };
@@ -3521,6 +3525,11 @@ describe("idle poll replay head observation", () => {
 
     await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
     const baselineMutations = scheduler.mutationAttemptCount;
+    const baselineKey = scheduler.observableStatusKey();
+    ownerPromotion = true;
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
+    expect(scheduler.mutationAttemptCount).toBe(baselineMutations);
+    expect(scheduler.observableStatusKey()).not.toBe(baselineKey);
 
     draftSyncFailing = true;
     await expect(scheduler.poll()).resolves.toEqual({ connection: "error" });
