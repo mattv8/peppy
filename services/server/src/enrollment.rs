@@ -5,6 +5,7 @@ pub mod computers;
 pub mod invitations;
 pub mod manual;
 pub mod owner_authorization;
+pub mod promote;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use peppy_hosted_api::enrollment::ClientKind;

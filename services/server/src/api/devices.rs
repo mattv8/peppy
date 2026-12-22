@@ -175,6 +175,7 @@ pub(in crate::api) struct VaultResponse {
     pub(in crate::api) device_id: Uuid,
     pub(in crate::api) role: String,
     pub(in crate::api) owner_only_events: bool,
+    pub(in crate::api) owner_promotion: bool,
 }
 pub(in crate::api) async fn vault_header(
     State(s): State<ApiState>,
@@ -186,6 +187,17 @@ pub(in crate::api) async fn vault_header(
         .map_err(|error| database_unavailable(&error, "vault_header_begin"))?;
     // Encoded here: PostgreSQL's encode(...,'base64') inserts a newline every 76 characters.
     let r=sqlx::query("SELECT vault_id,public_key_profile,encrypted_vault_check_header,key_epoch,profile_fingerprint FROM vaults WHERE vault_id=$1").bind(p.vault).fetch_one(&mut *tx).await.map_err(|error| database_unavailable(&error, "vault_header"))?;
+    let owner_promotion = if s.instance_origin.is_some() {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM vault_admission_keys WHERE vault_id=$1 AND key_epoch=$2 AND profile_fingerprint=$3)")
+            .bind(p.vault)
+            .bind(r.get::<i32, _>("key_epoch"))
+            .bind(r.get::<String, _>("profile_fingerprint"))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| database_unavailable(&error, "vault_header_admission_key"))?
+    } else {
+        false
+    };
     Ok(Json(VaultResponse {
         vault_id: r.get("vault_id"),
         public_key_profile: r.get("public_key_profile"),
@@ -196,6 +208,7 @@ pub(in crate::api) async fn vault_header(
         device_id: p.device,
         role: p.role,
         owner_only_events: true,
+        owner_promotion,
     }))
 }
 

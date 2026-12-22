@@ -24,6 +24,7 @@ pub(crate) enum AdmissionOperation {
     ComputerConfirm,
     ManualChallenge,
     ManualProof,
+    PromoteOwner,
 }
 
 impl AdmissionOperation {
@@ -39,6 +40,7 @@ impl AdmissionOperation {
             Self::ComputerConfirm => "computer-confirm",
             Self::ManualChallenge => "manual-challenge",
             Self::ManualProof => "manual-proof",
+            Self::PromoteOwner => "promote-owner",
         }
     }
 
