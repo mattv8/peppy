@@ -32,6 +32,23 @@ describe("egressLevel", () => {
   it("does not count storage as reading messages", () => {
     expect(egressLevel({ ...base, permissions: ["storage"] })).toBe("none");
   });
+
+  it("does not count phone permissions as on-computer reads", () => {
+    expect(egressLevel({ ...base, permissions: ["phone:rules"] })).toBe("phone");
+    expect(egressLevel({ ...base, permissions: ["phone:rules", "phone:sends"] })).toBe("phone");
+    expect(egressLevel({ ...base, permissions: ["storage", "phone:rules"] })).toBe("phone");
+    expect(egressLevel({ ...base, permissions: [] })).toBe("none");
+  });
+
+  it("reports connects, not sends, when phone permissions plus origins read nothing on this computer", () => {
+    expect(egressLevel({ ...base, permissions: ["phone:rules", "phone:sends"], origins: ["https://api.example"] })).toBe("connects");
+    expect(egressLevel({ ...base, permissions: ["phone:rules"], origins: ["https://api.example"] })).toBe("connects");
+  });
+
+  it("keeps phone permissions from inflating a reading plugin to sends or local", () => {
+    expect(egressLevel({ ...base, permissions: ["messages:read:open", "phone:rules"], origins: ["https://api.example"] })).toBe("sends");
+    expect(egressLevel({ ...base, permissions: ["messages:read:open", "phone:rules"] })).toBe("local");
+  });
 });
 
 describe("grantLists phone group", () => {

@@ -11,7 +11,7 @@ export type GrantRow = { key: string; icon: GrantIcon; title: string; detail?: s
 
 export type GrantSource = { permissions: Permission[]; origins: string[]; contributes: Contributions };
 
-export type Egress = "sends" | "connects" | "local" | "none";
+export type Egress = "sends" | "connects" | "local" | "phone" | "none";
 
 /** Copy for a plugin that is stopped without a runtime reason, or that failed to load. */
 export const LOAD_FAILURE_COPY = "It couldn't start.";
@@ -72,21 +72,30 @@ function conversationKinds(networks: string[]): string {
 }
 
 /** The phone permissions act on the phone, not on this computer. They render in their own group, rules then sends. */
-const PHONE_ROWS: Record<"phone:rules" | "phone:sends", { icon: GrantIcon; title: string; detail: string }> = {
+const PHONE_PERMISSIONS = ["phone:rules", "phone:sends"] as const;
+
+const PHONE_ROWS: Record<(typeof PHONE_PERMISSIONS)[number], { icon: GrantIcon; title: string; detail: string }> = {
   "phone:rules": { icon: Archive, title: "Organize texts you receive", detail: "Archive, pin or mark them as read, and see when that happened." },
   "phone:sends": { icon: Timer, title: "Hold or refuse texts you send", detail: "Hold them for up to 5 hours, or stop them so they're never sent." },
 };
 
-/** Reads for the egress notice: every read grant except saved data, plus any message action. */
+/** A permission that acts on the phone rather than on this computer. */
+const isPhonePermission = (permission: string): boolean => (PHONE_PERMISSIONS as readonly string[]).includes(permission);
+
+/** Reads for the egress notice: every read grant except saved data, plus any message action. Phone permissions act on the phone, not on this computer. */
 const readsMessagesOrContacts = (source: GrantSource): boolean =>
-  source.permissions.some(permission => permission !== "storage") || (source.contributes.messageActions?.length ?? 0) > 0;
+  source.permissions.some(permission => permission !== "storage" && !isPhonePermission(permission)) || (source.contributes.messageActions?.length ?? 0) > 0;
+
+/** Whether the plugin acts on texts on the phone. These aren't on-computer reads and don't connect to the internet. */
+const actsOnPhone = (source: GrantSource): boolean => source.permissions.some(isPhonePermission);
 
 export function egressLevel(source: GrantSource): Egress {
   const reads = readsMessagesOrContacts(source);
   const connects = source.origins.length > 0;
   if (reads && connects) return "sends";
   if (connects) return "connects";
-  return reads ? "local" : "none";
+  if (reads) return "local";
+  return actsOnPhone(source) ? "phone" : "none";
 }
 
 /** The rows for "It can read", "It can connect to" and "It adds", in the order of ux.md §3.3. */
@@ -110,7 +119,7 @@ export function grantLists(source: GrantSource, added?: PermissionDelta): { read
   for (const action of contributes.composerActions ?? []) adds.push({ key: `composerActions:${action.id}`, icon: pluginIcon(action.icon), title: `A button in the message box: ${action.title}`, isNew: added?.contributions.includes(`composerActions:${action.id}`) ?? false });
   for (const view of contributes.views ?? []) adds.push({ key: `views:${view.id}`, icon: pluginIcon(view.icon), title: `A view in the navigation: ${view.title}`, isNew: added?.contributions.includes(`views:${view.id}`) ?? false });
   if (contributes.settings) adds.push({ key: "settings:settings", icon: Settings, title: "A section in Settings", isNew: added?.contributions.includes("settings:settings") ?? false });
-  const phone: GrantRow[] = (["phone:rules", "phone:sends"] as const)
+  const phone: GrantRow[] = PHONE_PERMISSIONS
     .filter(permission => source.permissions.includes(permission))
     .map(permission => ({ key: permission, ...PHONE_ROWS[permission], isNew: newPermission(permission) }));
   return { reads, origins, adds, phone };

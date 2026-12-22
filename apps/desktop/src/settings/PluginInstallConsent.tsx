@@ -32,6 +32,7 @@ const EGRESS_COPY: Record<Egress, { warning: boolean; title: string; text: strin
     text: "It can send anything you type into it to the addresses listed below. Peppy can't see or undo what it sends.",
   },
   local: { warning: false, title: "This plugin stays on this computer", text: "It can read the data listed below, but it can't connect to the internet." },
+  phone: { warning: false, title: "This plugin acts on your phone", text: "It can organize or hold texts on your phone, listed below. It can't read your messages or contacts on this computer, and it can't connect to the internet." },
   none: { warning: false, title: "This plugin can't see your messages", text: "It can't read your messages or contacts, and it can't connect to the internet." },
 };
 
