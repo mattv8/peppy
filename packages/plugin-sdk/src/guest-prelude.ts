@@ -139,6 +139,11 @@ export const GUEST_PRELUDE = `(function (native) {
       return failure("handler_threw", messageOf(error));
     }
     if (value === undefined || (value !== null && typeof value === "object" && typeof value.then === "function")) {
+      try {
+        if (value !== null && typeof value.catch === "function") {
+          value.catch(function () {});
+        }
+      } catch (_) {}
       return failure("invalid_return", "handlers must return a value synchronously");
     }
     return JSON.stringify({ ok: true, value: value });

@@ -31,12 +31,17 @@ declare class URL {
   readonly pathname: string;
 }
 
+declare function setImmediate(callback: () => void): unknown;
+declare function setTimeout(callback: () => void, ms?: number): unknown;
+
 declare const process: {
   argv: string[];
   exitCode?: number | string;
   stdout: { write(text: string): boolean };
   stderr: { write(text: string): boolean };
   cwd(): string;
+  on(event: "unhandledRejection", listener: (reason: unknown) => void): void;
+  off(event: "unhandledRejection", listener: (reason: unknown) => void): void;
 };
 
 declare module "node:fs" {
