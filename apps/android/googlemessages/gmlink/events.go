@@ -8,6 +8,7 @@ var eventCodes = []eventCode{
 	{"receive", "live_dropped_conversation_missing"}, {"receive", "live_dropped_unsupported_type"},
 	{"receive", "live_dropped_verification_unavailable"}, {"receive", "live_dropped_index_incomplete"},
 	{"receive", "live_dropped_pending_events"}, {"receive", "live_dropped_conversation_id_empty"},
+	{"receive", "upgrade_tombstone_ignored"},
 	{"conversation_rpc", "list_annotation"}, {"conversation_rpc", "list_normal"},
 	{"conversation_rpc", "list_http_accepted"}, {"conversation_rpc", "list_http_failed"},
 	{"conversation_rpc", "list_unencrypted_ignored"}, {"conversation_rpc", "list_waiter_matched"},

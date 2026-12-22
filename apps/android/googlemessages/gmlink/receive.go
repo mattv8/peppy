@@ -54,6 +54,8 @@ type rcsMediaAttachment struct {
 type rcsProjection struct {
 	Code                 string            `json:"code"`
 	GoogleConversationID string            `json:"google_conversation_id,omitempty"`
+	SentAtMS             int64             `json:"sent_at_ms,omitempty"`
+	Historical           bool              `json:"historical,omitempty"`
 	Record               *rcsReceiveRecord `json:"record,omitempty"`
 	Diagnostic           string            `json:"-"`
 	InvalidReplyID       bool              `json:"-"`
@@ -108,7 +110,11 @@ func projectRcsControlSignal(message *gmproto.Message) (rcsProjection, bool) {
 	if message.GetConversationID() == "" {
 		return rcsProjection{Code: "conversation_missing"}, true
 	}
-	return rcsProjection{Code: code, GoogleConversationID: message.GetConversationID()}, true
+	projection := rcsProjection{Code: code, GoogleConversationID: message.GetConversationID()}
+	if message.GetTimestamp() > 0 {
+		projection.SentAtMS = time.UnixMicro(message.GetTimestamp()).UnixMilli()
+	}
+	return projection, true
 }
 
 func projectRcsMessage(wrapped *libgm.WrappedMessage, conversation *gmproto.Conversation) rcsProjection {
@@ -453,17 +459,9 @@ func isTerminalRcsFailure(status gmproto.MessageStatusType) bool {
 func protocolSwitchCode(status gmproto.MessageStatusType) string {
 	switch status {
 	case gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT,
-		gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_RCS,
-		gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS,
 		gmproto.MessageStatusType_TOMBSTONE_SWITCH_TO_GROUP_MMS,
 		gmproto.MessageStatusType_TOMBSTONE_SWITCH_TO_BROADCAST_SMS,
-		gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS_INFO,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_RCS_TO_E2EE,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_E2EE_TO_RCS,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE,
 		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_RCS_TO_E2EE,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_RCS,
 		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_E2EE_TO_MMS:
 		return "protocol_switch"
 	default:
@@ -471,7 +469,26 @@ func protocolSwitchCode(status gmproto.MessageStatusType) string {
 	}
 }
 
+func isRcsUpgradeTombstone(status gmproto.MessageStatusType) bool {
+	switch status {
+	case gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_RCS,
+		gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS,
+		gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS_INFO,
+		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE,
+		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_RCS_TO_E2EE,
+		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_RCS,
+		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_RCS_TO_E2EE,
+		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_E2EE_TO_RCS:
+		return true
+	default:
+		return false
+	}
+}
+
 func knownInformationalTombstone(status gmproto.MessageStatusType) bool {
+	if isRcsUpgradeTombstone(status) {
+		return true
+	}
 	switch status {
 	case gmproto.MessageStatusType_TOMBSTONE_PARTICIPANT_JOINED,
 		gmproto.MessageStatusType_TOMBSTONE_PARTICIPANT_LEFT,
@@ -560,7 +577,27 @@ func (link *Link) projectRcsEventFor(queued queuedEvent, wrapped *libgm.WrappedM
 	if wrapped == nil || wrapped.Message == nil {
 		return
 	}
-	if knownInformationalTombstone(wrapped.Message.GetMessageStatus().GetStatus()) {
+	status := wrapped.Message.GetMessageStatus().GetStatus()
+	if isRcsUpgradeTombstone(status) {
+		link.mu.Lock()
+		current := !link.closed && queued.generation == link.generation && queued.streamEpoch == link.streamEpoch && link.streamSourceMatchesLocked(queued.streamSource) && link.hasReceiveVerificationLocked()
+		revision := link.stateRevision
+		link.mu.Unlock()
+		if current {
+			link.enqueueOutput(hostOutput{
+				kind:              "receive",
+				code:              "upgrade_tombstone_ignored",
+				generation:        queued.generation,
+				revision:          revision,
+				streamEpoch:       queued.streamEpoch,
+				requireGeneration: true,
+				requireRevision:   true,
+				requireStream:     true,
+			})
+		}
+		return
+	}
+	if knownInformationalTombstone(status) {
 		return
 	}
 	signal, isControlSignal := projectRcsControlSignal(wrapped.Message)
@@ -572,12 +609,12 @@ func (link *Link) projectRcsEventFor(queued queuedEvent, wrapped *libgm.WrappedM
 	var conversation *gmproto.Conversation
 	refusal := ""
 	if !isControlSignal {
-		conversation = link.currentSupportedRcsConversationLocked(wrapped.Message.GetConversationID(), queued.generation, queued.streamEpoch)
+		conversation = link.supportedRcsConversationLocked(wrapped.Message.GetConversationID(), queued.generation, queued.streamEpoch, false)
 		if conversation == nil {
 			if wrapped.Message.GetConversationID() == "" {
 				refusal = "conversation_id_empty"
 			} else {
-				refusal = link.gapConversationRefusalLocked(wrapped.Message.GetConversationID(), queued.generation, queued.streamEpoch)
+				refusal = link.conversationRefusalLocked(wrapped.Message.GetConversationID(), queued.generation, queued.streamEpoch, false)
 			}
 		}
 	}
@@ -592,14 +629,18 @@ func (link *Link) projectRcsEventFor(queued queuedEvent, wrapped *libgm.WrappedM
 		link.emitFor(queued.generation, "receive", "live_dropped_verification_unavailable", 0)
 	case "index_incomplete":
 		link.emitFor(queued.generation, "receive", "live_dropped_index_incomplete", 0)
-	case "pending_events":
-		link.emitFor(queued.generation, "receive", "live_dropped_pending_events", 0)
 	case "conversation_id_empty":
 		link.emitFor(queued.generation, "receive", "live_dropped_conversation_id_empty", 0)
 	}
 	projection := signal
+	if isControlSignal && projection.Code == "protocol_switch" && wrapped.IsOld {
+		projection.Historical = true
+	}
 	if !isControlSignal {
 		projection = rcsProjection{Code: "conversation_unsupported"}
+		if conversation == nil && wrapped.Message.GetType() == rcsMessageType && wrapped.Message.GetConversationID() != "" {
+			projection.GoogleConversationID = wrapped.Message.GetConversationID()
+		}
 		if conversation != nil {
 			projection = projectRcsMessage(wrapped, conversation)
 		}
@@ -737,10 +778,14 @@ func (link *Link) FetchRcsGap(googleConversationID, pageToken string) string {
 // gapConversationRefusalLocked names why currentSupportedRcsConversationLocked returned no conversation: a shared
 // index or runtime fence first, then a per-conversation cause. The caller holds link.mu.
 func (link *Link) gapConversationRefusalLocked(id string, generation, streamEpoch uint64) string {
+	return link.conversationRefusalLocked(id, generation, streamEpoch, true)
+}
+
+func (link *Link) conversationRefusalLocked(id string, generation, streamEpoch uint64, requireDrained bool) string {
 	switch {
 	case !link.conversationIndexComplete || link.conversationIndexGeneration != generation || link.conversationIndexStreamEpoch != streamEpoch:
 		return "index_incomplete"
-	case link.pendingConversationEvents != 0:
+	case requireDrained && link.pendingConversationEvents != 0:
 		return "pending_events"
 	}
 	conversation := link.conversationRecords[id]
