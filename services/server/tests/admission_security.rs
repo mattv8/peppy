@@ -596,6 +596,15 @@ async fn route_authority_inventory_is_complete_and_device_routes_reject_bad_bear
                 "encrypted_key_package": "", "transfer_nonce": "", "owner_proof": ""
             }),
         ),
+        (
+            Method::POST,
+            peppy_hosted_api::enrollment::routes::ENROLLMENT_PROMOTE_OWNER.to_owned(),
+            json!({
+                "key_epoch": 1,
+                "profile_fingerprint": "0".repeat(64),
+                "admission_signature": URL_SAFE_NO_PAD.encode([0_u8; 64]),
+            }),
+        ),
     ];
     for (method, path, body) in owner_mutations {
         covered.insert(route_key(method.as_str(), &path));
@@ -610,7 +619,9 @@ async fn route_authority_inventory_is_complete_and_device_routes_reject_bad_bear
             .await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
             let response = serde_json::from_str::<Value>(&response).unwrap();
-            let field = if path.starts_with("/v1/enrollment/computers") {
+            let field = if path.starts_with("/v1/enrollment/computers")
+                || path == peppy_hosted_api::enrollment::routes::ENROLLMENT_PROMOTE_OWNER
+            {
                 "error"
             } else {
                 "code"
@@ -1135,6 +1146,8 @@ fn declared_route_pairs(source: &str) -> Vec<(String, String)> {
             peppy_hosted_api::plugin_releases::ASSET_PATH
         } else if path == "RESOLVE_PATH" {
             peppy_hosted_api::plugin_releases::RESOLVE_PATH
+        } else if path.ends_with("ENROLLMENT_PROMOTE_OWNER") {
+            peppy_hosted_api::enrollment::routes::ENROLLMENT_PROMOTE_OWNER
         } else {
             panic!("classify new route constant: {path}");
         };
