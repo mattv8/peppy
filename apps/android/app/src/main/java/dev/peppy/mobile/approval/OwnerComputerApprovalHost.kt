@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.peppy_mobile_bindings.MobileBindingsException
 import uniffi.peppy_mobile_bindings.NativeClient
 
 internal data class OwnerComputerRequest(val origin: String, val invitationId: String, val promptDigest: String, val requestJson: String)
@@ -105,6 +106,10 @@ internal class OwnerComputerApprovalHost(
             if (response.status !in 200..299) return@serialized Result.Failed(responseFailure(response.status))
             approved = true
             Result.Approved(current)
+        } catch (_: MobileBindingsException.WrongPassphrase) {
+            Result.Failed("wrong-passphrase")
+        } catch (_: MobileBindingsException.KeysUnavailable) {
+            Result.Failed("lock-required")
         } catch (_: Exception) {
             Result.Failed("enrollment")
         } finally {

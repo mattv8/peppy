@@ -90,6 +90,32 @@ class GatewayAccountSettingsShellTest : GatewayTestBase() {
         compose.onNodeWithTag("account-app-group").fetchSemanticsNode()
     }
 
+    @Test fun promoteOwnerRowRequiresEligibleDeviceAndServerCapability() {
+        var phase by mutableIntStateOf(0)
+        compose.setContent {
+            MaterialTheme {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    key(phase) {
+                        val role = if (phase == 1) "owner" else "gateway"
+                        val self = GatewayAccountDevice(deviceId, role, phase == 2, 1)
+                        GatewayAccountSettings(
+                            onChanged = {},
+                            accountLoader = { GatewayAccountState(self, emptyList()) },
+                            ownerPromotionSupportedLoader = { phase != 4 },
+                            gatewayStatusLoader = { GatewayStatus(true, TEST_ORIGIN, true, phase != 3) },
+                        )
+                    }
+                }
+            }
+        }
+        compose.waitUntil { compose.onAllNodesWithTag("promote-owner-row").fetchSemanticsNodes().isNotEmpty() }
+        for (next in 1..4) {
+            compose.runOnIdle { phase = next }
+            compose.waitUntil { compose.onAllNodesWithTag("account-devices-row").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("promote-owner-row").assertDoesNotExist()
+        }
+    }
+
     @Test fun devicesRouteOpensItsPageBackReturnsToRootAndMakesNoRequests() {
         val requests = AtomicInteger()
         LoopbackHttpServer {
@@ -107,6 +133,7 @@ class GatewayAccountSettingsShellTest : GatewayTestBase() {
                                 onChanged = {},
                                 attachmentStorageOriginSupported = { true },
                                 accountLoader = { account },
+                                ownerPromotionSupportedLoader = { false },
                                 gatewayStatusLoader = { shellStatus(server.origin) },
                             )
                         }
@@ -251,6 +278,7 @@ class GatewayAccountSettingsShellTest : GatewayTestBase() {
                         canAddPhone = canAddPhone,
                         canConnectComputer = canConnectComputer,
                         accountLoader = { account },
+                        ownerPromotionSupportedLoader = { false },
                         gatewayStatusLoader = { shellStatus(origin) },
                         readOnlyState = readOnlyState,
                     )
@@ -271,6 +299,7 @@ class GatewayAccountSettingsShellTest : GatewayTestBase() {
                         onChanged = {},
                         attachmentStorageOriginSupported = { true },
                         accountLoader = { shellAccount() },
+                        ownerPromotionSupportedLoader = { false },
                         gatewayStatusLoader = { shellStatus(origin) },
                         attachmentStorageScopeLoader = attachmentStorageScopeLoader,
                         attachmentStorageLoader = attachmentStorageLoader,

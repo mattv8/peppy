@@ -12,16 +12,40 @@ internal sealed interface StoredSecret {
 }
 
 internal class SecureStoreUnavailable : Exception()
+internal enum class SaveSecretResult { SAVED, ALREADY_PRESENT, WRITE_FAILED }
 
 internal class VaultSecretStore(private val store: HostedSecureStore) {
+    private companion object { val lock = Any() }
+    private val failedBindings = mutableSetOf<String>()
     fun account(vaultId: String, deviceId: String): String = "vault-secret:v2:$vaultId:$deviceId"
     fun pendingAccount(origin: String): String = "vault-secret:pending:v2:$origin"
     fun pendingAccount(origin: String, accountId: String): String = "vault-secret:pending:v3:$origin:$accountId"
 
-    fun read(vaultId: String, deviceId: String): StoredSecret = readAccount(account(vaultId, deviceId))
+    fun read(vaultId: String, deviceId: String): StoredSecret = synchronized(lock) { readAccount(account(vaultId, deviceId)) }
 
     fun saveIfMissing(vaultId: String, deviceId: String, secret: CharArray): Boolean =
-        writeIfMissing(account(vaultId, deviceId), secret) { false }
+        synchronized(lock) { writeIfMissing(account(vaultId, deviceId), secret) { false } }
+
+    fun saveIfMissingChecked(vaultId: String, deviceId: String, secret: CharArray): SaveSecretResult = synchronized(lock) {
+        val key = account(vaultId, deviceId)
+        if (key in failedBindings) return@synchronized SaveSecretResult.WRITE_FAILED
+        try {
+            when (val current = readAccount(key)) {
+                is StoredSecret.Present -> {
+                    current.value.fill('\u0000')
+                    SaveSecretResult.ALREADY_PRESENT
+                }
+                StoredSecret.Missing -> {
+                    val bytes = secret.concatToString().toByteArray(Charsets.UTF_8)
+                    try { store.write(key, bytes) } finally { bytes.fill(0) }
+                    SaveSecretResult.SAVED
+                }
+            }
+        } catch (_: Exception) {
+            failedBindings.add(key)
+            SaveSecretResult.WRITE_FAILED
+        }
+    }
 
     /** Writes only into a missing binding and proves the resulting value by reading it back. */
     fun saveAndReadbackIfMissing(vaultId: String, deviceId: String, secret: CharArray): Boolean = try {

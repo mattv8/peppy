@@ -14,6 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.peppy_mobile_bindings.NativeClient
 import uniffi.peppy_mobile_bindings.NoHandle
+import uniffi.peppy_mobile_bindings.MobileBindingsException
 
 
 class OwnerComputerApprovalHostTest {
@@ -32,6 +33,7 @@ class OwnerComputerApprovalHostTest {
         var closed = 0
         var cancelThrows = false
         var viewThrows = false
+        var approvalError: Exception? = null
         var approvalStarted: CountDownLatch? = null
         var releaseApproval: CountDownLatch? = null
         private var hasFlow = false
@@ -42,6 +44,7 @@ class OwnerComputerApprovalHostTest {
         override fun consumeCreated(invitationId: String, promptDigest: String, createdJson: String) = Unit
         override fun view() = view.also { if (viewThrows) throw IllegalStateException("no flow") }
         override fun approve(invitationId: String, promptDigest: String, vaultKeyPhrase: CharArray, nativeClient: NativeClient): String {
+            approvalError?.let { throw it }
             approvalBodies += "approval"
             approvalStarted?.countDown()
             releaseApproval?.await(5, TimeUnit.SECONDS)
@@ -84,6 +87,19 @@ class OwnerComputerApprovalHostTest {
         assertEquals(OwnerComputerApprovalHost.Result.Failed("secure-store-unavailable"), host.approve(true, SecretPrompt { "phrase".toCharArray() }))
         assertTrue(client.approvalBodies.isEmpty())
         assertEquals(1, transport.posts.size)
+    }
+
+    @Test fun `approval reports wrong phrase and unavailable keys distinctly`() = runBlocking {
+        for ((error, code) in listOf(
+            MobileBindingsException.WrongPassphrase() to "wrong-passphrase",
+            MobileBindingsException.KeysUnavailable() to "lock-required",
+        )) {
+            val (host, client, transport) = host()
+            host.scan("qr")
+            client.approvalError = error
+            assertEquals(OwnerComputerApprovalHost.Result.Failed(code), host.approve(true, SecretPrompt { "phrase".toCharArray() }))
+            assertEquals(1, transport.posts.size)
+        }
     }
 
     @Test fun `prompt replacement race is cancelled`() = runBlocking {

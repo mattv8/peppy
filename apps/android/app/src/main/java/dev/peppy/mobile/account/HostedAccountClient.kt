@@ -59,18 +59,27 @@ internal interface HostedSecureStore {
 }
 
 internal class AndroidHostedSecureStore(context: Context) : HostedSecureStore {
+    private companion object { val lock = Any() }
     private val preferences = context.getSharedPreferences("peppy-hosted-secure", Context.MODE_PRIVATE)
-    override fun read(key: String): ByteArray? {
-        val sealed = preferences.getString(key, null) ?: return null
-        return KeystoreSecretBox.open(key, sealed) ?: throw HostedFailure(HostedFailure.Kind.STORAGE)
+    override fun read(key: String): ByteArray? = synchronized(lock) {
+        val sealed = preferences.getString(key, null) ?: return@synchronized null
+        KeystoreSecretBox.open(key, sealed) ?: throw HostedFailure(HostedFailure.Kind.STORAGE)
     }
-    override fun write(key: String, value: ByteArray) {
-        if (!preferences.edit().putString(key, KeystoreSecretBox.seal(key, value)).commit()) {
-            throw HostedFailure(HostedFailure.Kind.STORAGE)
-        }
+    override fun write(key: String, value: ByteArray) = synchronized(lock) {
+        commitSecurePreference(preferences, key, KeystoreSecretBox.seal(key, value))
     }
-    override fun remove(key: String) {
+    override fun remove(key: String) = synchronized(lock) {
         if (!preferences.edit().remove(key).commit()) throw HostedFailure(HostedFailure.Kind.STORAGE)
+    }
+}
+
+internal fun commitSecurePreference(preferences: android.content.SharedPreferences, key: String, sealed: String) = synchronized(preferences) {
+    val previous = preferences.getString(key, null)
+    if (!preferences.edit().putString(key, sealed).commit()) {
+        val restore = preferences.edit()
+        if (previous == null) restore.remove(key) else restore.putString(key, previous)
+        restore.apply()
+        throw HostedFailure(HostedFailure.Kind.STORAGE)
     }
 }
 

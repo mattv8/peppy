@@ -1,6 +1,13 @@
 package dev.peppy.mobile.gateway
 
 import android.content.Context
+import dev.peppy.mobile.account.AndroidHostedSecureStore
+import dev.peppy.mobile.account.HostedAccountClient
+import dev.peppy.mobile.approval.ownerPhoneRequest
+import dev.peppy.mobile.security.strictUInt
+import dev.peppy.mobile.security.VaultSecretStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import dev.peppy.mobile.attachments.AttachmentStorageCleanup
 import dev.peppy.mobile.attachments.AttachmentStorageLoad
 import dev.peppy.mobile.attachments.AttachmentStorageSnapshot
@@ -78,13 +85,52 @@ internal object GatewayAccountHost {
     }
     fun load(context: Context): GatewayAccountState? {
         val credential = NativeGateway.accountCredential(context) ?: return null
-        val result = try { GatewayHttp(credential.origin, credential.bearerToken).get("/v1/devices") } catch (_: Exception) { return null }
+        val http = GatewayHttp(credential.origin, credential.bearerToken)
+        val result = try { http.get("/v1/devices") } catch (_: Exception) { return null }
         if (!result.ok) return null
         return try {
             val list = JSONObject(result.body ?: return null).getJSONArray("devices").devices()
             val self = list.firstOrNull { it.id == credential.deviceId } ?: return null
             GatewayAccountState(self, list)
         } catch (_: Exception) { null }
+    }
+
+    fun loadOwnerPromotionSupported(context: Context): Boolean {
+        val credential = NativeGateway.accountCredential(context) ?: return false
+        return try {
+            val result = GatewayHttp(credential.origin, credential.bearerToken).get("/v1/vault")
+            result.ok && JSONObject(result.body ?: "{}").optBoolean("owner_promotion", false) &&
+                NativeGateway.currentAccountCredential(context, credential) != null
+        } catch (_: Exception) { false }
+    }
+
+    /** Captures and verifies fresh vault material and credentials off the main thread. */
+    suspend fun createOwnerPromotionHost(context: Context, accountSession: String?): OwnerPromotionHost? = withContext(Dispatchers.IO) {
+        val saved = NativeGateway.ownerEnrollmentMaterial(context) ?: return@withContext null
+        val credential = NativeGateway.accountCredential(context) ?: return@withContext null
+        if (credential.origin != saved.origin || credential.vaultId != saved.vaultId || credential.deviceId != saved.deviceId) return@withContext null
+        val response = try { GatewayHttp(credential.origin, credential.bearerToken).get("/v1/vault") } catch (_: Exception) { return@withContext null }
+        if (!response.ok) return@withContext null
+        val material = try {
+            val vault = JSONObject(response.body ?: return@withContext null)
+            val profile = vault.getJSONObject("public_key_profile")
+            val epoch = vault.strictUInt("key_epoch") ?: return@withContext null
+            if (vault.getString("vault_id") != credential.vaultId || vault.getString("device_id") != credential.deviceId ||
+                profile.getString("vault_id") != credential.vaultId || profile.strictUInt("key_epoch") != epoch) return@withContext null
+            val header = String(java.util.Base64.getMimeDecoder().decode(vault.getString("encrypted_vault_check_header")), Charsets.UTF_8)
+            JSONObject(header)
+            OwnerEnrollmentMaterial(saved.origin, saved.vaultId, saved.deviceId, profile.toString(), header, saved.retentionProtocolHeader)
+        } catch (_: Exception) { return@withContext null }
+        OwnerPromotionHost(
+            NativeOwnerPromotionClient(material, credential.bearerToken),
+            OwnerPromotionTransport { body, session ->
+                val current = NativeGateway.currentAccountCredential(context, credential) ?: return@OwnerPromotionTransport null
+                ownerPhoneRequest(current, "POST", "/v1/enrollment/promote-owner", body, session, material.retentionProtocolHeader)
+                    ?.let { HttpResult(it.status, it.body) }
+            },
+            VaultSecretStore(AndroidHostedSecureStore(context)), material.vaultId, material.deviceId,
+            { NativeGateway.open(context) }, material.origin == HostedAccountClient.ORIGIN, accountSession,
+        )
     }
 
     fun revoke(context: Context, target: String): Boolean {
