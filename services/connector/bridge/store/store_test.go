@@ -573,6 +573,41 @@ func TestInFlightSendsAfterReopen(t *testing.T) {
 	}
 }
 
+// quarantinedEvent is a legacy event row moved out of the pending queue during schema migration.
+type quarantinedEvent struct {
+	Seq       uint64
+	Network   string
+	AccountID string
+	Body      []byte
+	Reason    string
+}
+
+// quarantinedEvents returns all quarantined legacy event rows in sequence order.
+func quarantinedEvents(t *testing.T, db HostDB) []quarantinedEvent {
+	t.Helper()
+	h, ok := db.(*hostDB)
+	if !ok {
+		t.Fatal("quarantine inspection requires the SQLite host store")
+	}
+	rows, err := h.h.db.Query(`SELECT seq, network, account_id, body, reason FROM events_quarantine ORDER BY seq`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var events []quarantinedEvent
+	for rows.Next() {
+		var event quarantinedEvent
+		if err := rows.Scan(&event.Seq, &event.Network, &event.AccountID, &event.Body, &event.Reason); err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
 func eventFor(network, accountID string) protocol.Event {
 	ev := testEvent("x")
 	ev.Network = network
@@ -810,10 +845,7 @@ func TestHostDBQuarantinesInvalidLegacyEvents(t *testing.T) {
 	}
 	checkQuarantine := func(want int) {
 		t.Helper()
-		rows, err := QuarantinedEvents(ctx, h)
-		if err != nil {
-			t.Fatal(err)
-		}
+		rows := quarantinedEvents(t, h)
 		count := 0
 		for _, row := range rows {
 			seq := int(row.Seq)
