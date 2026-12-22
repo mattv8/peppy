@@ -28,6 +28,45 @@ mod diagnostics_tests {
         ));
     }
 
+    #[test]
+    fn owner_promotion_is_forwarded_on_app_host() {
+        assert!(is_app_enrollment_path(
+            peppy_hosted_api::enrollment::routes::ENROLLMENT_PROMOTE_OWNER
+        ));
+    }
+
+    #[tokio::test]
+    async fn owner_promotion_preserves_credentials_on_app_host() {
+        let config = WebClientConfig::new(
+            "app.example.com".into(),
+            std::env::temp_dir(),
+            Url::parse("https://api.example.com").unwrap(),
+        )
+        .unwrap();
+        let inner = Router::new().route(
+            peppy_hosted_api::enrollment::routes::ENROLLMENT_PROMOTE_OWNER,
+            axum::routing::post(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer device-token");
+                assert_eq!(headers[header::COOKIE], "session=account");
+                StatusCode::NO_CONTENT
+            }),
+        );
+        let response = wrap(inner, config)
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(peppy_hosted_api::enrollment::routes::ENROLLMENT_PROMOTE_OWNER)
+                    .header(header::HOST, "app.example.com")
+                    .header(header::AUTHORIZATION, "Bearer device-token")
+                    .header(header::COOKIE, "session=account")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
     #[tokio::test]
     async fn diagnostics_grant_reaches_api_router_on_app_host() {
         let config = WebClientConfig::new(
@@ -570,7 +609,8 @@ fn is_api_path(path: &str) -> bool {
 
 /// Exact app-host paths forwarded to the API router. Each is matched by path
 /// only; the query is ignored and no prefix or sub-path is forwarded.
-const APP_ENROLLMENT_PATHS: [&str; 7] = [
+const APP_ENROLLMENT_PATHS: [&str; 8] = [
+    peppy_hosted_api::enrollment::routes::ENROLLMENT_PROMOTE_OWNER,
     peppy_hosted_api::diagnostics::GRANT_ROUTE,
     "/hosted/v1/enrollment/config",
     "/hosted/v1/web/app-session",

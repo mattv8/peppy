@@ -666,6 +666,7 @@ fn route_method(operation: EnrollmentOperation) -> Method {
         | EnrollmentOperation::CreateComputerEnrollment
         | EnrollmentOperation::ReadComputerEnrollment
         | EnrollmentOperation::ApproveComputerEnrollment
+        | EnrollmentOperation::PromoteOwner
         | EnrollmentOperation::ConfirmComputerEnrollment => Method::POST,
         EnrollmentOperation::CancelComputerEnrollment => Method::DELETE,
     }

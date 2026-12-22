@@ -171,6 +171,7 @@ pub enum EnrollmentOperation {
     ApproveComputerEnrollment,
     ConfirmComputerEnrollment,
     CancelComputerEnrollment,
+    PromoteOwner,
 }
 
 #[derive(Clone, Debug)]
@@ -908,7 +909,7 @@ fn build_router_with_live_backend(
         instance_events: tokio::sync::broadcast::channel(64).0,
         event_stream_slots: Arc::new(tokio::sync::Semaphore::new(32)),
         event_stream_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        policy,
+        policy: policy.clone(),
         push_config: push_config_response,
         row_security,
         rls_enforced,
@@ -966,6 +967,24 @@ fn build_router_with_live_backend(
         .transpose()?;
     let router = match manual_state {
         Some(state) => router.merge(crate::enrollment::manual::router(state)),
+        None => router,
+    };
+    let promotion_state = invitation_origin
+        .as_ref()
+        .map(|origin| {
+            crate::enrollment::promote::PromotionRouterState::new(
+                db.clone(),
+                policy.clone(),
+                enrollment_authorization.clone(),
+                row_security,
+                rls_enforced,
+                origin.clone(),
+                trusted_proxy_cidrs.clone(),
+            )
+        })
+        .transpose()?;
+    let router = match promotion_state {
+        Some(state) => router.merge(crate::enrollment::promote::router(state)),
         None => router,
     };
     let invitation_state = invitation_origin
