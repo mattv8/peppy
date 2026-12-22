@@ -233,10 +233,73 @@ fn rename_dir_noreplace(parent: &Dir, from: &str, to: &str) -> BridgeResult<()> 
     };
     #[cfg(windows)]
     let result = {
-        if parent.symlink_metadata(to).is_ok() {
-            return Err(discard_ownership_error());
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::os::windows::io::AsRawHandle;
+
+        const FILE_NAME_NORMALIZED: u32 = 0;
+        const MOVEFILE_NO_REPLACE: u32 = 0;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFinalPathNameByHandleW(
+                handle: *mut std::ffi::c_void,
+                path: *mut u16,
+                length: u32,
+                flags: u32,
+            ) -> u32;
+            fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
         }
-        parent.rename(from, parent, to)
+
+        for name in [from, to] {
+            let mut components = std::path::Path::new(name).components();
+            if name.contains('\0')
+                || !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                || components.next().is_some()
+            {
+                return Err(BridgeError::host_state());
+            }
+        }
+        (|| -> std::io::Result<()> {
+            let handle = parent.as_raw_handle();
+            let mut buffer = vec![0u16; 256];
+            let path = loop {
+                // SAFETY: the borrowed directory handle and writable buffer remain valid.
+                let length = unsafe {
+                    GetFinalPathNameByHandleW(
+                        handle,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as u32,
+                        FILE_NAME_NORMALIZED,
+                    )
+                };
+                if length == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if length as usize >= buffer.len() {
+                    buffer.resize(length as usize + 1, 0);
+                    continue;
+                }
+                break std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                    &buffer[..length as usize],
+                ));
+            };
+            let from: Vec<u16> = path
+                .join(from)
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let to: Vec<u16> = path
+                .join(to)
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            // SAFETY: both paths are NUL-terminated and live for the duration of the call.
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_NO_REPLACE) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })()
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let result: std::io::Result<()> = {
@@ -250,9 +313,7 @@ fn rename_dir_noreplace(parent: &Dir, from: &str, to: &str) -> BridgeResult<()> 
                 | std::io::ErrorKind::DirectoryNotEmpty
                 | std::io::ErrorKind::IsADirectory
                 | std::io::ErrorKind::NotADirectory
-        ) || (cfg!(windows)
-            && error.kind() == std::io::ErrorKind::PermissionDenied
-            && parent.symlink_metadata(to).is_ok())
+        ) || (cfg!(windows) && matches!(error.raw_os_error(), Some(80 | 183)))
         {
             discard_ownership_error()
         } else {
@@ -1819,6 +1880,25 @@ mod tests {
             .as_ref()
             .unwrap()
             .clone()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_rejects_non_component_names() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        for (from, to) in [
+            ("", "target"),
+            ("../source", "target"),
+            ("source\\child", "target"),
+            ("source\0suffix", "target"),
+            ("source", "../target"),
+        ] {
+            assert_eq!(
+                rename_dir_noreplace(&parent, from, to).unwrap_err().code,
+                "host-state"
+            );
+        }
     }
 
     #[test]
