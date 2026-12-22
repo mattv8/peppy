@@ -817,6 +817,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_owner_phone_should_rotate(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_prepare_owner_promotion_request(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_verify_owner_promotion_response(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_begin_rcs_group_create(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target(
@@ -2366,6 +2370,10 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_peppy_mobile_bindings_fn_func_owner_phone_should_rotate(`stage`: RustBuffer.ByValue,`expiresInSeconds`: Int,`active`: RustBuffer.ByValue,`requested`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_peppy_mobile_bindings_fn_func_prepare_owner_promotion_request(`origin`: RustBuffer.ByValue,`vaultId`: RustBuffer.ByValue,`deviceId`: RustBuffer.ByValue,`profileJson`: RustBuffer.ByValue,`headerJson`: RustBuffer.ByValue,`deviceToken`: RustBuffer.ByValue,`vaultKeyPhrase`: RustBuffer.ByValue,`nativeClient`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_func_verify_owner_promotion_response(`responseJson`: RustBuffer.ByValue,`vaultId`: RustBuffer.ByValue,`deviceId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_begin_rcs_group_create(`client`: Long,`conversationId`: RustBuffer.ByValue,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_classify_rcs_target(`client`: Long,`conversationId`: RustBuffer.ByValue,`recipient`: RustBuffer.ByValue,`snapshotJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
@@ -2689,6 +2697,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_owner_phone_should_rotate() and 0xFFFF) != 31562) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_prepare_owner_promotion_request() and 0xFFFF) != 6574) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_verify_owner_promotion_response() and 0xFFFF) != 2303) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_begin_rcs_group_create() and 0xFFFF) != 42458) {
@@ -16147,6 +16161,44 @@ public object FfiConverterTypeNativeOwnerPhoneStatus: FfiConverterRustBuffer<Nat
 
 
 
+data class NativeOwnerPromotionResult (
+    var `role`: kotlin.String
+    , 
+    var `alreadyOwner`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeOwnerPromotionResult: FfiConverterRustBuffer<NativeOwnerPromotionResult> {
+    override fun read(buf: ByteBuffer): NativeOwnerPromotionResult {
+        return NativeOwnerPromotionResult(
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeOwnerPromotionResult) = (
+            FfiConverterString.allocationSize(value.`role`) +
+            FfiConverterBoolean.allocationSize(value.`alreadyOwner`)
+    )
+
+    override fun write(value: NativeOwnerPromotionResult, buf: ByteBuffer) {
+            FfiConverterString.write(value.`role`, buf)
+            FfiConverterBoolean.write(value.`alreadyOwner`, buf)
+    }
+}
+
+
+
 data class NativePendingAttachmentRetentionOperation (
     var `operation`: NativeAttachmentUseOperationKind
     , 
@@ -26451,6 +26503,39 @@ public object FfiConverterSequenceTypeNativeRcsBootstrapResolution: FfiConverter
         FfiConverterUInt.lower(`expiresInSeconds`),
         FfiConverterTypeNativeEnrollmentMethod.lower(`active`),
         FfiConverterTypeNativeEnrollmentMethod.lower(`requested`),_status)
+}
+    )
+    }
+    
+
+    @Throws(MobileBindingsException::class) fun `prepareOwnerPromotionRequest`(`origin`: kotlin.String, `vaultId`: kotlin.String, `deviceId`: kotlin.String, `profileJson`: kotlin.String, `headerJson`: kotlin.String, `deviceToken`: kotlin.String, `vaultKeyPhrase`: kotlin.String, `nativeClient`: NativeClient): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_prepare_owner_promotion_request(
+    
+        
+        FfiConverterString.lower(`origin`),
+        FfiConverterString.lower(`vaultId`),
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterString.lower(`profileJson`),
+        FfiConverterString.lower(`headerJson`),
+        FfiConverterString.lower(`deviceToken`),
+        FfiConverterString.lower(`vaultKeyPhrase`),
+        FfiConverterTypeNativeClient.lower(`nativeClient`),_status)
+}
+    )
+    }
+    
+
+    @Throws(MobileBindingsException::class) fun `verifyOwnerPromotionResponse`(`responseJson`: kotlin.String, `vaultId`: kotlin.String, `deviceId`: kotlin.String): NativeOwnerPromotionResult {
+            return FfiConverterTypeNativeOwnerPromotionResult.lift(
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_verify_owner_promotion_response(
+    
+        
+        FfiConverterString.lower(`responseJson`),
+        FfiConverterString.lower(`vaultId`),
+        FfiConverterString.lower(`deviceId`),_status)
 }
     )
     }

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 mod owner_computer;
 mod owner_phone;
+mod promote;
 
 #[derive(uniffi::Object)]
 pub struct NativeEnrollmentClient {

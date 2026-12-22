@@ -181,16 +181,26 @@ impl NativeEnrollmentClient {
             return Err(MobileBindingsError::InvalidRequest);
         }
         let mut client = self.inner.lock().map_err(|_| MobileBindingsError::Crypto)?;
-        if !client
-            .owner_passphrase_matches(&vault_key_phrase)
-            .map_err(super::enrollment_error)?
-        {
-            return Err(MobileBindingsError::InvalidRequest);
-        }
         crate::with_client(&native_client.client, |core| {
             client
-                .approve_computer_enrollment_with_client(codes_match, core)
-                .map_err(|_| peppy_client_core::Error::Crypto)
+                .approve_computer_enrollment_with_verified_passphrase(
+                    codes_match,
+                    &vault_key_phrase,
+                    core,
+                )
+                .map_err(|error| {
+                    use peppy_client_core::Error;
+                    use peppy_hosted_client::newenrollment::ComputerApprovalError;
+                    match error {
+                        ComputerApprovalError::InvalidRequest => {
+                            Error::InvalidRequest("invalid computer approval")
+                        }
+                        ComputerApprovalError::InvalidProfile => Error::InvalidProfile,
+                        ComputerApprovalError::WrongPassphrase => Error::WrongPassphrase,
+                        ComputerApprovalError::KeysUnavailable => Error::KeysUnavailable,
+                        ComputerApprovalError::Crypto => Error::Crypto,
+                    }
+                })
         })
     }
 }
@@ -343,10 +353,11 @@ mod tests {
         let vault_id: peppy_crypto::KeyProfile =
             serde_json::from_str(&material.profile_json).unwrap();
         let path = std::env::temp_dir().join(format!("peppy-owner-computer-{}.db", Uuid::new_v4()));
+        let device_id = Uuid::new_v4().to_string();
         let native = open_native_client(NativeOpenConfig {
             database_path: path.to_string_lossy().into_owned(),
             vault_id: vault_id.vault_id.to_string(),
-            device_id: Uuid::new_v4().to_string(),
+            device_id: device_id.clone(),
             database_key: vec![9; 32],
         })
         .unwrap();
@@ -361,31 +372,33 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(
-            owner
-                .approve_owner_computer_request(
-                    request.invitation_id.clone(),
-                    request.prompt_digest.clone(),
-                    true,
-                    "wrong phrase".into(),
-                    native.clone(),
-                )
-                .is_err()
-        );
-        assert!(
-            owner
-                .approve_owner_computer_request(
-                    request.invitation_id.clone(),
-                    request.prompt_digest.clone(),
-                    true,
-                    PHRASE.into(),
-                    native.clone(),
-                )
-                .is_err()
-        );
         native
             .unlock(material.profile_json, material.header_json, PHRASE.into())
             .unwrap();
+        let cache = native
+            .export_native_key_cache_for_native_storage(1)
+            .unwrap();
+        native.dispose().unwrap();
+        let native = open_native_client(NativeOpenConfig {
+            database_path: path.to_string_lossy().into_owned(),
+            vault_id: vault_id.vault_id.to_string(),
+            device_id,
+            database_key: vec![9; 32],
+        })
+        .unwrap();
+        native
+            .import_native_key_cache_from_native_storage(cache)
+            .unwrap();
+        assert!(matches!(
+            owner.approve_owner_computer_request(
+                request.invitation_id.clone(),
+                request.prompt_digest.clone(),
+                true,
+                "wrong phrase".into(),
+                native.clone()
+            ),
+            Err(MobileBindingsError::WrongPassphrase)
+        ));
         let first_approval = owner
             .approve_owner_computer_request(
                 request.invitation_id.clone(),
@@ -409,6 +422,109 @@ mod tests {
             )
             .unwrap();
         assert_eq!(retry, first_approval);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn owner_computer_rejects_stale_profile() {
+        let (owner, material, owner_device_id) = owner();
+        owner
+            .configure_owner_computer_device(owner_device_id.to_string())
+            .unwrap();
+        let request = owner.owner_computer_create_request(claimant_qr()).unwrap();
+        owner
+            .consume_owner_computer_created(
+                request.invitation_id.clone(),
+                request.prompt_digest.clone(),
+                created(),
+            )
+            .unwrap();
+        let old: peppy_crypto::KeyProfile = serde_json::from_str(&material.profile_json).unwrap();
+        let newer = peppy_crypto::KeyProfile::new(old.vault_id, old.key_epoch + 1).unwrap();
+        let root = peppy_crypto::derive_root_key(PHRASE, &newer).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, newer.clone()).unwrap();
+        let path = std::env::temp_dir().join(format!("peppy-owner-stale-{}.db", Uuid::new_v4()));
+        let native = open_native_client(NativeOpenConfig {
+            database_path: path.to_string_lossy().into_owned(),
+            vault_id: old.vault_id.to_string(),
+            device_id: owner_device_id.to_string(),
+            database_key: vec![9; 32],
+        })
+        .unwrap();
+        native
+            .unlock(
+                serde_json::to_string(&newer).unwrap(),
+                serde_json::to_string(&header).unwrap(),
+                PHRASE.into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            owner.approve_owner_computer_request(
+                request.invitation_id,
+                request.prompt_digest,
+                true,
+                PHRASE.into(),
+                native.clone()
+            ),
+            Err(MobileBindingsError::InvalidProfile)
+        ));
+        native.dispose().unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn owner_computer_rejects_advanced_anchor_after_cache_only_reopen() {
+        let (owner, material, owner_device_id) = owner();
+        owner
+            .configure_owner_computer_device(owner_device_id.to_string())
+            .unwrap();
+        let request = owner.owner_computer_create_request(claimant_qr()).unwrap();
+        owner
+            .consume_owner_computer_created(
+                request.invitation_id.clone(),
+                request.prompt_digest.clone(),
+                created(),
+            )
+            .unwrap();
+        let old: peppy_crypto::KeyProfile = serde_json::from_str(&material.profile_json).unwrap();
+        let newer = peppy_crypto::KeyProfile::new(old.vault_id, old.key_epoch + 1).unwrap();
+        let path = std::env::temp_dir().join(format!("peppy-anchor-{}.db", Uuid::new_v4()));
+        let open = || {
+            open_native_client(NativeOpenConfig {
+                database_path: path.to_string_lossy().into_owned(),
+                vault_id: old.vault_id.to_string(),
+                device_id: owner_device_id.to_string(),
+                database_key: vec![9; 32],
+            })
+            .unwrap()
+        };
+        let native = open();
+        native
+            .unlock(material.profile_json, material.header_json, PHRASE.into())
+            .unwrap();
+        let cache = native
+            .export_native_key_cache_for_native_storage(old.key_epoch)
+            .unwrap();
+        native.dispose().unwrap();
+        let native = open();
+        native
+            .import_native_key_cache_from_native_storage(cache)
+            .unwrap();
+        crate::with_client(&native.client, |core| {
+            core.set_epoch_anchor(newer.key_epoch, &newer.fingerprint().unwrap())
+        })
+        .unwrap();
+        assert!(matches!(
+            owner.approve_owner_computer_request(
+                request.invitation_id,
+                request.prompt_digest,
+                true,
+                PHRASE.into(),
+                native.clone()
+            ),
+            Err(MobileBindingsError::InvalidProfile)
+        ));
+        native.dispose().unwrap();
         let _ = std::fs::remove_file(path);
     }
 
