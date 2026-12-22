@@ -231,6 +231,34 @@ describe("createHarness", () => {
     });
   });
 
+  it.each([
+    ["a catch that throws", `class Sub extends Promise { catch() { throw new Error("nope"); } }`, `Sub.reject(new Error("boom"))`],
+    ["a deleted catch", `class Sub extends Promise {} Sub.prototype.catch = undefined;`, `Sub.reject(new Error("boom"))`],
+    ["a catch accessor that throws", `class Sub extends Promise {} Object.defineProperty(Sub.prototype, "catch", { get() { throw new Error("nope"); } });`, `Sub.reject(new Error("boom"))`],
+  ])("contains a rejected promise subclass with %s without an unhandledRejection", async (_name, declarations, value) => {
+    const source = `${declarations}
+      peppy.register({ views: { inbox: { render() { return ${value}; }, action() { return { kind: "none" }; } } } });`;
+    await expectNoUnhandledRejection(() => {
+      expectCode(() => harnessFor(source).render({ kind: "view", id: "inbox" }), "invalid_return");
+    });
+  });
+
+  it("never calls a plain thenable's catch or then", () => {
+    const touched: string[] = [];
+    const source = `peppy.register({ views: { inbox: {
+      render() {
+        return {
+          then: function () { peppy.storage.set("then", 1); },
+          catch: function () { peppy.storage.set("catch", 1); }
+        };
+      },
+      action() { return { kind: "none" }; }
+    } } });`;
+    const harness = harnessFor(source, { host: (_method, args) => { touched.push((args as { key: string }).key); return {}; } });
+    expectCode(() => harness.render({ kind: "view", id: "inbox" }), "invalid_return");
+    expect(touched).toEqual([]);
+  });
+
   it("stops a handler that runs past the time limit", () => {
     const source = `peppy.register({ views: { inbox: { render() { while (true) {} }, action() { return { kind: "none" }; } } } });`;
     try {
