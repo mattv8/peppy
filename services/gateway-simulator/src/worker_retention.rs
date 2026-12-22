@@ -1,6 +1,6 @@
 //! Attachment-retention negotiation with the hosted gateway. Shared by the MCP runtime and the
 //! connector worker, which both run it at the start of each sync pass.
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use peppy_client_core::{
     AttachmentUseKind, AttachmentUseOperationKind, AttachmentUseResponse, AttachmentUseState,
@@ -53,11 +53,9 @@ pub struct WorkerCapabilityState {
     pub retention: RetentionNegotiationState,
     /// The compaction probe completed; 403–405 also count, so this does not imply acceptance.
     pub compaction_declared: bool,
-    /// When the `Unsupported` verdict was first observed; `None` in every other state. Bounds a
-    /// cached legacy verdict so it cannot outlive the server build it was observed against: once
-    /// it is older than `UNSUPPORTED_REPROBE_TTL` the next pass downgrades back to `Pending` and
-    /// re-probes the endpoint, healing a transient 404/405 seen during a deploy window.
-    pub unsupported_probed_at: Option<SystemTime>,
+    /// Monotonic deadline for re-probing an unsupported verdict. A missing deadline immediately
+    /// re-probes rather than latching a manually constructed unsupported state forever.
+    unsupported_reprobe_at: Option<Instant>,
 }
 
 async fn blocking_core<T: Send + 'static>(
@@ -91,14 +89,12 @@ pub async fn negotiate_if_needed(
     state: &mut WorkerCapabilityState,
 ) -> Result<bool, RetentionError> {
     if state.retention == RetentionNegotiationState::Unsupported
-        && state.unsupported_probed_at.is_some_and(|probed| {
-            probed
-                .elapsed()
-                .is_ok_and(|elapsed| elapsed > UNSUPPORTED_REPROBE_TTL)
-        })
+        && state
+            .unsupported_reprobe_at
+            .is_none_or(|deadline| Instant::now() >= deadline)
     {
         state.retention = RetentionNegotiationState::Pending;
-        state.unsupported_probed_at = None;
+        state.unsupported_reprobe_at = None;
     }
     match state.retention {
         RetentionNegotiationState::Pending => {
@@ -123,7 +119,7 @@ pub async fn negotiate_if_needed(
             ) {
                 blocking_core(client, |c| c.configure_attachment_retention_protocol(false)).await?;
                 state.retention = RetentionNegotiationState::Unsupported;
-                state.unsupported_probed_at = Some(SystemTime::now());
+                state.unsupported_reprobe_at = Some(Instant::now() + UNSUPPORTED_REPROBE_TTL);
             } else if response.status().is_success() {
                 blocking_core(client, |c| c.configure_attachment_retention_protocol(true)).await?;
                 if !reconcile(transport, client, credential).await? {
@@ -143,7 +139,7 @@ pub async fn negotiate_if_needed(
             }
         }
         RetentionNegotiationState::Unsupported => {
-            // Expired verdicts reset above; a backward clock jump preserves the cached verdict.
+            // Unexpired verdicts remain cached until the monotonic deadline.
         }
     }
 
@@ -544,7 +540,7 @@ mod tests {
             let mut cap = WorkerCapabilityState {
                 retention: RetentionNegotiationState::Unsupported,
                 compaction_declared: false,
-                unsupported_probed_at: None,
+                unsupported_reprobe_at: Some(Instant::now() + UNSUPPORTED_REPROBE_TTL),
             };
             for _ in 0..2 {
                 assert!(
@@ -571,7 +567,7 @@ mod tests {
             let mut cap = WorkerCapabilityState {
                 retention: RetentionNegotiationState::Unsupported,
                 compaction_declared: false,
-                unsupported_probed_at: None,
+                unsupported_reprobe_at: Some(Instant::now() + UNSUPPORTED_REPROBE_TTL),
             };
             assert!(matches!(
                 negotiate_if_needed(&legacy_transport, &client, "token", &mut cap).await,
@@ -630,16 +626,17 @@ mod tests {
             let client = open_test_client(temp.path());
             let mut cap = WorkerCapabilityState::default();
 
-            // 1. Probe against the old server: 404/405 latches `Unsupported` with a timestamp.
+            // 1. Probe against the old server: 404/405 latches `Unsupported` with a deadline.
             assert!(
                 !negotiate_if_needed(&transport, &client, "token", &mut cap)
                     .await
                     .unwrap()
             );
             assert_eq!(cap.retention, RetentionNegotiationState::Unsupported);
-            let probed_at = cap
-                .unsupported_probed_at
-                .expect("latched verdict is timestamped");
+            let deadline = cap
+                .unsupported_reprobe_at
+                .expect("latched verdict has a deadline");
+            assert!(deadline > Instant::now());
             assert_eq!(fake.lock().unwrap().retention_readiness, vec![false]);
             assert_eq!(fake.lock().unwrap().compaction_calls, 1);
 
@@ -656,34 +653,33 @@ mod tests {
             assert_eq!(fake.lock().unwrap().retention_readiness, vec![false]);
             assert_eq!(fake.lock().unwrap().compaction_calls, 1);
 
-            // A backward clock jump preserves the verdict without re-probing.
-            cap.unsupported_probed_at = Some(SystemTime::now() + Duration::from_secs(60 * 60));
-            assert!(
-                !negotiate_if_needed(&transport, &client, "token", &mut cap)
-                    .await
-                    .unwrap()
-            );
-            assert_eq!(cap.retention, RetentionNegotiationState::Unsupported);
-            assert_eq!(fake.lock().unwrap().retention_readiness, vec![false]);
-
             // 3. The first pass after expiry re-probes the upgraded server.
-            cap.unsupported_probed_at = Some(
-                probed_at
-                    .checked_sub(UNSUPPORTED_REPROBE_TTL + Duration::from_secs(1))
-                    .expect("probed_at is recent; subtracting ~1h is representable"),
-            );
+            cap.unsupported_reprobe_at = Some(Instant::now());
             assert!(
                 negotiate_if_needed(&transport, &client, "token", &mut cap)
                     .await
                     .unwrap()
             );
             assert_eq!(cap.retention, RetentionNegotiationState::Ready);
-            assert!(cap.unsupported_probed_at.is_none());
+            assert!(cap.unsupported_reprobe_at.is_none());
             assert_eq!(
                 fake.lock().unwrap().retention_readiness,
                 vec![false, false, true]
             );
             assert_eq!(fake.lock().unwrap().compaction_calls, 1);
+
+            // A manually constructed unsupported state without a deadline must not latch forever.
+            let mut missing_deadline = WorkerCapabilityState {
+                retention: RetentionNegotiationState::Unsupported,
+                compaction_declared: true,
+                unsupported_reprobe_at: None,
+            };
+            assert!(
+                negotiate_if_needed(&transport, &client, "token", &mut missing_deadline)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(missing_deadline.retention, RetentionNegotiationState::Ready);
 
             // 4. Control: a fresh cache against the upgraded server adopts on the first pass,
             //    proving the stale cached verdict was the only thing blocking adoption.

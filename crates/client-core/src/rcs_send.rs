@@ -127,6 +127,12 @@ pub(crate) fn record_carrier_only_proof(
             serde_json::to_string(&stored).map_err(|_| Error::Database)?
         ],
     )?;
+    if conversation_id != proof.conversation_id {
+        conn.execute(
+            "DELETE FROM metadata WHERE k=?",
+            [proof_key(proof.conversation_id)],
+        )?;
+    }
     Ok(())
 }
 
@@ -502,10 +508,18 @@ pub(crate) fn invalidate_carrier_only_proof(
     conn: &Connection,
     conversation_id: ConversationId,
 ) -> Result<(), Error> {
-    let conversation_id = crate::conversation_merge::survivor_or_self(conn, conversation_id)?;
+    let survivor = crate::conversation_merge::survivor_or_self(conn, conversation_id)?;
     conn.execute(
-        "DELETE FROM metadata WHERE k=?",
-        [proof_key(conversation_id)],
+        "DELETE FROM metadata
+         WHERE k = ?1 OR k = ?2 OR k IN (
+             SELECT ?3 || source_id FROM conversation_merges WHERE target_id = ?4
+         )",
+        params![
+            proof_key(conversation_id),
+            proof_key(survivor),
+            CARRIER_ONLY_PROOF_PREFIX,
+            survivor.to_string(),
+        ],
     )?;
     Ok(())
 }

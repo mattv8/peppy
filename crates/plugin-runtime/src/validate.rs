@@ -20,9 +20,9 @@ pub fn validate_action_result(result: &ActionResult) -> Result<(), String> {
         ActionResult::None {} => Ok(()),
         ActionResult::Render { tree } => validate_tree(tree),
         ActionResult::Insert { text } | ActionResult::Copy { text } => {
-            body_within_chars(text, MAX_TEXT_CHARS, "text")
+            validate_insert_or_copy_text(text)
         }
-        ActionResult::Notice { text, .. } => notice_within_chars(text),
+        ActionResult::Notice { text, .. } => validate_notice_text(text),
         ActionResult::Attach {
             name, bytes_base64, ..
         } => {
@@ -41,7 +41,7 @@ pub fn validate_action_result(result: &ActionResult) -> Result<(), String> {
 /// Notice text: 1 to `MAX_NOTICE_CHARS` characters with no control characters. Mirrors the
 /// `notice` rule in `packages/plugin-sdk/src/validate.ts`, which sets `min: 1` (no `lineBreaks`),
 /// so tab and newline are rejected here along with every other control character.
-fn notice_within_chars(text: &str) -> Result<(), String> {
+fn validate_notice_text(text: &str) -> Result<(), String> {
     let count = text.chars().count();
     if !(MIN_NOTICE_CHARS..=MAX_NOTICE_CHARS).contains(&count) {
         return Err(format!(
@@ -54,19 +54,19 @@ fn notice_within_chars(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `insert`/`copy` text: at most `limit` characters, with no control characters other than tab
+/// `insert`/`copy` text: at most `MAX_TEXT_CHARS` characters, with no control characters other than tab
 /// and newline. Mirrors the `lineBreaks: true` rule in `packages/plugin-sdk/src/validate.ts`.
-fn body_within_chars(text: &str, limit: usize, label: &str) -> Result<(), String> {
-    if text.chars().count() > limit {
-        return Err(format!("{label} exceeds {limit} characters"));
+fn validate_insert_or_copy_text(text: &str) -> Result<(), String> {
+    if text.chars().count() > MAX_TEXT_CHARS {
+        return Err(format!("text exceeds {MAX_TEXT_CHARS} characters"));
     }
     if text
         .chars()
         .any(|c| c.is_control() && c != '\n' && c != '\t')
     {
-        return Err(format!(
-            "{label} must not contain control characters other than tab and newline"
-        ));
+        return Err(
+            "text must not contain control characters other than tab and newline".to_owned(),
+        );
     }
     Ok(())
 }

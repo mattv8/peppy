@@ -2309,6 +2309,10 @@ fn carrier_only_proof_recorded_under_survivor_admits_merged_send() {
         lab.metadata(&survivor_proof_key).is_some(),
         "proof must be recorded under the survivor key after merge"
     );
+    assert!(
+        lab.metadata(&source_proof_key).is_none(),
+        "recording through a merged source must remove its stale proof"
+    );
 
     // The queued send now admits through the survivor's proof.
     let merged_command = lab.command(PEER, SIM);
@@ -2355,6 +2359,13 @@ fn carrier_only_proof_invalidation_resolves_merge_survivor() {
     ));
     let survivor_proof_key = format!("rcs_carrier_only_proof_v1/{}", survivor);
     assert!(lab.metadata(&survivor_proof_key).is_some());
+    let source_proof_key = format!("rcs_carrier_only_proof_v1/{}", lab.conversation);
+    let conn = encrypted_connection(&lab.gateway_config);
+    conn.execute(
+        "INSERT OR REPLACE INTO metadata(k,v) SELECT ?,v FROM metadata WHERE k=?",
+        rusqlite::params![source_proof_key, survivor_proof_key],
+    )
+    .unwrap();
 
     // A clock-rollback triggers InvalidateProof; the delete resolves the survivor and removes the
     // proof under the survivor's key, so the next attempt is blocked for the right reason.
@@ -2365,6 +2376,31 @@ fn carrier_only_proof_invalidation_resolves_merge_survivor() {
         lab.metadata(&survivor_proof_key).is_none(),
         "invalidation must delete the survivor-keyed proof"
     );
+    assert!(lab.metadata(&source_proof_key).is_none());
+
+    conn.execute(
+        "DELETE FROM conversation_merges WHERE source_id=?",
+        [lab.conversation.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE addresses SET conversation_id=? WHERE conversation_id=?",
+        rusqlite::params![lab.conversation.to_string(), survivor.to_string()],
+    )
+    .unwrap();
+    let unmerged_command = lab.command(PEER, SIM);
+    assert_eq!(lab.permit(unmerged_command, 1_000), blocked());
+    assert_eq!(lab.attempts(unmerged_command), 0);
+    conn.execute(
+        "INSERT INTO conversation_merges(source_id, target_id) VALUES(?,?)",
+        rusqlite::params![lab.conversation.to_string(), survivor.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE addresses SET conversation_id=? WHERE conversation_id=?",
+        rusqlite::params![survivor.to_string(), lab.conversation.to_string()],
+    )
+    .unwrap();
 
     // Re-admission is blocked because the proof is gone, not because of a stale-value loop.
     let blocked_command = lab.command(PEER, SIM);
@@ -2382,4 +2418,51 @@ fn carrier_only_proof_invalidation_resolves_merge_survivor() {
         lab.permit(restored_command, 1_000),
         PermitDecision::Permit(_)
     ));
+}
+
+#[test]
+fn invalidating_survivor_clears_premerge_source_proof_before_unmerge() {
+    let mut lab = Lab::new(PEER);
+    lab.book("home", "US");
+    lab.link();
+    lab.classify(PEER, &snapshot(Vec::new(), 1), 1_000).unwrap();
+    let source = lab.conversation;
+    let survivor = ConversationId::new();
+    let source_key = format!("rcs_carrier_only_proof_v1/{source}");
+    let survivor_key = format!("rcs_carrier_only_proof_v1/{survivor}");
+    let conn = encrypted_connection(&lab.gateway_config);
+    conn.execute(
+        "INSERT INTO conversation_merges(source_id, target_id) VALUES(?,?)",
+        rusqlite::params![source.to_string(), survivor.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE addresses SET conversation_id=? WHERE conversation_id=?",
+        rusqlite::params![survivor.to_string(), source.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO metadata(k,v) SELECT ?,v FROM metadata WHERE k=?",
+        rusqlite::params![survivor_key, source_key],
+    )
+    .unwrap();
+    lab.conversation = survivor;
+    let command = lab.command(PEER, SIM);
+    assert_eq!(lab.permit(command, 999), blocked());
+    assert!(lab.metadata(&source_key).is_none());
+    assert!(lab.metadata(&survivor_key).is_none());
+    conn.execute(
+        "DELETE FROM conversation_merges WHERE source_id=?",
+        [source.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE addresses SET conversation_id=? WHERE conversation_id=?",
+        rusqlite::params![source.to_string(), survivor.to_string()],
+    )
+    .unwrap();
+    lab.conversation = source;
+    let unmerged = lab.command(PEER, SIM);
+    assert_eq!(lab.permit(unmerged, 1_000), blocked());
+    assert_eq!(lab.attempts(unmerged), 0);
 }
