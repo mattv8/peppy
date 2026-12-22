@@ -11,6 +11,54 @@ import org.junit.Test
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(sdk = [35])
 class RcsNativeSendCoordinatorTest {
+    @Test fun `mapping reopens only a newly active receive lane even if later facts fail`() {
+        for ((before, after) in listOf(false to true, true to true, false to false)) {
+            val states = ArrayDeque(listOf(before, after))
+            val reopened = mutableListOf<String>()
+            val harness = Harness(bindFacts = false, hasActiveReceiveLane = { states.removeFirst() }, onReceiveLaneReopened = { reopened.add(it) })
+            assertEquals(RcsNativeSendOutcome.REFUSED, harness.execute())
+            assertEquals(if (!before && after) listOf("google") else emptyList<String>(), reopened)
+        }
+    }
+
+    @Test fun `refused mapping and callback failures do not change send outcome`() {
+        var reopened = 0
+        val refused = Harness(targetVerification = RcsNativeMappingVerification.Refused, hasActiveReceiveLane = { false }, onReceiveLaneReopened = { reopened++ })
+        assertEquals(RcsNativeSendOutcome.REFUSED, refused.execute())
+        assertEquals(0, reopened)
+        val baseline = Harness().execute()
+        assertEquals(baseline, Harness(hasActiveReceiveLane = { error("lane") }).execute())
+        var calls = 0
+        assertEquals(baseline, Harness(hasActiveReceiveLane = { calls++ > 0 }, onReceiveLaneReopened = { error("callback") }).execute())
+        calls = 0
+        assertEquals(baseline, Harness(hasActiveReceiveLane = { if (calls++ == 0) false else error("lane") }).execute())
+    }
+
+    @Test fun `lane reopen callback runs after lease closes even on later failures`() {
+        val expected = mapOf(
+            "prepare" to listOf("route_unregister", "revoke", "lease_close", "reopened"),
+            "facts" to listOf("route_unregister", "revoke", "preparation_close", "lease_close", "reopened"),
+            "begin" to listOf("route_unregister", "revoke", "preparation_close", "lease_close", "reopened"),
+            "commit" to listOf("route_unregister", "revoke", "committed_close", "preparation_close", "lease_close", "reopened"),
+            "none" to listOf("route_unregister", "revoke", "committed_close", "preparation_close", "lease_close", "reopened"),
+        )
+        for ((failure, sequence) in expected) {
+            var calls = 0
+            val events = mutableListOf<String>()
+            Harness(
+                prepareFailure = failure == "prepare",
+                bindFacts = failure != "facts",
+                beginFailure = failure == "begin",
+                commitFailure = failure == "commit",
+                hasActiveReceiveLane = { calls++ > 0 },
+                routeChanges = RcsNativeRouteChangeRevoker { _, _ -> AutoCloseable { events += "route_unregister" } },
+                onReceiveLaneReopened = { events += "reopened" },
+                events = events,
+            ).execute()
+            assertEquals(failure, sequence, events)
+        }
+    }
+
     @Test fun `retired mapping refusal schedules status without admission`() {
         var uploads = 0
         val harness = Harness(targetVerification = RcsNativeMappingVerification.RetiredRefused, onRefusalRecorded = { uploads++ })
@@ -644,12 +692,15 @@ class RcsNativeSendCoordinatorTest {
         private val beginRuleHeld: Boolean = false,
         private val carrierRouteRuleHeld: Boolean = false,
         onRefusalRecorded: () -> Unit = {},
+        hasActiveReceiveLane: (String) -> Boolean = { true },
+        onReceiveLaneReopened: (String) -> Unit = {},
         acquire: ((String, () -> Unit) -> RcsNativeCoreLease?)? = null,
         onPrepare: (() -> Unit)? = null,
+        events: MutableList<String> = mutableListOf(),
     ) {
-        val go = FakeGo(bindTargetFailure, bindFacts, commitFailure, commitResult, invalidPrepared, currentAfterBegin, onPrepare, prepareMembersChanged) { guardTarget }
+        val go = FakeGo(bindTargetFailure, bindFacts, commitFailure, commitResult, invalidPrepared, currentAfterBegin, onPrepare, prepareMembersChanged, events) { guardTarget }
             .also { it.initialOwnerGeneration = ownerGeneration; it.currentAtStart = currentAtStart }
-        val lease = FakeLease(routeVerification, target, bindFacts, prepareFailure, beginFailure, refusalRecorded, acknowledged, groupVerification, beginMembersChanged, proved, groupRouteCurrent, beforeEffectRecorded, targetVerification, prepareRuleHeld, beginRuleHeld, carrierRouteRuleHeld)
+        val lease = FakeLease(routeVerification, target, bindFacts, prepareFailure, beginFailure, refusalRecorded, acknowledged, groupVerification, beginMembersChanged, proved, groupRouteCurrent, beforeEffectRecorded, targetVerification, prepareRuleHeld, beginRuleHeld, carrierRouteRuleHeld, events)
         private var reads = 0
         private var clockCalls = 0
         val coordinator = RcsNativeSendCoordinator(
@@ -668,6 +719,8 @@ class RcsNativeSendCoordinatorTest {
             1,
             routeChanges,
             onRefusalRecorded,
+            hasActiveReceiveLane,
+            onReceiveLaneReopened,
         )
         fun execute() = coordinator.execute(COMMAND)
         fun executeCarrierRoute() = coordinator.execute(COMMAND.copy(carrierRouteSubscriptionId = "route"))
@@ -682,6 +735,7 @@ class RcsNativeSendCoordinatorTest {
         private val currentAfterBegin: Boolean,
         private val onPrepare: (() -> Unit)?,
         private val prepareMembersChanged: Boolean,
+        private val events: MutableList<String>,
         private val classification: () -> RcsNativeTarget?,
     ) : RcsNativeGoOperation {
         var prepares = 0; var revokes = 0; var commitCalls = 0; var dispatches = 0; var bindTargetCalls = 0; var boundFacts = ""; var committedJson = ""
@@ -714,7 +768,7 @@ class RcsNativeSendCoordinatorTest {
         override fun commit(ticketId: String, exactCommitJson: String): RcsNativeCommitResult {
             commitCalls++; if (commitFailure) throw IllegalStateException("commit"); committedJson = exactCommitJson; if (!ticketRevoked) dispatches++; return if (ticketRevoked) RcsNativeCommitResult.Rejected else commitResult
         }
-        override fun revoke(ticketId: String): RcsNativeRevokeResult { revokes++; ticketRevoked = true; return RcsNativeRevokeResult.Late.also { lastRevoke = it } }
+        override fun revoke(ticketId: String): RcsNativeRevokeResult { revokes++; events += "revoke"; ticketRevoked = true; return RcsNativeRevokeResult.Late.also { lastRevoke = it } }
     }
 
     private class FakeLease(
@@ -734,6 +788,7 @@ class RcsNativeSendCoordinatorTest {
         private val prepareRuleHeld: Boolean = false,
         private val beginRuleHeld: Boolean = false,
         private val carrierRouteRuleHeld: Boolean = false,
+        private val events: MutableList<String> = mutableListOf(),
     ) : RcsNativeCoreLease {
         var carrierRouteCurrent = false
         var prepareCalls = 0
@@ -765,8 +820,8 @@ class RcsNativeSendCoordinatorTest {
                 if (beginFailure) throw IllegalStateException("begin")
                 if (beginRuleHeld) RcsNativeBeginResult.RuleHeld
                 else if (beginMembersChanged) RcsNativeBeginResult.MembersChanged
-                else RcsNativeBeginResult.Committed(object : RcsNativeCommittedHandle(COMMIT, "core-tmp", "google") { override fun close() { committedCloses++ } })
-            }) { override fun close() { preparationCloses++ } }
+                else RcsNativeBeginResult.Committed(object : RcsNativeCommittedHandle(COMMIT, "core-tmp", "google") { override fun close() { committedCloses++; events += "committed_close" } })
+            }) { override fun close() { preparationCloses++; events += "preparation_close" } }
         }
         override fun recordTransportAcknowledged(tmpId: String, googleConversationId: String) = acknowledged.also { acknowledgements++ }
         override fun recordSubmitted(tmpId: String, googleConversationId: String) = true
@@ -776,7 +831,7 @@ class RcsNativeSendCoordinatorTest {
         }
         override fun recordOutcomeUnknown() = true.also { outcomeUnknownRecords++ }
         override fun beforeEffect() = beforeEffectRecorded.also { beforeEffectCalls++ }
-        override fun close() { closes++ }
+        override fun close() { closes++; events += "lease_close" }
     }
 
     private class FakeRouteChangeRevoker : RcsNativeRouteChangeRevoker {

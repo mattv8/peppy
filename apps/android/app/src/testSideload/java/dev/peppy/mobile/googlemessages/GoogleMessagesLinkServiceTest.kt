@@ -3412,6 +3412,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         }
         override fun clearHint(context: NativeRcsReceiveContext) = "recorded"
         override fun invalidate(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?) = false
+        override fun invalidateLive(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?) = false
         override fun ingestReactions(googleConversationId: String, googleMessageId: String, reactions: List<NativeRcsReactionEntry>, observedAtMs: Long) = false
     }
 

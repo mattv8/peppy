@@ -477,6 +477,8 @@ class GoogleMessagesLinkService : Service() {
             rcsCanonicalizerRevision().toInt(),
             RcsNativeAndroidRouteChangeRevoker(applicationContext),
             onRefusalRecorded = { GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.RCS_REFUSAL) },
+            hasActiveReceiveLane = { googleId -> NativeGateway.open(applicationContext)?.gatewayRcsReceiveContext(googleId) != null },
+            onReceiveLaneReopened = ::offerTargetedBootstrap,
         ).execute(command)
     }
 
@@ -514,6 +516,8 @@ class GoogleMessagesLinkService : Service() {
             RcsNativeGoAdapter(lease), RcsNativeCoreAdapter(applicationContext, clock, attachmentIndex),
             RcsNativeAndroidRouteReader(applicationContext, clock), clock, rcsCanonicalizerRevision().toInt(),
             RcsNativeAndroidRouteChangeRevoker(applicationContext), onRefusalRecorded,
+            hasActiveReceiveLane = { googleId -> NativeGateway.open(applicationContext)?.gatewayRcsReceiveContext(googleId) != null },
+            onReceiveLaneReopened = ::offerTargetedBootstrap,
         ).execute(command)
         publishNativeRcsEligibility(command.conversationId)
         return outcome
@@ -526,6 +530,8 @@ class GoogleMessagesLinkService : Service() {
             RcsNativeGoAdapter(lease), RcsNativeCoreAdapter(applicationContext, clock, mediaCaption = true),
             RcsNativeAndroidRouteReader(applicationContext, clock), clock, rcsCanonicalizerRevision().toInt(),
             RcsNativeAndroidRouteChangeRevoker(applicationContext), onRefusalRecorded,
+            hasActiveReceiveLane = { googleId -> NativeGateway.open(applicationContext)?.gatewayRcsReceiveContext(googleId) != null },
+            onReceiveLaneReopened = ::offerTargetedBootstrap,
         ).execute(command)
         publishNativeRcsEligibility(command.conversationId)
         return outcome

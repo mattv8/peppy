@@ -101,10 +101,10 @@ internal class RcsMediaSendCoordinator(
             RcsNativeSendOutcome.OUTCOME_UNKNOWN
         } catch (_: Exception) { RcsNativeSendOutcome.OUTCOME_UNKNOWN }
         when (outcome) {
+            RcsNativeSendOutcome.SUBMITTED -> lease.afterRelease(statusChanged)
             RcsNativeSendOutcome.OUTCOME_UNKNOWN -> publish(lease, attachment, "outcome_unknown")
             RcsNativeSendOutcome.MEMBERS_CHANGED -> if (!refusalSettled) publish(lease, attachment, "members_changed")
-            RcsNativeSendOutcome.REFUSED, RcsNativeSendOutcome.HELD -> Unit
-            else -> lease.afterRelease(statusChanged)
+            RcsNativeSendOutcome.REFUSED, RcsNativeSendOutcome.HELD, RcsNativeSendOutcome.CARRIER_ONLY -> Unit
         }
     }
 
