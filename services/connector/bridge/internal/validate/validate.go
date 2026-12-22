@@ -31,11 +31,7 @@ func Text(value string, min, max int) bool {
 // character count while the store caps identifiers by byte length; without the byte cap a
 // multibyte ID can pass the wire bound yet be rejected by every store path.
 func AccountID(value string) bool {
-	chars := utf8.RuneCountInString(value)
-	return utf8.ValidString(value) &&
-		chars >= 1 && chars <= AccountIDMaxRunes &&
-		len(value) >= 1 && len(value) <= AccountIDMaxBytes &&
-		strings.IndexByte(value, 0) < 0
+	return len(value) <= AccountIDMaxBytes && Text(value, 1, AccountIDMaxRunes)
 }
 
 // SnakeID reports 1 to max bytes of [a-z0-9_].

@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/mattv8/peppy/services/connector/bridge/protocol"
 )
 
 // hostSchemaVersion is the current host schema. Version 1 had no network or
 // account columns and no schema_version row.
-const hostSchemaVersion = 3
+const hostSchemaVersion = 4
 
 // hostMetaSchema holds the counters every version shares.
 const hostMetaSchema = `
@@ -108,11 +109,70 @@ func migrateHost(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("store: host schema upgrade v3: %w", err)
 		}
 	}
+	if version < 4 {
+		if err := upgradeHostV3(ctx, tx); err != nil {
+			return fmt.Errorf("store: host schema upgrade v4: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`, hostSchemaVersion); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func upgradeHostV3(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `
+CREATE TABLE events_quarantine (
+ seq INTEGER PRIMARY KEY, network TEXT NOT NULL, account_id TEXT NOT NULL,
+ body BLOB NOT NULL, reason TEXT NOT NULL
+);
+CREATE INDEX events_quarantine_by_account ON events_quarantine (network, account_id);
+`); err != nil {
+		return err
+	}
+	type legacyEvent struct {
+		seq                int64
+		network, accountID string
+		body               []byte
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT seq, network, account_id, body FROM events ORDER BY seq`)
+	if err != nil {
+		return err
+	}
+	var events []legacyEvent
+	for rows.Next() {
+		var event legacyEvent
+		if err := rows.Scan(&event.seq, &event.network, &event.accountID, &event.body); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, event := range events {
+		var ev protocol.Event
+		if err := json.Unmarshal(event.body, &ev); err != nil {
+			return fmt.Errorf("event %d: %w", event.seq, err)
+		}
+		ev.Seq = protocol.DecimalU64(event.seq)
+		if err := ev.Validate(); err != nil {
+			if _, insertErr := tx.ExecContext(ctx, `INSERT INTO events_quarantine (seq, network, account_id, body, reason) VALUES (?, ?, ?, ?, ?)`, event.seq, event.network, event.accountID, event.body, err.Error()); insertErr != nil {
+				return insertErr
+			}
+			if _, deleteErr := tx.ExecContext(ctx, `DELETE FROM events WHERE seq = ?`, event.seq); deleteErr != nil {
+				return deleteErr
+			}
+			log.Printf("store: quarantined legacy event seq=%d reason=%q", event.seq, err.Error())
+		}
+	}
+	return nil
 }
 
 // readHostSchemaVersion returns 0 for an empty database and 1 for a database

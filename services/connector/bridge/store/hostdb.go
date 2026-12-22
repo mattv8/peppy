@@ -56,6 +56,37 @@ type StoredEvent struct {
 	Body protocol.Event
 }
 
+// QuarantinedEvent is a legacy event row moved out of the pending queue during schema migration.
+type QuarantinedEvent struct {
+	Seq       uint64
+	Network   string
+	AccountID string
+	Body      []byte
+	Reason    string
+}
+
+// QuarantinedEvents returns all quarantined legacy event rows in sequence order.
+func QuarantinedEvents(ctx context.Context, db HostDB) ([]QuarantinedEvent, error) {
+	h, ok := db.(*hostDB)
+	if !ok {
+		return nil, errors.New("store: quarantine inspection unsupported")
+	}
+	rows, err := h.h.db.QueryContext(ctx, `SELECT seq, network, account_id, body, reason FROM events_quarantine ORDER BY seq`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var events []QuarantinedEvent
+	for rows.Next() {
+		var event QuarantinedEvent
+		if err := rows.Scan(&event.Seq, &event.Network, &event.AccountID, &event.Body, &event.Reason); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, rows.Err()
+}
+
 // HostDB is the host's encrypted event and send ledger.
 type HostDB interface {
 	AppendEvent(ctx context.Context, ev protocol.Event) (seq uint64, err error)
@@ -104,9 +135,6 @@ func OpenHostDB(dir string, k *Keyring) (HostDB, error) {
 // when the store already holds MaxHostEvents events or MaxHostBytes bytes.
 func (d *hostDB) AppendEvent(ctx context.Context, ev protocol.Event) (uint64, error) {
 	if err := ev.Validate(); err != nil {
-		return 0, err
-	}
-	if err := checkName("account id", ev.AccountID); err != nil {
 		return 0, err
 	}
 	tx, err := d.h.db.BeginTx(ctx, nil)
@@ -308,6 +336,7 @@ func (d *hostDB) PurgeAccount(ctx context.Context, network, accountID string) er
 	defer tx.Rollback()
 	for _, query := range []string{
 		`DELETE FROM events WHERE network = ? AND account_id = ?`,
+		`DELETE FROM events_quarantine WHERE network = ? AND account_id = ?`,
 		`UPDATE sends SET network = '', account_id = '', state = 'finished', result = NULL WHERE network = ? AND account_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, query, network, accountID); err != nil {
