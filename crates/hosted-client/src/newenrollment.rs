@@ -31,8 +31,10 @@ mod computer;
 mod manual;
 mod owner;
 mod phone;
-pub use computer::ComputerClaimantView;
+mod promote;
 use computer::ComputerFlow;
+pub use computer::{ComputerApprovalError, ComputerClaimantView};
+pub use promote::{OwnerPromotionError, promote_owner_request, verify_promote_owner_response};
 
 const CHECKPOINT_VERSION: u8 = 3;
 

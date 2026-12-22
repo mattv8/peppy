@@ -71,6 +71,67 @@ pub enum EnrollmentRole {
     Gateway,
 }
 
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteOwnerRequest {
+    pub key_epoch: u32,
+    #[serde(deserialize_with = "deserialize_promotion_fingerprint")]
+    #[schemars(with = "String")]
+    pub profile_fingerprint: String,
+    #[serde(deserialize_with = "deserialize_promotion_signature")]
+    #[schemars(with = "String")]
+    pub admission_signature: String,
+}
+
+impl PromoteOwnerRequest {
+    pub fn validate(
+        &self,
+    ) -> Result<
+        ([u8; ENROLLMENT_KEY_BYTES], [u8; ENROLLMENT_SIGNATURE_BYTES]),
+        EnrollmentEncodingError,
+    > {
+        let fingerprint = decode_promotion_fingerprint(&self.profile_fingerprint)?;
+        let signature = decode_base64url::<ENROLLMENT_SIGNATURE_BYTES>(&self.admission_signature)?;
+        Ok((fingerprint, signature))
+    }
+}
+
+fn decode_promotion_fingerprint(
+    value: &str,
+) -> Result<[u8; ENROLLMENT_KEY_BYTES], EnrollmentEncodingError> {
+    if !lowercase_hex(value, ENROLLMENT_KEY_BYTES) {
+        return Err(EnrollmentEncodingError);
+    }
+    let mut bytes = [0; ENROLLMENT_KEY_BYTES];
+    hex::decode_to_slice(value, &mut bytes).map_err(|_| EnrollmentEncodingError)?;
+    Ok(bytes)
+}
+
+fn deserialize_promotion_fingerprint<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    decode_promotion_fingerprint(&value).map_err(serde::de::Error::custom)?;
+    Ok(value)
+}
+
+fn deserialize_promotion_signature<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    decode_base64url::<ENROLLMENT_SIGNATURE_BYTES>(&value).map_err(serde::de::Error::custom)?;
+    Ok(value)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteOwnerResponse {
+    pub vault_id: Uuid,
+    pub device_id: Uuid,
+    pub role: EnrollmentRole,
+    pub already_owner: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PhonePairingQr {
@@ -464,6 +525,7 @@ pub mod routes {
     pub const INSTANCE_VAULT_REQUESTS: &str = "/v1/instance/vault-requests";
     pub const INSTANCE_EVENTS: &str = "/v1/instance/events";
     pub const ENROLLMENT_CHALLENGES: &str = "/v1/enrollment/challenges";
+    pub const ENROLLMENT_PROMOTE_OWNER: &str = "/v1/enrollment/promote-owner";
     pub const ENROLLMENT_INVITATIONS: &str = "/v1/enrollment/invitations";
     pub const HOSTED_ENROLLMENT_CONFIG: &str = "/hosted/v1/enrollment/config";
 }
@@ -473,6 +535,66 @@ pub const KNOWN_STATE_HEADER: &str = "Peppy-Known-State";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn promotion_contract_round_trips_and_rejects_unknown_fields() {
+        use super::*;
+        let request = serde_json::json!({"key_epoch":1,"profile_fingerprint":"ab".repeat(32),"admission_signature":encode_base64url(&[7; 64])});
+        let parsed: PromoteOwnerRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(parsed.validate().unwrap(), ([0xab; 32], [7; 64]));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+        assert!(
+            PromoteOwnerRequest {
+                key_epoch: 1,
+                profile_fingerprint: "invalid".into(),
+                admission_signature: encode_base64url(&[7; 64]),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PromoteOwnerRequest {
+                key_epoch: 1,
+                profile_fingerprint: "ab".repeat(32),
+                admission_signature: "invalid".into(),
+            }
+            .validate()
+            .is_err()
+        );
+        for fingerprint in ["AB".repeat(32), "a".repeat(63), "g".repeat(64)] {
+            let mut invalid = request.clone();
+            invalid["profile_fingerprint"] = fingerprint.into();
+            assert!(serde_json::from_value::<PromoteOwnerRequest>(invalid).is_err());
+        }
+        for signature in [
+            format!("{}=", encode_base64url(&[7; 64])),
+            encode_base64url(&[7; 32]),
+            "!".repeat(86),
+        ] {
+            let mut invalid = request.clone();
+            invalid["admission_signature"] = signature.into();
+            assert!(serde_json::from_value::<PromoteOwnerRequest>(invalid).is_err());
+        }
+        let mut extra = request;
+        extra["extra"] = true.into();
+        assert!(serde_json::from_value::<PromoteOwnerRequest>(extra).is_err());
+        let response = PromoteOwnerResponse {
+            vault_id: Uuid::from_u128(1),
+            device_id: Uuid::from_u128(2),
+            role: EnrollmentRole::Owner,
+            already_owner: false,
+        };
+        let mut value = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PromoteOwnerResponse>(value.clone()).unwrap(),
+            response
+        );
+        value["extra"] = true.into();
+        assert!(serde_json::from_value::<PromoteOwnerResponse>(value).is_err());
+        assert_eq!(
+            routes::ENROLLMENT_PROMOTE_OWNER,
+            "/v1/enrollment/promote-owner"
+        );
+    }
     #[test]
     fn lowercase_hex_requires_exact_ascii_width() {
         assert!(super::lowercase_hex(&"a1".repeat(32), 32));

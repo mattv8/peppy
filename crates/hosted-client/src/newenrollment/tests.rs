@@ -3,6 +3,136 @@ use super::*;
 const ORIGIN: &str = "https://enroll.example";
 const SECRET: &str = "alpha bravo charlie delta echo foxtrot";
 
+#[test]
+fn owner_promotion_proof_and_input_validation() {
+    use peppy_crypto::enrollment::verify_admission_signature;
+    use peppy_hosted_api::enrollment::PromoteOwnerRequest;
+    let vault_id = Uuid::new_v4();
+    let device_id = Uuid::new_v4();
+    let profile = KeyProfile::new(vault_id, 1).unwrap();
+    let root = derive_root_key(SECRET, &profile).unwrap();
+    let header = create_vault_check_header(&root, profile.clone()).unwrap();
+    let token = "ab".repeat(48);
+    let build = |origin, profile: &KeyProfile, header: &VaultCheckHeader, token: &str, secret| {
+        promote_owner_request(origin, vault_id, device_id, profile, header, token, secret)
+    };
+    let request: PromoteOwnerRequest =
+        serde_json::from_str(&build(ORIGIN, &profile, &header, &token, SECRET).unwrap()).unwrap();
+    let mut context = EnrollmentContext {
+        purpose: EnrollmentPurpose::OwnerPromotion,
+        canonical_origin: ORIGIN.into(),
+        vault_id,
+        fingerprint: decode_hex32(&profile.fingerprint().unwrap()).unwrap(),
+        key_epoch: profile.key_epoch,
+        enrollment_id: Uuid::nil(),
+        server_nonce: [0; 32],
+        owner_transfer_public_key: [0; 32],
+        recipient_transfer_public_key: [0; 32],
+        recipient_signing_public_key: [0; 32],
+        device_id,
+        credential_digest: Sha256::digest(token.as_bytes()).into(),
+        role: CryptoRole::Owner,
+    };
+    let signature: [u8; 64] = URL_SAFE_NO_PAD
+        .decode(request.admission_signature)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let public = derive_admission_keypair(&root).unwrap().public_key();
+    assert!(verify_admission_signature(&public, &context, &signature).unwrap());
+    context.purpose = EnrollmentPurpose::Manual;
+    assert!(!verify_admission_signature(&public, &context, &signature).unwrap());
+    context.purpose = EnrollmentPurpose::OwnerPromotion;
+    context.device_id = Uuid::new_v4();
+    assert!(!verify_admission_signature(&public, &context, &signature).unwrap());
+    context.device_id = device_id;
+    context.credential_digest = Sha256::digest(b"other").into();
+    assert!(!verify_admission_signature(&public, &context, &signature).unwrap());
+    assert_eq!(
+        build(ORIGIN, &profile, &header, &token, "wrong"),
+        Err(OwnerPromotionError::WrongPassphrase)
+    );
+    assert_eq!(
+        build("http://bad", &profile, &header, &token, SECRET),
+        Err(OwnerPromotionError::InvalidRequest)
+    );
+    assert_eq!(
+        build(ORIGIN, &profile, &header, "bad", SECRET),
+        Err(OwnerPromotionError::InvalidRequest)
+    );
+    assert_eq!(
+        build(ORIGIN, &profile, &header, &token, " wrong "),
+        Err(OwnerPromotionError::WrongPassphrase)
+    );
+    assert_eq!(
+        promote_owner_request(
+            ORIGIN,
+            Uuid::nil(),
+            device_id,
+            &profile,
+            &header,
+            &token,
+            SECRET
+        ),
+        Err(OwnerPromotionError::InvalidRequest)
+    );
+    assert_eq!(
+        promote_owner_request(
+            ORIGIN,
+            vault_id,
+            Uuid::nil(),
+            &profile,
+            &header,
+            &token,
+            SECRET
+        ),
+        Err(OwnerPromotionError::InvalidRequest)
+    );
+    let other = KeyProfile::new(vault_id, 1).unwrap();
+    assert_eq!(
+        build(ORIGIN, &other, &header, &token, SECRET),
+        Err(OwnerPromotionError::InvalidProfile)
+    );
+}
+
+#[test]
+fn owner_promotion_response_is_bound_to_owner_and_identity() {
+    use peppy_hosted_api::enrollment::PromoteOwnerResponse;
+    let vault_id = Uuid::new_v4();
+    let device_id = Uuid::new_v4();
+    let mut response = PromoteOwnerResponse {
+        vault_id,
+        device_id,
+        role: EnrollmentRole::Owner,
+        already_owner: false,
+    };
+    for already_owner in [false, true] {
+        response.already_owner = already_owner;
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            verify_promote_owner_response(&json, vault_id, device_id).unwrap(),
+            response
+        );
+        assert_eq!(
+            verify_promote_owner_response(&json, Uuid::new_v4(), device_id),
+            Err(OwnerPromotionError::InvalidRequest)
+        );
+        assert_eq!(
+            verify_promote_owner_response(&json, vault_id, Uuid::new_v4()),
+            Err(OwnerPromotionError::InvalidRequest)
+        );
+    }
+    response.role = EnrollmentRole::Device;
+    assert_eq!(
+        verify_promote_owner_response(
+            &serde_json::to_string(&response).unwrap(),
+            vault_id,
+            device_id
+        ),
+        Err(OwnerPromotionError::InvalidRequest)
+    );
+}
+
 fn temporary_database_path(name: &str) -> std::path::PathBuf {
     let directory =
         std::env::temp_dir().join(format!("peppy-hosted-client-{name}-{}", Uuid::new_v4()));
