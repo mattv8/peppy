@@ -502,6 +502,9 @@ internal fun CompanionScreen(activity: ComponentActivity) {
                     onChanged = { refresh++ },
                     onOpenSettings = { settingsOpen = true },
                     onOpenSubscription = { subscriptionOpen = true },
+                    onHostedSignIn = {
+                        signInHostedAccount(activity, HostedAccountClient(AndroidHostedSecureStore(context.applicationContext))) != null
+                    },
                     onAddPhone = {
                         scope.launch { ownerPhoneHost = withContext(Dispatchers.IO) { createOwnerPhoneApprovalHost(context) }; addPhoneOpen = ownerPhoneHost != null }
                     },

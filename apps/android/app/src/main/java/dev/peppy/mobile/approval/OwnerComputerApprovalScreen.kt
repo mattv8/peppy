@@ -132,12 +132,13 @@ internal fun OwnerComputerApprovalScreen(host: OwnerComputerApprovalHost, onDone
 }
 
 @Composable
-private fun ownerComputerError(code: String) = when (code) {
+internal fun ownerComputerError(code: String) = when (code) {
     "camera-denied" -> stringResource(R.string.peppy_owner_computer_camera_denied)
     "invalid-qr" -> stringResource(R.string.peppy_owner_computer_error_invalid_qr)
     "codes-do-not-match" -> stringResource(R.string.peppy_owner_computer_error_codes_mismatch)
     "secure-store-unavailable" -> stringResource(R.string.peppy_owner_computer_error_secure_store)
     "lock-required" -> stringResource(R.string.peppy_owner_computer_error_locked)
+    "wrong-passphrase" -> stringResource(R.string.peppy_owner_phone_error_wrong_passphrase)
     "expired" -> stringResource(R.string.peppy_owner_computer_error_expired)
     "offline" -> stringResource(R.string.peppy_owner_computer_error_offline)
     "server-rejected" -> stringResource(R.string.peppy_owner_computer_error_server_rejected)

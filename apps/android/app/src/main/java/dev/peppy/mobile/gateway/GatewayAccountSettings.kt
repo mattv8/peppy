@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -46,7 +47,10 @@ import dev.peppy.mobile.about.LicensesScreen
 import dev.peppy.mobile.about.ThirdPartyNotices
 import dev.peppy.mobile.account.AccountAccessState
 import dev.peppy.mobile.account.AccountSettingsPolicy
+import dev.peppy.mobile.account.AndroidHostedSecureStore
+import dev.peppy.mobile.account.HostedAccountClient
 import dev.peppy.mobile.account.HOSTED_ACCOUNT_URL
+import dev.peppy.mobile.approval.ownerPhoneAccountSession
 import dev.peppy.mobile.attachments.AttachmentStorageLoad
 import dev.peppy.mobile.attachments.AttachmentStorageSettingsController
 import dev.peppy.mobile.attachments.AttachmentStorageUiState
@@ -82,8 +86,10 @@ internal fun GatewayAccountSettings(
     onConnectComputer: () -> Unit = {},
     canConnectComputer: Boolean = false,
     onOpenSubscription: () -> Unit = {},
+    onHostedSignIn: (suspend () -> Boolean)? = null,
     attachmentStorageOriginSupported: (String?) -> Boolean = { it == HOSTED_ORIGIN },
     accountLoader: (Context) -> GatewayAccountState? = GatewayAccountHost::load,
+    ownerPromotionSupportedLoader: (Context) -> Boolean = GatewayAccountHost::loadOwnerPromotionSupported,
     gatewayStatusLoader: (Context) -> GatewayStatus = NativeGateway::status,
     attachmentStorageScopeLoader: (Context) -> GatewayAccountHost.AttachmentStorageScope? = GatewayAccountHost::attachmentStorageScope,
     attachmentStorageLoader: (Context, GatewayAccountHost.AttachmentStorageScope) -> AttachmentStorageLoad? = GatewayAccountHost::loadAttachmentStorage,
@@ -94,11 +100,14 @@ internal fun GatewayAccountSettings(
     val context = LocalContext.current
     val resources = LocalResources.current
     var state by remember { mutableStateOf<GatewayAccountState?>(null) }
+    var ownerPromotionSupported by remember { mutableStateOf(false) }
     var gatewayStatus by remember { mutableStateOf<GatewayStatus?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var aboutLinkError by remember { mutableStateOf<String?>(null) }
     var refreshing by remember { mutableStateOf(false) }
     var devicesOpen by remember { mutableStateOf(false) }
+    var promotionOpen by remember { mutableStateOf(false) }
+    var promotionStatus by remember { mutableStateOf<Int?>(null) }
     var storageOpen by remember { mutableStateOf(false) }
     var aboutRoute by remember { mutableStateOf<AboutRoute>(AboutRoute.Closed) }
     var pluginRulesRoute by remember { mutableStateOf<PluginRulesRoute>(PluginRulesRoute.Closed) }
@@ -150,9 +159,11 @@ internal fun GatewayAccountSettings(
         attachmentStorageState = AttachmentStorageUiState.Loading
     }
     suspend fun refresh() {
+        ownerPromotionSupported = false
         val loaded = withContext(Dispatchers.IO) { accountLoader(context) }
         gatewayStatus = withContext(Dispatchers.IO) { gatewayStatusLoader(context) }
         state = loaded
+        ownerPromotionSupported = loaded != null && withContext(Dispatchers.IO) { ownerPromotionSupportedLoader(context) }
         if (state == null) failure = resources.getString(R.string.peppy_devices_load_failed)
     }
     LaunchedEffect(Unit) { refresh() }
@@ -287,6 +298,14 @@ internal fun GatewayAccountSettings(
                         icon = Icons.Default.Devices,
                         summary = stringResource(R.string.peppy_account_devices_active, account.devices.count { !it.revoked }),
                     )
+                    if (AccountSettingsPolicy.canPromoteOwner(account.self.role, account.self.revoked, gatewayStatus?.sharedKeysReady == true, ownerPromotionSupported)) {
+                        NavigationRow(
+                            tag = "promote-owner-row",
+                            label = stringResource(R.string.peppy_owner_promotion_title),
+                            onClick = { promotionStatus = null; promotionOpen = true },
+                            icon = Icons.Default.Person,
+                        )
+                    }
                     if (AccountSettingsPolicy.canAddPhone(account.self.role, canAddPhone)) {
                         NavigationRow(
                             tag = "add-phone-row",
@@ -303,6 +322,9 @@ internal fun GatewayAccountSettings(
                             icon = Icons.Default.Computer,
                         )
                     }
+                }
+                promotionStatus?.let {
+                    Text(stringResource(it), Modifier.testTag("owner-promotion-status").semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
                 }
                 val hosted = origin == HOSTED_ORIGIN
                 if (hosted || storageSupported) SettingsGroup(tag = "account-plan-group", title = stringResource(R.string.peppy_account_group_plan)) {
@@ -340,6 +362,25 @@ internal fun GatewayAccountSettings(
                 AccountError(failure)
             }
         }
+    }
+    if (promotionOpen) {
+        OwnerPromotionSheet(
+            accountReadOnly = accountReadOnly,
+            promote = { phrase, readOnly ->
+                val session = ownerPhoneAccountSession(origin.orEmpty()) {
+                    HostedAccountClient(AndroidHostedSecureStore(context)).enrollmentSessionHeader()
+                }
+                val host = GatewayAccountHost.createOwnerPromotionHost(context, session)
+                host?.promote(phrase, readOnly) ?: OwnerPromotionHost.Result.Failed("offline")
+            },
+            onDismiss = { promotionOpen = false },
+            onSignIn = if (origin == HOSTED_ORIGIN) onHostedSignIn else null,
+            onPromoted = { alreadyOwner ->
+                promotionOpen = false
+                promotionStatus = if (alreadyOwner) R.string.peppy_owner_promotion_already_owner else R.string.peppy_owner_promotion_success
+                scope.launch { refresh(); onChanged() }
+            },
+        )
     }
 }
 
