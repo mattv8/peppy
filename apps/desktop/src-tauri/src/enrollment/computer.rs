@@ -153,32 +153,68 @@ fn create_private_directory(parent: &Dir, name: &str) -> BridgeResult<()> {
     sync_directory(parent)
 }
 
+struct ReservedDirectory {
+    parent: Dir,
+    dir: Dir,
+}
+
+impl ReservedDirectory {
+    fn cleanup(self, marker: &mut ComputerInstallRollback) {
+        marker.directory_identity = None;
+        let _ = self.dir.remove_file(COMPUTER_DIRECTORY_STAMP);
+        let _ = sync_directory(&self.dir);
+        let _ = self.dir.remove_open_dir();
+        let _ = sync_directory(&self.parent);
+    }
+}
+
 fn reserve_computer_directory(
     state: &AppState,
     marker: &mut ComputerInstallRollback,
-) -> BridgeResult<()> {
+) -> BridgeResult<ReservedDirectory> {
+    marker.validate_shape(state)?;
     let parent = target_parent(state, marker, true)?.ok_or_else(discard_ownership_error)?;
     if parent.symlink_metadata(&marker.target.device_id).is_ok() {
         return Err(discard_ownership_error());
     }
     create_private_directory(&parent, &marker.target.device_id)?;
-    let dir = open_child_directory(&parent, &marker.target.device_id)?
-        .ok_or_else(discard_ownership_error)?;
-    let mut options = cap_std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    let mut stamp = dir
-        .open_with(COMPUTER_DIRECTORY_STAMP, &options)
-        .map_err(|_| BridgeError::host_state())?;
-    stamp
-        .write_all(marker.attempt_id.to_string().as_bytes())
-        .map_err(|_| BridgeError::host_state())?;
-    stamp.sync_all().map_err(|_| BridgeError::host_state())?;
-    marker.directory_identity = Some(DirectoryIdentity::of(
-        &dir.dir_metadata().map_err(|_| BridgeError::host_state())?,
-    )?);
-    sync_directory(&dir)?;
-    sync_directory(&parent)?;
-    Ok(())
+    let dir = match open_child_directory(&parent, &marker.target.device_id) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return Err(discard_ownership_error()),
+        Err(err) => return Err(err),
+    };
+    let reserved = ReservedDirectory { parent, dir };
+    let result = (|| {
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut stamp = reserved
+            .dir
+            .open_with(COMPUTER_DIRECTORY_STAMP, &options)
+            .map_err(|_| BridgeError::host_state())?;
+        stamp
+            .write_all(marker.attempt_id.to_string().as_bytes())
+            .map_err(|_| BridgeError::host_state())?;
+        stamp.sync_all().map_err(|_| BridgeError::host_state())?;
+        let identity = DirectoryIdentity::of(
+            &reserved
+                .dir
+                .dir_metadata()
+                .map_err(|_| BridgeError::host_state())?,
+        )?;
+        sync_directory(&reserved.dir)?;
+        sync_directory(&reserved.parent)?;
+        Ok(identity)
+    })();
+    match result {
+        Ok(identity) => {
+            marker.directory_identity = Some(identity);
+            Ok(reserved)
+        }
+        Err(error) => {
+            reserved.cleanup(marker);
+            Err(error)
+        }
+    }
 }
 
 fn owned_computer_directory(
@@ -393,6 +429,9 @@ fn persist_computer_install_rollback(
     marker: &ComputerInstallRollback,
 ) -> BridgeResult<()> {
     marker.validate_shape(state)?;
+    if marker.directory_identity.is_none() {
+        return Err(discard_ownership_error());
+    }
     if let Some(existing) = load_computer_install_rollback(state)? {
         if existing.attempt_id != marker.attempt_id {
             return Err(discard_ownership_error());
@@ -894,9 +933,13 @@ fn prepare_computer_install(state: &AppState) -> BridgeResult<()> {
         .install_rollback
         .as_mut()
         .ok_or_else(enrollment_error)?;
-    persist_computer_install_rollback(state, marker)?;
     if marker.directory_identity.is_none() {
-        reserve_computer_directory(state, marker)?;
+        let reserved = reserve_computer_directory(state, marker)?;
+        if let Err(error) = persist_computer_install_rollback(state, marker) {
+            reserved.cleanup(marker);
+            return Err(error);
+        }
+    } else {
         persist_computer_install_rollback(state, marker)?;
     }
     validate_computer_install_artifacts(state, marker)?;
@@ -1855,6 +1898,106 @@ mod tests {
     }
 
     #[test]
+    fn preexisting_target_directory_fails_before_writing_rollback_marker() {
+        let store = Arc::new(crate::secure_store::MemoryStore::default());
+        let (_root, state, complete) = pending_admission_fixture(store);
+        retain_computer_admission(&state, complete).unwrap();
+        let data_dir = {
+            let controller = state.enrollment.lock().unwrap();
+            let identity = controller
+                .computer_claimant
+                .as_ref()
+                .unwrap()
+                .prepared_identity
+                .as_ref()
+                .unwrap();
+            crate::credentials::Binding {
+                origin: identity.origin().to_owned(),
+                vault_id: identity.metadata().vault_id.to_string(),
+                device_id: identity.metadata().device_id.to_string(),
+            }
+            .data_dir(&state.root)
+        };
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let sentinel = data_dir.join("keep");
+        std::fs::write(&sentinel, b"unrelated").unwrap();
+        assert_eq!(
+            prepare_computer_install(&state).unwrap_err().code,
+            "computer-discard-ownership-unproven"
+        );
+        assert!(!computer_install_rollback_path(&state).exists());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"unrelated");
+        assert!(require_no_pending_computer_install(&state).is_ok());
+    }
+
+    #[test]
+    fn failed_marker_persist_after_reservation_cleans_up_reserved_directory_and_allows_retry() {
+        let store = Arc::new(crate::secure_store::MemoryStore::default());
+        let (_root, state, complete) = pending_admission_fixture(store);
+        retain_computer_admission(&state, complete).unwrap();
+        let target = {
+            let controller = state.enrollment.lock().unwrap();
+            let identity = controller
+                .computer_claimant
+                .as_ref()
+                .unwrap()
+                .prepared_identity
+                .as_ref()
+                .unwrap();
+            crate::credentials::Binding {
+                origin: identity.origin().to_owned(),
+                vault_id: identity.metadata().vault_id.to_string(),
+                device_id: identity.metadata().device_id.to_string(),
+            }
+        };
+        let marker =
+            ComputerInstallRollback::new(&state, target, state.config().unwrap(), b"credential")
+                .unwrap();
+        let data_dir = marker.data_dir.clone();
+        {
+            let mut controller = state.enrollment.lock().unwrap();
+            let claimant = controller.computer_claimant.as_mut().unwrap();
+            claimant.install_rollback = Some(marker);
+            claimant.database_key = Some(Zeroizing::new(vec![7; 32]));
+        }
+        let conflicting = install_marker(
+            &state,
+            binding("https://enroll.example"),
+            state.config().unwrap(),
+            b"other",
+        );
+        let marker_path = computer_install_rollback_path(&state);
+        let original = std::fs::read(&marker_path).unwrap();
+        assert_eq!(
+            prepare_computer_install(&state).unwrap_err().code,
+            "computer-discard-ownership-unproven"
+        );
+        assert!(!data_dir.exists());
+        assert!(state
+            .enrollment
+            .lock()
+            .unwrap()
+            .computer_claimant
+            .as_ref()
+            .unwrap()
+            .install_rollback
+            .as_ref()
+            .unwrap()
+            .directory_identity
+            .is_none());
+        assert_eq!(std::fs::read(&marker_path).unwrap(), original);
+        assert_eq!(
+            load_computer_install_rollback(&state)
+                .unwrap()
+                .unwrap()
+                .attempt_id,
+            conflicting.attempt_id
+        );
+        std::fs::remove_file(marker_path).unwrap();
+        prepare_computer_install(&state).unwrap();
+    }
+
+    #[test]
     fn reload_preserves_approved_and_lost_confirm_claimants_and_the_matching_client() {
         for lost_confirm in [false, true] {
             let mut active = claimant("approved");
@@ -2109,10 +2252,28 @@ mod tests {
     ) -> ComputerInstallRollback {
         let mut marker =
             ComputerInstallRollback::new(state, target, previous_config, credential).unwrap();
-        persist_computer_install_rollback(state, &marker).unwrap();
         reserve_computer_directory(state, &mut marker).unwrap();
         persist_computer_install_rollback(state, &marker).unwrap();
         marker
+    }
+
+    #[test]
+    fn persist_computer_install_rollback_refuses_marker_without_directory_identity() {
+        let (_root, state) = state_with_claimant(None);
+        let marker = ComputerInstallRollback::new(
+            &state,
+            binding("https://enroll.example"),
+            state.config().unwrap(),
+            b"credential",
+        )
+        .unwrap();
+        assert_eq!(
+            persist_computer_install_rollback(&state, &marker)
+                .unwrap_err()
+                .code,
+            "computer-discard-ownership-unproven"
+        );
+        assert!(!computer_install_rollback_path(&state).exists());
     }
 
     #[test]
