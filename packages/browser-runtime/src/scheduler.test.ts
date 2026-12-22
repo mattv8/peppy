@@ -754,6 +754,46 @@ describe("BrowserScheduler", () => {
     expect(calls).toContain("mutate:_worker_observe_history_search_sync");
   });
 
+  it("counts scheduler-driven advance_search_index generation commits as index-only maintenance", async () => {
+    const attemptId = "018f2c5e-6a3b-7c4d-8e5f-0123456789ab";
+    let generation = 0;
+    let workSteps = 0;
+    const mutations: Array<[string, Record<string, unknown>]> = [];
+    const session = {
+      hydrate: async () => undefined,
+      get generation() { return generation; },
+      query: async (command: string) => {
+        if (command === "pending_outbox") return { envelopes: [] };
+        if (command === "receive_cursor") return { cursor: "0" };
+        if (command === "sync_work_status") return { pendingApply: false };
+        if (command === "_worker_history_search_sync_context") return { startedAtMs: 0, snapshotGeneration: 0 };
+        return {};
+      },
+      mutate: async (command: string, args: Record<string, unknown>) => {
+        mutations.push([command, args]);
+        if (command === "_worker_history_search_work") {
+          workSteps += 1;
+          return workSteps <= 2 ? { kind: "advanceIndex", limit: 100 } : { kind: "wait" };
+        }
+        if (command === "advance_search_index") { generation += 1; return { indexState: "indexing" }; }
+        return { applied: 0, quarantined: 0, drained: 0 };
+      },
+    };
+    const scheduler = new BrowserScheduler(session as never, {
+      json: async (path: string) => {
+        if (path.startsWith("/v1/events")) return { events: [], high_water_cursor: "0", next_after: null };
+        return {};
+      }, upload: async () => undefined, download: async () => new Uint8Array(),
+    });
+    scheduler.trackHistorySearch(attemptId);
+    await scheduler.poll();
+    expect(mutations.filter(([command]) => command === "advance_search_index")).toEqual([
+      ["advance_search_index", { budgetRows: 100 }],
+      ["advance_search_index", { budgetRows: 100 }],
+    ]);
+    expect(scheduler.searchIndexCommits).toBe(2);
+  });
+
   it("keeps a server epoch manual, then rotates and wakes only after explicit success", async () => {
     let woke = 0;
     const session = {

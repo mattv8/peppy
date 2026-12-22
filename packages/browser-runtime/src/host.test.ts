@@ -2348,6 +2348,42 @@ describe("browser host RPC", () => {
     expect(attached.messages).toContainEqual({ event: "changed" });
   });
 
+  it("does not broadcast or wake when a read overlaps a scheduler-driven index-only checkpoint", async () => {
+    const session = new FakeSession();
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+    // A scheduler advance_search_index commit lands on the shared session while the read is in flight;
+    // its generation delta must register as index-only, not as a user-visible change.
+    let schedulerCommits = 0;
+    session.query = async (command, args) => {
+      session.calls.push({ command, args, mutation: false });
+      if (command === "snapshot") {
+        session.generation += 1;
+        schedulerCommits += 1;
+        await readGate;
+        return {};
+      }
+      return command === "snapshot" ? {} : { command };
+    };
+    const wake = vi.fn();
+    const host = new BrowserWorkerHost({
+      locks: locks(), boot: async () => session,
+      network: { start: async () => undefined, stop: async () => undefined, wake, searchIndexCommits: () => schedulerCommits } as unknown as import("./host.js").BrowserNetwork,
+    });
+    const first = port();
+    const second = port();
+    await host.attach(first);
+    await host.attach(second);
+    first.emit({ id: 1, command: "load_state", args: {} });
+    await eventually(() => session.calls.some(call => call.command === "snapshot"));
+    releaseRead();
+    await eventually(() => response(first, 1) !== undefined);
+    expect(first.messages).toContainEqual(expect.objectContaining({ id: 1, ok: true }));
+    expect(first.messages).not.toContainEqual({ event: "changed" });
+    expect(second.messages).not.toContainEqual({ event: "changed" });
+    expect(wake).not.toHaveBeenCalled();
+  });
+
   it("skips preview enrichment for a flat metadata-only snapshot", async () => {
     const session = new FakeSession();
     session.snapshot = { activeConversationId: "conversation", conversations: [{ id: "conversation", messages: [{ attachments: [{ id: "image", mediaType: "image/png", state: "ready" }] }] }] };
