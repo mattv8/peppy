@@ -88,6 +88,8 @@ export interface BrowserNetwork {
   unlockNewEpoch?(passphrase: string): Promise<void>;
   epochStatus?(): "epoch-mismatch" | "needs-unlock" | undefined;
   syncProgress?(): SchedulerSyncProgress | undefined;
+  /** Generation commits made by scheduler-driven index-only maintenance (history search indexing); excluded from user-visible generation comparisons. */
+  searchIndexCommits?(): number;
   replayPageInFlight?(): boolean;
   producerReady?(): boolean;
   attachmentRetentionStatus?(): Promise<AttachmentRetentionStatusResult>;
@@ -401,6 +403,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
         return epoch === "epoch-mismatch" || epoch === "needs-unlock" ? epoch : undefined;
       },
       syncProgress() { return state.syncProgress; },
+      searchIndexCommits() { return state.scheduler?.searchIndexCommits ?? 0; },
       replayPageInFlight() { return state.replayPageInFlight; },
       producerReady() { return state.scheduler?.producersReady ?? false; },
       async attachmentRetentionStatus() {

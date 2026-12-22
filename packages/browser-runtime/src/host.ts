@@ -594,9 +594,9 @@ export class BrowserWorkerHost {
     this.updatePresentationContext();
   }
 
-  /** User-visible generation: index-only checkpoint bumps are excluded on both sides of a comparison. */
+  /** User-visible generation: index-only checkpoint bumps (controller and scheduler driven) are excluded on both sides of a comparison. */
   private visibleGeneration(): number {
-    return (this.owner?.owner.generation ?? 0) - this.searchIndex.commits;
+    return (this.owner?.owner.generation ?? 0) - this.searchIndex.commits - (this.dependencies.network?.searchIndexCommits?.() ?? 0);
   }
 
   private async enrollment(request: RpcRequest): Promise<RpcResponse> {
