@@ -41,6 +41,8 @@ peppy.register({
           return { kind: "notice", tone: "info", text: String(peppy.storage.get("slow")) };
         }
         if (event.id === "invalid") return { kind: "notice", tone: "info", text: "x".repeat(281) };
+        if (event.id === "empty-notice") return { kind: "notice", tone: "info", text: "" };
+        if (event.id === "ansi-notice") return { kind: "notice", tone: "info", text: "\u001b[31mred\u001b[0m" };
         return { kind: "render", tree: peppy.ui.tree(peppy.ui.text("clicked " + event.id)) };
       },
     },
@@ -62,6 +64,8 @@ peppy.register({
       run(ctx) {
         if (ctx.locale === "slow") return { kind: "copy", text: String(peppy.storage.get("slow")) };
         if (ctx.locale === "invalid") return { kind: "unknown" };
+        if (ctx.locale === "del-copy") return { kind: "copy", text: "\u007f" };
+        if (ctx.locale === "ansi-copy") return { kind: "copy", text: "\u001b[2J\u001b[H" };
         const current = peppy.host.call("context.current", {});
         return { kind: "copy", text: ctx.message.body + ":" + current.surface.kind };
       },
@@ -81,6 +85,7 @@ peppy.register({
             bytesBase64: "AAAA".repeat(83 * 1024),
           };
         }
+        if (event.id === "nul-insert") return { kind: "insert", text: "\u0000NUL" };
         return { kind: "insert", text: "Hello" };
       },
     },

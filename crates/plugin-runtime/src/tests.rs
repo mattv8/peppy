@@ -306,6 +306,83 @@ fn invalid_browser_action_output_is_reported_and_the_instance_is_reused() {
     ));
 }
 
+/// The production gate (`decode_action` → `validate_action_result`) rejects a notice with empty
+/// text and surfaces `Stopped(InvalidOutput)`, mirroring the existing 281-char notice test.
+/// Callsign: the instance stays reusable after the rejection.
+#[test]
+fn empty_notice_is_invalid_output_through_the_sandbox() {
+    let sandbox = started(Arc::new(FakeHost::default()));
+    let event = UiEvent::Click {
+        id: "empty-notice".to_owned(),
+        item_id: None,
+    };
+    assert_eq!(
+        sandbox.action(1, inbox("en"), event),
+        PluginActionResult::Stopped {
+            reason: StopReason::InvalidOutput
+        }
+    );
+    // The instance must still serve after the invalid output.
+    assert!(matches!(
+        sandbox.render(1, inbox("en")),
+        PluginRenderResult::Ok { .. }
+    ));
+}
+
+/// ANSI escape sequences in notice text are rejected by the production gate.
+#[test]
+fn ansi_notice_is_invalid_output_through_the_sandbox() {
+    let sandbox = started(Arc::new(FakeHost::default()));
+    let event = UiEvent::Click {
+        id: "ansi-notice".to_owned(),
+        item_id: None,
+    };
+    assert_eq!(
+        sandbox.action(1, inbox("en"), event),
+        PluginActionResult::Stopped {
+            reason: StopReason::InvalidOutput
+        }
+    );
+}
+
+/// A NUL byte in insert text is rejected by the production gate.
+#[test]
+fn nul_insert_is_invalid_output_through_the_sandbox() {
+    let sandbox = started(Arc::new(FakeHost::default()));
+    let event = UiEvent::Click {
+        id: "nul-insert".to_owned(),
+        item_id: None,
+    };
+    assert_eq!(
+        sandbox.action(
+            1,
+            context(SurfaceKind::ComposerAction, "templates", "en"),
+            event
+        ),
+        PluginActionResult::Stopped {
+            reason: StopReason::InvalidOutput
+        }
+    );
+}
+
+/// DEL and ANSI escape sequences in copy text are rejected by the production gate.
+#[test]
+fn del_and_ansi_copy_are_invalid_output_through_the_sandbox() {
+    let sandbox = started(Arc::new(FakeHost::default()));
+    assert_eq!(
+        sandbox.run(1, translate_context("del-copy")),
+        PluginActionResult::Stopped {
+            reason: StopReason::InvalidOutput
+        }
+    );
+    assert_eq!(
+        sandbox.run(1, translate_context("ansi-copy")),
+        PluginActionResult::Stopped {
+            reason: StopReason::InvalidOutput
+        }
+    );
+}
+
 #[test]
 fn browser_action_accepts_an_attachment_above_the_render_output_cap() {
     use crate::BrowserStep;

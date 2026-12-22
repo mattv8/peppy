@@ -34,11 +34,14 @@ fn every_named_invalid_case_is_rejected() {
     for case in cases {
         let name = case["name"].as_str().expect("case name");
         let value = case["value"].clone();
+        // `action` targets are validated by `crates/plugin-runtime/tests/action_result_contract.rs`,
+        // because `validate_action_result` lives in the runtime crate (it depends on this crate).
         let rejected = match case["target"].as_str().expect("case target") {
             "manifest" => serde_json::from_value::<PluginManifest>(value)
                 .map_or(true, |manifest| validate_manifest(&manifest).is_err()),
             "tree" => serde_json::from_value::<UiTree>(value)
                 .map_or(true, |tree| validate_tree(&tree).is_err()),
+            "action" => continue,
             other => panic!("{name}: unknown target {other}"),
         };
         assert!(rejected, "{name} was accepted");
