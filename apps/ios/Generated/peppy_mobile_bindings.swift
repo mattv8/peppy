@@ -10586,6 +10586,60 @@ public func FfiConverterTypeNativeOwnerPhoneStatus_lift(_ buf: RustBuffer) throw
 }
 
 
+public struct NativeOwnerPromotionResult: Equatable, Hashable {
+    public var role: String
+    public var alreadyOwner: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(role: String, alreadyOwner: Bool) {
+        self.role = role
+        self.alreadyOwner = alreadyOwner
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeOwnerPromotionResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeOwnerPromotionResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeOwnerPromotionResult {
+        return
+            try NativeOwnerPromotionResult(
+                role: FfiConverterString.read(from: &buf), 
+                alreadyOwner: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeOwnerPromotionResult, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.role, into: &buf)
+        FfiConverterBool.write(value.alreadyOwner, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeOwnerPromotionResult_lift(_ buf: RustBuffer) throws -> NativeOwnerPromotionResult {
+    return try FfiConverterTypeNativeOwnerPromotionResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeOwnerPromotionResult_lower(_ value: NativeOwnerPromotionResult) -> RustBuffer {
+    return FfiConverterTypeNativeOwnerPromotionResult.lower(value)
+}
+
+
 public struct NativePendingAttachmentRetentionOperation: Equatable, Hashable {
     public var operation: NativeAttachmentUseOperationKind
     public var useId: String
@@ -23541,6 +23595,31 @@ public func ownerPhoneShouldRotate(stage: NativeOwnerPhoneStage, expiresInSecond
     )
 })
 }
+public func prepareOwnerPromotionRequest(origin: String, vaultId: String, deviceId: String, profileJson: String, headerJson: String, deviceToken: String, vaultKeyPhrase: String, nativeClient: NativeClient)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_prepare_owner_promotion_request(
+        FfiConverterString.lower(origin),
+        FfiConverterString.lower(vaultId),
+        FfiConverterString.lower(deviceId),
+        FfiConverterString.lower(profileJson),
+        FfiConverterString.lower(headerJson),
+        FfiConverterString.lower(deviceToken),
+        FfiConverterString.lower(vaultKeyPhrase),
+        FfiConverterTypeNativeClient_lower(nativeClient),uniffiCallStatus
+    )
+})
+}
+public func verifyOwnerPromotionResponse(responseJson: String, vaultId: String, deviceId: String)throws  -> NativeOwnerPromotionResult  {
+    return try  FfiConverterTypeNativeOwnerPromotionResult_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_verify_owner_promotion_response(
+        FfiConverterString.lower(responseJson),
+        FfiConverterString.lower(vaultId),
+        FfiConverterString.lower(deviceId),uniffiCallStatus
+    )
+})
+}
 /**
  * Issues the one-use create permit for a group send that is waiting on a create.
  */
@@ -24126,6 +24205,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_func_owner_phone_should_rotate() != 31562) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_func_prepare_owner_promotion_request() != 6574) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_func_verify_owner_promotion_response() != 2303) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_begin_rcs_group_create() != 42458) {
