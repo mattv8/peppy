@@ -106,6 +106,9 @@ func (d *hostDB) AppendEvent(ctx context.Context, ev protocol.Event) (uint64, er
 	if err := ev.Validate(); err != nil {
 		return 0, err
 	}
+	if err := checkName("account id", ev.AccountID); err != nil {
+		return 0, err
+	}
 	tx, err := d.h.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err

@@ -156,7 +156,7 @@ func NewComplete(accountID, displayName string) (Complete, error) {
 
 // Validate checks the account id and display name.
 func (s Complete) Validate() error {
-	if err := checkText("account id", s.AccountID, 1, 128); err != nil {
+	if err := checkAccountID("account id", s.AccountID); err != nil {
 		return err
 	}
 	return checkText("display name", s.DisplayName, 1, 128)

@@ -155,7 +155,7 @@ type LogoutRequest struct {
 
 // Validate checks the account id.
 func (r LogoutRequest) Validate() error {
-	return checkDTOText("account id", r.AccountID, 1, 128)
+	return checkDTOAccountID("account id", r.AccountID)
 }
 
 // StoreCloseRequest asks the plugin to close one database handle. Kind is StoreKindAccount
@@ -173,7 +173,7 @@ func (r StoreCloseRequest) Validate() error {
 	}
 	switch r.Kind {
 	case StoreKindAccount:
-		return checkDTOText("account id", r.ID, 1, 128)
+		return checkDTOAccountID("account id", r.ID)
 	case StoreKindPending:
 		return checkDTOUUID("login id", r.ID)
 	default:
@@ -207,7 +207,7 @@ func (r LeaseAccountRequest) Validate() error {
 	if !validate.NetworkID(r.Network) {
 		return dtoInvalid("network id")
 	}
-	return checkDTOText("account id", r.AccountID, 1, 128)
+	return checkDTOAccountID("account id", r.AccountID)
 }
 
 // LeasePendingRequest asks for the lease of one pending login database (store_lease_pending).
@@ -256,7 +256,7 @@ func (r PromotePendingRequest) Validate() error {
 	if err := checkDTOUUID("login id", r.LoginID); err != nil {
 		return err
 	}
-	return checkDTOText("account id", r.AccountID, 1, 128)
+	return checkDTOAccountID("account id", r.AccountID)
 }
 
 // DeleteAccountRequest deletes one account database (store_delete_account).
@@ -270,7 +270,7 @@ func (r DeleteAccountRequest) Validate() error {
 	if !validate.NetworkID(r.Network) {
 		return dtoInvalid("network id")
 	}
-	return checkDTOText("account id", r.AccountID, 1, 128)
+	return checkDTOAccountID("account id", r.AccountID)
 }
 
 // DeletePendingRequest deletes one pending login database (store_delete_pending).
@@ -295,6 +295,16 @@ func dtoInvalid(field string) error {
 // checkDTOText requires valid UTF-8 without NUL whose length in characters lies in min..max.
 func checkDTOText(field, value string, min, max int) error {
 	if !validate.Text(value, min, max) {
+		return dtoInvalid(field)
+	}
+	return nil
+}
+
+// checkDTOAccountID requires a valid account identifier: 1..validate.AccountIDMaxRunes characters
+// and 1..validate.AccountIDMaxBytes bytes, without NUL. The byte cap matches the store's
+// identifier budget, so any ID accepted here is also accepted by every store path.
+func checkDTOAccountID(field, value string) error {
+	if !validate.AccountID(value) {
 		return dtoInvalid(field)
 	}
 	return nil

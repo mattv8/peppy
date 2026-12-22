@@ -34,6 +34,16 @@ func decodeChunk(value string) ([]byte, error) {
 	return decoded, nil
 }
 
+// checkAccountID requires a valid account identifier: 1..validate.AccountIDMaxRunes characters
+// and 1..validate.AccountIDMaxBytes bytes, without NUL. The byte cap matches the store's
+// identifier budget, so any ID accepted here is also accepted by every store path.
+func checkAccountID(value string) error {
+	if !validate.AccountID(value) {
+		return invalid("account id")
+	}
+	return nil
+}
+
 // checkText requires non-NUL text whose length in characters lies in min..max.
 func checkText(value string, min, max int) error {
 	chars := utf8.RuneCountInString(value)
