@@ -48,7 +48,16 @@ pub(super) struct IdentitySession {
     wrapped: Vec<u8>,
 }
 
+pub(super) struct PendingOwnerPromotion {
+    metadata: IdentityMetadata,
+    wrapped: Vec<u8>,
+    passphrase: Zeroizing<String>,
+}
+
 impl IdentitySession {
+    pub(super) fn is_owner(&self) -> bool {
+        self.metadata.role == local_identity::DeviceRole::Owner
+    }
     pub(super) fn owner_enrollment_material(
         &self,
         client: &Client,
@@ -115,6 +124,14 @@ impl BrowserCore {
             "_worker_identity_metadata" => self.identity_metadata(raw),
             "_worker_transport_token" => self.transport_token(raw),
             "_worker_rotate_identity" => self.rotate_identity(raw),
+            "_worker_prepare_owner_promotion" => self.prepare_owner_promotion(raw),
+            "_worker_verify_owner_promotion_response" => self.verify_owner_promotion_response(raw),
+            "_worker_commit_owner_promotion" => self.commit_owner_promotion(raw),
+            "_worker_abort_owner_promotion" => {
+                empty(raw)?;
+                self.pending_owner_promotion = None;
+                Ok(json!({}))
+            }
             _ => Err(unknown_command()),
         }
     }
@@ -505,7 +522,109 @@ impl BrowserCore {
         let session = self.identity_session.as_mut().ok_or_else(unavailable)?;
         session.metadata = metadata;
         session.wrapped = serialized;
+        self.pending_owner_promotion = None;
         Ok(json!({"epoch": session.metadata.profile.key_epoch.to_string()}))
+    }
+
+    fn prepare_owner_promotion(&mut self, raw: &RawValue) -> Result<Value, Failure> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            passphrase: SecretString,
+        }
+        let input: Input = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+        self.pending_owner_promotion = None;
+        let session = self.identity_session.as_ref().ok_or_else(unavailable)?;
+        let metadata = &session.metadata;
+        self.client()?;
+        let request = session
+            .secrets
+            .with_device_token(|token| {
+                peppy_hosted_client::newenrollment::promote_owner_request(
+                    &metadata.origin,
+                    metadata.vault_id,
+                    metadata.device_id,
+                    &metadata.profile,
+                    &metadata.header,
+                    token,
+                    &input.passphrase.0,
+                )
+            })
+            .map_err(promotion_failure)?;
+        let mut promoted = metadata.clone();
+        promoted.role = local_identity::DeviceRole::Owner;
+        let wrapped =
+            local_identity::seal_identity(promoted.clone(), &session.secrets, &input.passphrase.0)
+                .map_err(identity_failure)?;
+        self.pending_owner_promotion = Some(PendingOwnerPromotion {
+            metadata: promoted,
+            wrapped: serialize_wrapped(&wrapped)?,
+            passphrase: input.passphrase.0,
+        });
+        Ok(json!({"requestJson": request}))
+    }
+
+    fn verify_owner_promotion_response(&self, raw: &RawValue) -> Result<Value, Failure> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Input {
+            response_json: String,
+        }
+        let input: Input = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+        self.pending_owner_promotion
+            .as_ref()
+            .ok_or_else(unavailable)?;
+        let session = self.identity_session.as_ref().ok_or_else(unavailable)?;
+        let response = peppy_hosted_client::newenrollment::verify_promote_owner_response(
+            &input.response_json,
+            session.metadata.vault_id,
+            session.metadata.device_id,
+        )
+        .map_err(promotion_failure)?;
+        Ok(json!({"outcome": if response.already_owner { "already_owner" } else { "promoted" }}))
+    }
+
+    fn commit_owner_promotion(&mut self, raw: &RawValue) -> Result<Value, Failure> {
+        let outcome = self.verify_owner_promotion_response(raw)?;
+        let pending = self
+            .pending_owner_promotion
+            .as_ref()
+            .ok_or_else(unavailable)?;
+        let session = self.identity_session.as_ref().ok_or_else(unavailable)?;
+        if pending.metadata.vault_id != session.metadata.vault_id
+            || pending.metadata.device_id != session.metadata.device_id
+        {
+            return Err(invalid());
+        }
+        self.client()?
+            .unlock(
+                &pending.metadata.profile,
+                &pending.metadata.header,
+                &pending.passphrase,
+            )
+            .map_err(core)?;
+        let pending = self
+            .pending_owner_promotion
+            .take()
+            .ok_or_else(unavailable)?;
+        let session = self.identity_session.as_mut().ok_or_else(unavailable)?;
+        session.metadata = pending.metadata;
+        session.wrapped = pending.wrapped;
+        self.context.device_role = Some("owner".to_owned());
+        Ok(outcome)
+    }
+}
+
+fn promotion_failure(error: peppy_hosted_client::newenrollment::OwnerPromotionError) -> Failure {
+    use peppy_hosted_client::newenrollment::OwnerPromotionError;
+    match error {
+        OwnerPromotionError::WrongPassphrase => {
+            Failure::new("wrong-passphrase", "The vault key phrase is incorrect.")
+        }
+        OwnerPromotionError::InvalidProfile => {
+            Failure::new("invalid-profile", "The vault profile is invalid.")
+        }
+        _ => invalid(),
     }
 }
 
@@ -634,6 +753,251 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn promotion_prepare_and_verify_are_read_only_and_commit_restores_handoff() {
+        use peppy_crypto::enrollment::{
+            EnrollmentContext, EnrollmentPurpose, EnrollmentRole, TransferKeypair,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut core = BrowserCore::new(root.path().to_owned());
+        let metadata = metadata(Uuid::new_v4());
+        initialize(&mut core);
+        enroll(&mut core, &metadata);
+        let original = checkpoint(&mut core);
+        let cache = core
+            .client()
+            .unwrap()
+            .export_native_key_cache(metadata.profile.key_epoch)
+            .unwrap();
+        drop(core.client.take());
+        let session = core.identity_session.as_ref().unwrap();
+        let client = open_client(root.path(), &session.metadata, &session.secrets).unwrap();
+        client.import_native_key_cache(&cache).unwrap();
+        core.client = Some(client);
+        let sender = TransferKeypair::generate().unwrap();
+        let recipient = TransferKeypair::generate().unwrap();
+        let context = EnrollmentContext {
+            purpose: EnrollmentPurpose::Phone,
+            canonical_origin: ORIGIN.into(),
+            vault_id: metadata.vault_id,
+            fingerprint: peppy_crypto::profile_fingerprint_bytes(&metadata.profile).unwrap(),
+            key_epoch: metadata.profile.key_epoch,
+            enrollment_id: Uuid::new_v4(),
+            server_nonce: [2; 32],
+            owner_transfer_public_key: sender.public_key(),
+            recipient_transfer_public_key: recipient.public_key(),
+            recipient_signing_public_key: [3; 32],
+            device_id: Uuid::new_v4(),
+            credential_digest: [4; 32],
+            role: EnrollmentRole::Gateway,
+        };
+        assert!(matches!(
+            core.client().unwrap().seal_phone_handoff(&sender, &context),
+            Err(CoreError::KeysUnavailable)
+        ));
+        let files = || {
+            ["client.db", "client.db-wal"].map(|name| std::fs::read(root.path().join(name)).ok())
+        };
+        let before = files();
+        let status = core.client().unwrap().key_status().unwrap();
+        value(
+            &mut core,
+            "_worker_prepare_owner_promotion",
+            json!({"passphrase": PHRASE}),
+        );
+        assert_eq!(files(), before);
+        assert_eq!(
+            core.client().unwrap().key_status().unwrap().unlocked_epochs,
+            status.unlocked_epochs
+        );
+        assert_eq!(checkpoint(&mut core), original);
+        let valid = json!({"vault_id": metadata.vault_id, "device_id": metadata.device_id, "role": "owner", "already_owner": false}).to_string();
+        for invalid in [
+            "{".to_owned(),
+            json!({"vault_id": Uuid::new_v4(), "device_id": metadata.device_id, "role": "owner", "already_owner": false}).to_string(),
+            json!({"vault_id": metadata.vault_id, "device_id": Uuid::new_v4(), "role": "owner", "already_owner": false}).to_string(),
+            json!({"vault_id": metadata.vault_id, "device_id": metadata.device_id, "role": "device", "already_owner": false}).to_string(),
+            format!(r#"{{"vault_id":"{}","vault_id":"{}","device_id":"{}","role":"owner","already_owner":false}}"#, metadata.vault_id, metadata.vault_id, metadata.device_id),
+        ] {
+            assert_eq!(error_code(&mut core, "_worker_verify_owner_promotion_response", json!({"responseJson": invalid})), "invalid-request");
+            assert!(core.pending_owner_promotion.is_some());
+            assert_eq!(checkpoint(&mut core), original);
+        }
+        assert_eq!(
+            value(
+                &mut core,
+                "_worker_verify_owner_promotion_response",
+                json!({"responseJson": valid})
+            )["outcome"],
+            "promoted"
+        );
+        assert_eq!(files(), before);
+        value(&mut core, "_worker_abort_owner_promotion", json!({}));
+        assert_eq!(files(), before);
+        assert_eq!(checkpoint(&mut core), original);
+        value(
+            &mut core,
+            "_worker_prepare_owner_promotion",
+            json!({"passphrase": PHRASE}),
+        );
+        assert!(matches!(
+            core.client().unwrap().seal_phone_handoff(&sender, &context),
+            Err(CoreError::KeysUnavailable)
+        ));
+        value(
+            &mut core,
+            "_worker_commit_owner_promotion",
+            json!({"responseJson": valid}),
+        );
+        assert!(
+            core.client()
+                .unwrap()
+                .seal_phone_handoff(&sender, &context)
+                .is_ok()
+        );
+        assert!(
+            core.identity_session
+                .as_ref()
+                .unwrap()
+                .owner_enrollment_material(core.client().unwrap())
+                .is_ok()
+        );
+        let wrapped: WrappedIdentity = serde_json::from_str(&checkpoint(&mut core)).unwrap();
+        assert_eq!(wrapped.metadata.role, local_identity::DeviceRole::Owner);
+    }
+
+    #[test]
+    fn promotion_validates_responses_and_persists_owner_identity() {
+        for already_owner in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut core = BrowserCore::new(root.path().to_owned());
+            let metadata = metadata(Uuid::new_v4());
+            initialize(&mut core);
+            enroll(&mut core, &metadata);
+            let original = checkpoint(&mut core);
+            assert_eq!(
+                value(&mut core, "snapshot", json!({}))["ownerPromotionSupported"],
+                false
+            );
+            assert_eq!(
+                error_code(
+                    &mut core,
+                    "_worker_prepare_owner_promotion",
+                    json!({"passphrase": NEW_PHRASE})
+                ),
+                "wrong-passphrase"
+            );
+            assert!(core.pending_owner_promotion.is_none());
+            assert_eq!(checkpoint(&mut core), original);
+            value(
+                &mut core,
+                "_worker_apply_server_context",
+                json!({
+                    "connection": "connected", "ownerPromotionSupported": true,
+                    "devices": {"devices": [{"device_id": metadata.device_id, "role": "owner", "revoked": false}]},
+                    "capabilities": {"capabilities": []}
+                }),
+            );
+            let snapshot = value(&mut core, "snapshot", json!({}));
+            assert_eq!(snapshot["ownerPromotionSupported"], true);
+            assert_eq!(snapshot["localOwnerMetadataPending"], true);
+            let prepared = value(
+                &mut core,
+                "_worker_prepare_owner_promotion",
+                json!({"passphrase": PHRASE}),
+            );
+            let request: Value =
+                serde_json::from_str(prepared["requestJson"].as_str().unwrap()).unwrap();
+            assert!(request["admission_signature"].is_string());
+            let response = |vault, device, role| {
+                json!({
+                "vault_id": vault, "device_id": device, "role": role, "already_owner": already_owner
+            }).to_string()
+            };
+            for invalid_response in [
+                response(Uuid::new_v4(), metadata.device_id, "owner"),
+                response(metadata.vault_id, Uuid::new_v4(), "owner"),
+                response(metadata.vault_id, metadata.device_id, "device"),
+            ] {
+                assert_eq!(
+                    error_code(
+                        &mut core,
+                        "_worker_commit_owner_promotion",
+                        json!({"responseJson": invalid_response})
+                    ),
+                    "invalid-request"
+                );
+                assert_eq!(checkpoint(&mut core), original);
+            }
+            let valid = response(metadata.vault_id, metadata.device_id, "owner");
+            let result = value(
+                &mut core,
+                "_worker_commit_owner_promotion",
+                json!({"responseJson": valid}),
+            );
+            assert_eq!(
+                result["outcome"],
+                if already_owner {
+                    "already_owner"
+                } else {
+                    "promoted"
+                }
+            );
+            assert_eq!(
+                value(&mut core, "snapshot", json!({}))["localOwnerMetadataPending"],
+                false
+            );
+            let wrapped = checkpoint(&mut core);
+            let parsed: WrappedIdentity = serde_json::from_str(&wrapped).unwrap();
+            assert_eq!(parsed.metadata.role, local_identity::DeviceRole::Owner);
+            assert!(
+                core.identity_session
+                    .as_ref()
+                    .unwrap()
+                    .owner_enrollment_material(core.client().unwrap())
+                    .is_ok()
+            );
+            value(&mut core, "close", json!({}));
+            value(
+                &mut core,
+                "_worker_unlock_identity",
+                json!({"wrappedIdentity": wrapped, "passphrase": PHRASE}),
+            );
+            assert!(core.identity_session.as_ref().unwrap().is_owner());
+            assert!(
+                core.identity_session
+                    .as_ref()
+                    .unwrap()
+                    .owner_enrollment_material(core.client().unwrap())
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn abort_owner_promotion_discards_candidate() {
+        let root = tempfile::tempdir().unwrap();
+        let mut core = BrowserCore::new(root.path().to_owned());
+        let metadata = metadata(Uuid::new_v4());
+        initialize(&mut core);
+        enroll(&mut core, &metadata);
+        value(
+            &mut core,
+            "_worker_prepare_owner_promotion",
+            json!({"passphrase": PHRASE}),
+        );
+        value(&mut core, "_worker_abort_owner_promotion", json!({}));
+        let response = json!({"vault_id": metadata.vault_id, "device_id": metadata.device_id, "role": "owner", "already_owner": false}).to_string();
+        assert_eq!(
+            error_code(
+                &mut core,
+                "_worker_commit_owner_promotion",
+                json!({"responseJson": response})
+            ),
+            "credentials-required"
+        );
     }
 
     fn save_draft(core: &mut BrowserCore, device_id: Uuid, text: &str) -> Value {

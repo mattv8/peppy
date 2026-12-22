@@ -12,6 +12,8 @@ struct ServerContextInput {
     devices: Option<Value>,
     capabilities: Option<Value>,
     #[serde(default)]
+    owner_promotion_supported: Option<bool>,
+    #[serde(default)]
     outbox_rejected: bool,
     #[serde(default)]
     snapshot_too_large: bool,
@@ -62,6 +64,13 @@ impl BrowserCore {
                 return Err(invalid());
             }
             self.context.connection = Some(input.connection);
+            if matches!(
+                self.context.connection.as_deref(),
+                Some("connected" | "error")
+            ) && let Some(supported) = input.owner_promotion_supported
+            {
+                self.context.owner_promotion_supported = supported;
+            }
             self.context.snapshot_too_large = input.snapshot_too_large;
             self.context.sync_current = sync_current;
             if !matches!(self.context.connection.as_deref(), Some("offline")) {
@@ -103,6 +112,9 @@ impl BrowserCore {
             .filter_map(|gateway| gateway.id.parse().ok())
             .collect();
         self.context.connection = Some(input.connection);
+        if let Some(supported) = input.owner_promotion_supported {
+            self.context.owner_promotion_supported = supported;
+        }
         self.context.outbox_rejected = input.outbox_rejected;
         self.context.snapshot_too_large = input.snapshot_too_large;
         self.context.sync_current = sync_current;

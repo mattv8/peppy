@@ -41,6 +41,7 @@ export interface BrowserNetwork {
   enrollmentCancelComputer(): Promise<EnrollmentView>;
   enrollmentStatus(): Promise<EnrollmentView>;
   enrollmentApprove(): Promise<EnrollmentView>;
+  enrollmentPromoteOwner?(passphrase: string): Promise<{ outcome: "promoted" | "already_owner" }>;
   enrollmentCancel(options?: { waitingOnly?: boolean }): Promise<EnrollmentView | undefined>;
   enrollmentSignOut(): Promise<void>;
   enrollmentGenerateSecret(): Promise<string>;
@@ -430,6 +431,15 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
       async enrollmentCancelComputer() { return state.enrollment?.cancelComputer() ?? { mode: "community", stage: "error", errorCode: "unavailable" }; },
       async enrollmentStatus() { return state.enrollment?.status() ?? { mode: "community", stage: "error", errorCode: "unavailable" }; },
       async enrollmentApprove() { return state.enrollment?.approve() ?? { mode: "community", stage: "error", errorCode: "unavailable" }; },
+      async enrollmentPromoteOwner(passphrase) {
+        if (!state.enrollment) throw { code: "unavailable" };
+        const result = await state.enrollment.promoteOwner(passphrase);
+        void (async () => {
+          if (state.activePoll) await state.activePoll.catch(() => undefined);
+          await pollNetwork();
+        })().catch(() => undefined);
+        return result;
+      },
       async enrollmentCancel(options) { return state.enrollment?.cancel(options); },
       async enrollmentSignOut() { await state.enrollment?.signOut(); },
       async enrollmentGenerateSecret() { if (!state.enrollment) throw { code: "unavailable" }; return state.enrollment.generateSecret(); },
@@ -495,7 +505,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
       if (session.phase === "ready" && origins.accountOrigin !== undefined) void controller.hydrate().catch(() => undefined);
       else if (session.phase === "ready") await controller.wipeOnLifecycleEnd().catch(() => undefined);
       state.enrollmentAbort = new AbortController();
-      state.enrollment = new BrowserEnrollment(session.enrollmentCore(), session, origins.logicalOrigin, undefined, origins.fetchBase, state.enrollmentAbort.signal);
+      state.enrollment = new BrowserEnrollment(session.enrollmentCore(), session, origins.logicalOrigin, undefined, origins.fetchBase, state.enrollmentAbort.signal, origins.accountOrigin === undefined ? "community" : "hosted");
       state.publicTransport = new OriginTransport({ origin: self.location.origin, deviceToken: () => session.tokenForTransport() });
       state.typingController = new TypingController({
         core: { invoke: (command, args) => session.query(command, args) },

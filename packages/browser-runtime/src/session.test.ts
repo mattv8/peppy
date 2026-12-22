@@ -4,6 +4,7 @@ import { CheckpointError, type CheckpointInput, IndexedDbCheckpointStore, Runtim
 import { CoreRejectedError, type CoreResult } from "./core.js";
 import { type EmscriptenFilesystem } from "./filesystem.js";
 import { BrowserSession, BrowserSessionError } from "./session.js";
+import { BrowserEnrollment } from "./enrollment.js";
 import { browserHostDependencies, BrowserWorkerHost, dispatchBrowserRpc } from "./host.js";
 import { FakeLocks } from "./test-support/locks.js";
 import { port as workerPort } from "./test-support/port.js";
@@ -208,6 +209,101 @@ function rememberedUnlock() {
 
 describe("BrowserSession", () => {
   afterEach(() => { vi.useRealTimers(); });
+
+  it("does not checkpoint promotion when a queued rotation clears its candidate", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const gate = deferred();
+    let candidate = true;
+    const invoke = vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command === "_worker_rotate_identity") { await gate.promise; candidate = false; return {}; }
+      if (request.command === "_worker_verify_owner_promotion_response" && !candidate) throw new CoreRejectedError("invalid-request");
+      return TrustedCore.prototype.invoke.call(core, request);
+    });
+    const rotation = session.rotate({}, {}, "phrase");
+    const promotion = session.commitOwnerPromotion("{}");
+    gate.release();
+    await rotation;
+    const generation = session.generation;
+    await expect(promotion).rejects.toMatchObject({ code: "invalid-request" });
+    expect(session.generation).toBe(generation);
+    expect(invoke).not.toHaveBeenCalledWith(expect.objectContaining({ command: "_worker_commit_owner_promotion" }));
+    const loaded = await store.load();
+    expect(loaded.kind === "present" && loaded.checkpoint.manifest.generation).toBe(generation);
+  });
+
+  it("keeps rotation out of the verification and promotion commit fence", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const gate = deferred();
+    const commands: string[] = [];
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      commands.push(request.command);
+      if (request.command === "_worker_verify_owner_promotion_response") { await gate.promise; return {}; }
+      if (request.command === "_worker_commit_owner_promotion") return { outcome: "promoted" };
+      return TrustedCore.prototype.invoke.call(core, request);
+    });
+    const promotion = session.commitOwnerPromotion("{}");
+    await vi.waitFor(() => expect(commands).toContain("_worker_verify_owner_promotion_response"));
+    const rotation = session.rotate({}, {}, "phrase");
+    gate.release();
+    await promotion;
+    await rotation;
+    expect(commands.indexOf("_worker_commit_owner_promotion")).toBeLessThan(commands.indexOf("_worker_rotate_identity"));
+  });
+
+  it("does not checkpoint an unverified promotion response", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const invoke = vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command === "_worker_prepare_owner_promotion") return { requestJson: "{}" };
+      if (request.command === "_worker_verify_owner_promotion_response") throw new CoreRejectedError("invalid-request");
+      return TrustedCore.prototype.invoke.call(core, request);
+    });
+    const enrollment = new BrowserEnrollment(session.enrollmentCore(), session, "https://peppy.test", vi.fn(async () => new Response("invalid")));
+    const generation = session.generation;
+    const mutate = vi.spyOn(session, "mutate");
+    await expect(enrollment.promoteOwner("secret")).rejects.toMatchObject({ code: "invalid-request" });
+    expect(mutate).not.toHaveBeenCalled();
+    expect(session.generation).toBe(generation);
+    expect(invoke).toHaveBeenCalledWith({ command: "_worker_abort_owner_promotion", args: {} });
+  });
+
+  it("checkpoints the promoted identity before reporting the owner role", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    core.publicIdentity.role = "device";
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command === "_worker_commit_owner_promotion") {
+        core.envelope = "owner-envelope";
+        return { outcome: "promoted" };
+      }
+      return TrustedCore.prototype.invoke.call(core, request);
+    });
+    const generation = session.generation;
+    await expect(session.commitOwnerPromotion("{}")).resolves.toEqual({ outcome: "promoted" });
+    expect(session.generation).toBe(generation + 1);
+    expect(session.publicIdentity()).toEqual({ role: "owner" });
+    const checkpoint = await store.load();
+    expect(checkpoint.kind).toBe("present");
+    if (checkpoint.kind === "present") expect(new TextDecoder().decode(checkpoint.checkpoint.manifest.wrappedCredentials)).toBe("owner-envelope");
+  });
 
   it("snapshots signing evidence before queued storage and returns it on authenticated open", async () => {
     const fs = new MemoryFs();

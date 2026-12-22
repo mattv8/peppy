@@ -228,6 +228,7 @@ pub struct BrowserCore {
     gateways_known: bool,
     trusted_origin: Option<String>,
     identity_session: Option<identity_session::IdentitySession>,
+    pending_owner_promotion: Option<identity_session::PendingOwnerPromotion>,
     enrollment: Option<peppy_hosted_client::newenrollment::EnrollmentClient>,
     mcp_enrollment: Option<peppy_hosted_client::newenrollment::EnrollmentClient>,
     prepared_enrollment_identity:
@@ -241,6 +242,8 @@ struct HostContext {
     connection: Option<String>,
     origin: Option<String>,
     device_role: Option<String>,
+    #[serde(skip)]
+    owner_promotion_supported: bool,
     gateways: Option<Vec<GatewayView>>,
     #[serde(skip)]
     revoked_device_ids: std::collections::HashSet<String>,
@@ -290,6 +293,7 @@ impl BrowserCore {
             gateways_known: false,
             trusted_origin: None,
             identity_session: None,
+            pending_owner_promotion: None,
             enrollment: None,
             mcp_enrollment: None,
             prepared_enrollment_identity: None,
@@ -327,6 +331,10 @@ impl BrowserCore {
             | "_worker_checkpoint_identity"
             | "_worker_identity_metadata"
             | "_worker_transport_token"
+            | "_worker_prepare_owner_promotion"
+            | "_worker_verify_owner_promotion_response"
+            | "_worker_commit_owner_promotion"
+            | "_worker_abort_owner_promotion"
             | "_worker_rotate_identity" => {
                 self.identity_command(command, raw_args.ok_or_else(invalid)?)
             }
@@ -380,6 +388,7 @@ impl BrowserCore {
                 self.client = None;
                 self.device_id = None;
                 self.identity_session = None;
+                self.pending_owner_promotion = None;
                 self.enrollment = None;
                 self.mcp_enrollment = None;
                 self.hosted_provisioning = None;
@@ -391,7 +400,17 @@ impl BrowserCore {
             "unlock" => self.unlock(args_value(raw_args)?),
             "_worker_apply_server_context" => self.context_command(command, args_value(raw_args)?),
             "set_host_context" => self.set_host_context(args_value(raw_args)?),
-            "snapshot" => self.snapshot(args_value(raw_args)?),
+            "snapshot" => {
+                let mut snapshot = self.snapshot(args_value(raw_args)?)?;
+                snapshot["localOwnerMetadataPending"] = json!(
+                    self.context.device_role.as_deref() == Some("owner")
+                        && self
+                            .identity_session
+                            .as_ref()
+                            .is_some_and(|session| !session.is_owner())
+                );
+                Ok(snapshot)
+            }
             "load_history" => self.load_history(args_value(raw_args)?),
             "search_local" => self.search_local(args_value(raw_args)?),
             "advance_search_index" => self.advance_search_index(args_value(raw_args)?),

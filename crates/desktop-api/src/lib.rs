@@ -327,6 +327,8 @@ pub struct Snapshot {
     pub version: &'static str,
     pub mode: &'static str,
     pub writes_paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_promotion_supported: Option<bool>,
     /// Opaque native device-session invalidation hint, never a credential or acknowledgement scope.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_scope_id: Option<String>,

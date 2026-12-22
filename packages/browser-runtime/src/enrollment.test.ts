@@ -16,6 +16,156 @@ const mcpVaultId = "550e8400-e29b-41d4-a716-446655440000";
 const authorizationId = `${"A".repeat(42)}E`;
 const authorizationIds = [..."AEIMQUYcgkosw048"].map(finalCharacter => `${"A".repeat(42)}${finalCharacter}`);
 
+describe("owner promotion", () => {
+  it("prepares locally and commits the server response", async () => {
+    const session = new TestSession();
+    const query = vi.fn().mockResolvedValue({ requestJson: '{"admission_signature":"proof"}' });
+    const mutate = vi.fn().mockResolvedValue({ outcome: "promoted" });
+    Object.assign(session, { query, mutate });
+    const fetcher = vi.fn<typeof fetch>(async () => json({ role: "owner" }));
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn() }, session, origin, fetcher);
+    await expect(enrollment.promoteOwner("secret phrase")).resolves.toEqual({ outcome: "promoted" });
+    expect(query).toHaveBeenCalledWith("_worker_prepare_owner_promotion", { passphrase: "secret phrase" });
+    expect(query).toHaveBeenCalledWith("_worker_verify_owner_promotion_response", { responseJson: '{"role":"owner"}' });
+    expect(mutate).toHaveBeenCalledWith("_worker_commit_owner_promotion", { responseJson: '{"role":"owner"}' });
+    expect(query.mock.invocationCallOrder[1]).toBeLessThan(mutate.mock.invocationCallOrder[0]!);
+  });
+
+  it.each(["community", "hosted"] as const)("sends authenticated %s promotion without the phrase", async mode => {
+    const session = new TestSession();
+    const query = vi.fn().mockResolvedValue({ requestJson: '{"admission_signature":"proof"}' });
+    const mutate = vi.fn().mockResolvedValue({ outcome: "already_owner" });
+    const clearRememberedUnlock = vi.fn().mockResolvedValue(undefined);
+    const remember = vi.fn();
+    Object.assign(session, { query, mutate, clearRememberedUnlock, rememberedUnlock: { remember } });
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      if (pathOf(input) === "/hosted/v1/enrollment/config") return json(instanceInfo(true, mode));
+      if (pathOf(input) === "/hosted/v1/web/app-session") return json({ signed_in: false });
+      return json({ role: "owner" });
+    });
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn().mockResolvedValue({}) }, session, origin, fetcher, "https://app.test", undefined, mode);
+    if (mode === "hosted") {
+      enrollment.setHostedCsrf("csrf-value");
+    }
+    fetcher.mockClear();
+    await expect(enrollment.promoteOwner("secret phrase")).resolves.toEqual({ outcome: "already_owner" });
+    const [url, request] = fetcher.mock.calls[0]!;
+    expect(String(url)).toBe("https://app.test/v1/enrollment/promote-owner");
+    expect(request?.credentials).toBe("include");
+    expect(request?.headers).toMatchObject({ Authorization: "Bearer device-token", "Content-Type": "application/json", ...(mode === "hosted" ? { "X-Peppy-CSRF": "csrf-value" } : {}) });
+    expect(JSON.stringify([url, request?.headers, request?.body])).not.toContain("secret phrase");
+    expect(clearRememberedUnlock).toHaveBeenCalledOnce();
+    expect(remember).not.toHaveBeenCalled();
+    if (mode === "hosted") await expect(enrollment.status()).resolves.toMatchObject({ mode: "hosted", owner: true });
+  });
+
+  it.each([
+    [403, "operation_not_permitted", "operation_not_permitted"],
+    [403, "device_not_eligible", "device_not_eligible"],
+    [403, "invalid_admission_proof", "wrong-passphrase"],
+    [401, "enrollment_unauthorized", "hosted-session-required"],
+    [401, "invalid_bearer", "revoked"],
+    [409, "stale_device_epoch", "stale_device_epoch"],
+    [409, "admission_key_unavailable", "admission_key_unavailable"],
+    [429, "promotion_limited", "promotion_limited"],
+  ])("aborts on HTTP %i %s", async (status, code, expected) => {
+    const session = new TestSession();
+    const query = vi.fn().mockResolvedValue({ requestJson: "{}" });
+    const mutate = vi.fn();
+    Object.assign(session, { query, mutate });
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn() }, session, origin, vi.fn(async () => json({ code }, { status })));
+    await expect(enrollment.promoteOwner("secret")).rejects.toMatchObject({ code: expected });
+    expect(query).toHaveBeenCalledWith("_worker_abort_owner_promotion", {});
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it("does not contact the server when phrase verification fails", async () => {
+    const session = new TestSession();
+    Object.assign(session, { query: vi.fn().mockRejectedValue(new CoreRejectedError("wrong-passphrase")), mutate: vi.fn() });
+    const fetcher = vi.fn<typeof fetch>();
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn() }, session, origin, fetcher);
+    await expect(enrollment.promoteOwner("wrong")).rejects.toMatchObject({ code: "wrong-passphrase" });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("aborts after a network failure", async () => {
+    const session = new TestSession();
+    const query = vi.fn().mockResolvedValue({ requestJson: "{}" });
+    const mutate = vi.fn();
+    Object.assign(session, { query, mutate });
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn() }, session, origin, vi.fn(async () => { throw new TypeError("network"); }));
+    await expect(enrollment.promoteOwner("secret")).rejects.toMatchObject({ code: "offline" });
+    expect(query).toHaveBeenCalledWith("_worker_abort_owner_promotion", {});
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it("aborts if the checkpoint commit fails", async () => {
+    const session = new TestSession();
+    const query = vi.fn().mockResolvedValue({ requestJson: "{}" });
+    const mutate = vi.fn().mockRejectedValue(new CheckpointError("storage-unavailable"));
+    Object.assign(session, { query, mutate });
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn() }, session, origin, vi.fn(async () => json({ role: "owner" })));
+    await expect(enrollment.promoteOwner("secret")).rejects.toBeInstanceOf(CheckpointError);
+    expect(query).toHaveBeenCalledWith("_worker_abort_owner_promotion", {});
+  });
+
+  it("aborts before checkpoint if response verification fails", async () => {
+    const session = new TestSession();
+    const query = vi.fn(async (command: string) => {
+      if (command === "_worker_verify_owner_promotion_response") throw new CoreRejectedError("invalid-request");
+      return { requestJson: "{}" };
+    });
+    const mutate = vi.fn();
+    Object.assign(session, { query, mutate });
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn() }, session, origin, vi.fn(async () => new Response("not-json")));
+    await expect(enrollment.promoteOwner("secret")).rejects.toMatchObject({ code: "invalid-request" });
+    expect(query).toHaveBeenCalledWith("_worker_abort_owner_promotion", {});
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it("preserves the raw response for verification and commit", async () => {
+    const session = new TestSession();
+    const query = vi.fn().mockResolvedValue({ requestJson: "{}" });
+    const mutate = vi.fn().mockResolvedValue({ outcome: "promoted" });
+    Object.assign(session, { query, mutate });
+    const raw = '{ "role": "device", "role": "owner" }';
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn() }, session, origin, vi.fn(async () => new Response(raw)));
+    await enrollment.promoteOwner("secret");
+    expect(query).toHaveBeenCalledWith("_worker_verify_owner_promotion_response", { responseJson: raw });
+    expect(mutate).toHaveBeenCalledWith("_worker_commit_owner_promotion", { responseJson: raw });
+  });
+
+  it("rejects non-200 success responses before checkpoint", async () => {
+    const session = new TestSession();
+    const query = vi.fn().mockResolvedValue({ requestJson: "{}" });
+    const mutate = vi.fn();
+    Object.assign(session, { query, mutate });
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn() }, session, origin, vi.fn(async () => json({ role: "owner" }, { status: 202 })));
+    await expect(enrollment.promoteOwner("secret")).rejects.toMatchObject({ code: "unavailable" });
+    expect(query).toHaveBeenCalledWith("_worker_abort_owner_promotion", {});
+    expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it("updates the cached ready enrollment status after promotion", async () => {
+    const session = new TestSession();
+    session.phase = "ready";
+    session.identity = { role: "device" };
+    Object.assign(session, {
+      query: vi.fn().mockResolvedValue({ requestJson: "{}" }),
+      mutate: vi.fn().mockResolvedValue({ outcome: "promoted" }),
+    });
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      if (pathOf(input) === "/hosted/v1/enrollment/config") return json(instanceInfo(true));
+      if (pathOf(input) === "/v1/instance/session") return json({ csrf_token: "csrf" });
+      return json({ role: "owner" });
+    });
+    const enrollment = new BrowserEnrollment({ invoke: vi.fn().mockResolvedValue({}) }, session, origin, fetcher);
+    await expect(enrollment.discover()).resolves.toMatchObject({ stage: "ready", owner: false });
+    await enrollment.promoteOwner("secret");
+    await expect(enrollment.status()).resolves.toMatchObject({ stage: "ready", owner: true });
+  });
+});
+
 afterEach(() => vi.useRealTimers());
 
 describe("MCP server origin", () => {
@@ -37,6 +187,12 @@ describe("MCP server origin", () => {
 });
 
 class TestSession implements EnrollmentSession {
+  public query?: (command: string, args: Record<string, unknown>) => Promise<unknown>;
+  public mutate?: (command: string, args: Record<string, unknown>) => Promise<unknown>;
+  public async commitOwnerPromotion(responseJson: string): Promise<unknown> {
+    await this.query!("_worker_verify_owner_promotion_response", { responseJson });
+    return this.mutate!("_worker_commit_owner_promotion", { responseJson });
+  }
   public phase: "unenrolled" | "locked" | "ready" = "unenrolled";
   public identity?: EnrollmentIdentity;
   public readonly finishEnrollment = vi.fn(async (_command: "_worker_enrollment_finish_owner" | "_worker_enrollment_finish_manual", responseJson: string) => {
@@ -405,7 +561,7 @@ describe("BrowserEnrollment", () => {
       if (path === "/v1/mcp/device/complete") return json({ vaultId: mcpVaultId, available: true, serverOrigin: origin, hosted: true, device: null });
       throw new Error(`unexpected ${path}`);
     });
-    const enrollment = new BrowserEnrollment(core, session, origin, fetcher);
+    const enrollment = new BrowserEnrollment(core, session, origin, fetcher, origin, undefined, "hosted");
 
     const discovery = enrollment.discover();
     await vi.waitFor(() => expect(sessionReads).toBe(1));
@@ -447,7 +603,7 @@ describe("BrowserEnrollment", () => {
       if (path === "/v1/mcp/device/complete") return json({ vaultId: mcpVaultId, available: true, serverOrigin: origin, hosted: true, device: null });
       throw new Error(`unexpected ${path}`);
     });
-    const enrollment = new BrowserEnrollment(core, session, origin, fetcher);
+    const enrollment = new BrowserEnrollment(core, session, origin, fetcher, origin, undefined, "hosted");
 
     const discovery = enrollment.discover();
     await vi.waitFor(() => expect(sessionReads).toBe(1));
@@ -497,7 +653,7 @@ describe("BrowserEnrollment", () => {
       if (path === "/v1/mcp/device/complete") return json({ vaultId: mcpVaultId, available: true, serverOrigin: origin, hosted: mode === "hosted", device: null });
       throw new Error(`unexpected ${path}`);
     });
-    const enrollment = new BrowserEnrollment(core, session, origin, fetcher);
+    const enrollment = new BrowserEnrollment(core, session, origin, fetcher, origin, undefined, mode);
 
     await expect(enrollment.discover()).resolves.toMatchObject({ stage: "ready", mode });
     const staleDiscovery = enrollment.discover();
@@ -2064,7 +2220,7 @@ describe("BrowserEnrollment", () => {
       if (path === "/v1/instance/management") return json({ vault_id: vaultId, devices: [], storage_bytes: 0, quota_bytes: 1, replay_retention_days: 30 });
       throw new Error(`unexpected ${path}`);
     });
-    const enrollment = new BrowserEnrollment(core, session, origin, fetcher);
+    const enrollment = new BrowserEnrollment(core, session, origin, fetcher, origin, undefined, "hosted");
 
     await expect(enrollment.discover()).resolves.toMatchObject({ mode: "hosted", stage: phase });
     await enrollment.revokeDevice(deviceId);
@@ -2222,7 +2378,7 @@ describe("BrowserEnrollment", () => {
       if (path === "/v1/instance/management") return json({ vault_id: vaultId, devices: [], storage_bytes: 0, quota_bytes: 1, replay_retention_days: 30 });
       throw new Error(`unexpected ${path}`);
     });
-    const hosted = new BrowserEnrollment(core, session, origin, hostedFetcher);
+    const hosted = new BrowserEnrollment(core, session, origin, hostedFetcher, origin, undefined, "hosted");
     await hosted.discover();
     hosted.setHostedCsrf("hosted-csrf");
     await hosted.revokeDevice(deviceId);
