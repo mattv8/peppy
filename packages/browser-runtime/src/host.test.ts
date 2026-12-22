@@ -9,6 +9,10 @@ import { deferred as createDeferred } from "./test-support/deferred.js";
 import { TransportError } from "./transport.js";
 import { RememberedUnlock } from "./remembered-unlock.js";
 import { TypingController, type TypingSignal } from "./typing-controller.js";
+import { IndexedDbCheckpointStore } from "./checkpoint.js";
+import { BrowserSession } from "./session.js";
+import { BrowserScheduler } from "./scheduler.js";
+import { MemoryFs } from "./test-support/memory-fs.js";
 
 const locks = () => new FakeLocks("peppy-browser-v1");
 
@@ -2348,40 +2352,108 @@ describe("browser host RPC", () => {
     expect(attached.messages).toContainEqual({ event: "changed" });
   });
 
-  it("does not broadcast or wake when a read overlaps a scheduler-driven index-only checkpoint", async () => {
-    const session = new FakeSession();
-    let releaseRead!: () => void;
-    const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
-    // A scheduler advance_search_index commit lands on the shared session while the read is in flight;
-    // its generation delta must register as index-only, not as a user-visible change.
-    let schedulerCommits = 0;
-    session.query = async (command, args) => {
-      session.calls.push({ command, args, mutation: false });
-      if (command === "snapshot") {
-        session.generation += 1;
-        schedulerCommits += 1;
-        await readGate;
+  it.each([false, true])("broadcasts a read overlap only when a queued visible mutation commits (visible=%s)", async visibleMutation => {
+    const workReady = deferred();
+    const continueWork = deferred();
+    const snapshotReady = deferred();
+    const finishSnapshot = deferred();
+    const userStarted = deferred();
+    const finishUser = deferred();
+    const indexQueued = deferred();
+    const indexCommitted = deferred();
+    const finishIndex = deferred();
+    const calls: string[] = [];
+    let workSteps = 0;
+    const encoder = new TextEncoder();
+    const store = new IndexedDbCheckpointStore(`host-index-${crypto.randomUUID()}`);
+    await store.commit({
+      expectedGeneration: 0,
+      files: [{ path: "client.db", bytes: encoder.encode("encrypted database") }],
+      wrappedCredentials: encoder.encode("envelope"),
+    });
+    const session = await BrowserSession.boot({
+      origin: "https://peppy.test",
+      checkpoint: store,
+      filesystem: new MemoryFs(),
+      onFatal: error => { throw error; },
+      core: { invoke: async ({ command }) => {
+        calls.push(command);
+        if (command === "_worker_unlock_identity") return { vaultId: "v", deviceId: "d", role: "owner", unlocked: true, epoch: "1" };
+        if (command === "_worker_checkpoint_identity") return { wrappedIdentity: "envelope" };
+        if (command === "_worker_transport_token") return { deviceToken: "token" };
+        if (command === "_worker_local_attachment_ids" || command === "_worker_draft_attachment_ids") return { attachmentIds: [] };
+        if (command === "pending_outbox") return { envelopes: [] };
+        if (command === "receive_cursor") return { cursor: "0" };
+        if (command === "sync_work_status") return { pendingApply: false };
+        if (command === "_worker_history_search_sync_context") return { startedAtMs: 0, snapshotGeneration: 0 };
+        if (command === "_worker_history_search_work") return ++workSteps === 1 ? { kind: "advanceIndex", limit: 100 } : { kind: "wait" };
+        if (command === "user_mutation") { userStarted.release(); await finishUser.promise; }
         return {};
-      }
-      return command === "snapshot" ? {} : { command };
+      } },
+    });
+    await session.unlock("passphrase");
+    const query = session.query.bind(session);
+    // Pause the RPC after its serialized snapshot read, leaving the runtime free to commit.
+    session.query = async (command, args) => {
+      const result = await query(command, args);
+      if (command === "snapshot") { snapshotReady.release(); await finishSnapshot.promise; }
+      return result;
     };
+    const mutate = session.mutate.bind(session);
+    session.mutate = async (command, args) => {
+      if (command === "advance_search_index") indexQueued.release();
+      const result = await mutate(command, args);
+      if (command === "_worker_history_search_work" && workSteps === 1) { workReady.release(); await continueWork.promise; }
+      if (command === "advance_search_index") { indexCommitted.release(); await finishIndex.promise; }
+      return result;
+    };
+    const scheduler = new BrowserScheduler(session, {
+      json: async path => path.startsWith("/v1/events") ? { events: [], high_water_cursor: "0", next_after: null } : {},
+      upload: async () => undefined,
+      download: async () => new Uint8Array(),
+    });
+    scheduler.trackHistorySearch("018f2c5e-6a3b-7c4d-8e5f-0123456789ab");
     const wake = vi.fn();
     const host = new BrowserWorkerHost({
       locks: locks(), boot: async () => session,
-      network: { start: async () => undefined, stop: async () => undefined, wake, searchIndexCommits: () => schedulerCommits } as unknown as import("./host.js").BrowserNetwork,
+      network: { start: async () => undefined, stop: async () => undefined, wake } as unknown as import("./host.js").BrowserNetwork,
     });
     const first = port();
     const second = port();
     await host.attach(first);
     await host.attach(second);
+    const polling = scheduler.poll();
+    await Promise.race([workReady.promise, polling.then(status => { throw new Error(`scheduler ended early: ${JSON.stringify({ status, calls })}`); })]);
+    const generation = session.generation;
+    const visibleGeneration = session.visibleGeneration;
     first.emit({ id: 1, command: "load_state", args: {} });
-    await eventually(() => session.calls.some(call => call.command === "snapshot"));
-    releaseRead();
+    await snapshotReady.promise;
+    const user = visibleMutation ? session.mutate("user_mutation", {}) : undefined;
+    if (user) await userStarted.promise;
+    continueWork.release();
+    await indexQueued.promise;
+    if (visibleMutation) expect(calls).not.toContain("advance_search_index");
+    finishUser.release();
+    await user;
+    await indexCommitted.promise;
+    expect(session.generation).toBe(generation + (visibleMutation ? 2 : 1));
+    expect(session.visibleGeneration).toBe(visibleGeneration + (visibleMutation ? 1 : 0));
+    expect(calls.filter(command => command === "advance_search_index")).toHaveLength(1);
+    expect(response(first, 1)).toBeUndefined();
+    finishSnapshot.release();
     await eventually(() => response(first, 1) !== undefined);
-    expect(first.messages).toContainEqual(expect.objectContaining({ id: 1, ok: true }));
-    expect(first.messages).not.toContainEqual({ event: "changed" });
-    expect(second.messages).not.toContainEqual({ event: "changed" });
-    expect(wake).not.toHaveBeenCalled();
+    expect(response(first, 1)).toEqual(expect.objectContaining({ id: 1, ok: true }));
+    if (visibleMutation) {
+      expect(first.messages).toContainEqual({ event: "changed" });
+      expect(second.messages).toContainEqual({ event: "changed" });
+    } else {
+      expect(first.messages).not.toContainEqual({ event: "changed" });
+      expect(second.messages).not.toContainEqual({ event: "changed" });
+      expect(wake).not.toHaveBeenCalled();
+    }
+    finishIndex.release();
+    await polling;
+    await host.stop();
   });
 
   it("skips preview enrichment for a flat metadata-only snapshot", async () => {

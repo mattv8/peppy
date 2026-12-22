@@ -32,8 +32,6 @@ export interface SchedulerSession {
   mutate(command: string, args: Record<string, unknown>): Promise<unknown>;
   hydrate(id: string): Promise<void>;
   hydrateDraftMedia?(): Promise<void>;
-  /** Session checkpoint generation, bumped by every committed mutation. */
-  readonly generation?: number;
 }
 export interface SchedulerTransport {
   json(path: string, request: { method: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown; signal?: AbortSignal; limit?: number }): Promise<unknown>;
@@ -75,8 +73,6 @@ export class BrowserScheduler {
   private targetHighWater?: string;
   private lastObservedReplayHead: string | undefined;
   private mutationAttemptCountValue = 0;
-  /** Generation deltas from scheduler-driven advance_search_index commits; subtracted by the host as index-only. */
-  private searchIndexCommitsValue = 0;
   private appliedContextFingerprint = "";
   private readonly historyAttempts = new Set<string>();
   private lastPublishedProgress?: string;
@@ -101,15 +97,7 @@ export class BrowserScheduler {
       query: (command, args) => session.query(command, args),
       mutate: async (command, args) => {
         this.mutationAttemptCountValue += 1;
-        // history-search index advances commit on this shared session; count their generation
-        // deltas so the host can exclude them as index-only (mirrors SearchIndexController.commitCount).
-        const advance = command === "advance_search_index";
-        const before = advance ? (session.generation ?? 0) : 0;
-        try {
-          return await session.mutate(command, args);
-        } finally {
-          if (advance) this.searchIndexCommitsValue += (session.generation ?? 0) - before;
-        }
+        return session.mutate(command, args);
       },
       hydrate: id => session.hydrate(id),
       ...(session.hydrateDraftMedia ? { hydrateDraftMedia: () => session.hydrateDraftMedia!() } : {}),
@@ -119,8 +107,6 @@ export class BrowserScheduler {
   public get status(): SchedulerStatus { return this.statusValue; }
   public get epochStatus(): VaultRefresh | undefined { return this.epochValue; }
   public get mutationAttemptCount(): number { return this.mutationAttemptCountValue; }
-  /** Generation commits made by scheduler-driven index-only maintenance, excluded from user-visible generation comparisons. */
-  public get searchIndexCommits(): number { return this.searchIndexCommitsValue; }
 
   public observableStatusKey(): string {
     return JSON.stringify({

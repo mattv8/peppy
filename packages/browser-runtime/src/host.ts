@@ -596,7 +596,9 @@ export class BrowserWorkerHost {
 
   /** User-visible generation: index-only checkpoint bumps (controller and scheduler driven) are excluded on both sides of a comparison. */
   private visibleGeneration(): number {
-    return (this.owner?.owner.generation ?? 0) - this.searchIndex.commits - (this.dependencies.network?.searchIndexCommits?.() ?? 0);
+    const session = this.owner?.owner;
+    if (session?.visibleGeneration !== undefined) return session.visibleGeneration;
+    return (session?.generation ?? 0) - this.searchIndex.commits;
   }
 
   private async enrollment(request: RpcRequest): Promise<RpcResponse> {

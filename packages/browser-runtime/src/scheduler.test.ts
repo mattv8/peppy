@@ -754,14 +754,14 @@ describe("BrowserScheduler", () => {
     expect(calls).toContain("mutate:_worker_observe_history_search_sync");
   });
 
-  it("counts scheduler-driven advance_search_index generation commits as index-only maintenance", async () => {
+  it("dispatches scheduler-driven advance_search_index without reading generation", async () => {
     const attemptId = "018f2c5e-6a3b-7c4d-8e5f-0123456789ab";
     let generation = 0;
     let workSteps = 0;
     const mutations: Array<[string, Record<string, unknown>]> = [];
     const session = {
       hydrate: async () => undefined,
-      get generation() { return generation; },
+      get generation() { throw new Error("scheduler must not read generation"); },
       query: async (command: string) => {
         if (command === "pending_outbox") return { envelopes: [] };
         if (command === "receive_cursor") return { cursor: "0" };
@@ -791,7 +791,7 @@ describe("BrowserScheduler", () => {
       ["advance_search_index", { budgetRows: 100 }],
       ["advance_search_index", { budgetRows: 100 }],
     ]);
-    expect(scheduler.searchIndexCommits).toBe(2);
+    expect(generation).toBe(2);
   });
 
   it("keeps a server epoch manual, then rotates and wakes only after explicit success", async () => {

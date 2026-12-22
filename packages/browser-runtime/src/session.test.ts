@@ -208,6 +208,44 @@ function rememberedUnlock() {
 }
 
 describe("BrowserSession", () => {
+  it("excludes only committed search-index mutations from visible generation", async () => {
+    const { core, session } = await unlockedAttachmentSession("ready", [{ path: "client.db", bytes: encoder.encode("encrypted database") }], []);
+    const initial = session.generation;
+    const visible = session.visibleGeneration;
+    await session.mutate("advance_search_index", {});
+    expect(session.generation).toBe(initial + 1);
+    expect(session.visibleGeneration).toBe(visible);
+
+    const invoke = core.invoke.bind(core);
+    core.invoke = async request => {
+      if (request.command === "advance_search_index") throw new CoreRejectedError("core");
+      return invoke(request);
+    };
+    await expect(session.mutate("advance_search_index", {})).rejects.toBeInstanceOf(CoreRejectedError);
+    expect(session.generation).toBe(initial + 2);
+    expect(session.visibleGeneration).toBe(visible);
+  });
+
+  it("counts a queued visible mutation separately from overlapping index commits", async () => {
+    const { core, session } = await unlockedAttachmentSession("ready", [{ path: "client.db", bytes: encoder.encode("encrypted database") }], []);
+    const gate = deferred();
+    const started = deferred();
+    const invoke = core.invoke.bind(core);
+    core.invoke = async request => {
+      if (request.command === "mutate") { started.release(); await gate.promise; }
+      return invoke(request);
+    };
+    const initial = session.generation;
+    const visible = session.visibleGeneration;
+    const mutation = session.mutate("mutate", {});
+    await started.promise;
+    const firstIndex = session.mutate("advance_search_index", {});
+    const secondIndex = session.mutate("advance_search_index", {});
+    gate.release();
+    await Promise.all([mutation, firstIndex, secondIndex]);
+    expect(session.generation).toBe(initial + 3);
+    expect(session.visibleGeneration).toBe(visible + 1);
+  });
   afterEach(() => { vi.useRealTimers(); });
 
   it("does not checkpoint promotion when a queued rotation clears its candidate", async () => {

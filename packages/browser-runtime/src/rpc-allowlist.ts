@@ -49,6 +49,7 @@ export interface BrowserPort {
 
 export interface HostSession {
   readonly phase: BrowserSessionPhase;
+  readonly visibleGeneration?: number;
   query(command: string, args: Record<string, unknown>): Promise<CoreResult>;
   mutate(command: string, args: Record<string, unknown>): Promise<CoreResult>;
   unlock(passphrase: string, signal?: AbortSignal, options?: { remember?: boolean }): Promise<void>;
