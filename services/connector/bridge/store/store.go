@@ -10,9 +10,15 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+
+	"github.com/mattv8/peppy/services/connector/bridge/internal/validate"
 )
 
-const maxNameBytes = 256
+// maxNameBytes is the store's per-identifier byte budget. It mirrors
+// validate.AccountIDMaxBytes, the byte bound enforced for account IDs on every upper layer,
+// so an account ID accepted by the protocol, network or plugin-wire validators is always
+// accepted here too.
+const maxNameBytes = validate.AccountIDMaxBytes
 
 var (
 	errNilKeyring = errors.New("store: nil keyring")
