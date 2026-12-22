@@ -398,12 +398,15 @@ pub(crate) fn commit_complete_absence(
             "carrier-only proof is not current",
         ));
     }
+    // Invalidation targets the survivor so a stale mapping on the surviving conversation is cleared
+    // when classify was driven against a merged-away source id.
+    let conversation_id = crate::conversation_merge::survivor_or_self(conn, proof.conversation_id)?;
     // An empty proof region is the region-independent (plus-prefixed) form: any region matches.
     conn.execute(
         "UPDATE rcs_conversation_mappings SET invalidated_at_ms=?, invalidation_code='complete_absence' WHERE peppy_conversation_id=? AND invalidated_at_ms IS NULL AND EXISTS(SELECT 1 FROM rcs_mapping_proofs p WHERE p.peppy_conversation_id=rcs_conversation_mappings.peppy_conversation_id AND p.mapping_revision=rcs_conversation_mappings.mapping_revision AND p.canonical_participant=? AND (?='' OR p.identity_region=?))",
         rusqlite::params![
             now_ms,
-            proof.conversation_id.to_string(),
+            conversation_id.to_string(),
             proof.canonical_recipient,
             proof.identity_region,
             proof.identity_region
@@ -670,6 +673,9 @@ fn address_belongs_to_conversation(
     conversation_id: ConversationId,
     region: Option<&str>,
 ) -> bool {
+    let Ok(expected) = crate::conversation_merge::survivor_or_self(conn, conversation_id) else {
+        return false;
+    };
     let canonical = canonical_address(address, region);
     if [address.trim(), canonical.as_str()]
         .into_iter()
@@ -682,7 +688,9 @@ fn address_belongs_to_conversation(
             .optional()
             .ok()
             .flatten()
-            .is_some_and(|stored| stored == conversation_id.to_string())
+            .is_some_and(|stored| {
+                stored == conversation_id.to_string() || stored == expected.to_string()
+            })
         })
     {
         return true;

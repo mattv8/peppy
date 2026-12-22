@@ -2829,6 +2829,20 @@ pub(crate) fn survivor(conn: &Connection, id: ConversationId) -> Result<Conversa
         .map(|v| v.unwrap_or(id))
 }
 
+/// Resolves `id` to its merge survivor when the `conversation_merges` table exists, returning `id`
+/// unchanged otherwise. Carrier-only proof record, admission, and invalidation all consult this so
+/// a queued command that retains a merged-away conversation id reads and writes the survivor's key.
+pub(crate) fn survivor_or_self(
+    conn: &Connection,
+    id: ConversationId,
+) -> Result<ConversationId, Error> {
+    if conversation_match::table_exists(conn, "conversation_merges")? {
+        survivor(conn, id)
+    } else {
+        Ok(id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
