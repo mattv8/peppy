@@ -46,6 +46,26 @@ impl std::ops::Deref for OwnerScannedQr {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputerApprovalError {
+    InvalidRequest,
+    InvalidProfile,
+    WrongPassphrase,
+    KeysUnavailable,
+    Crypto,
+}
+
+impl From<HostedClientError> for ComputerApprovalError {
+    fn from(error: HostedClientError) -> Self {
+        match error {
+            HostedClientError::InvalidRequest => Self::InvalidRequest,
+            HostedClientError::InvalidProfile => Self::InvalidProfile,
+            HostedClientError::KeysUnavailable => Self::KeysUnavailable,
+            HostedClientError::Crypto => Self::Crypto,
+        }
+    }
+}
+
 impl Drop for OwnerScannedQr {
     fn drop(&mut self) {
         self.0.invitation_secret.zeroize();
@@ -324,6 +344,34 @@ impl EnrollmentClient {
         Ok(())
     }
 
+    pub fn approve_computer_enrollment_with_verified_passphrase(
+        &mut self,
+        codes_match: bool,
+        passphrase: &str,
+        core: &peppy_client_core::Client,
+    ) -> Result<String, ComputerApprovalError> {
+        if self.mode != EnrollmentMode::ExistingOwner || !codes_match {
+            return Err(ComputerApprovalError::InvalidRequest);
+        }
+        let owner = self
+            .owner
+            .as_ref()
+            .ok_or(ComputerApprovalError::InvalidRequest)?;
+        core.unlock(&owner.profile, &owner.header, passphrase)
+            .map_err(|error| match error {
+                peppy_client_core::Error::WrongPassphrase
+                | peppy_client_core::Error::InvalidPassphrase => {
+                    ComputerApprovalError::WrongPassphrase
+                }
+                peppy_client_core::Error::InvalidProfile
+                | peppy_client_core::Error::StaleKeyEpoch => ComputerApprovalError::InvalidProfile,
+                peppy_client_core::Error::KeysUnavailable => ComputerApprovalError::KeysUnavailable,
+                _ => ComputerApprovalError::Crypto,
+            })?;
+        self.approve_computer_enrollment_with_client(codes_match, core)
+            .map_err(ComputerApprovalError::from)
+    }
+
     /// Returns locally derived SAS and emits approval only after the owner confirms it matches.
     pub fn approve_computer_enrollment_with_client(
         &mut self,
@@ -363,7 +411,12 @@ impl EnrollmentClient {
         )?;
         let encrypted = client
             .seal_computer_handoff(transfer, &context)
-            .map_err(|_| HostedClientError::KeysUnavailable)?;
+            .map_err(|error| match error {
+                peppy_client_core::Error::InvalidProfile
+                | peppy_client_core::Error::StaleKeyEpoch => HostedClientError::InvalidProfile,
+                peppy_client_core::Error::KeysUnavailable => HostedClientError::KeysUnavailable,
+                _ => HostedClientError::Crypto,
+            })?;
         let proof_input = ComputerOwnerProofInput {
             context: &context,
             recipient: binding,
@@ -675,6 +728,116 @@ mod tests {
             .configure_computer_owner_device(Uuid::from_u128(77))
             .unwrap();
         owner
+    }
+
+    #[test]
+    fn verified_phrase_rejects_retained_older_epoch_for_computer_approval() {
+        let mut claimant =
+            EnrollmentClient::new(ORIGIN.into(), ClientKind::Desktop, "computer".into()).unwrap();
+        let mut owner = owner();
+        owner
+            .scan_computer_qr(claimant.begin_computer_claimant().unwrap())
+            .unwrap();
+        owner
+            .accept_computer_created(
+                serde_json::to_string(&ComputerEnrollmentCreated {
+                    server_nonce: URL_SAFE_NO_PAD.encode([7; 32]),
+                    expires_in_seconds: 60,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let old = owner.owner.as_ref().unwrap().clone();
+        let new = KeyProfile::new(old.profile.vault_id, old.profile.key_epoch + 1).unwrap();
+        let root = derive_root_key(SECRET, &new).unwrap();
+        let header = create_vault_check_header(&root, new.clone()).unwrap();
+        let dir = std::env::temp_dir().join(format!("peppy-computer-stale-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = peppy_client_core::Client::open(
+            peppy_client_core::ClientConfig {
+                database_path: dir.join("owner.db"),
+                vault_id: peppy_client_core::VaultId(old.profile.vault_id),
+                device_id: peppy_client_core::DeviceId(Uuid::from_u128(77)),
+            },
+            peppy_client_core::DatabaseKey::new(&[31; 32]).unwrap(),
+        )
+        .unwrap();
+        client.unlock(&new, &header, SECRET).unwrap();
+        assert_eq!(
+            owner.approve_computer_enrollment_with_verified_passphrase(true, SECRET, &client),
+            Err(ComputerApprovalError::InvalidProfile)
+        );
+        drop(client);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verified_phrase_restores_computer_approval_after_cache_only_reopen() {
+        let mut claimant =
+            EnrollmentClient::new(ORIGIN.into(), ClientKind::Desktop, "computer".into()).unwrap();
+        let mut owner = owner();
+        owner
+            .scan_computer_qr(claimant.begin_computer_claimant().unwrap())
+            .unwrap();
+        owner
+            .accept_computer_created(
+                serde_json::to_string(&ComputerEnrollmentCreated {
+                    server_nonce: URL_SAFE_NO_PAD.encode([7; 32]),
+                    expires_in_seconds: 60,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let material = owner.owner.as_ref().unwrap().clone();
+        let dir = std::env::temp_dir().join(format!("peppy-computer-cache-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            peppy_client_core::Client::open(
+                peppy_client_core::ClientConfig {
+                    database_path: dir.join("owner.db"),
+                    vault_id: peppy_client_core::VaultId(material.profile.vault_id),
+                    device_id: peppy_client_core::DeviceId(Uuid::from_u128(77)),
+                },
+                peppy_client_core::DatabaseKey::new(&[31; 32]).unwrap(),
+            )
+            .unwrap()
+        };
+        let client = open();
+        client
+            .unlock(&material.profile, &material.header, SECRET)
+            .unwrap();
+        let cache = client
+            .export_native_key_cache(material.profile.key_epoch)
+            .unwrap();
+        let cache = peppy_client_core::NativeKeyCache::from_native_storage(
+            cache.native_storage_bytes().to_vec(),
+        );
+        drop(client);
+        let reopened = open();
+        reopened.import_native_key_cache(&cache).unwrap();
+        assert!(matches!(
+            owner.approve_computer_enrollment_with_client(true, &reopened),
+            Err(HostedClientError::KeysUnavailable)
+        ));
+        assert_eq!(
+            ComputerApprovalError::from(HostedClientError::KeysUnavailable),
+            ComputerApprovalError::KeysUnavailable
+        );
+        assert_eq!(
+            owner.approve_computer_enrollment_with_verified_passphrase(true, "wrong", &reopened),
+            Err(ComputerApprovalError::WrongPassphrase)
+        );
+        assert_eq!(
+            owner.approve_computer_enrollment_with_verified_passphrase(false, SECRET, &reopened),
+            Err(ComputerApprovalError::InvalidRequest)
+        );
+        assert!(
+            owner
+                .approve_computer_enrollment_with_verified_passphrase(true, SECRET, &reopened)
+                .is_ok()
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

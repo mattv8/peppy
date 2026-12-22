@@ -24,6 +24,7 @@ pub enum EnrollmentPurpose {
     Manual,
     Phone,
     Computer,
+    OwnerPromotion,
 }
 impl EnrollmentPurpose {
     pub(crate) fn bytes(self) -> &'static [u8] {
@@ -31,6 +32,7 @@ impl EnrollmentPurpose {
             Self::Manual => b"manual",
             Self::Phone => b"phone",
             Self::Computer => b"computer",
+            Self::OwnerPromotion => b"owner_promotion",
         }
     }
 }
@@ -585,6 +587,26 @@ mod tests {
             fingerprint: crate::profile_fingerprint_bytes(profile).unwrap(),
             ..context()
         }
+    }
+    #[test]
+    fn owner_promotion_has_distinct_signed_context() {
+        let mut promotion = context();
+        promotion.purpose = EnrollmentPurpose::OwnerPromotion;
+        let bytes = promotion.canonical_bytes().unwrap();
+        for purpose in [
+            EnrollmentPurpose::Manual,
+            EnrollmentPurpose::Phone,
+            EnrollmentPurpose::Computer,
+        ] {
+            let mut other = promotion.clone();
+            other.purpose = purpose;
+            assert_ne!(bytes, other.canonical_bytes().unwrap());
+        }
+        let profile = KeyProfile::new(Uuid::from_u128(1), 3).unwrap();
+        let root = derive_root_key("correct horse battery staple", &profile).unwrap();
+        let key = derive_admission_keypair(&root).unwrap();
+        let signature = key.sign_context(&promotion).unwrap();
+        assert!(verify_admission_signature(&key.public_key(), &promotion, &signature).unwrap());
     }
     #[test]
     fn signatures_bind_every_context_field() {
