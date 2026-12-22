@@ -67,6 +67,7 @@ export function SetupLanding({ mode, onMode, enrolledWithoutPhone, enrollmentEst
   const [startOverConfirming, setStartOverConfirming] = useState(false);
   const [startOverAttempted, setStartOverAttempted] = useState(false);
   const [provisionError, setProvisionError] = useState<string | null>(null);
+  const [passphraseCancelled, setPassphraseCancelled] = useState(false);
   const [hostedOperation, setHostedOperation] = useState<PeppyCopyKey | null>(null);
   const [ownerStatusChecking, setOwnerStatusChecking] = useState(false);
   const [selfHostedUrl, setSelfHostedUrl] = useState(fixedOrigin ?? "");
@@ -721,6 +722,9 @@ export function SetupLanding({ mode, onMode, enrolledWithoutPhone, enrollmentEst
     if (route !== "enrollment") discoverStarted.current = false;
   }, [route]);
   useEffect(() => {
+    if (route !== "passphrase") setPassphraseCancelled(false);
+  }, [route]);
+  useEffect(() => {
     const leftEnrollment = previousRoute.current === "enrollment" && route !== "enrollment";
     previousRoute.current = route;
     if (leftEnrollment) resetEnrollment();
@@ -953,19 +957,23 @@ export function SetupLanding({ mode, onMode, enrolledWithoutPhone, enrollmentEst
     if (provisioning.current) return;
     provisioning.current = true;
     const epoch = ++provisionEpoch.current;
-    let errorCode: string | null = null;
+    let provisionCode: string | null = null;
     setProvisionError(null);
+    setPassphraseCancelled(false);
     setHostedOperation("hosted_create_vault_progress");
     setBusy(true);
     void bridge.hosted_provision().catch(error => {
-      errorCode = thrownErrorCode(error);
-      if (mounted.current && epoch === provisionEpoch.current) setProvisionError(errorCode);
+      provisionCode = errorCode(error) === "cancelled" ? "cancelled" : thrownErrorCode(error);
+      if (mounted.current && epoch === provisionEpoch.current) {
+        if (provisionCode === "cancelled" && route === "passphrase") setPassphraseCancelled(true);
+        else setProvisionError(provisionCode);
+      }
     }).finally(() => {
       if (mounted.current && epoch === provisionEpoch.current) {
         provisioning.current = false;
         setBusy(false);
         setHostedOperation(null);
-        if (errorCode !== "hosted-session-required") void refreshAccount();
+        if (provisionCode !== "hosted-session-required" && provisionCode !== "cancelled") void refreshAccount();
       }
     });
   };
@@ -1192,6 +1200,7 @@ export function SetupLanding({ mode, onMode, enrolledWithoutPhone, enrollmentEst
         storeProducts={storeProducts}
         storeState={storeState}
         provisionError={provisionError}
+        passphraseCancelled={passphraseCancelled}
         choice={choice}
         enrollmentContent={renderEnrollment()}
         onRefreshAccount={refreshAccount}

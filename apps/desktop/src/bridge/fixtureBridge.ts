@@ -1669,6 +1669,7 @@ export const fixtureBridge: DesktopBridge = {
   open_store_subscriptions: async () => undefined,
   open_play_subscriptions: async () => undefined,
   enrollment_discover: async origin => ({ mode: "community", stage: "server", origin }),
+  enrollment_promote_owner: async () => ({ outcome: "cancelled" }),
   enrollment_start_over: async () => ({ mode: "community", stage: "setup" }),
   enrollment_create_owner: async () => ({ mode: "community", stage: "ready", owner: true }),
   enrollment_sign_in: async () => ({ mode: "community", stage: "locked" }),

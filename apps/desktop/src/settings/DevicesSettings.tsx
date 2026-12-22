@@ -41,8 +41,31 @@ const revokeError = (error: unknown) => {
   return "The removal outcome is unknown. The roster was reloaded to check it.";
 };
 
-export function DevicesSettings({ serverOffline = false, accountReadOnly = false, browserHost = false, sessionKey = "unavailable", unlocked = false, onAddDevice, onOpenConnectedApps }: { /** The connector's own row turns off in Connected apps, never by a plain revoke. */ onOpenConnectedApps?: () => void; serverOffline?: boolean; accountReadOnly?: boolean; browserHost?: boolean; sessionKey?: string; unlocked?: boolean; onAddDevice?: () => void }) {
+const promotionError = (error: unknown) => {
+  switch (errorCode(error)) {
+    case "wrong-passphrase": return peppyCopy.owner_promotion_wrong_phrase;
+    case "operation_not_permitted": return peppyCopy.owner_promotion_read_only;
+    case "promotion_limited": return peppyCopy.owner_promotion_limited;
+    case "device_not_eligible": return peppyCopy.owner_promotion_ineligible;
+    case "stale_device_epoch": return peppyCopy.owner_promotion_stale_epoch;
+    case "secure-store-unavailable": return peppyCopy.owner_promotion_storage_unavailable;
+    case "hosted-session-required": return peppyCopy.owner_promotion_account_required;
+    case "offline": return peppyCopy.owner_promotion_offline;
+    default: return peppyCopy.owner_promotion_failed;
+  }
+};
+
+export function DevicesSettings({ serverOffline = false, accountReadOnly = false, browserHost = false, sessionKey = "unavailable", unlocked = false, ownerPromotionSupported = false, localOwnerMetadataPending = false, onOwnerPromoted, onAddDevice, onOpenConnectedApps }: { onOpenConnectedApps?: () => void; serverOffline?: boolean; accountReadOnly?: boolean; browserHost?: boolean; sessionKey?: string; unlocked?: boolean; ownerPromotionSupported?: boolean; localOwnerMetadataPending?: boolean; onOwnerPromoted?: () => void; onAddDevice?: () => void }) {
   const [roster, setRoster] = useState<DeviceRosterView | null>(null);
+  const [promotionForm, setPromotionForm] = useState(false);
+  const [phrase, setPhrase] = useState("");
+  const [promotionPending, setPromotionPending] = useState(false);
+  const promotionPendingRef = useRef(false);
+  const promotionButton = useRef<HTMLButtonElement>(null);
+  const promotionPassphrase = useRef<HTMLInputElement>(null);
+  const restorePromotionFocus = useRef(false);
+  const [promotionMessage, setPromotionMessage] = useState("");
+  const [promotionFailure, setPromotionFailure] = useState("");
   const [loading, setLoading] = useState(true);
   const [target, setTarget] = useState<ManagedDeviceView | null>(null);
   const [renameTarget, setRenameTarget] = useState<ManagedDeviceView | null>(null);
@@ -110,8 +133,38 @@ export function DevicesSettings({ serverOffline = false, accountReadOnly = false
   useEffect(() => {
     if (offline && target && !pending) setTarget(null);
   }, [offline, pending, target]);
+  useEffect(() => {
+    if (promotionForm) promotionPassphrase.current?.focus();
+    else if (restorePromotionFocus.current) {
+      promotionButton.current?.focus();
+      restorePromotionFocus.current = false;
+    }
+  }, [promotionForm]);
 
   const current = roster?.devices.find(device => device.id === roster.currentDeviceId);
+  const canPromote = unlocked && ownerPromotionSupported && current && !current.revoked && (current.role !== "owner" || localOwnerMetadataPending) && typeof bridge.enrollment_promote_owner === "function";
+  const promote = async (passphrase?: string) => {
+    if (!canPromote || offline || accountReadOnly || promotionPendingRef.current) return;
+    promotionPendingRef.current = true;
+    setPromotionPending(true);
+    setPhrase("");
+    setPromotionFailure("");
+    setPromotionMessage("");
+    try {
+      const result = browserHost ? await bridge.enrollment_promote_owner!(passphrase) : await bridge.enrollment_promote_owner!();
+      if (result.outcome === "cancelled") return;
+      setPhrase("");
+      setPromotionForm(false);
+      await load();
+      onOwnerPromoted?.();
+      setPromotionMessage(result.outcome === "already_owner" ? peppyCopy.owner_promotion_already_owner : peppyCopy.owner_promotion_success);
+    } catch (error) {
+      setPromotionFailure(promotionError(error));
+    } finally {
+      promotionPendingRef.current = false;
+      setPromotionPending(false);
+    }
+  };
   const activeOwners = roster?.devices.filter(device => !device.revoked && device.role === "owner") ?? [];
   const canRemove = (device: ManagedDeviceView) => current?.role === "owner" && !current.revoked && device.id !== roster?.currentDeviceId && !device.revoked && (device.role !== "owner" || activeOwners.length > 1);
   const canRename = (device: ManagedDeviceView) => !!current && !current.revoked && !device.revoked;
@@ -189,6 +242,30 @@ export function DevicesSettings({ serverOffline = false, accountReadOnly = false
         <button id="devices-add-device" type="button" className="secondary-button" disabled={Boolean(addDeviceNote)} aria-describedby={addDeviceNote ? "devices-add-device-note" : undefined} onClick={onAddDevice}><Plus size={14} strokeWidth={1.75} aria-hidden />Add new device</button>
       </div>
     </div> : <p className="settings-note">{DEVICES_DESCRIPTION}</p>}
+    {canPromote && <section id="devices-owner-promotion" className="settings-subsection" aria-labelledby="devices-owner-promotion-title">
+      <h3 id="devices-owner-promotion-title">{peppyCopy.owner_promotion_title}</h3>
+      <p>{peppyCopy.owner_promotion_intro}</p>
+      <ul id="devices-owner-promotion-consequences" className="settings-note">
+        <li>{peppyCopy.owner_promotion_manage}</li>
+        <li>{peppyCopy.owner_promotion_phrase_consequence}</li>
+        <li>{peppyCopy.owner_promotion_duration}</li>
+      </ul>
+      {(offline || accountReadOnly) && <p id="devices-owner-promotion-notice" className="settings-note">{offline ? peppyCopy.owner_promotion_offline : peppyCopy.owner_promotion_read_only}</p>}
+      {!promotionForm && <button ref={promotionButton} id="devices-promote-owner-button" type="button" className="secondary-button" disabled={offline || accountReadOnly || promotionPending} aria-describedby={offline || accountReadOnly ? "devices-owner-promotion-notice" : undefined} onClick={() => browserHost ? setPromotionForm(true) : void promote()}>{peppyCopy.owner_promotion_submit}</button>}
+      {browserHost && promotionForm && <form id="devices-promote-owner-form" onSubmit={event => { event.preventDefault(); void promote(phrase); }}>
+        <p className="settings-note">{peppyCopy.owner_promotion_prompt_hint}</p>
+        <div className="settings-field" data-owner-promotion-field>
+          <label htmlFor="devices-promote-owner-passphrase">{peppyCopy.passphrase_field}</label>
+          <input ref={promotionPassphrase} id="devices-promote-owner-passphrase" type="password" autoComplete="off" disabled={promotionPending} value={phrase} aria-invalid={promotionFailure ? true : undefined} aria-describedby={promotionFailure ? "devices-owner-promotion-error" : undefined} onChange={event => setPhrase(event.target.value)} />
+        </div>
+        <div className="settings-action-row-actions" data-owner-promotion-actions>
+          <button id="devices-promote-owner-submit" type="submit" className="primary-button" disabled={!phrase || offline || accountReadOnly || promotionPending}>{peppyCopy.owner_promotion_submit}</button>
+          <button id="devices-promote-owner-cancel" type="button" className="secondary-button" disabled={promotionPending} onClick={() => { setPhrase(""); restorePromotionFocus.current = true; setPromotionForm(false); setPromotionFailure(""); }}>{peppyCopy.cancel}</button>
+        </div>
+      </form>}
+      {promotionFailure && <p id="devices-owner-promotion-error" role="alert" className="settings-error">{promotionFailure}</p>}
+    </section>}
+    <p id="devices-owner-promotion-status" role="status" className="settings-note">{promotionMessage}</p>
     {offline && <p id="devices-offline-notice" data-devices-offline-notice role="status" className="settings-note">{roster ? "Server offline. Showing the last loaded list; removing devices is unavailable." : "Server offline. The device list will load when the server is back."}</p>}
     {error && <p id="devices-error" role="alert" className="settings-error" data-devices-remove-error={error === OFFLINE_REMOVE_ERROR || undefined}>{error}</p>}
     {error && connectorManaged && <button id="devices-connector-managed-link" type="button" className="link-button" onClick={() => onOpenConnectedApps?.()}>Open Connected apps</button>}

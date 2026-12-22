@@ -107,18 +107,39 @@ pub(crate) async fn has_enrollment_account_session(
         .is_ok()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProvisionOutcome {
+    Completed,
+    Cancelled,
+}
+
 /// Reuses the reviewed hosted grant/checkpoint/protected-import flow for first owner creation.
 pub(crate) async fn provision_enrollment(
     app: &tauri::AppHandle,
     state: &AppState,
     hosted: &HostedState,
-) -> BridgeResult<()> {
+) -> BridgeResult<ProvisionOutcome> {
     let operation = crate::admit_update_operation(state)?;
     let origin = hosted_origin()?;
     provision_core(
         &*state.store,
         hosted,
         &origin,
+        |secret| async move {
+            confirm_new_hosted_passphrase(
+                secret,
+                |phrase, mismatch| {
+                    crate::dialogs::show_onboarding_vault_secret(app, phrase, mismatch)
+                },
+                || {
+                    crate::dialogs::passphrase(
+                        app,
+                        crate::dialogs::PassphrasePurpose::ConfirmHostedPassphrase,
+                    )
+                },
+            )
+            .await
+        },
         || async move {
             crate::dialogs::passphrase(
                 app,
@@ -948,7 +969,12 @@ pub async fn hosted_provision(
     hosted: tauri::State<'_, HostedState>,
 ) -> BridgeResult<()> {
     crate::require_main(window.label())?;
-    provision_enrollment(&app, &state, &hosted).await
+    match provision_enrollment(&app, &state, &hosted).await? {
+        ProvisionOutcome::Completed => Ok(()),
+        ProvisionOutcome::Cancelled => {
+            Err(BridgeError::new("cancelled", "Vault setup was cancelled."))
+        }
+    }
 }
 
 /// Activates the provisioned credential through the shared import path, then unlocks with the
@@ -1067,15 +1093,51 @@ pub(crate) async fn account_view(
     })
 }
 
+async fn confirm_new_hosted_passphrase<S, SF, P, PF>(
+    secret: Zeroizing<String>,
+    mut show: S,
+    mut prompt: P,
+) -> BridgeResult<bool>
+where
+    S: FnMut(Zeroizing<String>, bool) -> SF,
+    SF: std::future::Future<Output = BridgeResult<bool>>,
+    P: FnMut() -> PF,
+    PF: std::future::Future<Output = BridgeResult<Option<Zeroizing<String>>>>,
+{
+    let mut mismatch = false;
+    loop {
+        if !show(secret.clone(), mismatch).await? {
+            return Ok(false);
+        }
+        let Some(typed) = prompt().await? else {
+            return Ok(false);
+        };
+        if secret.len() == typed.len()
+            && secret
+                .as_bytes()
+                .iter()
+                .zip(typed.as_bytes())
+                .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+                == 0
+        {
+            return Ok(true);
+        }
+        mismatch = true;
+    }
+}
+
 /// Pure seam: provisioning with pluggable passphrase and activation callbacks.
-pub(crate) async fn provision_core<P, PF, A, AF>(
+pub(crate) async fn provision_core<C, CF, P, PF, A, AF>(
     store: &dyn SecretStore,
     hosted: &HostedState,
     origin: &str,
+    confirm_new_phrase: C,
     passphrase: P,
     activate_and_unlock: A,
-) -> BridgeResult<()>
+) -> BridgeResult<ProvisionOutcome>
 where
+    C: FnOnce(Zeroizing<String>) -> CF,
+    CF: std::future::Future<Output = BridgeResult<bool>>,
     P: FnOnce() -> PF,
     PF: std::future::Future<Output = BridgeResult<Option<Zeroizing<String>>>>,
     A: FnOnce(Zeroizing<Vec<u8>>, Zeroizing<String>) -> AF,
@@ -1161,7 +1223,7 @@ where
                 None => {
                     recovered_legacy_secret = true;
                     let Some(secret) = passphrase().await? else {
-                        return Ok(());
+                        return Ok(ProvisionOutcome::Cancelled);
                     };
                     secret
                 }
@@ -1185,6 +1247,10 @@ where
                     "The stored vault shared secret is invalid.",
                 ));
             }
+            store.set(&pending_key, secret.as_bytes())?;
+            if !confirm_new_phrase(secret.clone()).await? {
+                return Ok(ProvisionOutcome::Cancelled);
+            }
             let provisioning = prepare(
                 origin,
                 &session.account_id,
@@ -1196,7 +1262,7 @@ where
             (provisioning, secret, true)
         }
     };
-    if generated || recovered_legacy_secret {
+    if recovered_legacy_secret {
         // This must happen before either the checkpoint or any replayable request.
         store.set(&pending_key, passphrase.as_bytes())?;
     }
@@ -1256,7 +1322,8 @@ where
             hand_off_and_cleanup(store, &key, &pending_key, &provisioning, &cleanup_secret);
             Ok(())
         })
-        .await
+        .await?;
+    Ok(ProvisionOutcome::Completed)
 }
 
 /// A completed activation is never turned into a retry error by secure-store trouble. Cleanup is

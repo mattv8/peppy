@@ -166,6 +166,7 @@ pub struct NetStatus {
     pub rcs_live_roster: Vec<String>,
     pub vault: Option<VaultSummary>,
     pub device_role: Option<String>,
+    pub owner_promotion_supported: bool,
     pub revoked_device_ids: HashSet<String>,
 }
 
@@ -4540,6 +4541,7 @@ impl Session {
             head,
             desktop: None,
             device_role: status.device_role.clone(),
+            owner_promotion_supported: Some(status.owner_promotion_supported),
             pending_count: pending,
             quarantine_count: quarantine,
             contact_resolution: contacts.resolution,

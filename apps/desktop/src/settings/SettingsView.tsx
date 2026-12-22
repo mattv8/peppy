@@ -124,6 +124,9 @@ export type SettingsDeviceProps = {
   /** Undefined when the host lacks any diagnostics method; the section is then absent. */
   diagnostics?: DiagnosticsBridge;
   onAddDevice?(): void;
+  ownerPromotionSupported?: boolean;
+  localOwnerMetadataPending?: boolean;
+  onOwnerPromoted?(): void;
 };
 
 export type SettingsAppearanceProps = {
@@ -222,6 +225,9 @@ export function SettingsView({
     onTypingShare,
     diagnostics,
     onAddDevice,
+    ownerPromotionSupported,
+    localOwnerMetadataPending,
+    onOwnerPromoted,
   },
   appearanceProps: {
     theme,
@@ -529,8 +535,8 @@ export function SettingsView({
                 <button id="settings-reveal-vault-secret" className="secondary-button" disabled={Boolean(pendingAction)} onClick={async () => {
                   setRevealError(null);
                   try { await bridge.reveal_vault_secret(); }
-                  catch (error) { setRevealError(errorCode(error) === "vault-secret-unavailable" ? "This device doesn't have the vault key phrase stored." : FALLBACK_ERROR); }
-                }}>Show vault shared secret</button>
+                  catch (error) { setRevealError(errorCode(error) === "vault-secret-unavailable" ? peppyCopy.settings_vault_phrase_missing : FALLBACK_ERROR); }
+                }}>{peppyCopy.settings_show_vault_phrase}</button>
               )}
               {encryption === "unlocked" && onLock && (
                 <button id="browser-lock-all-tabs" className="secondary-button" onClick={() => void onLock()}>
@@ -543,7 +549,7 @@ export function SettingsView({
         {actionAlert("unlock")}
         {revealError && <p id="settings-reveal-vault-secret-error" className="settings-error" role="alert">{revealError}</p>}
       </section>
-      <DevicesSettings key={`${sessionScopeId ?? "none"}:${encryption}`} serverOffline={serverOffline} accountReadOnly={accountReadOnly} browserHost={browserHost} sessionKey={sessionScopeId ?? "unavailable"} unlocked={encryption === "unlocked"} onAddDevice={onAddDevice} onOpenConnectedApps={openConnectedApps} />
+      <DevicesSettings key={`${sessionScopeId ?? "none"}:${encryption}`} serverOffline={serverOffline} accountReadOnly={accountReadOnly} browserHost={browserHost} sessionKey={sessionScopeId ?? "unavailable"} unlocked={encryption === "unlocked"} ownerPromotionSupported={ownerPromotionSupported} localOwnerMetadataPending={localOwnerMetadataPending} onOwnerPromoted={onOwnerPromoted} onAddDevice={onAddDevice} onOpenConnectedApps={openConnectedApps} />
       <NotificationSettings
         notifications={notifications}
         filters={filters}

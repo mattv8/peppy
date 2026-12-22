@@ -9131,7 +9131,7 @@ describe("vault shared secret reveal", () => {
     );
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
-    fireEvent.click(screen.getByRole("button", { name: "Show vault shared secret" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show Vault key phrase" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "The native operation failed. Your edits remain in this window.",
     );

@@ -16,6 +16,29 @@ const ORIGIN: &str = "https://community.example";
 const OTHER_ORIGIN: &str = "https://other.example";
 const RECOVERY_SECRET: &str = "alpha bravo charlie delta echo foxtrot";
 
+#[test]
+fn cancelled_hosted_owner_provisioning_does_not_mark_owner_ready() {
+    let controller = unclaimed_controller();
+    let mut controller = controller.lock().unwrap();
+    controller.ready = false;
+    controller.owner = false;
+    owner::apply_hosted_owner_outcome(
+        &mut controller,
+        crate::hosted::ProvisionOutcome::Cancelled,
+        None,
+    );
+    assert!(!controller.ready);
+    assert!(!controller.owner);
+    owner::apply_hosted_owner_outcome(
+        &mut controller,
+        crate::hosted::ProvisionOutcome::Completed,
+        None,
+    );
+    assert!(controller.ready);
+    assert!(controller.owner);
+    assert_eq!(controller.has_gateway, None);
+}
+
 #[tokio::test]
 async fn loopback_hosted_discovery_uses_the_hosted_endpoint() {
     let router = Router::new().route(

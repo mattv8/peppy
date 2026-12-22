@@ -32,11 +32,13 @@ const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 pub(super) mod computer;
 mod owner;
 mod phone;
+mod promote;
 mod secrets;
 mod view;
 
 pub(crate) use owner::*;
 pub(crate) use phone::*;
+pub(crate) use promote::*;
 pub(crate) use secrets::*;
 pub(crate) use view::*;
 

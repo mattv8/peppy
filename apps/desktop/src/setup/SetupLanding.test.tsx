@@ -357,10 +357,75 @@ describe("SetupLanding", () => {
     expect(bridge.enrollment_cancel).toHaveBeenCalled();
   });
 
+  it("allows retrying a cancelled automatic provisioning resume", async () => {
+    vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write", resumable: true }));
+    vi.spyOn(bridge, "hosted_provision").mockRejectedValueOnce({ code: "cancelled" }).mockResolvedValueOnce();
+    renderLanding();
+    const retry = await screen.findByRole("button", { name: peppyCopy.production_provision_resume });
+    expect(retry).toHaveAttribute("id", "hosted-provision-retry-button");
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+    await waitFor(() => expect(bridge.hosted_provision).toHaveBeenCalledTimes(2));
+  });
+
+  it("keeps cancellation on the phrase card and offers a retry", async () => {
+    vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
+    vi.spyOn(bridge, "hosted_provision").mockRejectedValueOnce({ code: "cancelled" });
+    renderLanding();
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
+    await waitFor(() => expect(document.getElementById("hosted-passphrase-status")).toHaveTextContent(peppyCopy.hosted_phrase_cancelled));
+    expect(document.getElementById("hosted-passphrase-error")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: peppyCopy.hosted_phrase_show_again })).toBeEnabled();
+    expect(bridge.hosted_account).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: peppyCopy.hosted_phrase_show_again }));
+    await waitFor(() => expect(bridge.hosted_provision).toHaveBeenCalledTimes(2));
+    expect(document.getElementById("hosted-passphrase-status")).toBeEmptyDOMElement();
+  });
+
+  it("opens and dismisses the phrase information dialog", async () => {
+    vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
+    renderLanding();
+    expect(await screen.findByRole("heading", { name: peppyCopy.hosted_create_vault_headline })).toBeInTheDocument();
+    expect(document.getElementById("hosted-passphrase-body")).toHaveTextContent(peppyCopy.hosted_phrase_body);
+    expect(document.getElementById("hosted-passphrase-warning")).toHaveTextContent(peppyCopy.hosted_phrase_warning);
+    const info = screen.getByRole("button", { name: peppyCopy.hosted_phrase_info_label });
+    expect(info).toHaveClass("info-button");
+    expect(info).toHaveAttribute("aria-haspopup", "dialog");
+    fireEvent.click(info);
+    expect(screen.getByRole("dialog", { name: peppyCopy.owner_computer_phrase_title })).toHaveTextContent(peppyCopy.hosted_phrase_info_body);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["secure-store-unavailable", peppyCopy.hosted_phrase_storage_error],
+    ["native-dialog", peppyCopy.hosted_phrase_dialog_error],
+    ["platform-gate", peppyCopy.hosted_phrase_dialog_error],
+    ["network", peppyCopy.hosted_create_vault_error],
+  ])("shows a retryable phrase error for %s", async (code, message) => {
+    vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
+    vi.spyOn(bridge, "hosted_provision").mockRejectedValueOnce({ code });
+    renderLanding();
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(document.getElementById("hosted-passphrase-error-code")).toHaveAttribute("data-error-code", code);
+    expect(screen.getByRole("button", { name: peppyCopy.try_again })).toBeEnabled();
+  });
+
+  it("advances to enrollment after successful provisioning", async () => {
+    vi.spyOn(bridge, "hosted_account")
+      .mockResolvedValueOnce(account({ signedIn: true, access: "read_write" }))
+      .mockResolvedValue(account({ signedIn: true, access: "read_write", hasVault: true }));
+    renderLanding();
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
+    await waitFor(() => expect(bridge.enrollment_discover).toHaveBeenCalled());
+    expect(document.getElementById("hosted-passphrase-card")).not.toBeInTheDocument();
+  });
+
   it("creates a fresh hosted vault without a passphrase acknowledgement or secret field", async () => {
     vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
     renderLanding();
-    const create = await screen.findByRole("button", { name: "Create my vault" });
+    const create = await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show });
     expect(create).toBeEnabled();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
     expect(document.querySelector("input[type=password]")).not.toBeInTheDocument();
@@ -373,7 +438,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
     vi.spyOn(bridge, "hosted_provision").mockReturnValue(provision.promise);
     renderLanding();
-    const create = await screen.findByRole("button", { name: "Create my vault" });
+    const create = await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show });
     fireEvent.click(create);
     await waitFor(() => expect(create).toBeDisabled());
     expect(screen.getByText(peppyCopy.hosted_create_vault_progress)).toBeInTheDocument();
@@ -387,7 +452,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
     vi.spyOn(bridge, "hosted_provision").mockRejectedValueOnce({ code: "secure-store-unavailable" });
     renderLanding();
-    fireEvent.click(await screen.findByRole("button", { name: "Create my vault" }));
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
     expect(await screen.findByRole("alert")).not.toHaveTextContent("secure-store-unavailable");
     expect(document.getElementById("hosted-passphrase-error-code")).toHaveAttribute("data-error-code", "secure-store-unavailable");
     expect(document.getElementById("hosted-passphrase-error-code")).toHaveTextContent("Error code: secure-store-unavailable");
@@ -411,7 +476,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
     vi.spyOn(bridge, "hosted_provision").mockRejectedValueOnce(leaked);
     renderLanding();
-    fireEvent.click(await screen.findByRole("button", { name: "Create my vault" }));
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
     expect(await screen.findByRole("alert")).toBeInTheDocument();
     expect(document.getElementById("hosted-passphrase-error-code")).toHaveAttribute("data-error-code", "unavailable");
     expect(document.body).not.toHaveTextContent("PASSPHRASE-LEAK-CODE");
@@ -432,7 +497,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
     vi.spyOn(bridge, "hosted_provision").mockRejectedValueOnce({ code: "network" }).mockResolvedValueOnce();
     renderLanding();
-    fireEvent.click(await screen.findByRole("button", { name: "Create my vault" }));
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
     expect(await screen.findByRole("alert")).toHaveTextContent(peppyCopy.hosted_create_vault_error);
     expect(document.getElementById("hosted-passphrase-error")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
@@ -921,7 +986,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
     vi.spyOn(bridge, "hosted_provision").mockRejectedValue({ code: "network" });
     renderLanding();
-    fireEvent.click(await screen.findByRole("button", { name: "Create my vault" }));
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
     expect(await screen.findByRole("alert")).toBeInTheDocument();
   });
 
@@ -949,14 +1014,14 @@ describe("SetupLanding", () => {
     cleanup();
     vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
     renderLanding();
-    fireEvent.click(await screen.findByRole("button", { name: "Create my vault" }));
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
     await waitFor(() => expect(bridge.hosted_provision).toHaveBeenCalledTimes(2));
   });
 
   it("records Hosted when an explicit passphrase provision begins", async () => {
     vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
     renderLanding();
-    fireEvent.click(await screen.findByRole("button", { name: "Create my vault" }));
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
     expect(window.localStorage.getItem("peppy.setup.mode")).toBe("hosted");
   });
 
@@ -964,7 +1029,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "hosted_account").mockResolvedValue(account({ signedIn: true, access: "read_write" }));
     vi.spyOn(bridge, "hosted_provision").mockRejectedValue({ code: "network" });
     renderLanding();
-    fireEvent.click(await screen.findByRole("button", { name: "Create my vault" }));
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
     await screen.findByRole("alert");
     await waitFor(() => expect(bridge.hosted_account).toHaveBeenCalledTimes(2));
   });
@@ -1015,7 +1080,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "hosted_sign_in").mockRejectedValue(new Error("cancelled"));
     renderLanding();
 
-    fireEvent.click(await screen.findByRole("button", { name: "Create my vault" }));
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
     const retry = await screen.findByRole("button", { name: "Continue with Google" });
     fireEvent.click(retry);
 
@@ -1048,7 +1113,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "hosted_sign_in").mockResolvedValue(account());
     renderLanding();
 
-    fireEvent.click(await screen.findByRole("button", { name: "Create my vault" }));
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
     fireEvent.click(await screen.findByRole("button", { name: "Continue with Google" }));
 
     await waitFor(() => expect(bridge.hosted_sign_in).toHaveBeenCalledOnce());
@@ -1064,7 +1129,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "hosted_sign_in").mockReturnValue(signIn.promise);
     renderLanding();
 
-    fireEvent.click(await screen.findByRole("button", { name: "Create my vault" }));
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show }));
     const recover = await screen.findByRole("button", { name: "Continue with Google" });
     fireEvent.click(recover);
     fireEvent.click(recover);
@@ -1174,7 +1239,7 @@ describe("SetupLanding", () => {
     vi.spyOn(bridge, "hosted_provision").mockRejectedValue({ code: "hosted-session-required" });
     renderLanding();
 
-    const create = await screen.findByRole("button", { name: "Create my vault" });
+    const create = await screen.findByRole("button", { name: peppyCopy.hosted_phrase_show });
     create.focus();
     fireEvent.click(create);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Sign in again to continue" })).toHaveFocus());

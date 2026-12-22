@@ -27,6 +27,171 @@ const HTTPS_ORIGIN: &str = "https://peppy.test";
 const CLIENT_KIND: ClientKind = ClientKind::Desktop;
 const DEVICE_NAME: &str = "Peppy Desktop";
 
+#[tokio::test]
+async fn new_phrase_confirmation_retries_exact_mismatch_and_accepts_match() {
+    let secret = Zeroizing::new("one two three four five six".to_owned());
+    let shown = std::cell::RefCell::new(Vec::new());
+    let entries = std::cell::RefCell::new(vec![
+        "one two three four five six ",
+        "One two three four five six",
+        "one two three four five six",
+    ]);
+    let confirmed = confirm_new_hosted_passphrase(
+        secret,
+        |_, mismatch| {
+            shown.borrow_mut().push(mismatch);
+            async { Ok(true) }
+        },
+        || {
+            let entry = entries.borrow_mut().remove(0);
+            async move { Ok(Some(Zeroizing::new(entry.to_owned()))) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(confirmed);
+    assert_eq!(*shown.borrow(), [false, true, true]);
+}
+
+#[tokio::test]
+async fn new_phrase_confirmation_honors_both_cancellation_points() {
+    let secret = Zeroizing::new("one two three four five six".to_owned());
+    assert!(!confirm_new_hosted_passphrase(
+        secret.clone(),
+        |_, _| async { Ok(false) },
+        || async { panic!("confirmation prompt must not appear") }
+    )
+    .await
+    .unwrap());
+    assert!(!confirm_new_hosted_passphrase(
+        secret,
+        |_, _| async { Ok(true) },
+        || async { Ok(None) }
+    )
+    .await
+    .unwrap());
+}
+
+#[tokio::test]
+async fn cancelled_new_phrase_is_saved_and_reused_without_checkpoint_or_grant() {
+    let store = MemoryStore::default();
+    let hosted = HostedState::default();
+    let server = Arc::new(Mutex::new(FakeServerState::default()));
+    let (base, _handle) = start_fake_server(server.clone()).await;
+    hosted.base_override.lock().unwrap().replace(base);
+    store
+        .set(
+            &session_key(HTTPS_ORIGIN),
+            &encode_session(
+                ACCOUNT,
+                "pst_validtoken123456789012345678901234567",
+                now_unix() + 3600,
+            ),
+        )
+        .unwrap();
+    let seen = std::cell::RefCell::new(Vec::new());
+    for _ in 0..2 {
+        let outcome = super::provision_core(
+            &store,
+            &hosted,
+            HTTPS_ORIGIN,
+            |secret| {
+                let saved = read_text_secret(&store, &pending_secret_key(HTTPS_ORIGIN, ACCOUNT))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(*saved, *secret);
+                seen.borrow_mut().push(secret.to_string());
+                async { Ok(false) }
+            },
+            || async { panic!("legacy prompt must not appear") },
+            |_, _| async { panic!("cancelled provisioning must not activate") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ProvisionOutcome::Cancelled);
+    }
+    assert_eq!(seen.borrow()[0], seen.borrow()[1]);
+    assert!(store
+        .get(&checkpoint_key(HTTPS_ORIGIN, ACCOUNT))
+        .unwrap()
+        .is_none());
+    assert!(server.lock().unwrap().grant_bodies.is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_native_confirmation_preserves_pending_secret() {
+    let store = MemoryStore::default();
+    let hosted = HostedState::default();
+    let server = Arc::new(Mutex::new(FakeServerState::default()));
+    let (base, _handle) = start_fake_server(server.clone()).await;
+    hosted.base_override.lock().unwrap().replace(base);
+    store
+        .set(
+            &session_key(HTTPS_ORIGIN),
+            &encode_session(
+                ACCOUNT,
+                "pst_validtoken123456789012345678901234567",
+                now_unix() + 3600,
+            ),
+        )
+        .unwrap();
+    let outcome = super::provision_core(
+        &store,
+        &hosted,
+        HTTPS_ORIGIN,
+        |secret| {
+            confirm_new_hosted_passphrase(
+                secret,
+                |_, mismatch| async move {
+                    assert!(!mismatch);
+                    Ok(true)
+                },
+                || async { Ok(None) },
+            )
+        },
+        || async { panic!("legacy prompt must not appear") },
+        |_, _| async { panic!("cancelled provisioning must not activate") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, ProvisionOutcome::Cancelled);
+    assert!(
+        read_text_secret(&store, &pending_secret_key(HTTPS_ORIGIN, ACCOUNT))
+            .unwrap()
+            .is_some()
+    );
+    assert!(store
+        .get(&checkpoint_key(HTTPS_ORIGIN, ACCOUNT))
+        .unwrap()
+        .is_none());
+    assert!(server.lock().unwrap().grant_bodies.is_empty());
+}
+
+// Existing provisioning tests exercise the post-confirmation protocol independently of UI.
+async fn provision_core<P, PF, A, AF>(
+    store: &dyn SecretStore,
+    hosted: &HostedState,
+    origin: &str,
+    passphrase: P,
+    activate: A,
+) -> BridgeResult<ProvisionOutcome>
+where
+    P: FnOnce() -> PF,
+    PF: std::future::Future<Output = BridgeResult<Option<Zeroizing<String>>>>,
+    A: FnOnce(Zeroizing<Vec<u8>>, Zeroizing<String>) -> AF,
+    AF: std::future::Future<Output = BridgeResult<()>>,
+{
+    super::provision_core(
+        store,
+        hosted,
+        origin,
+        |_| async { Ok(true) },
+        passphrase,
+        activate,
+    )
+    .await
+}
+
 struct FakeServerState {
     auth_config: FakeAuthConfig,
     auth_config_calls: usize,
@@ -1665,7 +1830,7 @@ async fn absent_hosted_session_requires_sign_in_without_claiming_expiry() {
     let store = MemoryStore::default();
     let hosted = HostedState::default();
 
-    let error = super::provision_core(
+    let error = provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -1717,7 +1882,7 @@ async fn fresh_provision_generates_a_vault_secret_without_prompting() {
         )
         .unwrap();
 
-    let result = super::provision_core(
+    let result = provision_core(
         &store,
         &hosted,
         origin,
@@ -1772,7 +1937,7 @@ async fn delayed_provisioning_completion_after_sign_out_keeps_its_checkpoint_and
     let task_hosted = hosted.clone();
     let task_activated = activated.clone();
     let provisioning = tokio::spawn(async move {
-        super::provision_core(
+        provision_core(
             &*task_store,
             &task_hosted,
             HTTPS_ORIGIN,
@@ -1909,10 +2074,15 @@ async fn pending_secret_write_failure_prevents_checkpoint_and_posts() {
             .unwrap();
         store.fail_writes_with_prefix(prefix);
 
+        let shown = std::cell::Cell::new(false);
         let error = super::provision_core(
             &store,
             &hosted,
             origin,
+            |_| {
+                shown.set(true);
+                async { Ok(true) }
+            },
             || async { panic!("fresh Hosted provisioning must not prompt") },
             |_, _| async { panic!("activation must not run") },
         )
@@ -1920,6 +2090,7 @@ async fn pending_secret_write_failure_prevents_checkpoint_and_posts() {
         .unwrap_err();
 
         assert_eq!(error.code, "secure-store-unavailable");
+        assert_eq!(shown.get(), prefix != super::PENDING_SECRET_PREFIX);
         assert!(store
             .value(&super::checkpoint_key(origin, ACCOUNT))
             .is_none());
@@ -1950,14 +2121,14 @@ async fn concurrent_provision_calls_share_one_operation_and_secret() {
         )
         .unwrap();
 
-    let first = super::provision_core(
+    let first = provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
         || async { panic!("fresh Hosted provisioning must not prompt") },
         |_, _| async { panic!("completion failure must not activate") },
     );
-    let second = super::provision_core(
+    let second = provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -1994,7 +2165,7 @@ async fn failed_postactivation_binding_handoff_is_repaired_by_verified_discovery
         .unwrap();
     *store.fail_binding_write.lock().unwrap() = true;
 
-    super::provision_core(
+    provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -2050,7 +2221,7 @@ async fn invalid_checkpoint_is_preserved_and_never_replaced() {
         )
         .unwrap();
 
-    let error = super::provision_core(
+    let error = provision_core(
         &store,
         &hosted,
         &origin,
@@ -2081,7 +2252,7 @@ async fn legacy_recovery_persists_before_post_and_retries_without_prompting() {
     let prompts = Arc::new(Mutex::new(0));
     let prompt_count = prompts.clone();
 
-    assert!(super::provision_core(
+    assert!(provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -2117,7 +2288,7 @@ async fn legacy_recovery_persists_before_post_and_retries_without_prompting() {
     );
 
     server.lock().unwrap().complete_fails = false;
-    super::provision_core(
+    provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -2147,10 +2318,11 @@ async fn restored_checkpoint_uses_binding_secret_when_pending_secret_is_gone() {
     let activated = Arc::new(Mutex::new(false));
     let activation = activated.clone();
 
-    super::provision_core(
+    let outcome = super::provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
+        |_| async { panic!("restored checkpoint must not show onboarding") },
         || async { panic!("binding secret must avoid a recovery prompt") },
         move |_, secret| async move {
             assert_eq!(secret.as_str(), RESUME_PHRASE);
@@ -2160,6 +2332,7 @@ async fn restored_checkpoint_uses_binding_secret_when_pending_secret_is_gone() {
     )
     .await
     .unwrap();
+    assert_eq!(outcome, ProvisionOutcome::Completed);
     assert!(*activated.lock().unwrap());
 }
 
@@ -2182,7 +2355,7 @@ async fn secure_store_read_failure_preserves_checkpoint() {
         .unwrap();
     *store.fail_get.lock().unwrap() = true;
 
-    let error = super::provision_core(
+    let error = provision_core(
         &store,
         &hosted,
         origin,
@@ -2579,7 +2752,7 @@ async fn provision_has_vault_returns_error() {
     };
     let activate_fn = |_cred: Zeroizing<Vec<u8>>, _pass: Zeroizing<String>| async { Ok(()) };
 
-    let result = super::provision_core(&store, &hosted, &uri, passphrase_fn, activate_fn).await;
+    let result = provision_core(&store, &hosted, &uri, passphrase_fn, activate_fn).await;
 
     match result {
         Err(e) => assert_eq!(
@@ -2626,7 +2799,7 @@ async fn provision_read_only_returns_entitlement_error() {
     };
     let activate_fn = |_cred: Zeroizing<Vec<u8>>, _pass: Zeroizing<String>| async { Ok(()) };
 
-    let result = super::provision_core(&store, &hosted, &uri, passphrase_fn, activate_fn).await;
+    let result = provision_core(&store, &hosted, &uri, passphrase_fn, activate_fn).await;
 
     match result {
         Err(e) => assert_eq!(
@@ -2672,7 +2845,7 @@ async fn provision_wrong_resume_passphrase_returns_error() {
     let passphrase_fn = || async move { Ok(Some(Zeroizing::new("wrong passphrase".into()))) };
     let activate_fn = |_cred: Zeroizing<Vec<u8>>, _pass: Zeroizing<String>| async { Ok(()) };
 
-    let result = super::provision_core(&store, &hosted, origin, passphrase_fn, activate_fn).await;
+    let result = provision_core(&store, &hosted, origin, passphrase_fn, activate_fn).await;
 
     match result {
         Err(e) => assert_eq!(
@@ -2725,7 +2898,7 @@ async fn generated_checkpoint_without_secret_fails_without_prompt_or_regeneratio
         )
         .unwrap();
 
-    let error = super::provision_core(
+    let error = provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -2785,7 +2958,7 @@ async fn malformed_generated_pending_secret_fails_without_prompt_or_regeneration
     let (base, _handle) = start_fake_server(server.clone()).await;
     hosted.base_override.lock().unwrap().replace(base);
 
-    let error = super::provision_core(
+    let error = provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -2805,15 +2978,17 @@ async fn legacy_checkpoint_cancel_keeps_its_identity_for_later_recovery() {
         resumable_fixture(FakeServerState::default(), false).await;
     let checkpoint = super::checkpoint_key(HTTPS_ORIGIN, ACCOUNT);
 
-    super::provision_core(
+    let outcome = super::provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
+        |_| async { panic!("checkpoint must skip onboarding confirmation") },
         || async move { Ok(None) },
         |_, _| async { panic!("cancelled recovery must not activate") },
     )
     .await
     .unwrap();
+    assert_eq!(outcome, ProvisionOutcome::Cancelled);
 
     assert!(store
         .get(&checkpoint)
@@ -2868,7 +3043,7 @@ async fn provision_expired_grant_retried_once() {
         }
     };
 
-    let result = super::provision_core(&store, &hosted, &uri, passphrase_fn, activate_fn).await;
+    let result = provision_core(&store, &hosted, &uri, passphrase_fn, activate_fn).await;
 
     assert!(
         result.is_ok(),
@@ -2915,7 +3090,7 @@ async fn failed_completion_keeps_checkpoint_and_resume_reuses_operation() {
             ),
         )
         .unwrap();
-    let first = super::provision_core(
+    let first = provision_core(
         &store,
         &hosted,
         &uri,
@@ -2946,7 +3121,7 @@ async fn failed_completion_keeps_checkpoint_and_resume_reuses_operation() {
     server_state.lock().unwrap().complete_fails = false;
     let activated = Arc::new(Mutex::new(0));
     let sink = activated.clone();
-    super::provision_core(
+    provision_core(
         &store,
         &hosted,
         &uri,
@@ -3038,7 +3213,7 @@ async fn lost_completion_is_recovered_by_replaying_the_operation() {
     server.lock().unwrap().access = "read_only".into();
     let activated = Arc::new(Mutex::new(0));
     let sink = activated.clone();
-    super::provision_core(
+    provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -3068,7 +3243,7 @@ async fn foreign_vault_is_not_replayed() {
     let (store, hosted, server, _vault, _account) =
         resumable_fixture(FakeServerState::default(), true).await;
     server.lock().unwrap().vault_id = Some("77777777-2222-4333-8444-555555555555".into());
-    let error = super::provision_core(
+    let error = provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -3090,7 +3265,7 @@ async fn resume_with_an_expired_saved_grant_requests_a_new_one() {
         true,
     )
     .await;
-    super::provision_core(
+    provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -3156,7 +3331,7 @@ async fn expired_hosted_session_requires_sign_in_and_preserves_recovery_data() {
         .map(|key| store.get(key).unwrap().unwrap().to_vec())
         .collect();
 
-    let error = super::provision_core(
+    let error = provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -3197,7 +3372,7 @@ async fn expired_hosted_session_requires_sign_in_and_preserves_recovery_data() {
         .unwrap();
     let activated = Arc::new(Mutex::new(0));
     let sink = activated.clone();
-    super::provision_core(
+    provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -3251,7 +3426,7 @@ async fn rejected_bearer_on_grant_ends_the_hosted_session() {
         .iter()
         .map(|key| store.get(key).unwrap().unwrap().to_vec())
         .collect();
-    let error = super::provision_core(
+    let error = provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,
@@ -3305,7 +3480,7 @@ async fn rejected_bearer_while_loading_a_resumable_provisioning_keeps_recovery_d
         .map(|key| store.get(key).unwrap().unwrap().to_vec())
         .collect();
 
-    let error = super::provision_core(
+    let error = provision_core(
         &store,
         &hosted,
         HTTPS_ORIGIN,

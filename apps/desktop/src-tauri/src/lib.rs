@@ -1617,6 +1617,7 @@ fn empty_snapshot(origin: Option<String>) -> Snapshot {
         head: head(),
         desktop: None,
         device_role: None,
+        owner_promotion_supported: None,
         pending_count: 0,
         quarantine_count: 0,
         contact_resolution: None,
@@ -2750,6 +2751,7 @@ async fn unlock_sync(
         &session.binding.device_id,
     )
     .await?;
+    session.set_status(|status| status.owner_promotion_supported = vault.owner_promotion);
     let (profile, header) = vault_header(&vault)?;
     let Some(passphrase) = dialogs::passphrase(&app, dialogs::PassphrasePurpose::Unlock).await?
     else {
@@ -4598,6 +4600,7 @@ pub fn run() {
             enrollment::enrollment_cancel_phone,
             enrollment::reveal_vault_secret,
             enrollment::enrollment_approve,
+            enrollment::enrollment_promote_owner,
             enrollment::enrollment_status,
             enrollment::enrollment_cancel,
             enrollment::enrollment_sign_out,

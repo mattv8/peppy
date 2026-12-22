@@ -216,6 +216,10 @@
     "args": ["origin"]
   },
   {
+    "command": "enrollment_promote_owner",
+    "args": []
+  },
+  {
     "command": "enrollment_rotate_phone",
     "args": ["method"]
   },

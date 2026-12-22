@@ -875,15 +875,17 @@ pub async fn enrollment_create_owner(
         .as_ref()
         .is_some_and(|info| info.mode == DeploymentMode::Hosted)
     {
-        crate::hosted::provision_enrollment(&app, &state, &hosted).await?;
-        let has_gateway = refresh_gateway_presence(&state).await?;
+        let outcome = crate::hosted::provision_enrollment(&app, &state, &hosted).await?;
+        let has_gateway = if outcome == crate::hosted::ProvisionOutcome::Completed {
+            refresh_gateway_presence(&state).await?
+        } else {
+            None
+        };
         let mut controller = state
             .enrollment
             .lock()
             .map_err(|_| BridgeError::host_state())?;
-        controller.ready = true;
-        controller.owner = true;
-        controller.has_gateway = has_gateway;
+        apply_hosted_owner_outcome(&mut controller, outcome, has_gateway);
         return Ok(controller.view());
     }
 
@@ -953,6 +955,18 @@ pub async fn enrollment_create_owner(
         })
     } else {
         Ok(controller.view())
+    }
+}
+
+pub(super) fn apply_hosted_owner_outcome(
+    controller: &mut Controller,
+    outcome: crate::hosted::ProvisionOutcome,
+    has_gateway: Option<bool>,
+) {
+    if outcome == crate::hosted::ProvisionOutcome::Completed {
+        controller.ready = true;
+        controller.owner = true;
+        controller.has_gateway = has_gateway;
     }
 }
 

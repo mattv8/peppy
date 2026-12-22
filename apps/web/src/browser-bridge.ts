@@ -8,7 +8,7 @@ import type {
   BillingSummaryView, HostedSignInProvider, PurchaseOptions, StartupStatus, StoreProduct,
   AccountAccessResult, AttachmentRetentionStateDto, AttachmentRetentionStatusResult, ConversationFolder, NotificationPersistence, NotificationPersistenceSettings, PastedImage, ReactionSubmitView,
   TypingSignal, BrowserUnlockResult, GroupMemberChangeReason, GroupNameChangeReason,
-  DiagnosticCategory, DiagnosticsExportResult, DiagnosticsReportResult, DiagnosticsState,
+  DiagnosticCategory, DiagnosticsExportResult, DiagnosticsReportResult, DiagnosticsState, PromoteOwnerResult,
 } from "@peppy/desktop-ui/bridge-contracts";
 import { DEFAULT_NOTIFICATION_PERSISTENCE, notificationPersistence } from "@peppy/desktop-ui/bridge-contracts";
 import { MCP_ENABLE_TIMEOUT_MS } from "@peppy/browser-runtime/enrollment-deadlines";
@@ -774,6 +774,7 @@ export class BrowserBridge implements DesktopBridge {
   public async save_attachment(id: string): Promise<boolean> { const file = await this.call<{ bytes: ArrayBuffer; displayName: string; mediaType: string }>("save_attachment", { id }); const url = URL.createObjectURL(new Blob([file.bytes], { type: file.mediaType })); this.blobUrls.add(url); const link = document.createElement("a"); link.href = url; link.download = safeSuggestedFilename(file.displayName); link.click(); window.setTimeout(() => { URL.revokeObjectURL(url); this.blobUrls.delete(url); }, 0); return true; }
   public async publish_attachment(id: string): Promise<PublicCopy | null> { if (!window.confirm("Create a public plaintext copy of this attachment? Anyone with the link may access it.")) return null; return this.call("publish_attachment", { id, confirmed: true }); }
   public pick_contact_photo(): Promise<{ dataUrl: string; naturalWidth: number; naturalHeight: number } | null> { return readContactPhoto(); }
+  public enrollment_promote_owner(passphrase?: string): Promise<PromoteOwnerResult> { return this.call("enrollment_promote_owner", { passphrase }); }
   public async enrollment_discover(): Promise<EnrollmentView> {
     const view = await this.call<EnrollmentView>("enrollment_discover");
     this.enrollmentMode = view.mode;
