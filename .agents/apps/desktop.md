@@ -6,7 +6,7 @@ The desktop client uses Tauri with native Rust and a web UI. Native development 
 
 ## macOS
 
-Install stable Node 26 from [`../../.node-version`](../../.node-version), pnpm 12.8.1, and Rust from [`../../rust-toolchain.toml`](../../rust-toolchain.toml). Minor and patch Node 26 releases are supported. From the root:
+Install stable Node 26 from [`../../.node-version`](../../.node-version), pnpm 12.30.1, and Rust from [`../../rust-toolchain.toml`](../../rust-toolchain.toml). Minor and patch Node 26 releases are supported. From the root:
 
 ```sh
 just desktop-dev
@@ -26,7 +26,7 @@ uses the App Sandbox, embeds its provisioning profile, and produces a signed
 
 ## Windows from WSL
 
-Keep the checkout and `CARGO_TARGET_DIR` on a drive-letter NTFS path; the helper rejects ext4 and UNC. Install Node 26, pnpm 12.8.1, pinned Rust, Visual Studio C++ tools with the Windows SDK, WebView2, and native Windows Perl with `IPC::Cmd`. Do not use Git/MSYS Perl.
+Keep the checkout and `CARGO_TARGET_DIR` on a drive-letter NTFS path; the helper rejects ext4 and UNC. Install Node 26, pnpm 12.30.1, pinned Rust, Visual Studio C++ tools with the Windows SDK, WebView2, and native Windows Perl with `IPC::Cmd`. Do not use Git/MSYS Perl.
 
 ```sh
 just desktop-dev

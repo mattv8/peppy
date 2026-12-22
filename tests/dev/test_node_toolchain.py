@@ -50,7 +50,7 @@ class DoctorNodeVersionTests(unittest.TestCase):
                 "cargo": "echo 'cargo 1.98.1'",
                 "rustc": "echo 'rustc 1.98.1 (test)'",
                 "node": f"echo '{actual}'",
-                "pnpm": "echo 12.8.1",
+                "pnpm": "echo 12.30.1",
                 "docker": "exit 0",
                 "xcode-select": "exit 1",
             }

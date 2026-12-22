@@ -8,7 +8,7 @@ The React desktop UI bundles with the Rust client core, SharedWorker runtime, an
 bash infra/build/build-web-client.sh
 ```
 
-This writes `apps/web/dist/` with the UI and WASM core. It needs Emscripten 6.0.11, the pinned Rust toolchain with `wasm32-unknown-emscripten`, Node 26 selected by `.node-version`, and pnpm 12.8.1. Sources include Emscripten-built browser WASM, Vite entries `index.html` and `shared-worker.ts`, and `@peppy/browser-runtime` coordination.
+This writes `apps/web/dist/` with the UI and WASM core. It needs Emscripten 6.0.11, the pinned Rust toolchain with `wasm32-unknown-emscripten`, Node 26 selected by `.node-version`, and pnpm 12.30.1. Sources include Emscripten-built browser WASM, Vite entries `index.html` and `shared-worker.ts`, and `@peppy/browser-runtime` coordination.
 
 ## Deployment
 
