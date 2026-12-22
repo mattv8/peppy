@@ -2237,3 +2237,121 @@ fn exact_confirmed_self_target_never_authorizes_carrier_absence() {
         AutomaticPermitDecision::Carrier(_)
     ));
 }
+
+// Guards: 1a14760b (carrier-only proof record/admission key mismatch after conversation merge).
+// After a 1:1 conversation is merged away, a queued send that retains the source id must still be
+// admitted once classify re-records the proof under the survivor's key.
+#[test]
+fn carrier_only_proof_recorded_under_survivor_admits_merged_send() {
+    let mut lab = Lab::new(PEER);
+    lab.book("home", "US");
+    lab.link();
+    let source_proof_key = format!("rcs_carrier_only_proof_v1/{}", lab.conversation);
+
+    // Pre-merge: classify records the proof under the source conversation id.
+    assert!(matches!(
+        lab.classify(PEER, &snapshot(Vec::new(), 1), 1_000).unwrap(),
+        RcsTargetDecision::NotFoundComplete { .. }
+    ));
+    assert!(lab.metadata(&source_proof_key).is_some());
+
+    // The proof admits before the merge.
+    let pre_command = lab.command(PEER, SIM);
+    assert!(matches!(
+        lab.permit(pre_command, 1_000),
+        PermitDecision::Permit(_)
+    ));
+
+    // Merge the source conversation into a survivor, matching finish_merge's row shape.
+    let survivor = ConversationId::new();
+    encrypted_connection(&lab.gateway_config)
+        .execute(
+            "INSERT INTO conversation_merges(source_id, target_id) VALUES(?,?)",
+            rusqlite::params![lab.conversation.to_string(), survivor.to_string()],
+        )
+        .unwrap();
+    let survivor_proof_key = format!("rcs_carrier_only_proof_v1/{}", survivor);
+
+    // A queued command on the source id is blocked while the only proof sits under the source key.
+    // (The pre-merge proof is not migrated; admission now consults the survivor key.)
+    let blocked_command = lab.command(PEER, SIM);
+    assert_eq!(lab.permit(blocked_command, 1_000), blocked());
+    assert_eq!(lab.attempts(blocked_command), 0);
+
+    // Re-running classify post-merge records the proof under the survivor's key, not the source.
+    assert!(matches!(
+        lab.classify(PEER, &snapshot(Vec::new(), 1), 1_000).unwrap(),
+        RcsTargetDecision::NotFoundComplete { .. }
+    ));
+    assert!(
+        lab.metadata(&survivor_proof_key).is_some(),
+        "proof must be recorded under the survivor key after merge"
+    );
+
+    // The queued send now admits through the survivor's proof.
+    let merged_command = lab.command(PEER, SIM);
+    assert!(matches!(
+        lab.permit(merged_command, 1_000),
+        PermitDecision::Permit(_)
+    ));
+    assert_eq!(lab.attempts(merged_command), 1);
+}
+
+// Guards: 1a14760b (carrier-only proof invalidation key mismatch after conversation merge).
+// When admission invalidates a stale proof, the delete must resolve the survivor so a proof
+// recorded under the survivor key is actually removed — otherwise every retry re-reads the stale
+// proof and re-blocks forever.
+#[test]
+fn carrier_only_proof_invalidation_resolves_merge_survivor() {
+    let mut lab = Lab::new(PEER);
+    lab.book("home", "US");
+    lab.link();
+
+    // Record the proof under the source id (no merge yet).
+    assert!(matches!(
+        lab.classify(PEER, &snapshot(Vec::new(), 1), 1_000).unwrap(),
+        RcsTargetDecision::NotFoundComplete { .. }
+    ));
+
+    // Merge source → survivor, then re-classify so the proof is recorded under the survivor key.
+    let survivor = ConversationId::new();
+    encrypted_connection(&lab.gateway_config)
+        .execute(
+            "INSERT INTO conversation_merges(source_id, target_id) VALUES(?,?)",
+            rusqlite::params![lab.conversation.to_string(), survivor.to_string()],
+        )
+        .unwrap();
+    assert!(matches!(
+        lab.classify(PEER, &snapshot(Vec::new(), 1), 1_000).unwrap(),
+        RcsTargetDecision::NotFoundComplete { .. }
+    ));
+    let survivor_proof_key = format!("rcs_carrier_only_proof_v1/{}", survivor);
+    assert!(lab.metadata(&survivor_proof_key).is_some());
+
+    // A clock-rollback triggers InvalidateProof; the delete resolves the survivor and removes the
+    // proof under the survivor's key, so the next attempt is blocked for the right reason.
+    let rollback_command = lab.command(PEER, SIM);
+    assert_eq!(lab.permit(rollback_command, 999), blocked());
+    assert_eq!(lab.attempts(rollback_command), 0);
+    assert!(
+        lab.metadata(&survivor_proof_key).is_none(),
+        "invalidation must delete the survivor-keyed proof"
+    );
+
+    // Re-admission is blocked because the proof is gone, not because of a stale-value loop.
+    let blocked_command = lab.command(PEER, SIM);
+    assert_eq!(lab.permit(blocked_command, 1_000), blocked());
+    assert_eq!(lab.attempts(blocked_command), 0);
+
+    // Re-classifying restores the proof under the survivor and admits again.
+    assert!(matches!(
+        lab.classify(PEER, &snapshot(Vec::new(), 1), 1_000).unwrap(),
+        RcsTargetDecision::NotFoundComplete { .. }
+    ));
+    assert!(lab.metadata(&survivor_proof_key).is_some());
+    let restored_command = lab.command(PEER, SIM);
+    assert!(matches!(
+        lab.permit(restored_command, 1_000),
+        PermitDecision::Permit(_)
+    ));
+}
