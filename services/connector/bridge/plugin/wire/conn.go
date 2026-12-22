@@ -290,8 +290,8 @@ func (c *Conn) handleRequest(e Envelope) {
 		c.workers++
 		go c.workerLoop()
 	}
-	c.mu.Unlock()
 	c.work <- inboundWork{ctx: ctx, self: self, env: e}
+	c.mu.Unlock()
 }
 
 func (c *Conn) workerLoop() {
@@ -305,9 +305,23 @@ func (c *Conn) workerLoop() {
 		case <-c.done:
 			return
 		case w := <-c.work:
+			select {
+			case <-c.done:
+				c.discardWork(w)
+				return
+			default:
+			}
 			c.serve(w.ctx, w.self, w.env)
 		}
 	}
+}
+
+func (c *Conn) discardWork(w inboundWork) {
+	w.self.cancel()
+	clear(w.env.B)
+	c.mu.Lock()
+	c.occupied--
+	c.mu.Unlock()
 }
 
 // queueBusy queues the busy reply for an over-limit request. The reader never waits: the queue
@@ -458,6 +472,15 @@ func (c *Conn) shutdown(err error) {
 	c.mu.Unlock()
 	c.connCancel()
 	close(c.done)
+drain:
+	for {
+		select {
+		case w := <-c.work:
+			c.discardWork(w)
+		default:
+			break drain
+		}
+	}
 	_ = c.nc.Close()
 }
 
