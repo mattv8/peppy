@@ -12,8 +12,8 @@ const ALLOWLIST_SET_NAMES = new Set(["NATIVE_ONLY", "HISTORY_COMMANDS"]);
 
 /** Browser-emittable codes that the desktop fixture does not list. Adding one must be a deliberate edit here. */
 const BROWSER_ONLY_ERROR_CODES = [
-  "admission_key_unavailable", "already-open", "busy", "device-revoked", "device_not_eligible", "epoch-mismatch", "http-401", "http-403",
-  "identity-exists", "identity-unavailable", "invalid-profile", "invalid-rotation", "promotion_limited", "request-too-large", "stale_device_epoch", "unavailable", "unknown-command",
+  "already-open", "busy", "device-revoked", "epoch-mismatch", "http-401", "http-403",
+  "identity-exists", "identity-unavailable", "invalid-profile", "invalid-rotation", "request-too-large", "unavailable", "unknown-command",
 ];
 
 function sourceAt(relativePath: string): string {
