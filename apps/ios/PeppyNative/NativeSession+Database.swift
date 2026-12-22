@@ -52,6 +52,7 @@ extension NativeSession {
             reachability.bind(identity)
             status.role = record.role
             status.keyEpoch = record.keyEpoch
+            status.ownerPromotionSupported = record.ownerPromotionSupported
             refreshCount()
             return status
         } catch {

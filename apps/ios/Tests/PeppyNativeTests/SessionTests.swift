@@ -8,6 +8,231 @@ import Testing
     let passphrase = "io synthetic vault passphrase"
     private let resources = SessionTestResources()
 
+    @Test(arguments: [false, true])
+    func ownerPromotionCapabilitySurvivesReopen(advertised: Bool) async throws {
+        let server = try FakeServer(passphrase: passphrase)
+        let store = InMemorySecureStore()
+        let device = UUID().uuidString.lowercased()
+        let directory = temporaryDirectory()
+        var vault = server.vault(deviceId: device)
+        if advertised { vault["owner_promotion"] = true }
+        let body = try JSONSerialization.data(withJSONObject: vault)
+        server.mutate { $0.override = { request in
+            request.url.path == "/v1/vault" ? HTTPResponse(status: 200, url: request.url, body: body) : nil
+        } }
+        let first = session(server, store: store, deviceId: device, directory: directory)
+        #expect(try await first.importCredential(server.credential(deviceId: device)).ownerPromotionSupported == advertised)
+        await first.close()
+        let reopened = session(server, store: store, deviceId: device, directory: directory)
+        #expect(try await reopened.open().ownerPromotionSupported == advertised)
+        await reopened.close()
+    }
+
+    @Test func delayedCapabilityRefreshDoesNotDowngradePromotedOwner() async throws {
+        let server = try FakeServer(passphrase: passphrase)
+        let secure = InMemorySecureStore()
+        let device = UUID().uuidString.lowercased()
+        let directory = temporaryDirectory()
+        resources.track(directory)
+        let transport = DelayedVaultTransport(base: DeviceScopedTransport(server: server, deviceId: device))
+        let native = NativeSession(secureStore: secure, transport: transport, databaseDirectory: directory, allowLoopbackHTTP: false, snapshotTooLargeStore: resources.marker.store)
+        let identity = try #require(try await native.importCredential(server.credential(deviceId: device)).identity)
+        await transport.arm()
+        let refresh = Task { try await native.refreshOwnerPromotionCapability() }
+        await transport.waitForGet()
+        let body = #"{"vault_id":"\#(identity.vaultId)","device_id":"\#(identity.deviceId)","role":"owner","already_owner":false}"#
+        #expect(try await native.completeOwnerPromotion(rawBody: body, expectedIdentity: identity, expectedKeyEpoch: 1).status.role == "owner")
+        await transport.release()
+        #expect(try await refresh.value.role == "owner")
+        await native.close()
+        let reopened = session(server, store: secure, deviceId: device, directory: directory)
+        #expect(try await reopened.open().role == "owner")
+        #expect(try EnrollmentStore(secure: secure).record(identity).role == "owner")
+        await reopened.close()
+    }
+
+    @Test func legacyPromotionCapabilityRefreshSurvivesReopen() async throws {
+        let server = try FakeServer(passphrase: passphrase)
+        let store = InMemorySecureStore()
+        let device = UUID().uuidString.lowercased()
+        let directory = temporaryDirectory()
+        let first = session(server, store: store, deviceId: device, directory: directory)
+        let identity = try #require(try await first.importCredential(server.credential(deviceId: device)).identity)
+        await first.close()
+        let account = identity.account("enrollment")
+        let data = try #require(store.value(account))
+        var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "ownerPromotionSupported")
+        try store.upsert(account, JSONSerialization.data(withJSONObject: legacy))
+        var vault = server.vault(deviceId: device)
+        vault["owner_promotion"] = true
+        let body = try JSONSerialization.data(withJSONObject: vault)
+        server.mutate { $0.override = { request in
+            request.url.path == "/v1/vault" ? HTTPResponse(status: 200, url: request.url, body: body) : nil
+        } }
+        let reopened = session(server, store: store, deviceId: device, directory: directory)
+        #expect(try await !reopened.open().ownerPromotionSupported)
+        #expect(try await reopened.refreshOwnerPromotionCapability().ownerPromotionSupported)
+        await reopened.close()
+        let final = session(server, store: store, deviceId: device, directory: directory)
+        #expect(try await final.open().ownerPromotionSupported)
+        await final.close()
+    }
+
+    @Test func delayedPromotionCannotChangeDisconnectedEnrollment() async throws {
+        let server = try FakeServer(passphrase: passphrase)
+        let secure = InMemorySecureStore()
+        let device = UUID().uuidString.lowercased()
+        let directory = temporaryDirectory()
+        resources.track(directory)
+        let transport = DelayedPromotionTransport(base: DeviceScopedTransport(server: server, deviceId: device))
+        let native = NativeSession(secureStore: secure, transport: transport, databaseDirectory: directory, allowLoopbackHTTP: false, snapshotTooLargeStore: resources.marker.store)
+        let identity = try #require(try await native.importCredential(server.credential(deviceId: device)).identity)
+        let prepared = OwnerPromotionPrepared(identity: identity, keyEpoch: 1, requestJson: "{}")
+        let task = Task { try await native.postOwnerPromotion(prepared: prepared, accountSession: nil) }
+        await transport.waitForPost()
+        _ = try await native.disconnectLocalOnly()
+        let body = #"{"vault_id":"\#(identity.vaultId)","device_id":"\#(identity.deviceId)","role":"owner","already_owner":false}"#
+        await transport.respond(body)
+        let response = try await task.value
+        await #expect(throws: ClientError.identityMismatch) {
+            try await native.completeOwnerPromotion(rawBody: String(decoding: response.body, as: UTF8.self), expectedIdentity: identity, expectedKeyEpoch: 1)
+        }
+        #expect(try EnrollmentStore(secure: secure).activeIdentity() == nil)
+        #expect(try EnrollmentStore(secure: secure).record(identity).role != "owner")
+    }
+
+    @Test func rosterNamesAndPromotionResponseArePreserved() async throws {
+        let server = try FakeServer(passphrase: passphrase)
+        let store = InMemorySecureStore()
+        let device = UUID().uuidString.lowercased()
+        let roster = try JSONSerialization.data(withJSONObject: ["devices": [
+            ["device_id": device, "role": "device", "key_epoch": 1, "name": "  Phone  ", "kind": " ios "],
+            ["device_id": UUID().uuidString.lowercased(), "role": "device", "key_epoch": 1, "name": "  "]
+        ]])
+        let errorBody = Data(#"{"code":"denied"}"#.utf8)
+        server.mutate { $0.override = { request in
+            switch request.url.path {
+            case "/v1/devices": return HTTPResponse(status: 200, url: request.url, body: roster)
+            case "/v1/enrollment/promote-owner": return HTTPResponse(status: 403, url: request.url, body: errorBody)
+            default: return nil
+            }
+        } }
+        let native = session(server, store: store, deviceId: device, directory: temporaryDirectory())
+        let identity = try #require(try await native.importCredential(server.credential(deviceId: device)).identity)
+        let devices = try await native.devices()
+        #expect(devices[0].name == "Phone" && devices[0].kind == "ios")
+        #expect(devices[1].name == nil && devices[1].kind == nil)
+        let response = try await native.postOwnerPromotion(prepared: .init(identity: identity, keyEpoch: 1, requestJson: "{}"), accountSession: "account-token")
+        #expect(response.status == 403 && response.body == errorBody)
+        let request = try #require(server.requests.last)
+        #expect(request.headers["Authorization"] == "Bearer \(server.token)")
+        #expect(request.headers["Peppy-Account-Session"] == "account-token")
+        #expect(request.headers["Content-Type"] == "application/json")
+        await native.close()
+    }
+
+    @Test func promotedRoleIsPersistedAcrossReopen() async throws {
+        let server = try FakeServer(passphrase: passphrase)
+        let store = InMemorySecureStore()
+        let device = UUID().uuidString.lowercased()
+        let directory = temporaryDirectory()
+        let native = session(server, store: store, deviceId: device, directory: directory)
+        let identity = try #require(try await native.importCredential(server.credential(deviceId: device)).identity)
+        let body = #"{"vault_id":"\#(identity.vaultId)","device_id":"\#(identity.deviceId)","role":"owner","already_owner":false}"#
+        #expect(try await native.completeOwnerPromotion(rawBody: body, expectedIdentity: identity, expectedKeyEpoch: 1).status.role == "owner")
+        await native.close()
+        let reopened = session(server, store: store, deviceId: device, directory: directory)
+        #expect(try await reopened.open().role == "owner")
+        await reopened.close()
+    }
+
+    @Test func testOwnerPromotionSecretPreservesExistingBindingAndPropagatesStorageFailures() async throws {
+        let server = try FakeServer(passphrase: passphrase)
+        let secure = RecoverySecureStore()
+        let device = UUID().uuidString.lowercased()
+        let native = session(server, store: secure, deviceId: device, directory: temporaryDirectory())
+        let identity = try #require(try await native.importCredential(server.credential(deviceId: device)).identity)
+        let account = identity.account("vault-secret-v2")
+        try secure.upsert(account, Data([0xff]))
+        try await native.saveVerifiedPromotionSecret(passphrase, for: identity, keyEpoch: 1)
+        #expect(secure.value(account) == Data([0xff]))
+        secure.failingRead = account
+        await #expect(throws: recoveryStoreFailure) { try await native.saveVerifiedPromotionSecret(passphrase, for: identity, keyEpoch: 1) }
+        secure.failingRead = nil
+        try secure.delete(account)
+        secure.failingWrite = account
+        await #expect(throws: recoveryStoreFailure) { try await native.saveVerifiedPromotionSecret(passphrase, for: identity, keyEpoch: 1) }
+        secure.failingWrite = nil
+        await native.close()
+    }
+
+    @Test func promotionCacheWriteFailureStopsBeforePost() async throws {
+        let server = try FakeServer(passphrase: passphrase)
+        let secure = RecoverySecureStore()
+        let device = UUID().uuidString.lowercased()
+        let native = session(server, store: secure, deviceId: device, directory: temporaryDirectory())
+        let identity = try #require(try await native.importCredential(server.credential(deviceId: device)).identity)
+        secure.failingWrite = identity.account("key-cache-1")
+        let host = OwnerPromotionHost(
+            hosted: false, accountSessionProvider: { nil },
+            prepareRequest: { try await native.prepareOwnerPromotion(passphrase: $0) },
+            saveVerifiedSecret: { try await native.saveVerifiedPromotionSecret($0, for: $1, keyEpoch: $2) },
+            sendRequest: { try await native.postOwnerPromotion(prepared: $0, accountSession: $1) },
+            completePromotion: { try await native.completeOwnerPromotion(rawBody: $0, expectedIdentity: $1, expectedKeyEpoch: $2).alreadyOwner }
+        )
+        #expect(await host.promote(passphrase: passphrase, accountReadOnly: false) == .failed("secure-store-unavailable"))
+        #expect(!server.requests.contains { $0.url.path == "/v1/enrollment/promote-owner" })
+        secure.failingWrite = nil
+        await native.close()
+    }
+
+    @Test func testOwnerComputerApprovalAfterCacheOnlyReopen() async throws {
+        let server = try FakeServer(passphrase: passphrase)
+        let secure = InMemorySecureStore()
+        let device = UUID().uuidString.lowercased()
+        let directory = temporaryDirectory()
+        var vault = server.vault(deviceId: device)
+        vault["role"] = "owner"
+        let vaultBody = try JSONSerialization.data(withJSONObject: vault)
+        server.mutate { $0.override = { request in
+            request.url.path == "/v1/vault" ? HTTPResponse(status: 200, url: request.url, body: vaultBody) : nil
+        } }
+        let first = session(server, store: secure, deviceId: device, directory: directory)
+        let identity = try #require(try await first.importCredential(server.credential(deviceId: device)).identity)
+        _ = try await first.unlock(passphrase: passphrase)
+        await first.close()
+        try secure.delete(identity.account("vault-secret-v2"))
+
+        let reopened = session(server, store: secure, deviceId: device, directory: directory)
+        #expect(try await reopened.open().keysUnlocked)
+        let created = Data(#"{"server_nonce":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","expires_in_seconds":60}"#.utf8)
+        server.mutate { $0.override = { request in
+            if request.url.path == "/v1/enrollment/computers" {
+                return HTTPResponse(status: 200, url: request.url, body: created)
+            }
+            if request.url.path.hasSuffix("/approve") {
+                return HTTPResponse(status: 200, url: request.url, body: Data("{}".utf8))
+            }
+            return nil
+        } }
+        // Fixed synthetic recipient and precomputed commitment; no real credential is used.
+        let qr = """
+        {"version":1,"purpose":"connect_computer","origin":"\(FakeServer.origin)","invitation_id":"00000000-0000-0000-0000-000000000005","invitation_secret":"BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU","recipient":{"device":{"device_id":"00000000-0000-0000-0000-000000000003","kind":"desktop","name":"Computer","signing_public_key":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"},"credential_digest":"\(String(repeating: "04", count: 32))","requested_role":"device"},"recipient_transfer_public_key":"CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","recipient_commitment":"NIUNJqEEJJuwUibJY7l6MZmxpb9bbgH8VhUfl5hzvd8"}
+        """
+        let host = try await reopened.ownerComputerApprovalHost(deviceName: "Phone")
+        guard case .view = await host.scan(qr: qr) else {
+            Issue.record("Computer QR was not accepted")
+            await reopened.close()
+            return
+        }
+        #expect(await host.approve(codesMatch: true, prompt: { "wrong phrase" }) == .failed("wrong-passphrase"))
+        let phrase = passphrase
+        #expect(await host.approve(codesMatch: true, prompt: { phrase }) == .approved)
+        #expect(server.paths.contains { $0.hasSuffix("/approve") })
+        await reopened.close()
+    }
+
     func session(_ server: FakeServer, store: any SecureStore, deviceId: String, directory: URL) -> NativeSession {
         resources.track(directory)
         return NativeSession(
@@ -711,6 +936,61 @@ import Testing
         await scoped.close()
     }
 
+}
+
+private actor DelayedVaultTransport: HTTPTransport {
+    let base: DeviceScopedTransport
+    private var armed = false
+    private var captured: HTTPResponse?
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var continuation: CheckedContinuation<HTTPResponse, Never>?
+
+    init(base: DeviceScopedTransport) { self.base = base }
+    func arm() { armed = true }
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        let response = try await base.send(request)
+        guard armed, request.url.path == "/v1/vault" else { return response }
+        armed = false
+        captured = response
+        waiting?.resume()
+        waiting = nil
+        return await withCheckedContinuation { continuation = $0 }
+    }
+    func waitForGet() async {
+        if captured != nil { return }
+        await withCheckedContinuation { waiting = $0 }
+    }
+    func release() {
+        if let captured { continuation?.resume(returning: captured) }
+        continuation = nil
+    }
+}
+
+private actor DelayedPromotionTransport: HTTPTransport {
+    let base: DeviceScopedTransport
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var response: CheckedContinuation<HTTPResponse, Never>?
+    private var url: URL?
+
+    init(base: DeviceScopedTransport) { self.base = base }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        guard request.url.path == "/v1/enrollment/promote-owner" else { return try await base.send(request) }
+        url = request.url
+        waiting?.resume()
+        waiting = nil
+        return await withCheckedContinuation { response = $0 }
+    }
+
+    func waitForPost() async {
+        if url != nil { return }
+        await withCheckedContinuation { waiting = $0 }
+    }
+
+    func respond(_ body: String) {
+        response?.resume(returning: HTTPResponse(status: 200, url: url, body: Data(body.utf8)))
+        response = nil
+    }
 }
 
 private final class SessionTestResources {

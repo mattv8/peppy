@@ -135,6 +135,10 @@ public actor OwnerComputerApprovalHost {
                 return .cancelled
             }
             return .approved
+        } catch MobileBindingsError.WrongPassphrase {
+            return .failed("wrong-passphrase")
+        } catch MobileBindingsError.KeysUnavailable {
+            return .failed("lock-required")
         } catch {
             return .failed(errorCode(error))
         }

@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import PeppyBindings
 @testable import PeppyNative
 
 @Suite struct OwnerComputerApprovalHostTests {
@@ -60,6 +61,16 @@ import Testing
         let prompt = ComputerPrompt(["vault phrase"])
         #expect(await host(ComputerProducerFake(), ComputerTransportFake(), secure).approve(codesMatch: true, prompt: { await prompt.ask() }) == .failed("secure-store-unavailable"))
         #expect(prompt.asked == 0)
+    }
+
+    @Test func approvalPreservesBindingFailureCodes() async {
+        for (error, expected) in [(MobileBindingsError.WrongPassphrase, "wrong-passphrase"),
+                                  (MobileBindingsError.KeysUnavailable, "lock-required")] {
+            let producer = ComputerProducerFake()
+            producer.approvalError = error
+            let result = await host(producer).approve(codesMatch: true, prompt: { "vault phrase" })
+            #expect(result == .failed(expected))
+        }
     }
 
     @Test func stalePromptAfterPhraseEntryNeverApproves() async {
@@ -214,6 +225,7 @@ private final class ComputerProducerFake: OwnerComputerProducer, @unchecked Send
     private let rejectsActiveCreate: Bool
     private let failingViewCall: Int?
     private var viewCalls = 0
+    var approvalError: MobileBindingsError?
 
     init(origin: String = "https://vault.example.test", hasPrompt: Bool = true, rejectsActiveCreate: Bool = false, failingViewCall: Int? = nil) {
         prompt = .init(origin: origin, invitationID: "invite", promptDigest: "digest", requestJSON: "request")
@@ -235,6 +247,7 @@ private final class ComputerProducerFake: OwnerComputerProducer, @unchecked Send
         return approval
     }
     func approve(invitationID: String, promptDigest: String, codesMatch: Bool, vaultKeyPhrase: String) throws -> String {
+        if let approvalError { throw approvalError }
         phrases.append(vaultKeyPhrase)
         return "approval"
     }

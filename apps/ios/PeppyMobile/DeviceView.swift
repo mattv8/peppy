@@ -21,6 +21,10 @@ struct DeviceView: View {
     @State private var ownerPhoneApprovalHost: OwnerPhoneApprovalHost?
     @State private var showingOwnerComputerApproval = false
     @State private var ownerComputerApprovalHost: OwnerComputerApprovalHost?
+    @State private var showingOwnerPromotion = false
+    @State private var ownerPromotionHost: OwnerPromotionHost?
+    @State private var loadingOwnerPromotionHost = false
+    @State private var ownerPromotionBanner: (identity: EnrollmentIdentity, alreadyOwner: Bool)?
     @State private var showingHostedEnrollment = false
     @State private var opensPhoneScannerAfterHostedDismissal = false
     @State private var enrollmentLoaded = false
@@ -77,6 +81,7 @@ struct DeviceView: View {
         .onChange(of: model.diagnosticsState.autoShareEnabled) { _, _ in
             model.scheduleDiagnosticsBackgroundWork()
         }
+        .onChange(of: model.status.identity) { _, _ in ownerPromotionBanner = nil }
         .fullScreenCover(isPresented: $showingHostedEnrollment, onDismiss: {
             guard opensPhoneScannerAfterHostedDismissal else { return }
             opensPhoneScannerAfterHostedDismissal = false
@@ -106,6 +111,18 @@ struct DeviceView: View {
         }) {
             if let ownerComputerApprovalHost {
                 OwnerComputerApprovalView(host: ownerComputerApprovalHost, isPresented: $showingOwnerComputerApproval)
+            }
+        }
+        .sheet(isPresented: $showingOwnerPromotion, onDismiss: { ownerPromotionHost = nil }) {
+            if let ownerPromotionHost, let identity = model.status.identity {
+                OwnerPromotionView(model: model, host: ownerPromotionHost) { alreadyOwner in
+                    guard model.status.identity == identity else { return }
+                    let message = alreadyOwner
+                        ? String(localized: "peppy.owner_promotion_already_owner", table: "Peppy")
+                        : String(localized: "peppy.owner_promotion_success", table: "Peppy")
+                    ownerPromotionBanner = (identity, alreadyOwner)
+                    AccessibilityNotification.Announcement(message).post()
+                }
             }
         }
     }
@@ -365,6 +382,26 @@ struct DeviceView: View {
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).accessibilityIdentifier("account-hero")
                 NavigationLink { accountDetails } label: { Text("peppy.devices", tableName: "Peppy") }
                     .accessibilityIdentifier("account-devices-link")
+                if let banner = ownerPromotionBanner, banner.identity == model.status.identity {
+                    Text(banner.alreadyOwner ? "peppy.owner_promotion_already_owner" : "peppy.owner_promotion_success", tableName: "Peppy")
+                        .accessibilityIdentifier("owner-promotion-success")
+                }
+                if model.status.identity != nil, model.status.keysUnlocked,
+                   model.status.role != "owner", model.status.ownerPromotionSupported {
+                    Button {
+                        guard !loadingOwnerPromotionHost else { return }
+                        loadingOwnerPromotionHost = true
+                        Task {
+                            ownerPromotionHost = await model.ownerPromotionHost()
+                            showingOwnerPromotion = ownerPromotionHost != nil
+                            loadingOwnerPromotionHost = false
+                        }
+                    } label: {
+                        Text("peppy.owner_promotion_title", tableName: "Peppy")
+                    }
+                    .disabled(loadingOwnerPromotionHost)
+                    .accessibilityIdentifier("promote-owner-button")
+                }
                 if model.status.role == "owner", model.status.keysUnlocked {
                     Section {
                         Button {
@@ -434,68 +471,104 @@ struct DeviceView: View {
                 if let error = model.lastError { Text(error).foregroundStyle(colors.Error).accessibilityIdentifier("status-error") }
             }
             .formStyle(.grouped).navigationTitle(Text("peppy.account", tableName: "Peppy"))
-        }.accessibilityIdentifier("account-tab-screen")
+        }
+        .task(id: selectedTab) {
+            if selectedTab == "account", model.status.identity != nil,
+               model.status.keysUnlocked, model.status.role != "owner" {
+                await model.refreshOwnerPromotionCapability()
+            }
+        }
+        .accessibilityIdentifier("account-tab-screen")
     }
 
     private var accountFacts: String {
         guard let identity = model.status.identity else {
             return String(localized: "peppy.toggle_ios_account_facts_unknown", table: "Peppy")
         }
-        return "\(identity.origin)\n\(model.status.role ?? String(localized: "peppy.toggle_ios_role_unknown", table: "Peppy")) · \(identity.deviceId)"
+        return "\(identity.origin)\n\(roleLabel(model.status.role))"
+    }
+
+    private func roleLabel(_ role: String?) -> String {
+        switch role {
+        case "owner": return String(localized: "peppy.devices_role_owner", table: "Peppy")
+        case "gateway": return String(localized: "peppy.devices_role_gateway", table: "Peppy")
+        case "device": return String(localized: "peppy.devices_role_device", table: "Peppy")
+        default: return String(localized: "peppy.devices_role_unknown", table: "Peppy")
+        }
+    }
+
+    private func kindLabel(_ kind: String?) -> String? {
+        switch kind {
+        case "android": return String(localized: "peppy.devices_kind_android", table: "Peppy")
+        case "ios": return String(localized: "peppy.devices_kind_ios", table: "Peppy")
+        case "desktop": return String(localized: "peppy.devices_kind_desktop", table: "Peppy")
+        case "browser": return String(localized: "peppy.devices_kind_browser", table: "Peppy")
+        default: return nil
+        }
     }
 
     private var accountDetails: some View {
         Form {
-            Section("Identity") {
+            Section {
                 if let identity = model.status.identity {
-                    LabeledContent("Server", value: identity.origin).accessibilityIdentifier("status-server")
-                    LabeledContent("Vault", value: identity.vaultId).accessibilityIdentifier("status-vault-id")
-                    LabeledContent("Device", value: identity.deviceId).accessibilityIdentifier("status-device-id")
+                    LabeledContent(String(localized: "peppy.settings_server_section", table: "Peppy"), value: identity.origin).accessibilityIdentifier("status-server")
+                    LabeledContent(String(localized: "peppy.devices_vault", table: "Peppy"), value: identity.vaultId).accessibilityIdentifier("status-vault-id")
+                    LabeledContent(String(localized: "peppy.devices_role_device", table: "Peppy"), value: identity.deviceId).accessibilityIdentifier("status-device-id")
                 }
-                LabeledContent("Role", value: model.status.role ?? "unknown").accessibilityIdentifier("status-role")
-                LabeledContent("Local database", value: model.status.databaseOpen ? "Open (encrypted)" : "Closed").accessibilityIdentifier("status-database")
-                LabeledContent("Vault keys", value: model.status.keysUnlocked ? "Unlocked" : "Locked").accessibilityIdentifier("status-keys")
-                if let count = model.status.conversations { LabeledContent("Conversations", value: "\(count)").accessibilityIdentifier("status-conversations") }
-            }.accessibilityIdentifier("status-section")
-            Section("Session") {
-                Button("Refresh from server") {
+                LabeledContent(String(localized: "peppy.devices_role", table: "Peppy"), value: roleLabel(model.status.role)).accessibilityIdentifier("status-role")
+                LabeledContent(String(localized: "peppy.devices_local_database", table: "Peppy"), value: model.status.databaseOpen ? String(localized: "peppy.devices_database_open", table: "Peppy") : String(localized: "peppy.devices_database_closed", table: "Peppy")).accessibilityIdentifier("status-database")
+                LabeledContent(String(localized: "peppy.devices_vault_keys", table: "Peppy"), value: model.status.keysUnlocked ? String(localized: "peppy.toggle_android_check_unlocked", table: "Peppy") : String(localized: "peppy.toggle_android_check_locked", table: "Peppy")).accessibilityIdentifier("status-keys")
+                if let count = model.status.conversations { LabeledContent(String(localized: "peppy.devices_conversations", table: "Peppy"), value: "\(count)").accessibilityIdentifier("status-conversations") }
+            } header: { Text("peppy.devices_identity", tableName: "Peppy") }
+            .accessibilityIdentifier("status-section")
+            Section {
+                Button {
                     recordHostedAccountInteraction()
                     Task { await model.refresh() }
-                }
+                } label: { Text("peppy.devices_refresh_server", tableName: "Peppy") }
                     .disabled(model.activity != .idle).accessibilityIdentifier("refresh-enrollment-button")
-                Button("Disconnect this device…", role: .destructive) { confirmingDisconnect = true }
+                Button(role: .destructive) { confirmingDisconnect = true } label: { Text("peppy.devices_disconnect_action", tableName: "Peppy") }
                     .disabled(model.activity != .idle).accessibilityIdentifier("disconnect-button")
-            }
+            } header: { Text("peppy.devices_session", tableName: "Peppy") }
             devicesSection
         }
         .formStyle(.grouped).navigationTitle(Text("peppy.devices", tableName: "Peppy"))
-            .confirmationDialog("Disconnect this device?", isPresented: $confirmingDisconnect, titleVisibility: .visible) {
-                Button("Disconnect", role: .destructive) { Task { await model.disconnect() } }
+            .confirmationDialog(Text("peppy.devices_disconnect_confirm_title", tableName: "Peppy"), isPresented: $confirmingDisconnect, titleVisibility: .visible) {
+                Button(role: .destructive) { Task { await model.disconnect() } } label: { Text("peppy.devices_disconnect", tableName: "Peppy") }
                     .accessibilityIdentifier("confirm-disconnect-button")
-                Button("Keep connected", role: .cancel) {}
+                Button(role: .cancel) {} label: { Text("peppy.devices_keep_connected", tableName: "Peppy") }
             } message: {
-                Text("Disconnecting revokes this device’s server access and stops syncing. Encrypted local data stays archived on this device. To connect again, pair as a new device.")
+                Text("peppy.devices_disconnect_confirm_body", tableName: "Peppy")
             }
-            .confirmationDialog("Remove this device?", isPresented: Binding(get: { devicePendingRemoval != nil }, set: { if !$0 { devicePendingRemoval = nil } }), titleVisibility: .visible) {
-                Button("Remove device", role: .destructive) {
+            .confirmationDialog(Text("peppy.devices_remove_confirm_title", tableName: "Peppy"), isPresented: Binding(get: { devicePendingRemoval != nil }, set: { if !$0 { devicePendingRemoval = nil } }), titleVisibility: .visible) {
+                Button(role: .destructive) {
                     if let devicePendingRemoval { Task { await model.revokeDevice(devicePendingRemoval.id) } }
                     devicePendingRemoval = nil
-                }.accessibilityIdentifier("confirm-device-remove-button")
+                } label: { Text("peppy.devices_remove_action", tableName: "Peppy") }.accessibilityIdentifier("confirm-device-remove-button")
                 Button(role: .cancel) { devicePendingRemoval = nil } label: { Text("peppy.cancel", tableName: "Peppy") }
             } message: {
-                Text("This revokes the selected device's server credential and access.")
+                Text("peppy.devices_remove_confirm_body", tableName: "Peppy")
             }
         .accessibilityIdentifier("account-devices-screen")
     }
 
     private var devicesSection: some View {
         Section {
-            if !model.devicesLoaded { ProgressView("Loading devices…").accessibilityIdentifier("devices-loading") }
-            if model.devicesLoaded && model.devices.isEmpty { Text("No devices found.").accessibilityIdentifier("devices-empty") }
+            if !model.devicesLoaded { ProgressView { Text("peppy.devices_loading", tableName: "Peppy") }.accessibilityIdentifier("devices-loading") }
+            if model.devicesLoaded && model.devices.isEmpty { Text("peppy.devices_none_found", tableName: "Peppy").accessibilityIdentifier("devices-empty") }
             ForEach(model.devices) { device in
                 VStack(alignment: .leading) {
-                    Text(device.id + (device.id == model.status.identity?.deviceId ? " (this device)" : ""))
-                    Text(device.revoked ? "Revoked" : device.role).font(.footnote).foregroundStyle(.secondary)
+                    HStack {
+                        Text(device.name.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "peppy.devices_unnamed", table: "Peppy"))
+                        if device.id == model.status.identity?.deviceId {
+                            Text("peppy.devices_this_device_suffix", tableName: "Peppy")
+                        }
+                    }
+                    HStack {
+                        if let kind = kindLabel(device.kind) { Text(kind) }
+                        Text(roleLabel(device.role))
+                        if device.revoked { Text("peppy.settings_server_revoked", tableName: "Peppy") }
+                    }.font(.footnote).foregroundStyle(.secondary)
                     if let linkStatus = model.googleMessagesLinkStatus(for: device) {
                         LabeledContent {
                             Text(LocalizedStringKey("peppy.\(linkStatus.status.valueKey)"), tableName: "Peppy")
@@ -516,9 +589,9 @@ struct DeviceView: View {
                         }
                     }
                     if device.id == model.status.identity?.deviceId {
-                        Button("Sign out", role: .destructive) { confirmingDisconnect = true }
+                        Button(role: .destructive) { confirmingDisconnect = true } label: { Text("peppy.settings_server_sign_out", tableName: "Peppy") }
                     } else if model.status.role == "owner" && !device.revoked {
-                        Button("Remove device", role: .destructive) { devicePendingRemoval = device }
+                        Button(role: .destructive) { devicePendingRemoval = device } label: { Text("peppy.devices_remove_action", tableName: "Peppy") }
                             .accessibilityIdentifier("device-remove-\(device.id)")
                     }
                 }.accessibilityIdentifier("device-row-\(device.id)")

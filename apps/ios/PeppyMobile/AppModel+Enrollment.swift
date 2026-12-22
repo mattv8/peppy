@@ -225,6 +225,56 @@ import PeppyNative
         }
     }
 
+    func ownerPromotionHost() async -> OwnerPromotionHost? {
+        guard let identity = status.identity else { return nil }
+        let hosted = identity.origin == "https://peppy.pro"
+        let session = self.session
+        return OwnerPromotionHost(
+            hosted: hosted,
+            accountSessionProvider: { try? await HostedAccountClient().enrollmentSessionBearer() },
+            prepareRequest: { try await session.prepareOwnerPromotion(passphrase: $0) },
+            saveVerifiedSecret: { phrase, identity, epoch in
+                try await session.saveVerifiedPromotionSecret(phrase, for: identity, keyEpoch: epoch)
+            },
+            sendRequest: { prepared, accountSession in
+                try await session.postOwnerPromotion(prepared: prepared, accountSession: accountSession)
+            },
+            completePromotion: { [weak self] body, identity, epoch in
+                let result = try await session.completeOwnerPromotion(rawBody: body, expectedIdentity: identity, expectedKeyEpoch: epoch)
+                await self?.applyPromotedOwnerStatus(result.status)
+                return result.alreadyOwner
+            }
+        )
+    }
+
+    func refreshOwnerPromotionCapability() async {
+        if let updated = try? await session.refreshOwnerPromotionCapability() {
+            setStatus(updated)
+        }
+    }
+
+    func reauthorizeHostedAccountForEnrollment() async -> Bool {
+        guard status.identity?.origin == "https://peppy.pro", GoogleHostedSignIn.isAvailable(),
+              let window = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .flatMap({ $0.windows })
+                .first(where: { $0.isKeyWindow }),
+              var presenter = window.rootViewController else { return false }
+        while let presented = presenter.presentedViewController { presenter = presented }
+        do {
+            let client = try HostedAccountClient()
+            _ = try await GoogleHostedSignIn().signIn(client: client, presenting: presenter)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func applyPromotedOwnerStatus(_ updated: SessionStatus) async {
+        setStatus(updated)
+        await refreshDevices()
+    }
+
     enum OwnerVaultSecretRevealOutcome {
         case revealed(String)
         case cancelled
