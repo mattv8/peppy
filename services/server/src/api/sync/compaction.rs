@@ -118,7 +118,7 @@ pub(super) fn select_compaction(
     expired_roots: &[ExpiredRoot],
     incomplete_from: Option<i64>,
     batch: usize,
-) -> Vec<i64> {
+) -> (Vec<i64>, bool) {
     select_compaction_within(
         edges,
         expired_roots,
@@ -129,13 +129,17 @@ pub(super) fn select_compaction(
 }
 
 /// `select_compaction` with an explicit ancestry bound; tests use small bounds.
+/// Also reports whether the closed set exceeded `batch` before truncation: the
+/// second `close()` after `take(batch)` can shrink the kept set below `batch`
+/// when an in-set record superseded a target beyond the cut, so callers must
+/// use the flag rather than `cursors.len() == batch` to detect a saturated pass.
 pub(super) fn select_compaction_within(
     edges: &[Edge],
     expired_roots: &[ExpiredRoot],
     incomplete_from: Option<i64>,
     batch: usize,
     ancestry_edges: usize,
-) -> Vec<i64> {
+) -> (Vec<i64>, bool) {
     let graph = SupersessionGraph::new(edges);
     // A node whose own outgoing rows may be truncated is never removed.
     let complete = |cursor: i64| incomplete_from.is_none_or(|cut| cursor < cut);
@@ -150,11 +154,12 @@ pub(super) fn select_compaction_within(
         .collect();
     chosen.extend(graph.expired_ancestries(expired_roots, &complete, ancestry_edges));
     graph.close(&mut chosen);
-    if chosen.len() > batch {
+    let batch_limited = chosen.len() > batch;
+    if batch_limited {
         chosen = chosen.into_iter().take(batch).collect();
         graph.close(&mut chosen);
     }
-    chosen.into_iter().collect()
+    (chosen.into_iter().collect(), batch_limited)
 }
 
 /// One pass's supersession edges, indexed in both directions.
@@ -437,14 +442,14 @@ pub(super) async fn compact_vault(db: &PgPool, vault: Uuid) -> Result<u64, sqlx:
             }
         })
         .collect();
-    let cursors = select_compaction(
+    let (cursors, batch_limited) = select_compaction(
         &edges,
         &expired_roots,
         incomplete_from,
         COMPACTION_BATCH_ROWS,
     );
     let saturated = incomplete_from.is_some()
-        || cursors.len() == COMPACTION_BATCH_ROWS
+        || batch_limited
         || expired_roots.len() as i64 == COMPACTION_ROOT_LIMIT;
     if !cursors.is_empty() {
         sqlx::query("INSERT INTO compacted_records(vault_id,producer_device_id,producer_sequence,envelope_id,command_id,cipher_digest,original_cursor,origin_tag) SELECT vault_id,producer_device_id,producer_sequence,envelope_id,command_id,cipher_digest,cursor,origin_tag FROM encrypted_records WHERE vault_id=$1 AND cursor=ANY($2)")

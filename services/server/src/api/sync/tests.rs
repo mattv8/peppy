@@ -171,14 +171,18 @@ fn valid(replacement: i64, cursor: i64) -> Edge {
 fn compaction_selection_collapses_chains_and_keeps_cycles_and_ancestors() {
     // 1 <- 2 <- 3: both ancestors go together.
     assert_eq!(
-        select_compaction(&[valid(2, 1), valid(3, 2)], &[], None, 100),
+        select_compaction(&[valid(2, 1), valid(3, 2)], &[], None, 100).0,
         vec![1, 2]
     );
     // A pure cycle has no representative.
-    assert!(select_compaction(&[valid(2, 1), valid(1, 2)], &[], None, 100).is_empty());
+    assert!(
+        select_compaction(&[valid(2, 1), valid(1, 2)], &[], None, 100)
+            .0
+            .is_empty()
+    );
     // A cycle with an exit collapses into the exit.
     assert_eq!(
-        select_compaction(&[valid(2, 1), valid(1, 2), valid(3, 1)], &[], None, 100),
+        select_compaction(&[valid(2, 1), valid(1, 2), valid(3, 1)], &[], None, 100).0,
         vec![1, 2]
     );
     // 2 cannot go while its own target 1 is not deletable (young terminal):
@@ -190,11 +194,17 @@ fn compaction_selection_collapses_chains_and_keeps_cycles_and_ancestors() {
             deletable: false,
         },
     };
-    assert!(select_compaction(&[young, valid(3, 2)], &[], None, 100).is_empty());
+    assert!(
+        select_compaction(&[young, valid(3, 2)], &[], None, 100)
+            .0
+            .is_empty()
+    );
     // Batch truncation re-applies the ancestor rule: {1} alone is fine, {2} alone is not.
+    // The pass was batch-limited (closed set {1,2} exceeded batch 1), so the
+    // saturation flag is set even though the re-close shrinks the result to [1].
     assert_eq!(
         select_compaction(&[valid(2, 1), valid(3, 2)], &[], None, 1),
-        vec![1]
+        (vec![1], true)
     );
     // Pending targets hold their replacement; protected ones neither authorize nor block.
     let pending = Edge {
@@ -202,7 +212,7 @@ fn compaction_selection_collapses_chains_and_keeps_cycles_and_ancestors() {
         target: Target::Pending,
     };
     assert_eq!(
-        select_compaction(&[valid(2, 1), pending, valid(3, 2)], &[], None, 100),
+        select_compaction(&[valid(2, 1), pending, valid(3, 2)], &[], None, 100).0,
         vec![1]
     );
     let protected = Edge {
@@ -210,27 +220,27 @@ fn compaction_selection_collapses_chains_and_keeps_cycles_and_ancestors() {
         target: Target::Protected,
     };
     assert_eq!(
-        select_compaction(&[protected, valid(3, 2)], &[], None, 100),
+        select_compaction(&[protected, valid(3, 2)], &[], None, 100).0,
         vec![2]
     );
     // Rows at/after a truncated edge page may be incomplete and are never removed.
     assert_eq!(
-        select_compaction(&[valid(2, 1), valid(3, 2)], &[], Some(2), 100),
+        select_compaction(&[valid(2, 1), valid(3, 2)], &[], Some(2), 100).0,
         vec![1]
     );
 
     // Expired terminal roots expire with their whole ancestry.
     assert_eq!(
-        select_compaction(&[valid(2, 1)], &roots(&[2]), None, 100),
+        select_compaction(&[valid(2, 1)], &roots(&[2]), None, 100).0,
         vec![1, 2]
     );
-    assert_eq!(select_compaction(&[], &roots(&[5]), None, 100), vec![5]);
+    assert_eq!(select_compaction(&[], &roots(&[5]), None, 100).0, vec![5]);
     let resolved = Edge {
         replacement: 2,
         target: Target::Resolved,
     };
     assert_eq!(
-        select_compaction(&[resolved], &roots(&[2]), None, 100),
+        select_compaction(&[resolved], &roots(&[2]), None, 100).0,
         vec![2]
     );
     // ... but not while any reference in its ancestry is unsafe or not yet
@@ -240,7 +250,7 @@ fn compaction_selection_collapses_chains_and_keeps_cycles_and_ancestors() {
         target: Target::Pending,
     };
     assert_eq!(
-        select_compaction(&[valid(2, 1), pending], &roots(&[2]), None, 100),
+        select_compaction(&[valid(2, 1), pending], &roots(&[2]), None, 100).0,
         vec![1]
     );
     let protected = Edge {
@@ -248,7 +258,7 @@ fn compaction_selection_collapses_chains_and_keeps_cycles_and_ancestors() {
         target: Target::Protected,
     };
     assert_eq!(
-        select_compaction(&[valid(2, 1), protected], &roots(&[2]), None, 100),
+        select_compaction(&[valid(2, 1), protected], &roots(&[2]), None, 100).0,
         vec![1]
     );
     let young = Edge {
@@ -258,19 +268,31 @@ fn compaction_selection_collapses_chains_and_keeps_cycles_and_ancestors() {
             deletable: false,
         },
     };
-    assert!(select_compaction(&[young], &roots(&[2]), None, 100).is_empty());
+    assert!(
+        select_compaction(&[young], &roots(&[2]), None, 100)
+            .0
+            .is_empty()
+    );
     let deep_pending = Edge {
         replacement: 1,
         target: Target::Pending,
     };
-    assert!(select_compaction(&[valid(2, 1), deep_pending], &roots(&[2]), None, 100).is_empty());
+    assert!(
+        select_compaction(&[valid(2, 1), deep_pending], &roots(&[2]), None, 100)
+            .0
+            .is_empty()
+    );
     // A superseded terminal is not a root (handled by the representative rule),
     // and a root whose rows may be truncated never expires.
     assert_eq!(
-        select_compaction(&[valid(3, 2)], &roots(&[2]), None, 100),
+        select_compaction(&[valid(3, 2)], &roots(&[2]), None, 100).0,
         vec![2]
     );
-    assert!(select_compaction(&[], &roots(&[5]), Some(5), 100).is_empty());
+    assert!(
+        select_compaction(&[], &roots(&[5]), Some(5), 100)
+            .0
+            .is_empty()
+    );
     // Same-key survivors outside the ancestry keep the root; members don't.
     let guarded = |same_key: Vec<i64>, truncated: bool| {
         vec![ExpiredRoot {
@@ -280,14 +302,18 @@ fn compaction_selection_collapses_chains_and_keeps_cycles_and_ancestors() {
         }]
     };
     assert_eq!(
-        select_compaction(&[valid(2, 1)], &guarded(vec![1, 9], false), None, 100),
+        select_compaction(&[valid(2, 1)], &guarded(vec![1, 9], false), None, 100).0,
         vec![1]
     );
     assert_eq!(
-        select_compaction(&[valid(2, 1)], &guarded(vec![1], false), None, 100),
+        select_compaction(&[valid(2, 1)], &guarded(vec![1], false), None, 100).0,
         vec![1, 2]
     );
-    assert!(select_compaction(&[], &guarded(vec![], true), None, 100).is_empty());
+    assert!(
+        select_compaction(&[], &guarded(vec![], true), None, 100)
+            .0
+            .is_empty()
+    );
 }
 
 /// `1 <- 2 <- ... <- len`: each record supersedes its predecessor.
@@ -299,7 +325,7 @@ fn chain(len: i64) -> Vec<Edge> {
 fn chains_of_any_length_keep_only_the_newest_record() {
     for len in [2, 64, 65, 66, 67, 200, 5_201] {
         assert_eq!(
-            select_compaction(&chain(len), &[], None, COMPACTION_BATCH_ROWS),
+            select_compaction(&chain(len), &[], None, COMPACTION_BATCH_ROWS).0,
             (1..len).collect::<Vec<_>>(),
             "chain of {len} records"
         );
@@ -322,7 +348,7 @@ fn long_chain_keeps_the_record_at_a_young_held_or_incomplete_position_and_newer_
         })
         .collect();
     assert_eq!(
-        select_compaction(&young, &[], None, COMPACTION_BATCH_ROWS),
+        select_compaction(&young, &[], None, COMPACTION_BATCH_ROWS).0,
         older,
         "young terminal at {AT}"
     );
@@ -333,13 +359,13 @@ fn long_chain_keeps_the_record_at_a_young_held_or_incomplete_position_and_newer_
         target: Target::Pending,
     });
     assert_eq!(
-        select_compaction(&held, &[], None, COMPACTION_BATCH_ROWS),
+        select_compaction(&held, &[], None, COMPACTION_BATCH_ROWS).0,
         older,
         "held replacement at {AT}"
     );
     // Rows from AT on may be incomplete.
     assert_eq!(
-        select_compaction(&chain(LEN), &[], Some(AT), COMPACTION_BATCH_ROWS),
+        select_compaction(&chain(LEN), &[], Some(AT), COMPACTION_BATCH_ROWS).0,
         older,
         "incomplete rows from {AT}"
     );
@@ -350,10 +376,14 @@ fn long_cycles_remain_without_an_exit_and_collapse_into_an_exit() {
     const LEN: i64 = 300;
     let mut edges = chain(LEN);
     edges.push(valid(1, LEN));
-    assert!(select_compaction(&edges, &[], None, COMPACTION_BATCH_ROWS).is_empty());
+    assert!(
+        select_compaction(&edges, &[], None, COMPACTION_BATCH_ROWS)
+            .0
+            .is_empty()
+    );
     edges.push(valid(LEN + 1, 1));
     assert_eq!(
-        select_compaction(&edges, &[], None, COMPACTION_BATCH_ROWS),
+        select_compaction(&edges, &[], None, COMPACTION_BATCH_ROWS).0,
         (1..=LEN).collect::<Vec<_>>()
     );
 }
@@ -362,16 +392,74 @@ fn long_cycles_remain_without_an_exit_and_collapse_into_an_exit() {
 fn batch_truncation_on_a_long_chain_removes_the_oldest_records() {
     assert_eq!(
         select_compaction(&chain(500), &[], None, 10),
-        (1..=10).collect::<Vec<_>>()
+        ((1..=10).collect::<Vec<_>>(), true)
     );
-    assert_eq!(select_compaction(&chain(500), &[], None, 1), vec![1]);
+    assert_eq!(
+        select_compaction(&chain(500), &[], None, 1),
+        (vec![1], true)
+    );
+}
+
+#[test]
+fn batch_saturation_flag_reflects_the_pre_truncation_closed_set() {
+    // Out-of-order supersession: record 5 supersedes target 400, which carries
+    // a larger cursor (a late arrival the design supports via `Target::Pending`
+    // while pending). The closed set before truncation is {1..=499} (499
+    // records), so a `batch=10` pass IS batch-limited. But `take(10)` keeps
+    // {1..=10}, and the re-close drops 5 (its target 400 lies beyond the cut)
+    // and cascades through 5's successors 6..=10, leaving {1, 2, 3, 4}. Before
+    // the fix this pass was misclassified as unsaturated: the caller used
+    // `cursors.len() (4) == batch (10)` as the saturation proxy.
+    let mut edges = chain(500);
+    edges.push(valid(5, 400));
+    let (cursors, batch_limited) = select_compaction(&edges, &[], None, 10);
+    assert_eq!(cursors, vec![1, 2, 3, 4]);
+    assert!(
+        batch_limited,
+        "out-of-order edge: pass must be batch-limited"
+    );
+    // The brute-force reference agrees on both the cursors and the flag.
+    assert_eq!(
+        (cursors, batch_limited),
+        reference_selection(&edges, &[], None, 10)
+    );
+
+    // A different out-of-order position cascades further but stays batch-limited.
+    let mut edges = chain(500);
+    edges.push(valid(3, 450));
+    let (cursors, batch_limited) = select_compaction(&edges, &[], None, 10);
+    assert_eq!(cursors, vec![1, 2]);
+    assert!(batch_limited);
+
+    // In-order truncation never shrinks the set, but the pass is still
+    // batch-limited (pre-truncation 499 > 10).
+    let (cursors, batch_limited) = select_compaction(&chain(500), &[], None, 10);
+    assert_eq!(cursors, (1..=10).collect::<Vec<_>>());
+    assert!(batch_limited);
+
+    // A pass whose closed set fits the batch is not batch-limited.
+    let (cursors, batch_limited) = select_compaction(&chain(5), &[], None, 100);
+    assert_eq!(cursors, vec![1, 2, 3, 4]);
+    assert!(!batch_limited);
+
+    // `usize::MAX` never truncates, regardless of chain length.
+    let (cursors, batch_limited) = select_compaction(&chain(500), &[], None, usize::MAX);
+    assert_eq!(cursors, (1..500).collect::<Vec<_>>());
+    assert!(!batch_limited);
+
+    // `incomplete_from` and the batch bound are independent causes of
+    // saturation: a batch-limited pass that is also edge-incomplete still
+    // reports `batch_limited` so the caller can OR the two together.
+    let (cursors, batch_limited) = select_compaction(&chain(500), &[], Some(100), 10);
+    assert_eq!(cursors, (1..=10).collect::<Vec<_>>());
+    assert!(batch_limited);
 }
 
 #[test]
 fn expired_root_under_a_deep_chain_expires_with_its_whole_ancestry() {
     for len in [65, 200] {
         assert_eq!(
-            select_compaction(&chain(len), &roots(&[len]), None, COMPACTION_BATCH_ROWS),
+            select_compaction(&chain(len), &roots(&[len]), None, COMPACTION_BATCH_ROWS).0,
             (1..=len).collect::<Vec<_>>(),
             "root under a chain of {len}"
         );
@@ -393,7 +481,7 @@ fn deep_unsafe_ancestor_keeps_the_expired_root_and_the_ordinary_rule_still_appli
         },
     });
     assert_eq!(
-        select_compaction(&not_deletable, &roots(&[LEN]), None, COMPACTION_BATCH_ROWS),
+        select_compaction(&not_deletable, &roots(&[LEN]), None, COMPACTION_BATCH_ROWS).0,
         (1..DEEP).collect::<Vec<_>>(),
         "not deletable ancestor"
     );
@@ -403,7 +491,7 @@ fn deep_unsafe_ancestor_keeps_the_expired_root_and_the_ordinary_rule_still_appli
         target: Target::Pending,
     });
     assert_eq!(
-        select_compaction(&pending, &roots(&[LEN]), None, COMPACTION_BATCH_ROWS),
+        select_compaction(&pending, &roots(&[LEN]), None, COMPACTION_BATCH_ROWS).0,
         (1..DEEP).collect::<Vec<_>>(),
         "pending ancestor"
     );
@@ -413,7 +501,7 @@ fn deep_unsafe_ancestor_keeps_the_expired_root_and_the_ordinary_rule_still_appli
         target: Target::Protected,
     });
     assert_eq!(
-        select_compaction(&protected, &roots(&[LEN]), None, COMPACTION_BATCH_ROWS),
+        select_compaction(&protected, &roots(&[LEN]), None, COMPACTION_BATCH_ROWS).0,
         (1..LEN).collect::<Vec<_>>(),
         "protected ancestor: the ordinary rule still removes 1..=199"
     );
@@ -428,12 +516,12 @@ fn ancestry_budget_keeps_the_walked_root_and_every_later_root() {
     let expired = roots(&[1000, 2020, 3000]);
     // Budget 10: the walk of 2020 stops, so 2020 and the later root 3000 are kept.
     assert_eq!(
-        select_compaction_within(&edges, &expired, None, COMPACTION_BATCH_ROWS, 10),
+        select_compaction_within(&edges, &expired, None, COMPACTION_BATCH_ROWS, 10).0,
         [vec![1000], (2001..2020).collect()].concat()
     );
     // Budget 19: exactly enough for the walk of 2020, so every root expires.
     assert_eq!(
-        select_compaction_within(&edges, &expired, None, COMPACTION_BATCH_ROWS, 19),
+        select_compaction_within(&edges, &expired, None, COMPACTION_BATCH_ROWS, 19).0,
         [vec![1000], (2001..=2020).collect(), vec![3000]].concat()
     );
 }
@@ -442,7 +530,7 @@ fn ancestry_budget_keeps_the_walked_root_and_every_later_root() {
 fn quarter_million_record_chains_complete_in_one_pass() {
     const LEN: i64 = 250_000;
     assert_eq!(
-        select_compaction(&chain(LEN), &[], None, usize::MAX),
+        select_compaction(&chain(LEN), &[], None, usize::MAX).0,
         (1..LEN).collect::<Vec<_>>()
     );
     // The oldest target is not deletable: every superseder is stranded in turn.
@@ -454,7 +542,11 @@ fn quarter_million_record_chains_complete_in_one_pass() {
             deletable: false,
         },
     };
-    assert!(select_compaction(&young, &[], None, usize::MAX).is_empty());
+    assert!(
+        select_compaction(&young, &[], None, usize::MAX)
+            .0
+            .is_empty()
+    );
 }
 
 #[test]
@@ -465,7 +557,7 @@ fn one_target_with_thousands_of_expired_replacements_completes() {
         .collect();
     let expired: Vec<i64> = (2..=REPLACEMENTS + 1).collect();
     assert_eq!(
-        select_compaction(&edges, &roots(&expired), None, usize::MAX),
+        select_compaction(&edges, &roots(&expired), None, usize::MAX).0,
         (1..=REPLACEMENTS + 1).collect::<Vec<_>>()
     );
 }
@@ -492,7 +584,7 @@ fn reference_selection(
     roots: &[ExpiredRoot],
     incomplete_from: Option<i64>,
     batch: usize,
-) -> Vec<i64> {
+) -> (Vec<i64>, bool) {
     // (replacement, target) of every valid reference.
     let valid_refs: Vec<(i64, i64)> = edges
         .iter()
@@ -589,10 +681,11 @@ fn reference_selection(
         kept = next;
     };
     let mut chosen = close(chosen);
-    if chosen.len() > batch {
+    let batch_limited = chosen.len() > batch;
+    if batch_limited {
         chosen = close(chosen.into_iter().take(batch).collect());
     }
-    chosen.into_iter().collect()
+    (chosen.into_iter().collect(), batch_limited)
 }
 
 /// Small seeded xorshift generator: the tests need no randomness crate.
@@ -834,14 +927,19 @@ fn reference_agrees_with_every_documented_example() {
     for (index, (edges, expired, incomplete_from, batch, expected)) in cases.into_iter().enumerate()
     {
         assert_eq!(
-            reference_selection(&edges, &expired, incomplete_from, batch),
+            reference_selection(&edges, &expired, incomplete_from, batch).0,
             expected,
             "reference, documented example {index}"
         );
+        let production = select_compaction(&edges, &expired, incomplete_from, batch);
         assert_eq!(
-            select_compaction(&edges, &expired, incomplete_from, batch),
-            expected,
+            production.0, expected,
             "production, documented example {index}"
+        );
+        assert_eq!(
+            production.1,
+            reference_selection(&edges, &expired, incomplete_from, batch).1,
+            "saturation flag, documented example {index}"
         );
     }
 }
