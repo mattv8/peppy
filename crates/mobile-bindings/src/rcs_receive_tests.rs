@@ -496,6 +496,67 @@ fn fenced_cutover_wrappers_require_current_generations_without_writes() {
 }
 
 #[test]
+fn live_switch_binding_accepts_old_timestamp_and_suppresses_replay_after_reproof() {
+    let fixture = fixture();
+    let db = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    db.execute_batch(
+        "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO metadata(k,v) VALUES('rcs_mapping_context_v1',?)",
+        [
+            json!({"link_generation":1,"session_generation":1,"context_revision":1,"link_state":0})
+                .to_string(),
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO rcs_conversation_mappings(peppy_conversation_id,google_conversation_id,class,proof_version,proof_hash,mapping_revision,verified_at_ms) VALUES(?,'conversation-1','one_to_one',1,zeroblob(32),1,1000000)",
+        [&fixture.conversation_id],
+    )
+    .unwrap();
+    let expected = NativeRcsContextExpectation {
+        ownership_generation: fixture.generation,
+        link_generation: 1,
+        session_generation: 1,
+        context_revision: 1,
+    };
+    assert_eq!(
+        fixture
+            .client
+            .gateway_invalidate_rcs_context_for_live_google_event(
+                fixture.conversation_id.clone(),
+                "conversation-1".into(),
+                expected.clone(),
+                Some(1),
+            )
+            .unwrap(),
+        Some(2)
+    );
+    db.execute(
+        "UPDATE rcs_conversation_mappings SET invalidated_at_ms=NULL WHERE peppy_conversation_id=?",
+        [&fixture.conversation_id],
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .gateway_invalidate_rcs_context_for_live_google_event(
+                fixture.conversation_id.clone(),
+                "conversation-1".into(),
+                NativeRcsContextExpectation {
+                    context_revision: 2,
+                    ..expected
+                },
+                Some(1),
+            )
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
 fn google_event_invalidation_wrapper_rejects_stale_expectations_without_writes() {
     let fixture = fixture();
     let before = reads(&fixture);
@@ -516,6 +577,22 @@ fn google_event_invalidation_wrapper_rejects_stale_expectations_without_writes()
         Err(MobileBindingsError::InvalidRequest)
     ));
     assert_eq!(reads(&fixture), before);
+    assert!(matches!(
+        fixture
+            .client
+            .gateway_invalidate_rcs_context_for_live_google_event(
+                fixture.conversation_id.clone(),
+                "google-conversation".into(),
+                NativeRcsContextExpectation {
+                    ownership_generation: fixture.generation + 1,
+                    link_generation: 1,
+                    session_generation: 1,
+                    context_revision: 1,
+                },
+                Some(1),
+            ),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
 }
 
 #[test]
@@ -551,6 +628,22 @@ fn new_receive_wrappers_reject_closed_clients() {
                     context_revision: 1,
                 },
                 None,
+            ),
+        Err(MobileBindingsError::Closed)
+    ));
+    assert!(matches!(
+        fixture
+            .client
+            .gateway_invalidate_rcs_context_for_live_google_event(
+                fixture.conversation_id.clone(),
+                "google-conversation".into(),
+                NativeRcsContextExpectation {
+                    ownership_generation: fixture.generation,
+                    link_generation: 1,
+                    session_generation: 1,
+                    context_revision: 1,
+                },
+                Some(1),
             ),
         Err(MobileBindingsError::Closed)
     ));

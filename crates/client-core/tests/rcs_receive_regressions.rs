@@ -2195,6 +2195,276 @@ fn google_event_invalidation_accepts_newer_or_untrusted_history_timestamps() {
 }
 
 #[test]
+fn recent_history_switch_already_consumed_is_ignored() {
+    let (_directory, _vault, config, client, conversation, _, expected) = mapped_fixture();
+    let connection = sql(&config);
+    let verified: i64 = connection
+        .query_row(
+            "SELECT verified_at_ms FROM rcs_conversation_mappings WHERE peppy_conversation_id=?",
+            [conversation.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let key = format!("rcs_consumed_switch_signal_v1/{conversation}");
+    let value =
+        serde_json::json!({"google_conversation_id":"google-conversation","sent_at_ms":verified})
+            .to_string();
+    connection
+        .execute("INSERT INTO metadata(k,v) VALUES(?,?)", (&key, value))
+        .unwrap();
+    assert_eq!(
+        client
+            .invalidate_rcs_context_for_google_event(
+                conversation,
+                "google-conversation",
+                expected,
+                Some(verified),
+            )
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn terminal_link_lifecycle_clears_consumed_switch_signals() {
+    for state in [
+        RcsCapabilityState::SignedOut,
+        RcsCapabilityState::NeedsRelink,
+        RcsCapabilityState::Unlinked,
+    ] {
+        let (_directory, _vault, config, client, conversation, _, _) = mapped_fixture();
+        let connection = sql(&config);
+        let key = format!("rcs_consumed_switch_signal_v1/{conversation}");
+        connection
+            .execute("INSERT INTO metadata(k,v) VALUES(?,?)", (&key, "{}"))
+            .unwrap();
+        client
+            .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, now(), now())
+            .unwrap();
+        client
+            .record_rcs_link_lifecycle(state, false, false, false, now(), now())
+            .unwrap();
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM metadata WHERE k=?", [&key], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+}
+
+#[test]
+fn switch_watermark_ignores_other_google_ids_and_malformed_values() {
+    for value in [
+        r#"{"google_conversation_id":"different-google-id","sent_at_ms":9223372036854775807}"#,
+        "not json",
+    ] {
+        let (_directory, _vault, config, client, conversation, _, expected) = mapped_fixture();
+        let connection = sql(&config);
+        let key = format!("rcs_consumed_switch_signal_v1/{conversation}");
+        connection
+            .execute("INSERT INTO metadata(k,v) VALUES(?,?)", (&key, value))
+            .unwrap();
+        assert_eq!(
+            client
+                .invalidate_rcs_context_for_live_google_event(
+                    conversation,
+                    "google-conversation",
+                    expected,
+                    Some(1),
+                )
+                .unwrap(),
+            Some(2)
+        );
+        let after: String = connection
+            .query_row("SELECT v FROM metadata WHERE k=?", [&key], |row| row.get(0))
+            .unwrap();
+        let after: serde_json::Value = serde_json::from_str(&after).unwrap();
+        assert_eq!(after["google_conversation_id"], "google-conversation");
+        assert_eq!(after["sent_at_ms"], 1);
+    }
+}
+
+#[test]
+fn untrusted_switch_timestamps_preserve_prior_watermark_and_open_recovery() {
+    for timestamp in [None, Some(0), Some(-1)] {
+        let (_directory, _vault, config, client, conversation, _, expected) = mapped_fixture();
+        let connection = sql(&config);
+        let key = format!("rcs_consumed_switch_signal_v1/{conversation}");
+        let stored = r#"{"google_conversation_id":"google-conversation","sent_at_ms":42}"#;
+        connection
+            .execute("INSERT INTO metadata(k,v) VALUES(?,?)", (&key, stored))
+            .unwrap();
+        assert_eq!(
+            client
+                .invalidate_rcs_context_for_google_event(
+                    conversation,
+                    "google-conversation",
+                    expected,
+                    timestamp,
+                )
+                .unwrap(),
+            Some(2)
+        );
+        let after: String = connection
+            .query_row("SELECT v FROM metadata WHERE k=?", [&key], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after, stored);
+        assert_eq!(
+            recovery_state(&connection, conversation)["incomplete"],
+            true
+        );
+    }
+}
+
+#[test]
+fn live_switch_is_consumed_across_reproof_and_opens_recovery() {
+    let (_directory, _vault, config, client, conversation, _ownership, expected) = mapped_fixture();
+    let observed_at_ms = now();
+    client
+        .record_rcs_link_lifecycle(
+            RcsCapabilityState::Linked,
+            true,
+            true,
+            true,
+            observed_at_ms,
+            observed_at_ms,
+        )
+        .unwrap();
+    let ownership = client.begin_rcs_link_ownership(conversation, 0).unwrap();
+    let expected = RcsContextExpectation {
+        ownership_generation: ownership.ownership_generation,
+        ..expected
+    };
+    let connection = sql(&config);
+    let verified: i64 = connection
+        .query_row(
+            "SELECT verified_at_ms FROM rcs_conversation_mappings WHERE peppy_conversation_id=?",
+            [conversation.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let signal = verified - 1;
+    let proof_time_ms: i64 = connection
+        .query_row(
+            "SELECT proof_time_ms FROM rcs_lane_ownership WHERE conversation_id=?",
+            [conversation.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let watermark_ms = proof_time_ms + 123;
+    let stored_recovery = serde_json::json!({
+        "v": 1,
+        "watermark_ms": watermark_ms,
+        "resume_hint": {"target_ms": watermark_ms + 100, "cursor": "older-page"},
+        "incomplete": false,
+    })
+    .to_string();
+    connection
+        .execute(
+            "UPDATE metadata SET v=? WHERE k=?",
+            (
+                stored_recovery,
+                format!("rcs_recovery:{conversation}"),
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        client
+            .invalidate_rcs_context_for_live_google_event(
+                conversation,
+                "google-conversation",
+                expected,
+                Some(signal),
+            )
+            .unwrap(),
+        Some(2)
+    );
+    let recovery = recovery_state(&connection, conversation);
+    assert_eq!(recovery["watermark_ms"], watermark_ms);
+    assert_eq!(recovery["incomplete"], true);
+    assert!(recovery["resume_hint"].is_null());
+    let mut observation = mapping_observation(verified + 1);
+    observation.context_revision = 2;
+    observation.native_evidence.lifetime.context_revision = 2;
+    observation.carrier_binding.route_context_revision = 2;
+    observation.mapping_revision = 2;
+    assert!(matches!(
+        client
+            .verify_rcs_mapping(&observation, verified + 1)
+            .unwrap(),
+        RcsMappingOutcome::Mapped(_)
+    ));
+    let reopened = client
+        .rcs_receive_context("google-conversation")
+        .unwrap()
+        .unwrap()
+        .recovery;
+    assert!(reopened.incomplete);
+    assert_eq!(reopened.watermark_ms, watermark_ms);
+    assert_eq!(reopened.resume_hint, None);
+    let expected = RcsContextExpectation {
+        context_revision: 2,
+        ..expected
+    };
+    assert_eq!(
+        client
+            .invalidate_rcs_context_for_google_event(
+                conversation,
+                "google-conversation",
+                expected,
+                Some(signal),
+            )
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        client
+            .invalidate_rcs_context_for_live_google_event(
+                conversation,
+                "google-conversation",
+                expected,
+                Some(signal),
+            )
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        client
+            .invalidate_rcs_context_for_live_google_event(
+                conversation,
+                "google-conversation",
+                expected,
+                Some(signal - 1),
+            )
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        client
+            .invalidate_rcs_context_for_live_google_event(
+                conversation,
+                "google-conversation",
+                expected,
+                Some(signal + 1),
+            )
+            .unwrap(),
+        Some(3)
+    );
+    let stored: String = connection
+        .query_row(
+            "SELECT v FROM metadata WHERE k=?",
+            [format!("rcs_consumed_switch_signal_v1/{conversation}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stored).unwrap()["sent_at_ms"],
+        signal + 1
+    );
+}
+
+#[test]
 fn google_event_invalidation_ignores_an_old_history_signal_after_a_reproof() {
     let (_directory, _vault, config, client, conversation, _ownership, expected) = mapped_fixture();
     let connection = sql(&config);

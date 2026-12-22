@@ -1343,6 +1343,30 @@ impl NativeClient {
             )
         })
     }
+    pub fn gateway_invalidate_rcs_context_for_live_google_event(
+        &self,
+        conversation_id: String,
+        google_conversation_id: String,
+        expected: NativeRcsContextExpectation,
+        event_at_ms: Option<i64>,
+    ) -> Result<Option<u64>, MobileBindingsError> {
+        let conversation = conversation_id
+            .parse()
+            .map_err(|_| MobileBindingsError::InvalidRequest)?;
+        with_client(&self.client, |client| {
+            client.invalidate_rcs_context_for_live_google_event(
+                conversation,
+                &google_conversation_id,
+                RcsContextExpectation {
+                    ownership_generation: expected.ownership_generation,
+                    link_generation: expected.link_generation,
+                    session_generation: expected.session_generation,
+                    context_revision: expected.context_revision,
+                },
+                event_at_ms,
+            )
+        })
+    }
     pub fn gateway_rcs_unlink_cutover_generations(
         &self,
         conversation_id: String,

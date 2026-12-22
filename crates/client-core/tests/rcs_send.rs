@@ -4136,6 +4136,40 @@ fn setup_media_caption_command(
     )
 }
 
+#[test]
+fn unmapped_ledgered_media_is_not_a_text_probe_but_pending_media_remains_visible() {
+    for terminal in [false, true] {
+        let directory = tempfile::TempDir::new().unwrap();
+        let vault = Vault::new();
+        let (_, gateway_config, _, gateway, _, conversation, queued, send_obs, _) =
+            setup_media_caption_command(&directory, &vault, "unmapped-media", 1, "");
+        if terminal {
+            accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
+        }
+        encrypted_connection(&gateway_config)
+            .execute(
+                "UPDATE rcs_conversation_mappings SET invalidated_at_ms=1 WHERE peppy_conversation_id=?",
+                [conversation.to_string()],
+            )
+            .unwrap();
+        assert!(
+            !gateway
+                .pending_native_rcs_commands()
+                .unwrap()
+                .iter()
+                .any(|candidate| candidate.command_id == queued.command_id)
+        );
+        assert_eq!(
+            gateway
+                .pending_rcs_media_commands(1_000)
+                .unwrap()
+                .iter()
+                .any(|candidate| candidate.command_id == queued.command_id),
+            !terminal
+        );
+    }
+}
+
 fn accept_media_slot(
     gateway: &Client,
     command_id: CommandId,
