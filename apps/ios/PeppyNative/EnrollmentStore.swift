@@ -10,13 +10,14 @@ struct EnrollmentRecord: Codable, Equatable, Sendable {
     var headerJson: String
     var epochFloor: UInt32? = nil
     var profileFingerprint: String? = nil
+    var ownerPromotionSupported: Bool = false
 
     var epochAnchor: EpochAnchor? {
         guard let epochFloor, let profileFingerprint else { return nil }
         return EpochAnchor(epochFloor: epochFloor, profileFingerprint: profileFingerprint)
     }
 
-    init(identity: EnrollmentIdentity, role: String, keyEpoch: UInt32, profileJson: String, headerJson: String, epochFloor: UInt32? = nil, profileFingerprint: String? = nil) {
+    init(identity: EnrollmentIdentity, role: String, keyEpoch: UInt32, profileJson: String, headerJson: String, epochFloor: UInt32? = nil, profileFingerprint: String? = nil, ownerPromotionSupported: Bool = false) {
         self.identity = identity
         self.role = role
         self.keyEpoch = keyEpoch
@@ -24,10 +25,11 @@ struct EnrollmentRecord: Codable, Equatable, Sendable {
         self.headerJson = headerJson
         self.epochFloor = epochFloor
         self.profileFingerprint = profileFingerprint
+        self.ownerPromotionSupported = ownerPromotionSupported
     }
 
     private enum CodingKeys: String, CodingKey {
-        case identity, role, keyEpoch, profileJson, headerJson, epochFloor, profileFingerprint
+        case identity, role, keyEpoch, profileJson, headerJson, epochFloor, profileFingerprint, ownerPromotionSupported
     }
 
     init(from decoder: any Decoder) throws {
@@ -37,6 +39,7 @@ struct EnrollmentRecord: Codable, Equatable, Sendable {
         keyEpoch = try fields.decode(UInt32.self, forKey: .keyEpoch)
         profileJson = try fields.decode(String.self, forKey: .profileJson)
         headerJson = try fields.decode(String.self, forKey: .headerJson)
+        ownerPromotionSupported = try fields.decodeIfPresent(Bool.self, forKey: .ownerPromotionSupported) ?? false
         if fields.contains(.epochFloor) || fields.contains(.profileFingerprint) {
             epochFloor = try fields.decode(UInt32.self, forKey: .epochFloor)
             profileFingerprint = try fields.decode(String.self, forKey: .profileFingerprint)

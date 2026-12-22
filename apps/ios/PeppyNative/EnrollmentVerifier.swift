@@ -26,7 +26,8 @@ struct EnrollmentVerifier: Sendable {
             role: try vault.string("role"),
             keyEpoch: keyEpoch,
             profileJson: String(decoding: profile, as: UTF8.self),
-            headerJson: headerJson
+            headerJson: headerJson,
+            ownerPromotionSupported: vault["owner_promotion"] as? Bool ?? false
         )
     }
 }

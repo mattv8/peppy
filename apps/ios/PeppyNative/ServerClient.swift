@@ -187,6 +187,14 @@ struct ServerClient: Sendable, CustomStringConvertible, CustomDebugStringConvert
         return try await call("POST", path, query: [], body: json, limit: limit, preserveCodedForbidden: preserveCodedForbidden, meter: &meter)
     }
 
+    func postOwnerPromotion(json: Data, accountSession: String?, meter: inout RequestMeter) async throws -> (status: Int, body: Data) {
+        guard json.count <= Self.maxEnvelopeBytes else { throw ClientError.requestTooLarge(limit: Self.maxEnvelopeBytes) }
+        var headers: [String: String] = [:]
+        if let accountSession { headers["Peppy-Account-Session"] = accountSession }
+        let response = try await dispatch("POST", "/v1/enrollment/promote-owner", body: json, contentType: "application/json", extraHeaders: headers, limit: Self.maxSmallBytes, meter: &meter)
+        return (response.status, response.body)
+    }
+
     /// Sends an authenticated POST whose successful response is intentionally bodyless.
     func postNoContent(_ path: String, meter: inout RequestMeter) async throws {
         let response = try await dispatch("POST", path, limit: Self.maxSmallBytes, meter: &meter)

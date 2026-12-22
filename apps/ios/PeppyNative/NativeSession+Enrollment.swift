@@ -7,6 +7,64 @@ import PeppyBindings
 /// What the UI may show. Opening the encrypted database does not imply the vault keys are unlocked.
 
 extension NativeSession {
+    public func prepareOwnerPromotion(passphrase: String) throws -> OwnerPromotionPrepared {
+        guard let client, let record else { throw ClientError.notEnrolled }
+        let request = try prepareOwnerPromotionRequest(
+            origin: record.identity.origin, vaultId: record.identity.vaultId, deviceId: record.identity.deviceId,
+            profileJson: record.profileJson, headerJson: record.headerJson,
+            deviceToken: store.token(record.identity), vaultKeyPhrase: passphrase, nativeClient: client
+        )
+        let cache = try client.exportNativeKeyCacheForNativeStorage(epoch: record.keyEpoch)
+        try store.saveKeyCache(cache, epoch: record.keyEpoch, for: record.identity)
+        return OwnerPromotionPrepared(identity: record.identity, keyEpoch: record.keyEpoch, requestJson: request)
+    }
+
+    public func saveVerifiedPromotionSecret(_ passphrase: String, for identity: EnrollmentIdentity, keyEpoch: UInt32) throws {
+        guard record?.identity == identity, record?.keyEpoch == keyEpoch else { throw ClientError.identityMismatch }
+        try HostedProvisioningStorage.withLock {
+            let secrets = VaultSecretStore(secure: store.secure)
+            _ = try secrets.saveVerifiedBindingIfMissing(passphrase, for: identity)
+            guard let stored = try store.secure.read(identity.account("vault-secret-v2")), !stored.isEmpty else {
+                throw ClientError.missingSecret("vault shared secret")
+            }
+        }
+    }
+
+    public func postOwnerPromotion(prepared: OwnerPromotionPrepared, accountSession: String?) async throws -> OwnerPromotionHTTPResponse {
+        guard record?.identity == prepared.identity, record?.keyEpoch == prepared.keyEpoch else { throw ClientError.identityMismatch }
+        let server = try authenticatedServer(prepared.identity)
+        var meter = RequestMeter(limit: 1)
+        let response = try await server.postOwnerPromotion(json: Data(prepared.requestJson.utf8), accountSession: accountSession, meter: &meter)
+        return OwnerPromotionHTTPResponse(status: response.status, body: response.body)
+    }
+
+    public func completeOwnerPromotion(rawBody: String, expectedIdentity: EnrollmentIdentity, expectedKeyEpoch: UInt32) throws -> (alreadyOwner: Bool, status: SessionStatus) {
+        guard var updated = record, updated.identity == expectedIdentity, updated.keyEpoch == expectedKeyEpoch else { throw ClientError.identityMismatch }
+        let verified = try verifyOwnerPromotionResponse(responseJson: rawBody, vaultId: expectedIdentity.vaultId, deviceId: expectedIdentity.deviceId)
+        updated.role = "owner"
+        try store.saveRecord(updated)
+        record = updated
+        status.role = "owner"
+        return (verified.alreadyOwner, status)
+    }
+
+    public func refreshOwnerPromotionCapability() async throws -> SessionStatus {
+        guard let current = record else { throw ClientError.notEnrolled }
+        let verified = try await EnrollmentVerifier(transport: transport).verify(
+            origin: try ServerOrigin(canonical: current.identity.origin, allowLoopbackHTTP: allowLoopbackHTTP),
+            token: try store.token(current.identity), identity: current.identity
+        )
+        guard var updated = record, updated.identity == current.identity, updated.keyEpoch == current.keyEpoch,
+              verified.keyEpoch == current.keyEpoch else { throw ClientError.identityMismatch }
+        updated.ownerPromotionSupported = verified.ownerPromotionSupported
+        if updated.role != "owner" { updated.role = verified.role }
+        try store.saveRecord(updated)
+        record = updated
+        status.ownerPromotionSupported = updated.ownerPromotionSupported
+        status.role = updated.role
+        return status
+    }
+
     // MARK: Enrollment
 
     /// Reads a credential file (bounded), verifies it against its server and persists it.
@@ -703,7 +761,9 @@ extension NativeSession {
             let id = try item.string("device_id")
             guard UUID(uuidString: id) != nil,
                   let epoch = UInt32(exactly: try item.integer("key_epoch")) else { throw ClientError.invalidResponse("device roster") }
-            return DeviceRosterItem(id: id, role: try item.string("role"), revoked: item["revoked"] as? Bool ?? false, keyEpoch: epoch)
+            let name = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let kind = (item["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return DeviceRosterItem(id: id, role: try item.string("role"), revoked: item["revoked"] as? Bool ?? false, keyEpoch: epoch, name: name.flatMap { $0.isEmpty ? nil : $0 }, kind: kind.flatMap { $0.isEmpty ? nil : $0 })
         }
     }
 
@@ -1070,6 +1130,7 @@ extension NativeSession {
         record = verified
         status.role = verified.role
         status.keyEpoch = verified.keyEpoch
+        status.ownerPromotionSupported = verified.ownerPromotionSupported
         if epochChanged {
             // Keys for a new epoch come only from its cache or from unlocking with the passphrase.
             status.keysUnlocked = false

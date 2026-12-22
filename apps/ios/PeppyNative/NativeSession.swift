@@ -9,6 +9,7 @@ public struct SessionStatus: Equatable, Sendable {
     public var identity: EnrollmentIdentity?
     public var role: String?
     public var keyEpoch: UInt32?
+    public var ownerPromotionSupported: Bool = false
     public var databaseOpen = false
     public var keysUnlocked = false
     /// Stored key caches that the core rejected while reopening (kept, not deleted).
@@ -22,6 +23,17 @@ public struct DeviceRosterItem: Identifiable, Equatable, Sendable {
     public let role: String
     public let revoked: Bool
     public let keyEpoch: UInt32
+    public let name: String?
+    public let kind: String?
+
+    public init(id: String, role: String, revoked: Bool, keyEpoch: UInt32, name: String? = nil, kind: String? = nil) {
+        self.id = id
+        self.role = role
+        self.revoked = revoked
+        self.keyEpoch = keyEpoch
+        self.name = name
+        self.kind = kind
+    }
 }
 
 public enum GoogleMessagesLinkStatus: Equatable, Sendable {
