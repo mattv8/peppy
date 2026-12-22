@@ -125,6 +125,26 @@ fn target_parent(
 
 const COMPUTER_DIRECTORY_STAMP: &str = ".computer-enrollment-attempt";
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReservationFault {
+    AfterMkdir,
+    BeforeStamp,
+    ParentSync,
+    BeforePersist,
+    AfterPersist,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RESERVATION_FAULT: std::cell::Cell<Option<ReservationFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn reservation_fault(fault: ReservationFault) -> bool {
+    RESERVATION_FAULT.with(|current| current.get() == Some(fault))
+}
+
 fn sync_directory(dir: &Dir) -> BridgeResult<()> {
     #[cfg(unix)]
     // Linux directory capabilities may use O_PATH, which dup preserves but fsync rejects.
@@ -138,6 +158,11 @@ fn sync_directory(dir: &Dir) -> BridgeResult<()> {
 }
 
 fn create_private_directory(parent: &Dir, name: &str) -> BridgeResult<()> {
+    create_private_dir_unsynced(parent, name)?;
+    sync_directory(parent)
+}
+
+fn create_private_dir_unsynced(parent: &Dir, name: &str) -> BridgeResult<()> {
     #[cfg(unix)]
     let mut builder = cap_std::fs::DirBuilder::new();
     #[cfg(not(unix))]
@@ -149,20 +174,22 @@ fn create_private_directory(parent: &Dir, name: &str) -> BridgeResult<()> {
     }
     parent
         .create_dir_with(name, &builder)
-        .map_err(|_| BridgeError::host_state())?;
-    sync_directory(parent)
+        .map_err(|_| BridgeError::host_state())
 }
 
 struct ReservedDirectory {
     parent: Dir,
     dir: Dir,
+    stamp_created: bool,
 }
 
 impl ReservedDirectory {
     fn cleanup(self, marker: &mut ComputerInstallRollback) {
         marker.directory_identity = None;
-        let _ = self.dir.remove_file(COMPUTER_DIRECTORY_STAMP);
-        let _ = sync_directory(&self.dir);
+        if self.stamp_created {
+            let _ = self.dir.remove_file(COMPUTER_DIRECTORY_STAMP);
+            let _ = sync_directory(&self.dir);
+        }
         let _ = self.dir.remove_open_dir();
         let _ = sync_directory(&self.parent);
     }
@@ -177,20 +204,47 @@ fn reserve_computer_directory(
     if parent.symlink_metadata(&marker.target.device_id).is_ok() {
         return Err(discard_ownership_error());
     }
-    create_private_directory(&parent, &marker.target.device_id)?;
+    create_private_dir_unsynced(&parent, &marker.target.device_id)?;
+    #[cfg(test)]
+    if reservation_fault(ReservationFault::AfterMkdir) {
+        std::fs::write(marker.data_dir.join(COMPUTER_DIRECTORY_STAMP), b"foreign").unwrap();
+    }
     let dir = match open_child_directory(&parent, &marker.target.device_id) {
         Ok(Some(dir)) => dir,
         Ok(None) => return Err(discard_ownership_error()),
         Err(err) => return Err(err),
     };
-    let reserved = ReservedDirectory { parent, dir };
+    if dir
+        .entries()
+        .map_err(|_| BridgeError::host_state())?
+        .next()
+        .is_some()
+    {
+        return Err(discard_ownership_error());
+    }
+    let mut reserved = ReservedDirectory {
+        parent,
+        dir,
+        stamp_created: false,
+    };
     let result = (|| {
+        #[cfg(test)]
+        if reservation_fault(ReservationFault::BeforeStamp) {
+            std::fs::write(marker.data_dir.join(COMPUTER_DIRECTORY_STAMP), b"foreign").unwrap();
+        }
         let mut options = cap_std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         let mut stamp = reserved
             .dir
             .open_with(COMPUTER_DIRECTORY_STAMP, &options)
-            .map_err(|_| BridgeError::host_state())?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    discard_ownership_error()
+                } else {
+                    BridgeError::host_state()
+                }
+            })?;
+        reserved.stamp_created = true;
         stamp
             .write_all(marker.attempt_id.to_string().as_bytes())
             .map_err(|_| BridgeError::host_state())?;
@@ -202,6 +256,10 @@ fn reserve_computer_directory(
                 .map_err(|_| BridgeError::host_state())?,
         )?;
         sync_directory(&reserved.dir)?;
+        #[cfg(test)]
+        if reservation_fault(ReservationFault::ParentSync) {
+            return Err(BridgeError::host_state());
+        }
         sync_directory(&reserved.parent)?;
         Ok(identity)
     })();
@@ -438,8 +496,17 @@ fn persist_computer_install_rollback(
         }
     }
     let bytes = serde_json::to_vec(marker).map_err(|_| BridgeError::host_state())?;
+    #[cfg(test)]
+    if reservation_fault(ReservationFault::BeforePersist) {
+        return Err(BridgeError::host_state());
+    }
     crate::fsutil::write_private_atomic(&computer_install_rollback_path(state), &bytes)
-        .map_err(|_| BridgeError::host_state())
+        .map_err(|_| BridgeError::host_state())?;
+    #[cfg(test)]
+    if reservation_fault(ReservationFault::AfterPersist) {
+        return Err(BridgeError::host_state());
+    }
+    Ok(())
 }
 
 fn load_computer_install_rollback(
@@ -936,7 +1003,15 @@ fn prepare_computer_install(state: &AppState) -> BridgeResult<()> {
     if marker.directory_identity.is_none() {
         let reserved = reserve_computer_directory(state, marker)?;
         if let Err(error) = persist_computer_install_rollback(state, marker) {
-            reserved.cleanup(marker);
+            let published = matches!(
+                load_computer_install_rollback(state),
+                Ok(Some(existing))
+                    if existing.attempt_id == marker.attempt_id
+                        && existing.directory_identity == marker.directory_identity
+            );
+            if !published {
+                reserved.cleanup(marker);
+            }
             return Err(error);
         }
     } else {
@@ -1505,6 +1580,109 @@ mod tests {
         Router,
     };
     use std::sync::{Arc, Mutex};
+
+    struct FaultGuard;
+
+    impl FaultGuard {
+        fn set(fault: ReservationFault) -> Self {
+            RESERVATION_FAULT.with(|current| current.set(Some(fault)));
+            Self
+        }
+    }
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            RESERVATION_FAULT.with(|current| current.set(None));
+        }
+    }
+
+    fn prepared_fault_fixture() -> (tempfile::TempDir, AppState) {
+        let store = Arc::new(crate::secure_store::MemoryStore::default());
+        let (root, state, complete) = pending_admission_fixture(store);
+        retain_computer_admission(&state, complete).unwrap();
+        (root, state)
+    }
+
+    fn retained_marker(state: &AppState) -> ComputerInstallRollback {
+        state
+            .enrollment
+            .lock()
+            .unwrap()
+            .computer_claimant
+            .as_ref()
+            .unwrap()
+            .install_rollback
+            .as_ref()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn reservation_never_removes_foreign_stamp() {
+        for fault in [ReservationFault::AfterMkdir, ReservationFault::BeforeStamp] {
+            let (_root, state) = prepared_fault_fixture();
+            let guard = FaultGuard::set(fault);
+            assert_eq!(
+                prepare_computer_install(&state).unwrap_err().code,
+                "computer-discard-ownership-unproven"
+            );
+            drop(guard);
+            let marker = retained_marker(&state);
+            assert!(marker.data_dir.is_dir());
+            assert_eq!(
+                std::fs::read(marker.data_dir.join(COMPUTER_DIRECTORY_STAMP)).unwrap(),
+                b"foreign"
+            );
+            assert!(!computer_install_rollback_path(&state).exists());
+        }
+    }
+
+    #[test]
+    fn reservation_parent_sync_and_pre_persist_failures_clean_up_and_retry() {
+        for fault in [
+            ReservationFault::ParentSync,
+            ReservationFault::BeforePersist,
+        ] {
+            let (_root, state) = prepared_fault_fixture();
+            let guard = FaultGuard::set(fault);
+            assert_eq!(
+                prepare_computer_install(&state).unwrap_err().code,
+                "host-state"
+            );
+            drop(guard);
+            let marker = retained_marker(&state);
+            assert!(marker.directory_identity.is_none());
+            assert!(!marker.data_dir.exists());
+            assert!(!computer_install_rollback_path(&state).exists());
+            prepare_computer_install(&state).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn published_marker_failure_preserves_ownership_for_retry_and_discard() {
+        for retry in [false, true] {
+            let (_root, state) = prepared_fault_fixture();
+            let guard = FaultGuard::set(ReservationFault::AfterPersist);
+            assert_eq!(
+                prepare_computer_install(&state).unwrap_err().code,
+                "host-state"
+            );
+            drop(guard);
+            let marker = retained_marker(&state);
+            assert!(marker.directory_identity.is_some());
+            assert_eq!(
+                std::fs::read(marker.data_dir.join(COMPUTER_DIRECTORY_STAMP)).unwrap(),
+                marker.attempt_id.to_string().as_bytes()
+            );
+            assert!(load_computer_install_rollback(&state).unwrap().is_some());
+            if retry {
+                prepare_computer_install(&state).unwrap();
+            }
+            discard_computer_claimant(&state).await.unwrap();
+            assert!(!marker.data_dir.exists());
+            assert!(!computer_install_rollback_path(&state).exists());
+        }
+    }
 
     fn claimant(state: &'static str) -> ClaimantState {
         ClaimantState {
