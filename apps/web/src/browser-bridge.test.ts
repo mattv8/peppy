@@ -28,6 +28,15 @@ class TestPort {
 }
 
 describe("BrowserBridge.send_again", () => {
+  it("routes owner promotion through the private worker port", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const result = bridge.enrollment_promote_owner("vault phrase");
+    expect(port.sent).toEqual([{ id: 1, command: "enrollment_promote_owner", args: { passphrase: "vault phrase" } }]);
+    port.reply({ id: 1, ok: true, value: { outcome: "promoted" } });
+    await expect(result).resolves.toEqual({ outcome: "promoted" });
+    bridge.dispose();
+  });
   it("sends flat arguments and resolves with the worker's new message id", async () => {
     const port = new TestPort();
     const bridge = new BrowserBridge(port as unknown as MessagePort);

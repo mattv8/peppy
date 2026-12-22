@@ -175,6 +175,7 @@ const COMMANDS: &[&str] = &[
     "enrollment_cancel_phone",
     "reveal_vault_secret",
     "enrollment_approve",
+    "enrollment_promote_owner",
     "enrollment_status",
     "enrollment_cancel",
     "enrollment_sign_out",

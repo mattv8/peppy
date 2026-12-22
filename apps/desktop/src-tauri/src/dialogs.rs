@@ -16,6 +16,8 @@ pub enum PassphrasePurpose {
     ResumeOwnerSecret,
     RecoverVaultSecret,
     ResumeHostedPassphrase,
+    ConfirmHostedPassphrase,
+    PromoteOwner,
     SetupToken,
     AdminPassword,
     AdminPasswordCreate,
@@ -43,6 +45,9 @@ const VAULT_SECRET_INSTRUCTIONS: &str =
     "Use this Vault key phrase to connect another device to your vault. Generated phrases usually have six words. This is not your account or admin password. Keep it private.";
 const VAULT_SECRET_DONE: &str = "Done";
 const VAULT_SECRET_COPY: &str = "Copy Vault key phrase";
+const ONBOARDING_SECRET_CONTINUE: &str = "Continue";
+const ONBOARDING_SECRET_CANCEL: &str = "Cancel";
+const ONBOARDING_SECRET_INSTRUCTIONS: &str = "This is your new Vault key phrase, usually six words, not your account or admin password. Peppy can't recover it for you. Save it somewhere safe, then click Continue to type it once to confirm.";
 // Escape and the window close box reach this slot on Windows and Linux (see
 // `vault_secret_buttons`), so its label must not be the copy action.
 const VAULT_SECRET_CLOSE: &str = "Close";
@@ -90,6 +95,111 @@ fn vault_secret_buttons() -> MessageDialogButtons {
         VAULT_SECRET_COPY.into(),
         VAULT_SECRET_CLOSE.into(),
     )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OnboardingSecretAction {
+    Continue,
+    Copy,
+    Cancel,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn onboarding_secret_action(result: MessageDialogResult) -> OnboardingSecretAction {
+    match result {
+        MessageDialogResult::Custom(label) if label == ONBOARDING_SECRET_CONTINUE => {
+            OnboardingSecretAction::Continue
+        }
+        MessageDialogResult::Custom(label) if label == VAULT_SECRET_COPY => {
+            OnboardingSecretAction::Copy
+        }
+        _ => OnboardingSecretAction::Cancel,
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn onboarding_secret_buttons() -> MessageDialogButtons {
+    MessageDialogButtons::YesNoCancelCustom(
+        ONBOARDING_SECRET_CONTINUE.into(),
+        VAULT_SECRET_COPY.into(),
+        ONBOARDING_SECRET_CANCEL.into(),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_onboarding_secret_action(response: isize) -> OnboardingSecretAction {
+    match response {
+        1000 => OnboardingSecretAction::Continue,
+        1001 => OnboardingSecretAction::Copy,
+        _ => OnboardingSecretAction::Cancel,
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn show_onboarding_secret_dialog(
+    app: &AppHandle,
+    instructions: String,
+    secret: Zeroizing<String>,
+    feedback: Option<&'static str>,
+) -> BridgeResult<OnboardingSecretAction> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        // SAFETY: AppKit objects are created, used and released on the main thread only.
+        let action = unsafe { macos::onboarding_secret_alert(&instructions, &secret, feedback) };
+        let _ = sender.send(action);
+    })
+    .map_err(|_| dialog_error())?;
+    receiver.await.map_err(|_| dialog_error())
+}
+
+/// macOS uses NSAlert directly to avoid unzeroized Rust copies in the plugin and rfd.
+/// Windows and Linux retain the reviewed plugin path rather than adding unverified FFI.
+#[cfg(not(target_os = "macos"))]
+async fn show_onboarding_secret_dialog(
+    app: &AppHandle,
+    instructions: String,
+    secret: Zeroizing<String>,
+    feedback: Option<&'static str>,
+) -> BridgeResult<OnboardingSecretAction> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let message = secret_message(&instructions, &secret, feedback);
+    app.dialog()
+        .message(message.as_str())
+        .title(VAULT_SECRET_TITLE)
+        .kind(MessageDialogKind::Info)
+        .buttons(onboarding_secret_buttons())
+        .show_with_result(move |result| {
+            let _ = sender.send(onboarding_secret_action(result));
+        });
+    receiver.await.map_err(|_| dialog_error())
+}
+
+pub async fn show_onboarding_vault_secret(
+    app: &AppHandle,
+    secret: Zeroizing<String>,
+    mismatch: bool,
+) -> BridgeResult<bool> {
+    let _operation = admit(app)?;
+    let mut clipboard = NativeSecretClipboard;
+    let mut feedback = None;
+    loop {
+        let instructions = if mismatch {
+            format!("{ONBOARDING_SECRET_INSTRUCTIONS}\n\nThe Vault key phrase you typed did not match. Save this phrase and try again.")
+        } else {
+            ONBOARDING_SECRET_INSTRUCTIONS.to_owned()
+        };
+        match show_onboarding_secret_dialog(app, instructions, secret.clone(), feedback).await? {
+            OnboardingSecretAction::Continue => return Ok(true),
+            OnboardingSecretAction::Cancel => return Ok(false),
+            OnboardingSecretAction::Copy => {
+                feedback = Some(if clipboard.copy_secret(&secret) {
+                    COPY_SUCCEEDED
+                } else {
+                    COPY_FAILED
+                });
+            }
+        }
+    }
 }
 
 fn handle_secret_dialog_action(
@@ -328,6 +438,14 @@ fn passphrase_prompt_copy(purpose: PassphrasePurpose) -> (&'static str, &'static
             "Resume Peppy Hosted setup",
             "Enter the Vault key phrase you used when you started setting up Peppy Hosted on this computer. It is verified only on this device and is never sent to Peppy.",
         ),
+        PassphrasePurpose::ConfirmHostedPassphrase => (
+            "Confirm Vault key phrase",
+            "Type the Vault key phrase you just saved to confirm it. It is verified only on this device and is never sent to Peppy.",
+        ),
+        PassphrasePurpose::PromoteOwner => (
+            "Make this device an owner",
+            "Enter your Vault key phrase to make this device an owner. It is verified on this device and is never sent to the server.",
+        ),
         PassphrasePurpose::AppLockCreate => (
             "Require a password to open Peppy",
             "Choose a password required when Peppy opens on this computer.",
@@ -467,7 +585,9 @@ mod windows_dialog {
                     PassphrasePurpose::Unlock
                     | PassphrasePurpose::ResumeOwnerSecret
                     | PassphrasePurpose::RecoverVaultSecret
-                    | PassphrasePurpose::ResumeHostedPassphrase => w!("Peppy sync vault"),
+                    | PassphrasePurpose::ResumeHostedPassphrase
+                    | PassphrasePurpose::ConfirmHostedPassphrase
+                    | PassphrasePurpose::PromoteOwner => w!("Peppy sync vault"),
                     PassphrasePurpose::AppLockCreate
                     | PassphrasePurpose::AppLockConfirm
                     | PassphrasePurpose::AppLockUnlock
@@ -522,6 +642,24 @@ mod windows_dialog {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_helper_args<'a>(title: &'a str, message: &'a str) -> [(&'static str, Vec<&'a str>); 2] {
+    [
+        (
+            "zenity",
+            vec![
+                "--entry",
+                "--hide-text",
+                "--title",
+                title,
+                "--text",
+                message,
+            ],
+        ),
+        ("kdialog", vec!["--title", title, "--password", message]),
+    ]
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{
@@ -537,13 +675,7 @@ mod linux {
         purpose: PassphrasePurpose,
     ) -> BridgeResult<Option<Zeroizing<String>>> {
         let (title, message) = super::passphrase_prompt_copy(purpose);
-        for (program, arguments) in [
-            (
-                "zenity",
-                vec!["--password", "--title", title, "--text", message],
-            ),
-            ("kdialog", vec!["--title", title, "--password", message]),
-        ] {
+        for (program, arguments) in super::linux_helper_args(title, message) {
             match run_helper(program, &arguments) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Ok(value) => return value,
@@ -606,6 +738,86 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn linux_helpers_use_hidden_entry_with_explanatory_text() {
+        assert_eq!(
+            super::linux_helper_args("title", "message"),
+            [
+                (
+                    "zenity",
+                    vec![
+                        "--entry",
+                        "--hide-text",
+                        "--title",
+                        "title",
+                        "--text",
+                        "message"
+                    ]
+                ),
+                ("kdialog", vec!["--title", "title", "--password", "message"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_onboarding_only_accepts_first_two_buttons() {
+        use super::{macos_onboarding_secret_action as action, OnboardingSecretAction::*};
+        assert_eq!(action(1000), Continue);
+        assert_eq!(action(1001), Copy);
+        for response in [1002, -1, 0] {
+            assert_eq!(action(response), Cancel);
+        }
+    }
+
+    #[test]
+    fn onboarding_only_explicit_continue_and_copy_are_actions() {
+        use super::*;
+        assert_eq!(
+            onboarding_secret_action(MessageDialogResult::Custom("Continue".into())),
+            OnboardingSecretAction::Continue
+        );
+        assert_eq!(
+            onboarding_secret_action(MessageDialogResult::Custom(VAULT_SECRET_COPY.into())),
+            OnboardingSecretAction::Copy
+        );
+        for result in [
+            MessageDialogResult::Cancel,
+            MessageDialogResult::Custom("Cancel".into()),
+            MessageDialogResult::Custom("unexpected".into()),
+        ] {
+            assert_eq!(
+                onboarding_secret_action(result),
+                OnboardingSecretAction::Cancel
+            );
+        }
+        let MessageDialogButtons::YesNoCancelCustom(_, _, cancel) = onboarding_secret_buttons()
+        else {
+            panic!("expected three buttons")
+        };
+        assert_eq!(
+            onboarding_secret_action(MessageDialogResult::Custom(cancel)),
+            OnboardingSecretAction::Cancel
+        );
+    }
+
+    #[test]
+    fn hosted_confirmation_and_owner_promotion_have_distinct_prompt_copy() {
+        use super::{passphrase_prompt_copy, PassphrasePurpose};
+        assert_eq!(
+            passphrase_prompt_copy(PassphrasePurpose::ConfirmHostedPassphrase),
+            (
+                "Confirm Vault key phrase",
+                "Type the Vault key phrase you just saved to confirm it. It is verified only on this device and is never sent to Peppy."
+            )
+        );
+        assert_eq!(
+            passphrase_prompt_copy(PassphrasePurpose::PromoteOwner),
+            (
+                "Make this device an owner",
+                "Enter your Vault key phrase to make this device an owner. It is verified on this device and is never sent to the server."
+            )
+        );
+    }
     use super::{
         handle_secret_dialog_action, passphrase_from_utf8, secret_message, trim_helper_terminator,
         vault_secret_action, vault_secret_buttons, SecretClipboard, SecretDialogAction,
@@ -759,6 +971,28 @@ mod macos {
     unsafe fn text(value: &str) -> id {
         let string = NSString::alloc(nil).init_str(value);
         msg_send![string, autorelease]
+    }
+
+    pub unsafe fn onboarding_secret_alert(
+        instructions: &str,
+        secret: &str,
+        feedback: Option<&str>,
+    ) -> super::OnboardingSecretAction {
+        let pool = NSAutoreleasePool::new(nil);
+        let alert: id = msg_send![class!(NSAlert), new];
+        let message = super::secret_message(instructions, secret, feedback);
+        let _: () = msg_send![alert, setMessageText: text(super::VAULT_SECRET_TITLE)];
+        let _: () = msg_send![alert, setInformativeText: text(&message)];
+        let _: id = msg_send![alert, addButtonWithTitle: text(super::ONBOARDING_SECRET_CONTINUE)];
+        let _: id = msg_send![alert, addButtonWithTitle: text(super::VAULT_SECRET_COPY)];
+        let _: id = msg_send![alert, addButtonWithTitle: text(super::ONBOARDING_SECRET_CANCEL)];
+        let application: id = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![application, activateIgnoringOtherApps: YES];
+        let response: isize = msg_send![alert, runModal];
+        let _: () = msg_send![alert, setInformativeText: text("")];
+        let _: () = msg_send![alert, release];
+        pool.drain();
+        super::macos_onboarding_secret_action(response)
     }
 
     pub(super) fn copy(

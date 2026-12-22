@@ -47,7 +47,7 @@ export const nativeSetupPromptHint = (mode: "open" | "protected") => {
 // Native transport/host codes and the enrollment domain codes that have their own message.
 // Anything outside this list is reported as "unavailable" so arbitrary text never reaches the UI.
 const diagnosticErrorCodes = new Set<string>([
-  "offline", "network", "local-tls-config", "secure-store-unavailable", "enrollment", "server-rejected",
+  "offline", "network", "local-tls-config", "secure-store-unavailable", "native-dialog", "platform-gate", "enrollment", "server-rejected",
   "response-too-large", "host-state", "invalid-origin", "https-required",
   "server-required",
   "hosted-session-required", "credentials-required", "database-key-missing", "database-key-mismatch", "credential-mismatch", "origin-binding",

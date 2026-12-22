@@ -425,6 +425,8 @@ pub struct VaultResponse {
     pub profile_fingerprint: String,
     #[serde(default)]
     pub owner_only_events: bool,
+    #[serde(default)]
+    pub owner_promotion: bool,
 }
 
 /// Authenticated `/v1/vault`, verifying that the server's principal is exactly this binding.
@@ -472,6 +474,7 @@ async fn refresh_vault(session: &Arc<Session>) -> BridgeResult<()> {
         &session.binding.device_id,
     )
     .await?;
+    session.set_status(|status| status.owner_promotion_supported = vault.owner_promotion);
     let (profile, _) = vault_header(&vault)?;
     session.publish_vault_summary(VaultSummary {
         epoch: profile.key_epoch,

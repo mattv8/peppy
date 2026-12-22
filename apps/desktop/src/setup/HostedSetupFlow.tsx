@@ -1,4 +1,5 @@
-import type { ReactNode, RefObject } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Info, Modal } from "@peppy/desktop-ui";
 import type { BillingSummaryView, HostedAccountView, PurchaseOptions, StoreProduct } from "../bridge/bridge";
 import { canManageWebsiteBilling, copy, Heading, PaywallControls, type Route, type SignInProvider } from "./setupHelpers";
 
@@ -45,6 +46,7 @@ export type HostedSetupFlowProps = {
   storeProducts: StoreProduct[];
   storeState: "loading" | "ready" | "unavailable";
   provisionError: string | null;
+  passphraseCancelled: boolean;
   choice: RefObject<HTMLButtonElement | null>;
   enrollmentContent: ReactNode;
   onRefreshAccount(): Promise<unknown>;
@@ -59,7 +61,12 @@ export type HostedSetupFlowProps = {
 };
 
 /** The hosted route panels: account check, chooser, sign-in, enrollment, lapsed, billing, and provisioning. */
-export function HostedSetupFlow({ route, account, accountError, busy, signingOut, signOutError, signInProvider, signInError, purchaseOptions, billingSummary, storeProducts, storeState, provisionError, choice, enrollmentContent, onRefreshAccount, onChooseExisting, onChooseNew, onSignIn, onRetrySignIn, onBack, onSignOut, onStartProvisioning, onOpenBilling }: HostedSetupFlowProps) {
+export function HostedSetupFlow({ route, account, accountError, busy, signingOut, signOutError, signInProvider, signInError, purchaseOptions, billingSummary, storeProducts, storeState, provisionError, passphraseCancelled, choice, enrollmentContent, onRefreshAccount, onChooseExisting, onChooseNew, onSignIn, onRetrySignIn, onBack, onSignOut, onStartProvisioning, onOpenBilling }: HostedSetupFlowProps) {
+  const [phraseInfoOpen, setPhraseInfoOpen] = useState(false);
+  const phraseInfoButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (route !== "passphrase") setPhraseInfoOpen(false);
+  }, [route]);
   const purchaseMode = purchaseOptions?.appStore ? purchaseOptions.website ? "both" : "iap" : undefined;
   return (
     <>
@@ -70,7 +77,16 @@ export function HostedSetupFlow({ route, account, accountError, busy, signingOut
       {route === "lapsed" && <section id="hosted-lapsed-card" data-purchase-mode={purchaseMode}><h2 tabIndex={-1}>{copy("hosted_lapsed_headline")}</h2><p>{copy("hosted_lapsed_body")}</p>{purchaseOptions && <PaywallControls options={purchaseOptions} summary={billingSummary} products={storeProducts} state={storeState} subscribeLabel={copy("hosted_lapsed_resubscribe")} onRefresh={onRefreshAccount} />}{canManageWebsiteBilling(purchaseOptions, billingSummary) && <button id="hosted-website-button" className="secondary-button" onClick={() => void onOpenBilling()}>{copy("production_billing_open")}</button>}<button id="hosted-billing-check" className="secondary-button" onClick={() => void onRefreshAccount()}>{copy("production_billing_check")}</button><button id="hosted-lapsed-signout-button" type="button" className="secondary-button" disabled={signingOut} onClick={() => void onSignOut()}>{copy("settings_server_sign_out")}</button>{signOutError && <p id="hosted-signout-error" role="alert">{copy("hosted_account_check_failed")}</p>}</section>}
       {route === "billing" && <section id="hosted-billing-card" data-purchase-mode={purchaseMode}><h2 tabIndex={-1}>{copy("hosted_subscribe_headline")}</h2>{canManageWebsiteBilling(purchaseOptions, billingSummary) && <p>{copy("production_billing_body")}</p>}{purchaseOptions && <PaywallControls options={purchaseOptions} summary={billingSummary} products={storeProducts} state={storeState} onRefresh={onRefreshAccount} />}<div className="enrollment-actions">{canManageWebsiteBilling(purchaseOptions, billingSummary) && <button id="hosted-website-button" className="secondary-button" onClick={() => void onOpenBilling()}>{copy("production_billing_open")}</button>}<button id="hosted-billing-check" className="secondary-button" onClick={() => void onRefreshAccount()}>{copy("production_billing_check")}</button></div></section>}
       {route === "provisioning" && <section id="hosted-provisioning-card"><h2 tabIndex={-1}>{copy("provisioning_headline")}</h2><div role="progressbar" aria-label={copy("provisioning_headline")} /><p>{copy("setup_provisioning_body")}</p>{provisionError !== null && <p id="hosted-provision-error" role="alert">{copy("production_provision_retry")}</p>}{provisionError !== null && <p id="hosted-provision-error-code" className="setup-hint" data-error-code={provisionError}>Error code: {provisionError}</p>}{provisionError !== null && <button id="hosted-provision-retry-button" className="secondary-button" disabled={busy} onClick={() => onStartProvisioning()}>{copy("production_provision_resume")}</button>}</section>}
-      {route === "passphrase" && <section id="hosted-passphrase-card"><h2 tabIndex={-1}>{copy("hosted_create_vault_headline")}</h2><p>{copy("hosted_create_vault_body")}</p><button id="passphrase-native-cta-button" className="primary-button" disabled={busy} onClick={() => onStartProvisioning()}>{copy(provisionError === null ? "production_create_vault" : "try_again")}</button>{provisionError !== null && <p id="hosted-passphrase-error" role="alert">{copy("hosted_create_vault_error")}</p>}{provisionError !== null && <p id="hosted-passphrase-error-code" className="setup-hint" data-error-code={provisionError}>Error code: {provisionError}</p>}</section>}
+      {route === "passphrase" && <section id="hosted-passphrase-card">
+        <h2 id="hosted-passphrase-heading" tabIndex={-1} aria-label={copy("hosted_create_vault_headline")}>{copy("hosted_create_vault_headline")} <button ref={phraseInfoButton} id="hosted-passphrase-info" type="button" className="info-button" aria-haspopup="dialog" aria-label={copy("hosted_phrase_info_label")} onClick={() => setPhraseInfoOpen(true)}><Info size={16} aria-hidden /></button></h2>
+        <p id="hosted-passphrase-body">{copy("hosted_phrase_body")}</p>
+        <p id="hosted-passphrase-warning" className="setup-hint">{copy("hosted_phrase_warning")}</p>
+        <button id="passphrase-native-cta-button" className="primary-button" disabled={busy} onClick={() => onStartProvisioning()}>{copy(provisionError !== null ? "try_again" : passphraseCancelled ? "hosted_phrase_show_again" : "hosted_phrase_show")}</button>
+        <p id="hosted-passphrase-status" role="status">{passphraseCancelled ? copy("hosted_phrase_cancelled") : ""}</p>
+        {provisionError !== null && <p id="hosted-passphrase-error" role="alert">{copy(provisionError === "secure-store-unavailable" ? "hosted_phrase_storage_error" : provisionError === "native-dialog" || provisionError === "platform-gate" ? "hosted_phrase_dialog_error" : "hosted_create_vault_error")}</p>}
+        {provisionError !== null && <p id="hosted-passphrase-error-code" className="setup-hint" data-error-code={provisionError}>Error code: {provisionError}</p>}
+        {phraseInfoOpen && <Modal id="hosted-passphrase-info-modal" title={copy("owner_computer_phrase_title")} opener={phraseInfoButton} onDismiss={() => setPhraseInfoOpen(false)} actions={<button id="hosted-passphrase-info-close" className="secondary-button" onClick={() => setPhraseInfoOpen(false)}>{copy("message_send_history_close")}</button>}><p id="hosted-passphrase-info-body">{copy("hosted_phrase_info_body")}</p></Modal>}
+      </section>}
     </>
   );
 }

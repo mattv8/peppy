@@ -27,6 +27,193 @@ describe("DevicesSettings", () => {
     vi.mocked(bridge.rename_device).mockReset().mockResolvedValue(undefined);
   });
 
+  it("promotes an eligible desktop without sending a phrase", async () => {
+    vi.mocked(bridge.list_devices).mockResolvedValue({ currentDeviceId: "self", devices: [
+      { id: "self", name: "This Mac", kind: "desktop", role: "device", revoked: false },
+    ] });
+    bridge.enrollment_promote_owner = vi.fn().mockResolvedValue({ outcome: "promoted" });
+    render(<DevicesSettings unlocked ownerPromotionSupported />);
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.owner_promotion_submit }));
+    await waitFor(() => expect(bridge.enrollment_promote_owner).toHaveBeenCalledWith());
+    expect(await screen.findByText(peppyCopy.owner_promotion_success)).toHaveAttribute("role", "status");
+    expect(bridge.list_devices).toHaveBeenCalledTimes(2);
+    expect(document.querySelector("#devices-promote-owner-passphrase")).toBeNull();
+  });
+
+  it("leaves desktop promotion clean when the native dialog is cancelled", async () => {
+    bridge.enrollment_promote_owner = vi.fn().mockResolvedValue({ outcome: "cancelled" });
+    vi.mocked(bridge.list_devices).mockResolvedValue({ currentDeviceId: "self", devices: [
+      { id: "self", name: "This Mac", kind: "desktop", role: "device", revoked: false },
+    ] });
+    render(<DevicesSettings unlocked ownerPromotionSupported />);
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.owner_promotion_submit }));
+    await waitFor(() => expect(bridge.enrollment_promote_owner).toHaveBeenCalledOnce());
+    expect(document.querySelector("#devices-owner-promotion-error")).toBeNull();
+    expect(document.querySelector("#devices-owner-promotion-status")).toBeEmptyDOMElement();
+    expect(bridge.list_devices).toHaveBeenCalledTimes(1);
+  });
+
+  it("announces an already-owner result and refreshes the roster", async () => {
+    const promoted = vi.fn();
+    bridge.enrollment_promote_owner = vi.fn().mockResolvedValue({ outcome: "already_owner" });
+    vi.mocked(bridge.list_devices).mockResolvedValue({ currentDeviceId: "self", devices: [
+      { id: "self", name: "This Mac", kind: "desktop", role: "owner", revoked: false },
+    ] });
+    render(<DevicesSettings unlocked ownerPromotionSupported localOwnerMetadataPending onOwnerPromoted={promoted} />);
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.owner_promotion_submit }));
+    expect(await screen.findByText(peppyCopy.owner_promotion_already_owner)).toHaveAttribute("role", "status");
+    expect(bridge.list_devices).toHaveBeenCalledTimes(2);
+    expect(promoted).toHaveBeenCalledOnce();
+  });
+
+  it("hides promotion when the server omits the capability", async () => {
+    bridge.enrollment_promote_owner = vi.fn();
+    vi.mocked(bridge.list_devices).mockResolvedValue({ currentDeviceId: "self", devices: [
+      { id: "self", name: "This Mac", kind: "desktop", role: "device", revoked: false },
+    ] });
+    render(<DevicesSettings unlocked />);
+    await screen.findByText("This Mac");
+    expect(document.querySelector("#devices-owner-promotion")).toBeNull();
+  });
+
+  it("hides promotion when the bridge does not support it", async () => {
+    const original = bridge.enrollment_promote_owner;
+    bridge.enrollment_promote_owner = undefined;
+    try {
+      vi.mocked(bridge.list_devices).mockResolvedValue({ currentDeviceId: "self", devices: [
+        { id: "self", name: "This Mac", kind: "desktop", role: "device", revoked: false },
+      ] });
+      render(<DevicesSettings unlocked ownerPromotionSupported />);
+      await screen.findByText("This Mac");
+      expect(document.querySelector("#devices-owner-promotion")).toBeNull();
+    } finally {
+      bridge.enrollment_promote_owner = original;
+    }
+  });
+
+  it.each([
+    ["unsupported", false, true, "device", false, false],
+    ["locked", true, false, "device", false, false],
+    ["owner", true, true, "owner", false, false],
+    ["revoked", true, true, "device", true, false],
+    ["eligible", true, true, "device", false, true],
+    ["owner pending repair", true, true, "owner", false, true],
+  ])("promotion visibility: %s", async (name, supported, unlocked, role, revoked, visible) => {
+    bridge.enrollment_promote_owner = vi.fn();
+    vi.mocked(bridge.list_devices).mockResolvedValue({ currentDeviceId: "self", devices: [
+      { id: "self", name: "This Mac", kind: "desktop", role: role as "owner" | "device", revoked },
+    ] });
+    render(<DevicesSettings ownerPromotionSupported={supported} unlocked={unlocked} localOwnerMetadataPending={name === "owner pending repair"} />);
+    await waitFor(() => expect(screen.queryByText("This Mac")).toBeInTheDocument());
+    expect(Boolean(document.querySelector("#devices-owner-promotion"))).toBe(visible);
+    expect(screen.queryByText(peppyCopy.owner_promotion_gateway_continuity)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [{ serverOffline: true }, peppyCopy.owner_promotion_offline],
+    [{ accountReadOnly: true }, peppyCopy.owner_promotion_read_only],
+  ])("disables promotion when unavailable", async (props, message) => {
+    bridge.enrollment_promote_owner = vi.fn();
+    vi.mocked(bridge.list_devices).mockResolvedValue({ currentDeviceId: "self", devices: [
+      { id: "self", name: "This Mac", kind: "desktop", role: "device", revoked: false },
+    ] });
+    render(<DevicesSettings unlocked ownerPromotionSupported {...props} />);
+    const button = await screen.findByRole("button", { name: peppyCopy.owner_promotion_submit });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("aria-describedby", "devices-owner-promotion-notice");
+    expect(screen.getByText(message)).toHaveAttribute("id", "devices-owner-promotion-notice");
+  });
+
+  it.each([
+    ["wrong-passphrase", peppyCopy.owner_promotion_wrong_phrase],
+    ["promotion_limited", peppyCopy.owner_promotion_limited],
+    ["hosted-session-required", peppyCopy.owner_promotion_account_required],
+  ])("maps promotion failure %s", async (code, message) => {
+    bridge.enrollment_promote_owner = vi.fn().mockRejectedValue({ code });
+    vi.mocked(bridge.list_devices).mockResolvedValue({ currentDeviceId: "self", devices: [
+      { id: "self", name: "This Mac", kind: "desktop", role: "device", revoked: false },
+    ] });
+    render(<DevicesSettings unlocked ownerPromotionSupported />);
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.owner_promotion_submit }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  });
+
+  it("uses an ephemeral browser phrase and refreshes the roster", async () => {
+    bridge.enrollment_promote_owner = vi.fn().mockResolvedValue({ outcome: "promoted" });
+    vi.mocked(bridge.list_devices).mockResolvedValue({ currentDeviceId: "self", devices: [
+      { id: "self", name: "Browser", kind: "browser", role: "device", revoked: false },
+    ] });
+    const promoted = vi.fn();
+    render(<DevicesSettings browserHost unlocked ownerPromotionSupported onOwnerPromoted={promoted} />);
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.owner_promotion_submit }));
+    expect(screen.getByLabelText(peppyCopy.passphrase_field)).toHaveFocus();
+    expect(document.querySelector("#devices-promote-owner-submit")).toHaveClass("primary-button");
+    expect(document.querySelector("#devices-promote-owner-cancel")).toHaveClass("secondary-button");
+    fireEvent.change(screen.getByLabelText(peppyCopy.passphrase_field), { target: { value: "secret phrase" } });
+    fireEvent.click(document.querySelector("#devices-promote-owner-cancel")!);
+    expect(document.querySelector("#devices-promote-owner-button")).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: peppyCopy.owner_promotion_submit }));
+    expect(screen.getByLabelText(peppyCopy.passphrase_field)).toHaveValue("");
+    fireEvent.change(screen.getByLabelText(peppyCopy.passphrase_field), { target: { value: "secret phrase" } });
+    fireEvent.submit(document.querySelector("#devices-promote-owner-form")!);
+    expect(screen.getByLabelText(peppyCopy.passphrase_field)).toHaveValue("");
+    await waitFor(() => expect(promoted).toHaveBeenCalledOnce());
+    expect(bridge.enrollment_promote_owner).toHaveBeenCalledWith("secret phrase");
+    expect(bridge.list_devices).toHaveBeenCalledTimes(2);
+  });
+
+  it("links the browser phrase field to a promotion error", async () => {
+    bridge.enrollment_promote_owner = vi.fn().mockRejectedValue({ code: "wrong-passphrase" });
+    vi.mocked(bridge.list_devices).mockResolvedValue({ currentDeviceId: "self", devices: [
+      { id: "self", name: "Browser", kind: "browser", role: "device", revoked: false },
+    ] });
+    render(<DevicesSettings browserHost unlocked ownerPromotionSupported />);
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.owner_promotion_submit }));
+    const input = screen.getByLabelText(peppyCopy.passphrase_field);
+    expect(input).not.toHaveAttribute("aria-invalid");
+    fireEvent.change(input, { target: { value: "incorrect phrase" } });
+    fireEvent.submit(document.querySelector("#devices-promote-owner-form")!);
+    expect(await screen.findByRole("alert")).toHaveTextContent(peppyCopy.owner_promotion_wrong_phrase);
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input).toHaveAttribute("aria-describedby", "devices-owner-promotion-error");
+  });
+
+  it("disables the browser phrase during promotion and clears it when reopening after a failed roster refresh", async () => {
+    let complete!: (result: { outcome: "promoted" }) => void;
+    bridge.enrollment_promote_owner = vi.fn().mockReturnValue(new Promise(resolve => { complete = resolve; }));
+    vi.mocked(bridge.list_devices).mockResolvedValueOnce({ currentDeviceId: "self", devices: [
+      { id: "self", name: "Browser", kind: "browser", role: "device", revoked: false },
+    ] }).mockRejectedValueOnce(new Error("roster unavailable"));
+    render(<DevicesSettings browserHost unlocked ownerPromotionSupported />);
+    fireEvent.click(await screen.findByRole("button", { name: peppyCopy.owner_promotion_submit }));
+    const input = screen.getByLabelText(peppyCopy.passphrase_field);
+    fireEvent.change(input, { target: { value: "secret phrase" } });
+    fireEvent.submit(document.querySelector("#devices-promote-owner-form")!);
+    expect(input).toBeDisabled();
+    expect(input).toHaveValue("");
+    await act(async () => complete({ outcome: "promoted" }));
+    fireEvent.click(screen.getByRole("button", { name: peppyCopy.owner_promotion_submit }));
+    expect(screen.getByLabelText(peppyCopy.passphrase_field)).toHaveValue("");
+  });
+
+  it("keeps the status live region mounted after the current device becomes an owner", async () => {
+    bridge.enrollment_promote_owner = vi.fn().mockResolvedValue({ outcome: "promoted" });
+    vi.mocked(bridge.list_devices).mockResolvedValueOnce({ currentDeviceId: "self", devices: [
+      { id: "self", name: "This Mac", kind: "desktop", role: "device", revoked: false },
+    ] }).mockResolvedValueOnce({ currentDeviceId: "self", devices: [
+      { id: "self", name: "This Mac", kind: "desktop", role: "owner", revoked: false },
+    ] });
+    render(<DevicesSettings unlocked ownerPromotionSupported />);
+    const button = await screen.findByRole("button", { name: peppyCopy.owner_promotion_submit });
+    const status = document.querySelector("#devices-owner-promotion-status");
+    expect(status).toHaveAttribute("role", "status");
+    expect(status).toBeEmptyDOMElement();
+    fireEvent.click(button);
+    await waitFor(() => expect(status).toHaveTextContent(peppyCopy.owner_promotion_success));
+    expect(document.querySelector("#devices-owner-promotion")).toBeNull();
+    expect(document.querySelector("#devices-owner-promotion-status")).toBe(status);
+  });
+
   it("renames active devices, including this device, and refreshes the roster", async () => {
     render(<DevicesSettings />);
     const opener = await screen.findByRole("button", { name: "Rename This Mac" });

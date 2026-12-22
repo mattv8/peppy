@@ -95,6 +95,11 @@ it("renders the browser account portal as a link button", async () => {
   expect(container.querySelector("#settings-account-portal-link")?.classList.contains("link-button")).toBe(true);
 });
 
+it("labels the vault phrase reveal action", async () => {
+  const { container, getByRole } = await renderSettings(undefined, { sync: { canRevealVaultSecret: true } });
+  expect(container.querySelector("#settings-reveal-vault-secret")).toBe(getByRole("button", { name: "Show Vault key phrase" }));
+});
+
 beforeEach(() => {
   distribution.value = "direct";
   vi.useFakeTimers();

@@ -7195,6 +7195,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               }}
               deviceProps={{
                 desktop: snapshot?.desktop,
+                ownerPromotionSupported: snapshot?.ownerPromotionSupported,
+                localOwnerMetadataPending: snapshot?.localOwnerMetadataPending,
+                onOwnerPromoted: () => { void refresh().catch(() => undefined); },
                 onStartAtLogin: async enabled => {
                   try { await bridge.set_start_at_login(enabled); await refresh(); }
                   catch (error) { await refresh().catch(() => {}); throw error; }
