@@ -187,6 +187,10 @@ fn rename_dir_noreplace(parent: &Dir, from: &str, to: &str) -> BridgeResult<()> 
         use std::os::raw::{c_char, c_int, c_uint};
 
         #[cfg(target_os = "macos")]
+        const RENAME_EXCL: c_uint = 0x0000_0004;
+        #[cfg(target_os = "linux")]
+        const RENAME_NOREPLACE: c_uint = 1;
+        #[cfg(target_os = "macos")]
         extern "C" {
             fn renameatx_np(
                 fromfd: c_int,
@@ -214,11 +218,11 @@ fn rename_dir_noreplace(parent: &Dir, from: &str, to: &str) -> BridgeResult<()> 
         let result = unsafe {
             #[cfg(target_os = "macos")]
             {
-                renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), 0x0000_0004)
+                renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), RENAME_EXCL)
             }
             #[cfg(target_os = "linux")]
             {
-                renameat2(fd, from.as_ptr(), fd, to.as_ptr(), 1)
+                renameat2(fd, from.as_ptr(), fd, to.as_ptr(), RENAME_NOREPLACE)
             }
         };
         if result == 0 {
@@ -259,18 +263,20 @@ fn rename_dir_noreplace(parent: &Dir, from: &str, to: &str) -> BridgeResult<()> 
 
 struct ReservedDirectory {
     parent: Dir,
-    dir: Dir,
+    dir: Option<Dir>,
     stamp_created: bool,
 }
 
 impl ReservedDirectory {
     fn cleanup(self, marker: &mut ComputerInstallRollback) {
         marker.directory_identity = None;
-        if self.stamp_created {
-            let _ = self.dir.remove_file(COMPUTER_DIRECTORY_STAMP);
-            let _ = sync_directory(&self.dir);
+        if let Some(dir) = self.dir {
+            if self.stamp_created {
+                let _ = dir.remove_file(COMPUTER_DIRECTORY_STAMP);
+                let _ = sync_directory(&dir);
+            }
+            let _ = dir.remove_open_dir();
         }
-        let _ = self.dir.remove_open_dir();
         let _ = sync_directory(&self.parent);
     }
 }
@@ -318,7 +324,7 @@ fn reserve_computer_directory(
     }
     let mut reserved = ReservedDirectory {
         parent,
-        dir,
+        dir: Some(dir),
         stamp_created: false,
     };
     let result = (|| {
@@ -337,8 +343,8 @@ fn reserve_computer_directory(
         }
         let mut options = cap_std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        let mut stamp = reserved
-            .dir
+        let dir = reserved.dir.as_ref().ok_or_else(BridgeError::host_state)?;
+        let mut stamp = dir
             .open_with(COMPUTER_DIRECTORY_STAMP, &options)
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -352,18 +358,36 @@ fn reserve_computer_directory(
             .write_all(marker.attempt_id.to_string().as_bytes())
             .map_err(|_| BridgeError::host_state())?;
         stamp.sync_all().map_err(|_| BridgeError::host_state())?;
-        sync_directory(&reserved.dir)?;
-        let identity = DirectoryIdentity::of(
-            &reserved
-                .dir
-                .dir_metadata()
-                .map_err(|_| BridgeError::host_state())?,
-        )?;
+        drop(stamp);
+        sync_directory(dir)?;
+        let identity =
+            DirectoryIdentity::of(&dir.dir_metadata().map_err(|_| BridgeError::host_state())?)?;
         #[cfg(test)]
         if reservation_fault(ReservationFault::ForeignEmptyTarget) {
             std::fs::create_dir_all(&marker.data_dir).unwrap();
         }
-        rename_dir_noreplace(&reserved.parent, &staging_name, &marker.target.device_id)?;
+        drop(reserved.dir.take());
+        #[cfg(test)]
+        assert!(
+            reserved.dir.is_none(),
+            "staging handle must be closed before rename"
+        );
+        if let Err(error) =
+            rename_dir_noreplace(&reserved.parent, &staging_name, &marker.target.device_id)
+        {
+            if let Ok(Some(staging_dir)) = open_child_directory(&reserved.parent, &staging_name) {
+                if staging_dir
+                    .dir_metadata()
+                    .ok()
+                    .and_then(|metadata| DirectoryIdentity::of(&metadata).ok())
+                    .as_ref()
+                    == Some(&identity)
+                {
+                    reserved.dir = Some(staging_dir);
+                }
+            }
+            return Err(error);
+        }
         let published = open_child_directory(&reserved.parent, &marker.target.device_id)?
             .ok_or_else(discard_ownership_error)?;
         if DirectoryIdentity::of(
@@ -374,6 +398,7 @@ fn reserve_computer_directory(
         {
             return Err(discard_ownership_error());
         }
+        reserved.dir = Some(published);
         #[cfg(test)]
         if reservation_fault(ReservationFault::ParentSync) {
             return Err(BridgeError::host_state());
@@ -1794,6 +1819,21 @@ mod tests {
             .as_ref()
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn successful_reservation_leaves_no_staging_directory() {
+        let (_root, state) = prepared_fault_fixture();
+        prepare_computer_install(&state).unwrap();
+        let marker = retained_marker(&state);
+        assert!(marker.data_dir.is_dir());
+        assert!(std::fs::read_dir(marker.data_dir.parent().unwrap())
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".computer-enrollment-staging-")));
     }
 
     #[test]
