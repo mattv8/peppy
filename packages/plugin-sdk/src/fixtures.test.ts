@@ -1,12 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { validateManifest, validateUiTree } from "./validate.js";
+import { validateActionResult, validateManifest, validateUiTree } from "./validate.js";
 
 // The shared boundary fixtures in packages/contracts/fixtures. crates/plugin-api/tests/fixtures_contract.rs
-// runs the same cases against the Rust validators, so both sides must agree on every one.
+// runs the same manifest/tree cases against the Rust validators, and crates/plugin-runtime/tests/action_result_contract.rs
+// runs the action cases, so both sides must agree on every one.
 interface InvalidCase {
   name: string;
-  target: "manifest" | "tree";
+  target: "manifest" | "tree" | "action";
   value: unknown;
 }
 
@@ -23,7 +24,12 @@ describe("shared boundary fixtures", () => {
   });
 
   it.each(invalid.map((item) => [item.name, item] as const))("rejects %s", (_name, item) => {
-    const issues = item.target === "manifest" ? validateManifest(item.value) : validateUiTree(item.value);
+    const issues =
+      item.target === "manifest"
+        ? validateManifest(item.value)
+        : item.target === "tree"
+          ? validateUiTree(item.value)
+          : validateActionResult(item.value);
     expect(issues).not.toEqual([]);
   });
 });
