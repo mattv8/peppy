@@ -29,6 +29,10 @@ name = "phone_rules_gateway"
 path = "tests/phone_rules_gateway.rs"
 
 [[test]]
+name = "phone_rules_flip_repro"
+path = "tests/phone_rules_flip_repro.rs"
+
+[[test]]
 name = "networks_send"
 path = "tests/networks_send.rs"
 

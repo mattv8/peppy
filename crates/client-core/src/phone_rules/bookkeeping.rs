@@ -120,7 +120,13 @@ pub(crate) fn publish_match(
     if matches_today(conn, spec.rule, day)? >= MATCHES_PER_DAY {
         return Ok(false);
     }
-    let match_id = match_id(ctx.device_id, spec.rule, spec.subject);
+    let match_id = match_id(
+        ctx.device_id,
+        spec.rule,
+        spec.trigger,
+        spec.subject,
+        &spec.outcomes,
+    );
     if match_exists(conn, match_id)? {
         return Ok(false);
     }
@@ -155,16 +161,35 @@ fn match_exists(conn: &Connection, id: Uuid) -> Result<bool, Error> {
     )?)
 }
 
-/// A UUID v5 over (gateway, entry, rule, subject kind, subject). Publishing the same match again
-/// reuses this identifier, so a repeat is ignored while its record is retained; once eviction has
-/// removed it, nothing in this module prevents a repeat.
-fn match_id(gateway: DeviceId, rule: &RuleRef, subject: Subject) -> Uuid {
+/// A UUID v5 over (gateway, entry, rule, subject kind, subject) and, for `sendDispatch` matches,
+/// the outcomes. A send rule's outcomes are its verdict (`held` or `refused`) and the verdict is
+/// stable per (rule, subject): `held` replays as `held`, and a flip to `refused` is a genuinely new
+/// publication rather than a duplicate of the prior held record. Folding the verdict into the id
+/// therefore lets the refusal publish as a separate, newer record while still deduplicating
+/// same-verdict replays.
+///
+/// Message rule outcomes vary with the prior state of the target (e.g. `archived` on the first pass
+/// and `recorded` after the rule has already moved it), so they are deliberately not part of the id:
+/// a replay must not publish a second record for the same subject. Once eviction has removed a row,
+/// nothing in this module prevents a repeat.
+fn match_id(
+    gateway: DeviceId,
+    rule: &RuleRef,
+    trigger: &str,
+    subject: Subject,
+    outcomes: &[String],
+) -> Uuid {
     let (kind, id) = match subject {
         Subject::Message(id) => ("message", id.to_string()),
         Subject::Command(id) => ("command", id.to_string()),
     };
+    let verdict = if trigger == "sendDispatch" {
+        outcomes.join(",")
+    } else {
+        String::new()
+    };
     let name = format!(
-        "{gateway}|{}|{}|{}|{kind}|{id}",
+        "{gateway}|{}|{}|{}|{kind}|{id}|{verdict}",
         rule.plugin_id, rule.writer_device_id, rule.rule_id
     );
     Uuid::new_v5(&MATCH_NAMESPACE, name.as_bytes())
@@ -254,17 +279,45 @@ mod tests {
         };
         let first = Subject::Message(MessageId::new());
         let second = Subject::Message(MessageId::new());
+        let recorded = vec!["recorded".to_owned()];
+        let archived = vec!["archived".to_owned()];
+        // Message-rule outcomes vary with the prior state of the target, so they are not part of
+        // the id: an archived-then-recorded replay finds the same id as the original publication.
         assert_eq!(
-            match_id(gateway, &rule("a"), first),
-            match_id(gateway, &rule("a"), first)
+            match_id(gateway, &rule("a"), "messageReceived", first, &archived),
+            match_id(gateway, &rule("a"), "messageReceived", first, &recorded)
         );
         assert_ne!(
-            match_id(gateway, &rule("a"), first),
-            match_id(gateway, &rule("b"), first)
+            match_id(gateway, &rule("a"), "messageReceived", first, &recorded),
+            match_id(gateway, &rule("b"), "messageReceived", first, &recorded)
         );
         assert_ne!(
-            match_id(gateway, &rule("a"), first),
-            match_id(gateway, &rule("a"), second)
+            match_id(gateway, &rule("a"), "messageReceived", first, &recorded),
+            match_id(gateway, &rule("a"), "messageReceived", second, &recorded)
+        );
+    }
+
+    #[test]
+    fn a_send_verdict_distinguishes_a_held_match_from_a_refused_one() {
+        let gateway = DeviceId::new();
+        let rule = RuleRef {
+            plugin_id: "dev.peppy.rules".into(),
+            writer_device_id: DeviceId::new(),
+            rule_id: "hold-or-refuse".into(),
+            records_match: true,
+        };
+        let command = Subject::Command(CommandId::new());
+        let held = vec!["held".to_owned()];
+        let refused = vec!["refused".to_owned()];
+        // A send rule's verdict is stable per (rule, subject): held replays as held, and a flip
+        // to refused publishes as a separate, newer record.
+        assert_eq!(
+            match_id(gateway, &rule, "sendDispatch", command, &held),
+            match_id(gateway, &rule, "sendDispatch", command, &held)
+        );
+        assert_ne!(
+            match_id(gateway, &rule, "sendDispatch", command, &held),
+            match_id(gateway, &rule, "sendDispatch", command, &refused)
         );
     }
 
@@ -278,19 +331,43 @@ mod tests {
             records_match: true,
         };
         let shared = Uuid::from_u128(9);
-        let as_message = match_id(gateway, &rule, Subject::Message(MessageId(shared)));
-        let as_command = match_id(gateway, &rule, Subject::Command(CommandId(shared)));
+        let outcomes = vec!["refused".to_owned()];
+        let as_message = match_id(
+            gateway,
+            &rule,
+            "messageReceived",
+            Subject::Message(MessageId(shared)),
+            &outcomes,
+        );
+        let as_command = match_id(
+            gateway,
+            &rule,
+            "sendDispatch",
+            Subject::Command(CommandId(shared)),
+            &outcomes,
+        );
         assert_ne!(as_message, as_command);
         assert_eq!(as_message.get_version_num(), 5);
-        let expected = Uuid::new_v5(
+        assert_eq!(as_command.get_version_num(), 5);
+        // The message id never folds in outcomes; the send id always does.
+        let expected_message = Uuid::new_v5(
             &MATCH_NAMESPACE,
             format!(
-                "{gateway}|{}|{}|a|message|{shared}",
+                "{gateway}|{}|{}|a|message|{shared}|",
                 rule.plugin_id, rule.writer_device_id
             )
             .as_bytes(),
         );
-        assert_eq!(as_message, expected);
+        let expected_command = Uuid::new_v5(
+            &MATCH_NAMESPACE,
+            format!(
+                "{gateway}|{}|{}|a|command|{shared}|refused",
+                rule.plugin_id, rule.writer_device_id
+            )
+            .as_bytes(),
+        );
+        assert_eq!(as_message, expected_message);
+        assert_eq!(as_command, expected_command);
     }
 
     #[test]
