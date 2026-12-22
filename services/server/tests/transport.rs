@@ -6158,6 +6158,90 @@ async fn unsaturated_compaction_pass_waits_the_full_daily_interval() {
 }
 
 #[tokio::test]
+async fn saturated_compaction_pass_is_retried_after_the_backlog_window() {
+    let server = TestServer::start_without_maintenance().await;
+    let (o, v) = (server.owner_device, server.vault);
+    // Declare the compaction fence so the vault is eligible for compaction.
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/compaction/capability", &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // A backlogged vault: a 100k+ supersession chain (1 <- 2 <- ... <- N)
+    // plus one out-of-order edge (record 5 supersedes record N-1, a late arrival
+    // whose target carries a larger cursor than its replacement). The
+    // pre-truncation closed set is {1..=N-1} (100001 records > batch 100000),
+    // so the pass IS batch-limited; but the re-close after take(100000) drops
+    // record 5 (its target N-1 lies beyond the cut at 100000) and cascades
+    // through 5's successors 6..=100000, shrinking the deleted set to {1,2,3,4}.
+    // Before the fix this pass was misclassified as unsaturated (4 !=
+    // COMPACTION_BATCH_ROWS) and waited 24h, not the 1h backlog retry.
+    const N: i64 = 100_002;
+    sqlx::query(
+        "INSERT INTO encrypted_records(vault_id,producer_device_id,envelope_id,cursor,producer_sequence,purpose,command_id,cipher_digest,envelope,wire_flags)
+         SELECT $1,$2,md5(cursor::text)::uuid,cursor,cursor,'event',NULL,decode(repeat('00',32),'hex'),
+                jsonb_build_object('protocol_version',1,'envelope_id',md5(cursor::text)::uuid,'command_id',NULL::text,
+                    'vault_id',$1::text,'producer_device_id',$2::text,'producer_sequence',cursor::text,'key_epoch',1,
+                    'crypto_suite',1,'profile_fingerprint',$3::text,'purpose','event','route',NULL::text,
+                    'ciphertext','AA==')
+                ,0
+         FROM generate_series(1,$4) AS cursor",
+    )
+    .bind(v)
+    .bind(o)
+    .bind(&server.fingerprint)
+    .bind(N)
+    .execute(&server.pool)
+    .await
+    .expect("seed backlog");
+    // Chain edges 2->1, 3->2, ..., N->N-1, plus the out-of-order edge 5->N-1.
+    sqlx::query(
+        "INSERT INTO record_supersessions(vault_id,by_cursor,target_producer_device_id,target_producer_sequence)
+         SELECT $1, by_cursor, $2, target_seq FROM (
+             SELECT c+1 AS by_cursor, c AS target_seq FROM generate_series(1,$3-1) AS s(c)
+             UNION ALL SELECT 5, $3-1
+         ) edges ORDER BY by_cursor",
+    )
+    .bind(v)
+    .bind(o)
+    .bind(N)
+    .execute(&server.pool)
+    .await
+    .expect("seed supersessions");
+    // Make every target deletable and clear the compaction clock.
+    sqlx::query("UPDATE vaults SET replay_floor_cursor=$2, next_cursor=$2, last_compacted_at=NULL WHERE vault_id=$1")
+        .bind(v)
+        .bind(N - 1)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    // One batch-limited pass: the re-close shrinks the deleted set to {1,2,3,4}
+    // (4 rows), but the pass must still be classified saturated.
+    assert_eq!(compact_records(&server.pool).await.unwrap(), 4);
+
+    // Saturated arm: last_compacted_at = now()-24h+1h = now()-23h, so the vault
+    // is due again in ~1h (last_compacted_at + 24h ≈ now()+1h), NOT in ~24h.
+    let next_due_seconds: f64 = sqlx::query_scalar(
+        "SELECT (EXTRACT(EPOCH FROM (last_compacted_at + interval '24 hours' - now())))::float8 FROM vaults WHERE vault_id=$1",
+    )
+    .bind(v)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert!(
+        next_due_seconds > 0.0 && next_due_seconds < 2.0 * 3600.0,
+        "saturated pass should be due in ~1h, got {next_due_seconds}s"
+    );
+
+    // Not yet due under the 1h window: a second immediate pass is a no-op
+    // (the vault is not re-selected because last_compacted_at is only ~23h
+    // stale, not the 24h the selection SQL requires).
+    assert_eq!(compact_records(&server.pool).await.unwrap(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn compaction_collapses_chains_protects_targets_holds_pending_and_keeps_retry_identity() {
     let server = TestServer::start_without_maintenance().await;
     let gateway = server.provision_device("gateway").await;
