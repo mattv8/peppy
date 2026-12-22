@@ -349,6 +349,7 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
     let computer_enrollment = include_str!("enrollment/computer.rs");
     let enrollment_owner = include_str!("enrollment/owner.rs");
     let enrollment_phone = include_str!("enrollment/phone.rs");
+    let enrollment_promote = include_str!("enrollment/promote.rs");
     let enrollment_secrets = include_str!("enrollment/secrets.rs");
     let enrollment_view = include_str!("enrollment/view.rs");
     let commands_app_lock = include_str!("commands/app_lock.rs");
@@ -381,6 +382,7 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
                     computer_enrollment,
                     enrollment_owner,
                     enrollment_phone,
+                    enrollment_promote,
                     enrollment_secrets,
                     enrollment_view,
                     commands_app_lock,

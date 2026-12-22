@@ -358,6 +358,8 @@ fn bridge_error_codes_match_fixture() {
             "error_code.unwrap_or(\"server-rejected\")",
             1,
         ),
+        // The owner-promotion mapper selects from an exhaustive literal match.
+        ("enrollment/promote.rs", "code", 1),
         // The link error converts through LinkError::code's exhaustive literal mapping.
         ("plugins/links.rs", "error.code()", 1),
     ]
@@ -388,6 +390,17 @@ fn bridge_error_codes_match_fixture() {
         codes.insert(literal_after(&mapping[tail..], "=> Some(").to_owned());
     }
     codes.insert("server-rejected".to_owned());
+    let promote = read_source(src.join("enrollment/promote.rs"));
+    let mapping = promote
+        .split_once("fn promotion_error(")
+        .unwrap()
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    for (tail, _) in mapping.match_indices("=> \"") {
+        codes.insert(literal_after(&mapping[tail..], "=> ").to_owned());
+    }
     let links = read_source(src.join("plugins/links.rs"));
     let mapping = links
         .split_once("pub fn code(self) -> &'static str {")
