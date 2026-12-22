@@ -1,6 +1,396 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "peppy.owner_promotion_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Make this device an owner"
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_intro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use your Vault key phrase to give this device owner access."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_manage": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can add or remove devices and manage this vault."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_phrase_consequence": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Requires your Vault key phrase. It's checked on this device and never sent to the server."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_duration": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stays an owner until this device is removed."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_gateway_continuity": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If this phone sends messages, it keeps sending them."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_prompt_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter your Vault key phrase to make this device an owner."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_submit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Make owner"
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_read_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changing device ownership is paused while your account is read-only."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_offline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect to the server to make this device an owner."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_wrong_phrase": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "That Vault key phrase doesn't match. Check it and try again."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_limited": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Too many attempts. Wait a moment and try again."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_ineligible": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device can't become an owner."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_account_required": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in to your Peppy account to make this device an owner."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_stale_epoch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your Vault key phrase is out of date. Sync this device and try again."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_storage_unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Secure storage is unavailable. Check your device settings and try again."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't make this device an owner. Check your connection and try again."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_success": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device is now an owner."
+          }
+        }
+      }
+    },
+    "peppy.owner_promotion_already_owner": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device is already an owner."
+          }
+        }
+      }
+    },
+    "peppy.devices_identity": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identity"
+          }
+        }
+      }
+    },
+    "peppy.devices_session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session"
+          }
+        }
+      }
+    },
+    "peppy.devices_vault": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vault"
+          }
+        }
+      }
+    },
+    "peppy.devices_role": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Role"
+          }
+        }
+      }
+    },
+    "peppy.devices_local_database": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local database"
+          }
+        }
+      }
+    },
+    "peppy.devices_database_open": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open (encrypted)"
+          }
+        }
+      }
+    },
+    "peppy.devices_database_closed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closed"
+          }
+        }
+      }
+    },
+    "peppy.devices_vault_keys": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vault keys"
+          }
+        }
+      }
+    },
+    "peppy.devices_conversations": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversations"
+          }
+        }
+      }
+    },
+    "peppy.devices_refresh_server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh from server"
+          }
+        }
+      }
+    },
+    "peppy.devices_disconnect_action": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnect this device…"
+          }
+        }
+      }
+    },
+    "peppy.devices_disconnect_confirm_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnect this device?"
+          }
+        }
+      }
+    },
+    "peppy.devices_disconnect_confirm_body": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnecting revokes this device’s server access and stops syncing. Encrypted local data stays archived on this device. To connect again, pair as a new device."
+          }
+        }
+      }
+    },
+    "peppy.devices_keep_connected": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep connected"
+          }
+        }
+      }
+    },
+    "peppy.devices_remove_confirm_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove this device?"
+          }
+        }
+      }
+    },
+    "peppy.devices_remove_confirm_body": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This revokes the selected device's server credential and access."
+          }
+        }
+      }
+    },
+    "peppy.devices_remove_action": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove device"
+          }
+        }
+      }
+    },
+    "peppy.devices_loading": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading devices…"
+          }
+        }
+      }
+    },
+    "peppy.devices_none_found": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No devices found."
+          }
+        }
+      }
+    },
+    "peppy.devices_this_device_suffix": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "(this device)"
+          }
+        }
+      }
+    },
     "peppy.typing_indicator_direct": {
       "localizations": {
         "en": {
