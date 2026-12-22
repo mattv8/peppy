@@ -19,7 +19,7 @@ RUN test "${DEV_UID}" != 0 \
     && chown -R "${DEV_UID}:${DEV_GID}" /workspace /artifacts /home/developer \
     && npm install --global corepack@0.36.0 \
     && COREPACK_HOME=/home/developer/.cache/corepack corepack enable \
-    && COREPACK_HOME=/home/developer/.cache/corepack corepack prepare pnpm@12.8.1 --activate
+    && COREPACK_HOME=/home/developer/.cache/corepack corepack prepare pnpm@12.30.1 --activate
 COPY infra/dev/container-run.sh /usr/local/bin/run
 RUN chmod 755 /usr/local/bin/run \
     && chown -R "${DEV_UID}:${DEV_GID}" /home/developer/.cache/corepack

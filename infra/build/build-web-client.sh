@@ -14,7 +14,7 @@ fail() {
 [[ -f "$root/apps/web/package.json" ]] || fail 'Missing apps/web/package.json.'
 command -v pnpm >/dev/null || fail 'Missing pnpm.'
 command -v node >/dev/null || fail 'Missing node.'
-[[ "$(pnpm --version)" == 12.8.1 ]] || fail 'Expected pnpm 12.8.1.'
+[[ "$(pnpm --version)" == 12.30.1 ]] || fail 'Expected pnpm 12.30.1.'
 
 cd "$root"
 pnpm install --frozen-lockfile

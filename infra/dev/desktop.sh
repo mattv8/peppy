@@ -37,13 +37,13 @@ check_native_pins() {
   expected_node=$(tr -d '[:space:]' < "$source_root/.node-version")
   expected_rust=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' "$source_root/rust-toolchain.toml")
   command -v node >/dev/null || die "Node $expected_node is required."
-  command -v pnpm >/dev/null || die "pnpm 12.8.1 is required."
+  command -v pnpm >/dev/null || die "pnpm 12.30.1 is required."
   command -v rustc >/dev/null || die "Rust $expected_rust is required."
   node_version=$(node --version)
   pnpm_version=$(pnpm --version)
   rust_version=$(rustc --version)
   node_matches_selector "$expected_node" "$node_version" || die "Node $expected_node is required (found $node_version)."
-  [[ "$pnpm_version" == "12.8.1" ]] || die "pnpm 12.8.1 is required (found $pnpm_version)."
+  [[ "$pnpm_version" == "12.30.1" ]] || die "pnpm 12.30.1 is required (found $pnpm_version)."
   [[ "$rust_version" == "rustc $expected_rust "* ]] || die "Rust $expected_rust is required (found $rust_version)."
 }
 

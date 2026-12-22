@@ -70,7 +70,7 @@ class DesktopHelperTests(unittest.TestCase):
 
     def signing_fixture(self, fake_bin):
         self.configure_macos_tools(fake_bin)
-        self.fake_command(fake_bin, "pnpm", 'if [ "${1:-}" = --version ]; then echo 12.8.1; fi')
+        self.fake_command(fake_bin, "pnpm", 'if [ "${1:-}" = --version ]; then echo 12.30.1; fi')
         target = fake_bin / "target with spaces"
         bundle = self.write_bundle(target)
         return bundle, {
@@ -230,7 +230,7 @@ class DesktopHelperTests(unittest.TestCase):
                 self.fake_command(
                     fake_bin,
                     "pnpm",
-                    f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; else printf '%s\\n' \"$@\" > '{arguments}'; fi",
+                    f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; else printf '%s\\n' \"$@\" > '{arguments}'; fi",
                 )
 
                 result = self.run_helper(
@@ -264,7 +264,7 @@ class DesktopHelperTests(unittest.TestCase):
                 self.fake_command(
                     fake_bin,
                     "pnpm",
-                    f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; else printf '%s\\n' \"$@\" > '{arguments}'; mkdir -p \"${{CARGO_TARGET_DIR:?}}/release/bundle/macos/Peppy_dev.app\"; fi",
+                    f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; else printf '%s\\n' \"$@\" > '{arguments}'; mkdir -p \"${{CARGO_TARGET_DIR:?}}/release/bundle/macos/Peppy_dev.app\"; fi",
                 )
 
                 result = self.run_helper(
@@ -293,7 +293,7 @@ class DesktopHelperTests(unittest.TestCase):
             fake_bin = pathlib.Path(temporary)
             target = fake_bin / "target"
             self.configure_macos_tools(fake_bin)
-            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.8.1; fi")
+            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.30.1; fi")
 
             result = self.run_helper(
                 "build",
@@ -308,7 +308,7 @@ class DesktopHelperTests(unittest.TestCase):
             fake_bin = pathlib.Path(temporary)
             target = fake_bin / "target"
             self.configure_macos_tools(fake_bin)
-            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.8.1; else exit 23; fi")
+            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.30.1; else exit 23; fi")
 
             result = self.run_helper(
                 "build",
@@ -324,7 +324,7 @@ class DesktopHelperTests(unittest.TestCase):
             self.write_bundle(target)
             pnpm_env = fake_bin / "pnpm-env"
             self.configure_macos_tools(fake_bin)
-            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; else printf '%s\\n' \"${{APPLE_SIGNING_IDENTITY:-}}\" > '{pnpm_env}'; mkdir -p \"${{CARGO_TARGET_DIR:?}}/release/bundle/macos/Peppy_dev.app\"; fi")
+            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; else printf '%s\\n' \"${{APPLE_SIGNING_IDENTITY:-}}\" > '{pnpm_env}'; mkdir -p \"${{CARGO_TARGET_DIR:?}}/release/bundle/macos/Peppy_dev.app\"; fi")
             result = self.run_helper("build", env={"PATH": f"{fake_bin}:{os.environ['PATH']}", "CARGO_TARGET_DIR": str(target)})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(pnpm_env.read_text().strip(), "")
@@ -342,7 +342,7 @@ class DesktopHelperTests(unittest.TestCase):
             self.fake_command(fake_bin, "uname", "echo Darwin")
             self.fake_command(fake_bin, "node", "echo v20.0.0")
             self.fake_command(fake_bin, "rustc", "echo 'rustc 1.0.0 (test)'")
-            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; else command -v node > '{selected}'; fi")
+            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; else command -v node > '{selected}'; fi")
             selector_major = self.node_selector().split(".")[0]
             self.fake_command(fake_bin, "brew", f"case \"$2\" in node@{selector_major}) echo '{node_prefix}' ;; rustup) echo '{rust_prefix}' ;; esac")
             self.fake_command(node_prefix / "bin", "node", f"echo v{self.compatible_node_version()}")
@@ -359,7 +359,7 @@ class DesktopHelperTests(unittest.TestCase):
             self.fake_command(fake_bin, "uname", "echo Darwin")
             self.fake_command(fake_bin, "node", f"echo v{self.compatible_node_version()}")
             self.fake_command(fake_bin, "rustc", "echo 'rustc 1.98.1 (test)'")
-            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.8.1; fi")
+            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.30.1; fi")
             self.fake_command(fake_bin, "brew", f"touch '{brew_called}'; exit 1")
 
             result = self.run_helper("dev", env={"PATH": f"{fake_bin}:{os.environ['PATH']}"})
@@ -372,7 +372,7 @@ class DesktopHelperTests(unittest.TestCase):
             self.fake_command(fake_bin, "uname", "echo Darwin")
             self.fake_command(fake_bin, "node", "echo v20.0.0")
             self.fake_command(fake_bin, "rustc", "echo 'rustc 1.0.0 (test)'")
-            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.8.1; fi")
+            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.30.1; fi")
             self.fake_command(fake_bin, "brew", "exit 1")
 
             result = self.run_helper("dev", env={"PATH": f"{fake_bin}:{os.environ['PATH']}"})
@@ -386,7 +386,7 @@ class DesktopHelperTests(unittest.TestCase):
             self.write_bundle(target)
             pnpm_env = fake_bin / "pnpm-env"
             self.configure_macos_tools(fake_bin)
-            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; else printf '%s\\n' \"${{APPLE_SIGNING_IDENTITY:-}}\" > '{pnpm_env}'; mkdir -p \"${{CARGO_TARGET_DIR:?}}/release/bundle/macos/Peppy_dev.app\"; fi")
+            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; else printf '%s\\n' \"${{APPLE_SIGNING_IDENTITY:-}}\" > '{pnpm_env}'; mkdir -p \"${{CARGO_TARGET_DIR:?}}/release/bundle/macos/Peppy_dev.app\"; fi")
             self.fake_command(fake_bin, "security", "echo '  2) 0123456789ABCDEF0123456789ABCDEF01234567 \"Apple Development: test@example.com (ABCDEF1234)\"'")
             result = self.run_helper(
                 "build",
@@ -468,7 +468,7 @@ class DesktopHelperTests(unittest.TestCase):
             fake_bin = pathlib.Path(temporary)
             target = fake_bin / "target"
             self.configure_macos_tools(fake_bin)
-            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.8.1; fi")
+            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.30.1; fi")
             result = self.run_helper(
                 "build",
                 env={"PATH": f"{fake_bin}:{os.environ['PATH']}", "CARGO_TARGET_DIR": str(target), "PEPPY_MACOS_SIGNING_IDENTITY": ""}
@@ -481,7 +481,7 @@ class DesktopHelperTests(unittest.TestCase):
             fake_bin = pathlib.Path(temporary)
             target = fake_bin / "target"
             self.configure_macos_tools(fake_bin)
-            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.8.1; fi")
+            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.30.1; fi")
             result = self.run_helper(
                 "build",
                 env={"PATH": f"{fake_bin}:{os.environ['PATH']}", "CARGO_TARGET_DIR": str(target), "PEPPY_MACOS_SIGNING_IDENTITY": "-"}
@@ -494,7 +494,7 @@ class DesktopHelperTests(unittest.TestCase):
             fake_bin = pathlib.Path(temporary)
             target = fake_bin / "target"
             self.configure_macos_tools(fake_bin)
-            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.8.1; fi")
+            self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.30.1; fi")
             self.fake_command(fake_bin, "security", "echo '  2) 0123456789ABCDEF0123456789ABCDEF01234567 \"Apple Development: other@example.com (ABCDEF1234)\"'")
             result = self.run_helper(
                 "build",
@@ -540,7 +540,7 @@ class DesktopHelperTests(unittest.TestCase):
             self.write_bundle(target)
             pnpm_env = fake_bin / "pnpm-env"
             self.configure_macos_tools(fake_bin)
-            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; else printf '%s\\n' \"${{APPLE_SIGNING_IDENTITY:-}}\" > '{pnpm_env}'; mkdir -p \"${{CARGO_TARGET_DIR:?}}/release/bundle/macos/Peppy_dev.app\"; fi")
+            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; else printf '%s\\n' \"${{APPLE_SIGNING_IDENTITY:-}}\" > '{pnpm_env}'; mkdir -p \"${{CARGO_TARGET_DIR:?}}/release/bundle/macos/Peppy_dev.app\"; fi")
             self.fake_command(fake_bin, "security", "echo '  2) ABCDEF1234567890ABCDEF1234567890ABCDEF12 \"Apple Development: test@example.com\"'")
             result = self.run_helper(
                 "build",
@@ -583,7 +583,7 @@ class DesktopHelperTests(unittest.TestCase):
             self.fake_command(
                 fake_bin,
                 "pnpm",
-                f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; else pwd > '{command_cwd}'; mkdir -p \"${{CARGO_TARGET_DIR:?}}/release/bundle/macos/Peppy_dev.app\"; fi",
+                f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; else pwd > '{command_cwd}'; mkdir -p \"${{CARGO_TARGET_DIR:?}}/release/bundle/macos/Peppy_dev.app\"; fi",
             )
 
             result = self.run_helper(
@@ -616,7 +616,7 @@ class DesktopHelperTests(unittest.TestCase):
                 self.fake_command(fake_bin, "node", f"echo v{node_version}")
                 self.fake_command(fake_bin, "rustc", "echo 'rustc 1.98.1 (test)'")
                 self.fake_command(fake_bin, "brew", "exit 1")
-                self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.8.1; fi")
+                self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.30.1; fi")
 
                 result = self.run_helper(
                     "dev",
@@ -635,7 +635,7 @@ class DesktopHelperTests(unittest.TestCase):
                 self.fake_command(fake_bin, "uname", "echo Darwin")
                 self.fake_command(fake_bin, "node", f"echo v{node_version}")
                 self.fake_command(fake_bin, "rustc", "echo 'rustc 1.98.1 (test)'")
-                self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.8.1; fi")
+                self.fake_command(fake_bin, "pnpm", "if [ \"${1:-}\" = --version ]; then echo 12.30.1; fi")
                 self.fake_command(fake_bin, "brew", "exit 1")
 
                 result = self.run_helper(
@@ -664,7 +664,7 @@ class DesktopHelperTests(unittest.TestCase):
             self.fake_command(fake_bin, "brew", f"case \"$2\" in node@26) echo '{versioned_prefix}' ;; node) echo '{unversioned_prefix}' ;; esac")
             self.fake_command(versioned_prefix / "bin", "node", "echo v25.0.0")
             self.fake_command(unversioned_prefix / "bin", "node", "echo v26.12.3")
-            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; else command -v node > '{selected}'; fi")
+            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; else command -v node > '{selected}'; fi")
 
             result = self.run_helper(
                 "dev",
@@ -688,7 +688,7 @@ class DesktopHelperTests(unittest.TestCase):
             self.fake_command(fake_bin, "rustc", "echo 'rustc 1.98.1 (test)'")
             self.fake_command(fake_bin, "brew", f"case \"$2\" in node@24) echo '{node_prefix}' ;; esac")
             self.fake_command(node_prefix / "bin", "node", "echo v24.21.0")
-            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; else command -v node > '{selected}'; fi")
+            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; else command -v node > '{selected}'; fi")
 
             result = self.run_helper(
                 "dev",
@@ -703,7 +703,7 @@ class DesktopHelperTests(unittest.TestCase):
             fake_bin = pathlib.Path(temporary)
             calls = fake_bin / "pnpm-calls"
             self.configure_macos_tools(fake_bin)
-            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; else printf '%s ' \"$@\" >> '{calls}'; printf '\\n' >> '{calls}'; fi")
+            self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; else printf '%s ' \"$@\" >> '{calls}'; printf '\\n' >> '{calls}'; fi")
 
             result = self.run_helper("dev", env={"DEBUG": "false", "PATH": f"{fake_bin}:{os.environ['PATH']}"})
 
@@ -716,7 +716,7 @@ class DesktopHelperTests(unittest.TestCase):
                 fake_bin = pathlib.Path(temporary)
                 tauri_called = fake_bin / "tauri-called"
                 self.configure_macos_tools(fake_bin)
-                self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.8.1; elif [ \"${{1:-}}\" = install ]; then exit 23; else touch '{tauri_called}'; fi")
+                self.fake_command(fake_bin, "pnpm", f"if [ \"${{1:-}}\" = --version ]; then echo 12.30.1; elif [ \"${{1:-}}\" = install ]; then exit 23; else touch '{tauri_called}'; fi")
 
                 result = self.run_helper(action, env={"DEBUG": "false", "PATH": f"{fake_bin}:{os.environ['PATH']}"})
 

@@ -91,13 +91,13 @@ Retry after startup completes, or override the timeout via `-e PEPPY_WORKSPACE_L
 | --- | --- | --- |
 | Server Rust checks | Bash, Docker Compose, Python 3, just | `just dev-build`, `just dev-test` |
 | Web PATH-helper checks | Running `dev` service | `docker compose --env-file .env -f docker-compose.yml -f infra/compose/compose.dev.yml exec dev run build web`; `docker compose --env-file .env -f docker-compose.yml -f infra/compose/compose.dev.yml exec dev run test web` |
-| Native macOS desktop | Node from `.node-version`, pnpm 12.8.1, Rust from `rust-toolchain.toml` | `just desktop-dev`, `just desktop-bundle`, `just desktop-run`, `just desktop-open` |
+| Native macOS desktop | Node from `.node-version`, pnpm 12.30.1, Rust from `rust-toolchain.toml` | `just desktop-dev`, `just desktop-bundle`, `just desktop-run`, `just desktop-open` |
 | Native Windows desktop from WSL | Current NTFS checkout plus native Windows Node, pnpm, Rust, MSVC/Windows SDK, WebView2, and native Perl | `just desktop-dev`, `just desktop-bundle`, `just desktop-run`, `just desktop-open` |
 | Android builder | macOS: native host prerequisites below; Linux and Windows via WSL: Docker Compose and `.env`; explicit SDK license approval | `just android-build` |
 | Android emulator operations | Host Android SDK with `platform-tools`, an AVD, and emulator tools | `just android-emulator`, `just android-forward`, `just android-deploy`, `just android-smoke`, `just android-sms` |
 | iOS host checks | macOS Command Line Tools, Swift, and generated mobile bindings | `just ios-test` |
 
-Use a stable Node 26 release (`.node-version` selects the major version), pnpm 12.8.1, and the pinned Rust toolchain. Node minor and patch updates within 26 are supported. On macOS, `desktop-dev`, `desktop-bundle`, and `desktop-run` keep a compatible Node on PATH; otherwise they look for already-installed Homebrew `node@26` or `node` and `rustup` kegs. The helpers do not install tools or change global environment configuration. For other commands, select the installed kegs in the current terminal:
+Use a stable Node 26 release (`.node-version` selects the major version), pnpm 12.30.1, and the pinned Rust toolchain. Node minor and patch updates within 26 are supported. On macOS, `desktop-dev`, `desktop-bundle`, and `desktop-run` keep a compatible Node on PATH; otherwise they look for already-installed Homebrew `node@26` or `node` and `rustup` kegs. The helpers do not install tools or change global environment configuration. For other commands, select the installed kegs in the current terminal:
 
 ```sh
 export PATH="$(brew --prefix rustup)/bin:$(brew --prefix node)/bin:$PATH"

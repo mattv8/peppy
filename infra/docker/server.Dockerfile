@@ -8,7 +8,7 @@ ARG BUILDPLATFORM
 ARG EMSDK_VERSION=6.0.11
 ARG EMSDK_REVISION=dd8e25632640cfc1fb570c7fa4cc374e8a5e5a72
 ARG NODE_VERSION=26.12.0
-ARG PNPM_VERSION=12.8.1
+ARG PNPM_VERSION=12.30.1
 WORKDIR /src
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl git python3 tar xz-utils build-essential cmake pkg-config libssl-dev libsodium-dev libsqlite3-dev \
