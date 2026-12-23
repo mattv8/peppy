@@ -141,6 +141,52 @@ fn go_wire_record_empty_status_and_original_go_sample_are_accepted() {
 }
 
 #[test]
+fn ingest_outbox_flag_committing_and_non_committing_rejections() {
+    let fixture = fixture();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+        )
+        .unwrap();
+    // A second linked gateway makes the current-gateway uniqueness check fail after ownership is
+    // claimed, so the record is rejected with gateway_unavailable and a metadata alert commits.
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    connection
+        .execute(
+            "INSERT INTO rcs_link_status_projection(gateway_device_id,state,availability,health,phone_responsive,observed_at_ms,capability_revision,feature_bits,producer_sequence) VALUES(?,'linked',1,1,1,?,1,1,1)",
+            rusqlite::params![DeviceId::new().to_string(), now_ms],
+        )
+        .unwrap();
+
+    let committing = fixture
+        .client
+        .gateway_ingest_go_rcs_record_json(
+            fixture.conversation_id.clone(),
+            fixture.generation,
+            go_incoming(""),
+        )
+        .unwrap();
+    assert_eq!(committing.record_outcome, "rejected:gateway_unavailable");
+    assert_eq!(committing.status_outcome, None);
+    assert!(committing.outbox_enqueued);
+
+    let non_committing = fixture
+        .client
+        .gateway_ingest_go_rcs_record_json(
+            fixture.conversation_id.clone(),
+            fixture.generation + 1,
+            go_incoming(""),
+        )
+        .unwrap();
+    assert_eq!(non_committing.record_outcome, "rejected:ownership_stale");
+    assert!(!non_committing.outbox_enqueued);
+}
+
+#[test]
 fn go_record_with_reaction_facts_still_ingests_the_message() {
     for reactions in [
         json!([]),

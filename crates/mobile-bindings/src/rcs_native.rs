@@ -37,7 +37,9 @@ pub enum NativeRcsGroupVerification {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum NativeRcsBootstrapResolution {
-    Resolved { conversation_id: String },
+    Resolved {
+        conversation_id: String,
+    },
     Missing,
     Ambiguous,
     Uncertain,

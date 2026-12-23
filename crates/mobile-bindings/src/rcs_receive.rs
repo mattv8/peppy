@@ -696,7 +696,9 @@ pub(crate) fn parse_go_gap_page_for_create(
         return Err(MobileBindingsError::InvalidRequest);
     }
     // A protocol-switch signal means the page does not describe the whole gap. Recovery must
-    // restart from page one, so the cursor is dropped and `has_more` is forced.
+    // restart from page one, so the cursor is dropped and `has_more` is forced. Core may still mark
+    // recovery complete when `all_below_floor || newest_below_floor`; Android's `sawAnySignals`
+    // check keeps the page-1 sweep running in that case.
     let has_signals = page
         .signals
         .as_ref()
@@ -1018,10 +1020,12 @@ fn ingest_go_record(
             reply_to_google_message_id,
         )?;
         if matches!(record_outcome, RcsReceiveOutcome::Rejected(_)) {
+            // A committing rejection (e.g. gateway_unavailable) writes a metadata alert to the
+            // outbox, so it must still wake the upload pass. Non-committing rejections report false.
             return Ok(NativeRcsIngestOutcome {
                 record_outcome: receive_outcome(record_outcome),
                 status_outcome: None,
-                outbox_enqueued: false,
+                outbox_enqueued: record_enqueued,
             });
         }
         let status_applied = status
