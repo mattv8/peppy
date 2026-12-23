@@ -2363,10 +2363,7 @@ fn live_switch_is_consumed_across_reproof_and_opens_recovery() {
     connection
         .execute(
             "UPDATE metadata SET v=? WHERE k=?",
-            (
-                stored_recovery,
-                format!("rcs_recovery:{conversation}"),
-            ),
+            (stored_recovery, format!("rcs_recovery:{conversation}")),
         )
         .unwrap();
     assert_eq!(
