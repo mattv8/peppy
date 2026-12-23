@@ -212,7 +212,7 @@ configured with an ingest origin; without one, the UI hides both controls.
   compose service can send traffic to the wildcard target. The validator
   passes `--dns-search .`; prefer a collector host without such a search
   domain.
-Hosted's private server-log and host-metric ingest is operated from separate, private infrastructure; any change to what it collects still needs the Hosted privacy policy update through a platform companion PR.
+Hosted's private observability ingest (server logs, host metrics, traces, application metrics, ...) is operated from separate, private infrastructure; any change to what it collects still needs the Hosted privacy policy update through a platform companion PR.
 
 - Diagnostics changes that alter collected or shared data need the Hosted
   privacy policy update through a
