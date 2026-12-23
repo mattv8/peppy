@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const RCS_MAPPING_PROOF_VERSION: u32 = 2;
 pub const RCS_MAPPING_FRESHNESS_MS: i64 = 30_000;
@@ -134,13 +134,30 @@ pub enum RcsMappingOutcome {
 /// Read-only resolution of a bootstrap candidate to its single local conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RcsBootstrapResolution {
-    Resolved { conversation_id: ConversationId },
+    Resolved {
+        conversation_id: ConversationId,
+    },
     Missing,
     Ambiguous,
     Uncertain,
     InvalidIdentity,
     AlreadyMappedElsewhere,
     Unanchored,
+    /// Eligible for a new 1:1 conversation: the candidate's activity is after the creation floor.
+    Create,
+    /// Known but too old to create a conversation for.
+    Dormant,
+    /// Cannot decide yet: the link is not caught up or has no linked-since proof.
+    Deferred,
+}
+
+/// One bootstrap candidate: a participant, its Google conversation, and its recent activity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RcsBootstrapCandidate<'a> {
+    pub participant_identity: &'a str,
+    pub google_conversation_id: &'a str,
+    pub last_message_ms: Option<i64>,
+    pub live_trigger_sent_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,35 +351,30 @@ fn refusal_code(outcome: &RcsMappingOutcome) -> &'static str {
     }
 }
 
-fn verify_with_plan(
-    conn: &Connection,
+/// The 1:1 observation checks shared by mapping verification and the created-mapping path. Pure:
+/// it reads no store state, so its refusals never depend on the local thread.
+struct VerifiedOneToOneObservation {
+    class: RcsMappingClass,
+    participant: String,
+    own_identity: String,
+    digest: [u8; 32],
+}
+
+fn verify_one_to_one_observation(
     observation: &RcsMappingObservation,
-    command: Option<&crate::MessagePayload>,
     now_ms: i64,
-) -> Result<(RcsMappingOutcome, Option<SendAddressPlan>, bool), Error> {
+) -> Result<VerifiedOneToOneObservation, RcsMappingRefusal> {
     if !is_fresh(now_ms, observation.observed_at_ms) {
-        return Ok((
-            RcsMappingOutcome::Refused(RcsMappingRefusal::StaleObservation),
-            None,
-            false,
-        ));
+        return Err(RcsMappingRefusal::StaleObservation);
     }
     if observation.google_candidate_count != 1
         || !observation.native_evidence.lookup_complete
         || observation.native_evidence.google_candidate_count != 1
     {
-        return Ok((
-            RcsMappingOutcome::Refused(RcsMappingRefusal::GoogleConversationAmbiguous),
-            None,
-            false,
-        ));
+        return Err(RcsMappingRefusal::GoogleConversationAmbiguous);
     }
     if observation.link_state != RcsLinkState::Linked {
-        return Ok((
-            RcsMappingOutcome::Refused(RcsMappingRefusal::LinkUnavailable),
-            None,
-            false,
-        ));
+        return Err(RcsMappingRefusal::LinkUnavailable);
     }
     if observation.google_conversation_id.is_empty()
         || observation.conversation_type != RcsConversationType::Rcs
@@ -373,34 +385,15 @@ fn verify_with_plan(
         || observation.selected_sim_id.is_empty()
         || observation.identity_region.is_empty()
     {
-        return Ok((
-            RcsMappingOutcome::Refused(RcsMappingRefusal::IneligibleConversation),
-            None,
-            false,
-        ));
+        return Err(RcsMappingRefusal::IneligibleConversation);
     }
 
-    let own_identity = match canonical_e164(&observation.selected_sim_own_identity) {
-        Some(identity) => identity,
-        None => {
-            return Ok((
-                RcsMappingOutcome::Refused(RcsMappingRefusal::InvalidIdentity),
-                None,
-                false,
-            ));
-        }
-    };
-    let visible = match validated_visible_participants(observation) {
-        Ok(visible) => visible,
-        Err(reason) => return Ok((RcsMappingOutcome::Refused(reason), None, false)),
-    };
+    let own_identity = canonical_e164(&observation.selected_sim_own_identity)
+        .ok_or(RcsMappingRefusal::InvalidIdentity)?;
+    let visible = validated_visible_participants(observation)?;
 
     if !native_observation_is_current(observation, now_ms, &own_identity) {
-        return Ok((
-            RcsMappingOutcome::Refused(RcsMappingRefusal::IneligibleConversation),
-            None,
-            false,
-        ));
+        return Err(RcsMappingRefusal::IneligibleConversation);
     }
 
     if visible
@@ -410,11 +403,7 @@ fn verify_with_plan(
             canonical_identity(&participant.identity).as_deref() != Some(own_identity.as_str())
         })
     {
-        return Ok((
-            RcsMappingOutcome::Refused(RcsMappingRefusal::SelfChatMismatch),
-            None,
-            false,
-        ));
+        return Err(RcsMappingRefusal::SelfChatMismatch);
     }
 
     let non_self = visible
@@ -427,41 +416,47 @@ fn verify_with_plan(
                 && canonical_identity(&participant.identity).as_deref()
                     == Some(own_identity.as_str())
         }) {
-            return Ok((
-                RcsMappingOutcome::Refused(RcsMappingRefusal::SelfChatUnsupported),
-                None,
-                false,
-            ));
+            return Err(RcsMappingRefusal::SelfChatUnsupported);
         } else {
-            return Ok((
-                RcsMappingOutcome::Refused(RcsMappingRefusal::SelfChatMismatch),
-                None,
-                false,
-            ));
+            return Err(RcsMappingRefusal::SelfChatMismatch);
         }
     } else if non_self.len() == 1 {
         let Some(participant) = canonical_identity(&non_self[0].identity) else {
-            return Ok((
-                RcsMappingOutcome::Refused(RcsMappingRefusal::InvalidIdentity),
-                None,
-                false,
-            ));
+            return Err(RcsMappingRefusal::InvalidIdentity);
         };
         if participant == own_identity {
-            return Ok((
-                RcsMappingOutcome::Refused(RcsMappingRefusal::SelfChatMismatch),
-                None,
-                false,
-            ));
+            return Err(RcsMappingRefusal::SelfChatMismatch);
         }
         (RcsMappingClass::OneToOne, participant)
     } else {
-        return Ok((
-            RcsMappingOutcome::Refused(RcsMappingRefusal::ParticipantAmbiguous),
-            None,
-            false,
-        ));
+        return Err(RcsMappingRefusal::ParticipantAmbiguous);
     };
+
+    let digest = proof_digest(observation, class, &own_identity, &visible);
+    Ok(VerifiedOneToOneObservation {
+        class,
+        participant,
+        own_identity,
+        digest,
+    })
+}
+
+fn verify_with_plan(
+    conn: &Connection,
+    observation: &RcsMappingObservation,
+    command: Option<&crate::MessagePayload>,
+    now_ms: i64,
+) -> Result<(RcsMappingOutcome, Option<SendAddressPlan>, bool), Error> {
+    let verified = match verify_one_to_one_observation(observation, now_ms) {
+        Ok(verified) => verified,
+        Err(refusal) => return Ok((RcsMappingOutcome::Refused(refusal), None, false)),
+    };
+    let VerifiedOneToOneObservation {
+        class,
+        participant,
+        own_identity,
+        digest,
+    } = verified;
 
     let google_conversation_id = &observation.google_conversation_id;
     let (destination, plan, retirable) = match command {
@@ -500,7 +495,6 @@ fn verify_with_plan(
         ));
     }
 
-    let digest = proof_digest(observation, class, &own_identity, &visible);
     let proof = RcsMappingProof {
         canonical_participant: participant,
         identity_region: observation.identity_region.clone(),
@@ -570,14 +564,381 @@ pub(crate) fn resolve_rcs_bootstrap_conversation(
         .ok_or(Error::Database)
 }
 
+/// Lookback for new 1:1 conversations: no creation for activity older than this.
+pub(crate) const RCS_CREATION_MAX_LOOKBACK_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+
+/// Initial replay meta keys, mirroring `initial_replay`. The read-only path must not call
+/// `initial_replay::caught_up`, which advances the origin backfill.
+const INITIAL_REPLAY_TARGET_META: &str = "initial_replay_target";
+const ORIGIN_BACKFILL_COMPLETE_META: &str = "message_origin_backfill_complete";
+
+/// The oldest activity a new 1:1 conversation may be created for. `None` before any link.
+pub(crate) fn one_to_one_creation_floor_ms(
+    conn: &Connection,
+    gateway: crate::DeviceId,
+    now_ms: i64,
+) -> Result<Option<i64>, Error> {
+    let Some(linked_since) = crate::rcs_capability::linked_since(conn, gateway)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        linked_since
+            .saturating_sub(crate::rcs_receive::RCS_CLAIM_BACKFILL_WINDOW_MS)
+            .max(now_ms.saturating_sub(RCS_CREATION_MAX_LOOKBACK_MS)),
+    ))
+}
+
+/// The restore, decoder-recovery, and post-recovery seal gates. Reads only.
+fn one_to_one_creation_base_ready(
+    conn: &Connection,
+    keys: &BTreeMap<u32, crate::EpochKeys>,
+) -> Result<bool, Error> {
+    Ok(!crate::restore_guarded(conn)?
+        && !crate::decoder_recovery_pending_for(conn, keys)?
+        && crate::post_recovery_seal_owed(conn)?.is_none())
+}
+
+/// Whether the link is caught up for creation, checked without any write.
+pub(crate) fn one_to_one_creation_ready_read_only(
+    conn: &Connection,
+    keys: &BTreeMap<u32, crate::EpochKeys>,
+) -> Result<bool, Error> {
+    if !one_to_one_creation_base_ready(conn, keys)? {
+        return Ok(false);
+    }
+    let Some(target) = crate::get_meta(conn, INITIAL_REPLAY_TARGET_META)? else {
+        return Ok(false);
+    };
+    let target = target.parse::<u64>().map_err(|_| Error::Database)?;
+    Ok(crate::receive_cursor(conn)? >= target
+        && crate::get_meta(conn, ORIGIN_BACKFILL_COMPLETE_META)?.as_deref() == Some("1"))
+}
+
+/// As `one_to_one_creation_ready_read_only`, but advances the origin backfill. Call only inside
+/// the creation transaction.
+pub(crate) fn one_to_one_creation_ready_in_tx(
+    tx: &Connection,
+    keys: &BTreeMap<u32, crate::EpochKeys>,
+) -> Result<bool, Error> {
+    Ok(one_to_one_creation_base_ready(tx, keys)? && crate::initial_replay::caught_up(tx)?)
+}
+
+/// Read-only index of the one-to-one addresses that can anchor an international or national alias
+/// of an E.164 identity. Built once per batch; it never drains the pending alias index.
+struct ReadOnlyAliasIndex {
+    vault_region: String,
+    /// Canonical E.164 keys of `+` addresses on one-to-one threads whose text differs from the key.
+    international_by_e164: BTreeSet<String>,
+    /// Trimmed non-`+` addresses on one-to-one threads.
+    non_plus_addresses: BTreeSet<String>,
+}
+
+impl ReadOnlyAliasIndex {
+    fn load(conn: &Connection) -> Result<Self, Error> {
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT address, conversation_id FROM addresses")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut polluted: BTreeMap<String, bool> = BTreeMap::new();
+        let mut index = Self {
+            vault_region: crate::conversation_match::identity_region(conn)?,
+            international_by_e164: BTreeSet::new(),
+            non_plus_addresses: BTreeSet::new(),
+        };
+        for (address, holder) in rows {
+            let address = address.trim();
+            if address.is_empty() {
+                continue;
+            }
+            let is_polluted = match polluted.get(&holder) {
+                Some(value) => *value,
+                None => {
+                    let value = crate::rcs_group::is_polluted_group_holder(
+                        conn,
+                        crate::parse(&holder)?,
+                    )?;
+                    polluted.insert(holder.clone(), value);
+                    value
+                }
+            };
+            if is_polluted {
+                continue;
+            }
+            if !address.contains('+') {
+                index.non_plus_addresses.insert(address.to_owned());
+            } else if let Some(canonical) = canonical_identity(address)
+                && canonical != address
+            {
+                index.international_by_e164.insert(canonical);
+            }
+        }
+        Ok(index)
+    }
+
+    /// Whether an alias of `e164_identity` sits on a one-to-one thread. Matches only refuse; the
+    /// caller never binds or merges on this result.
+    fn matches(&self, e164_identity: &str) -> bool {
+        if self.international_by_e164.contains(e164_identity) {
+            return true;
+        }
+        let Ok(number) = parse(None, e164_identity) else {
+            return false;
+        };
+        let national = [
+            number.format().mode(Mode::National).to_string(),
+            number.national().to_string(),
+        ];
+        if national
+            .iter()
+            .any(|text| self.non_plus_addresses.contains(text))
+        {
+            return true;
+        }
+        let own_region: Option<String> = number
+            .country()
+            .id()
+            .map(|id| id.as_ref().to_owned());
+        let regions: Vec<&str> = std::iter::once(self.vault_region.as_str())
+            .chain(own_region.as_deref())
+            .collect();
+        self.non_plus_addresses.iter().any(|address| {
+            regions.iter().any(|region| {
+                crate::conversation_match::canonical_address(address, Some(region))
+                    == e164_identity
+            })
+        })
+    }
+}
+
+/// Whether an international alias or a national-format key of `e164_identity` already sits on a
+/// one-to-one thread, so the identity cannot be created without an ambiguous anchor. Reads only.
+pub(crate) fn has_unanchored_national_alias(
+    conn: &Connection,
+    e164_identity: &str,
+) -> Result<bool, Error> {
+    Ok(ReadOnlyAliasIndex::load(conn)?.matches(e164_identity))
+}
+
+/// Whether the Google conversation has ever been mapped or holds retained message identities.
+/// Counts invalidated 1:1 rows too, so a previously mapped Google thread cannot split across two
+/// Peppy conversations.
+fn google_conversation_claimed(
+    conn: &Connection,
+    google_conversation_id: &str,
+) -> Result<bool, Error> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rcs_conversation_mappings WHERE google_conversation_id=?1)
+         OR EXISTS(SELECT 1 FROM rcs_group_mapping WHERE google_conversation_id=?1)
+         OR EXISTS(SELECT 1 FROM rcs_message_identities WHERE google_conversation_id=?1)",
+        [google_conversation_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// Batch-wide inputs shared by every candidate, read once per batch.
+struct BootstrapBatch {
+    ready: bool,
+    floor_ms: Option<i64>,
+    own_addresses: BTreeSet<String>,
+    confirmed_own: Option<String>,
+    /// Built on the first `Missing` E.164 candidate that needs the national-alias guard.
+    alias_index: std::cell::RefCell<Option<ReadOnlyAliasIndex>>,
+}
+
+impl BootstrapBatch {
+    fn national_alias_matches(&self, conn: &Connection, e164_identity: &str) -> Result<bool, Error> {
+        let mut slot = self.alias_index.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(ReadOnlyAliasIndex::load(conn)?);
+        }
+        Ok(slot
+            .as_ref()
+            .is_some_and(|index| index.matches(e164_identity)))
+    }
+}
+
+fn resolve_bootstrap_candidate(
+    conn: &Connection,
+    candidate: &RcsBootstrapCandidate<'_>,
+    batch: &BootstrapBatch,
+) -> Result<RcsBootstrapResolution, Error> {
+    let Some(identity) = canonical_identity(candidate.participant_identity) else {
+        return Ok(RcsBootstrapResolution::InvalidIdentity);
+    };
+    let base =
+        resolve_identity_conversation(conn, &identity, candidate.google_conversation_id, None)?;
+    if base != RcsBootstrapResolution::Missing {
+        return Ok(base);
+    }
+    if !identity.starts_with('+')
+        || canonical_e164(&identity).as_deref() != Some(identity.as_str())
+        || !parse(None, &identity).is_ok_and(|number| number.is_valid())
+        || batch.own_addresses.contains(&identity)
+        || batch.confirmed_own.as_deref() == Some(identity.as_str())
+    {
+        return Ok(RcsBootstrapResolution::Missing);
+    }
+    if !candidate.google_conversation_id.is_empty()
+        && google_conversation_claimed(conn, candidate.google_conversation_id)?
+    {
+        return Ok(RcsBootstrapResolution::AlreadyMappedElsewhere);
+    }
+    if batch.national_alias_matches(conn, &identity)? {
+        return Ok(RcsBootstrapResolution::Unanchored);
+    }
+    let (true, Some(floor_ms)) = (batch.ready, batch.floor_ms) else {
+        return Ok(RcsBootstrapResolution::Deferred);
+    };
+    let activity_ms = candidate
+        .last_message_ms
+        .into_iter()
+        .chain(candidate.live_trigger_sent_at_ms)
+        .max()
+        .unwrap_or(0);
+    Ok(if activity_ms > floor_ms {
+        RcsBootstrapResolution::Create
+    } else {
+        RcsBootstrapResolution::Dormant
+    })
+}
+
+/// Read-only resolution of up to `MAX_RCS_BOOTSTRAP_CANDIDATES` candidates. Writes nothing.
+pub(crate) fn resolve_rcs_bootstrap_candidates(
+    conn: &Connection,
+    keys: &BTreeMap<u32, crate::EpochKeys>,
+    gateway: crate::DeviceId,
+    candidates: &[RcsBootstrapCandidate<'_>],
+    now_ms: i64,
+) -> Result<Vec<RcsBootstrapResolution>, Error> {
+    if candidates.len() > MAX_RCS_BOOTSTRAP_CANDIDATES {
+        return Err(Error::InvalidRequest("too many bootstrap candidates"));
+    }
+    let batch = BootstrapBatch {
+        ready: one_to_one_creation_ready_read_only(conn, keys)?,
+        floor_ms: one_to_one_creation_floor_ms(conn, gateway, now_ms)?,
+        own_addresses: crate::rcs_group::own_addresses(conn)?,
+        confirmed_own: confirmed_own_identity(conn)?,
+        alias_index: std::cell::RefCell::new(None),
+    };
+    candidates
+        .iter()
+        .map(|candidate| resolve_bootstrap_candidate(conn, candidate, &batch))
+        .collect()
+}
+
+/// Why a 1:1 mapping could not be created. `AlreadyResolved` means the thread already resolves,
+/// so the caller follows the ordinary resolved path instead.
+pub(crate) enum CreatedMappingStop {
+    Refused(RcsMappingRefusal),
+    AlreadyResolved(ConversationId),
+}
+
+/// Verifies and stores the first 1:1 mapping of a new conversation, inside the caller's
+/// transaction. A refusal stores nothing; the caller drops the transaction, which discards the
+/// context advance too.
+pub(crate) fn verify_and_store_created_one_to_one(
+    tx: &Connection,
+    observation: &RcsMappingObservation,
+    now_ms: i64,
+) -> Result<Result<RcsMapping, CreatedMappingStop>, Error> {
+    if observation.mapping_revision != 1 {
+        return Ok(Err(CreatedMappingStop::Refused(
+            RcsMappingRefusal::NonMonotonicRevision,
+        )));
+    }
+    if let Some(refusal) = advance_context(tx, observation, now_ms)? {
+        return Ok(Err(CreatedMappingStop::Refused(refusal)));
+    }
+    let verified = match verify_one_to_one_observation(observation, now_ms) {
+        Ok(verified) => verified,
+        Err(refusal) => return Ok(Err(CreatedMappingStop::Refused(refusal))),
+    };
+    let VerifiedOneToOneObservation {
+        class,
+        participant,
+        own_identity,
+        digest,
+    } = verified;
+    if !participant.starts_with('+')
+        || canonical_e164(&participant).as_deref() != Some(participant.as_str())
+    {
+        return Ok(Err(CreatedMappingStop::Refused(
+            RcsMappingRefusal::InvalidIdentity,
+        )));
+    }
+    if crate::rcs_group::own_addresses(tx)?.contains(&participant) {
+        return Ok(Err(CreatedMappingStop::Refused(
+            RcsMappingRefusal::SelfChatMismatch,
+        )));
+    }
+    let attestation = MappingAttestation {
+        identity_region: &observation.identity_region,
+        own_identity: &own_identity,
+    };
+    match resolve_identity_conversation(
+        tx,
+        &participant,
+        &observation.google_conversation_id,
+        Some(attestation),
+    )? {
+        RcsBootstrapResolution::Resolved { conversation_id } => {
+            return Ok(Err(CreatedMappingStop::AlreadyResolved(conversation_id)));
+        }
+        RcsBootstrapResolution::Missing => {}
+        other => {
+            return Ok(Err(CreatedMappingStop::Refused(
+                resolved_conversation(other).unwrap_err(),
+            )));
+        }
+    }
+    if has_unanchored_national_alias(tx, &participant)? {
+        return Ok(Err(CreatedMappingStop::Refused(
+            RcsMappingRefusal::PeppyConversationMissing,
+        )));
+    }
+    if google_conversation_claimed(tx, &observation.google_conversation_id)? {
+        return Ok(Err(CreatedMappingStop::Refused(
+            RcsMappingRefusal::MappingConflict,
+        )));
+    }
+    let mapping = RcsMapping {
+        conversation_id: ConversationId::new(),
+        google_conversation_id: observation.google_conversation_id.clone(),
+        class,
+        proof_version: RCS_MAPPING_PROOF_VERSION,
+        proof: RcsMappingProof {
+            canonical_participant: participant,
+            identity_region: observation.identity_region.clone(),
+            own_identity,
+            digest,
+        },
+        mapping_revision: 1,
+        verified_at_ms: observation.observed_at_ms,
+    };
+    put(tx, &mapping)?;
+    crate::set_meta(
+        tx,
+        &format!(
+            "conversation_counterpart_region:{}",
+            mapping.conversation_id
+        ),
+        &observation.identity_region,
+    )?;
+    record_receive_guard(tx, &mapping)?;
+    Ok(Ok(mapping))
+}
+
 fn resolved_conversation(
     resolution: RcsBootstrapResolution,
 ) -> Result<ConversationId, RcsMappingRefusal> {
     match resolution {
         RcsBootstrapResolution::Resolved { conversation_id } => Ok(conversation_id),
-        RcsBootstrapResolution::Missing | RcsBootstrapResolution::Unanchored => {
-            Err(RcsMappingRefusal::PeppyConversationMissing)
-        }
+        RcsBootstrapResolution::Missing
+        | RcsBootstrapResolution::Unanchored
+        | RcsBootstrapResolution::Create
+        | RcsBootstrapResolution::Dormant
+        | RcsBootstrapResolution::Deferred => Err(RcsMappingRefusal::PeppyConversationMissing),
         RcsBootstrapResolution::Ambiguous => Err(RcsMappingRefusal::PeppyConversationAmbiguous),
         RcsBootstrapResolution::Uncertain => Err(RcsMappingRefusal::PeppyConversationUncertain),
         RcsBootstrapResolution::InvalidIdentity => Err(RcsMappingRefusal::InvalidIdentity),
