@@ -84,10 +84,10 @@ internal class RcsReceiveCoordinator(
         }.getOrNull() ?: return false
         val event = (parseLiveEvent(recordJson) ?: parseLiveEvent(envelope)) as? LiveEvent.Record ?: return false
         val context = runCatching { core.context(event.googleConversationId) }.getOrNull() ?: return false
-        return ingestMappedEvent(context, event)
+        return ingestMappedEvent(context, event, requestBootstrapOnUnproven = false)
     }
 
-    private fun ingestMappedEvent(context: NativeRcsReceiveContext, event: LiveEvent): Boolean {
+    private fun ingestMappedEvent(context: NativeRcsReceiveContext, event: LiveEvent, requestBootstrapOnUnproven: Boolean = true): Boolean {
         val googleId = event.googleConversationId
         // Unknown group senders get one snapshot re-read per record before the record is ingested unattributed.
         if (event is LiveEvent.Record && unknownGroupSender(event.record)) reconcileGroups()
@@ -101,7 +101,8 @@ internal class RcsReceiveCoordinator(
             when (event) {
                 is LiveEvent.Record -> runCatching {
                     val outcome = core.ingest(context, event.record, NativeRcsObservationProvenance.LIVE)
-                    consumed = outcome.recordOutcome != UNPROVEN_REFUSAL
+                    consumed = outcome.recordOutcome != UNPROVEN_REFUSAL &&
+                        outcome.recordOutcome != OWNERSHIP_STALE_REFUSAL && outcome.recordOutcome != GATEWAY_UNAVAILABLE_REFUSAL
                     if (outcome.outboxEnqueued) outboxEnqueued = true
                     if (ingestReactions(event.record)) reactionsIngested = true
                     // Wake receive downloads even on Duplicate so late attachments or upgraded media refs download immediately.
@@ -110,7 +111,7 @@ internal class RcsReceiveCoordinator(
                     }
                     // The proof was withdrawn after the context was read. A new proof reopens the
                     // lane, and recovery then fetches this record from the unchanged watermark.
-                    if (outcome.recordOutcome == UNPROVEN_REFUSAL) bootstrapRequest(googleId)
+                    if (requestBootstrapOnUnproven && outcome.recordOutcome == UNPROVEN_REFUSAL) bootstrapRequest(googleId)
                 }
                 is LiveEvent.ProtocolSwitch -> {
                     invalidated = invalidateWithFreshContext(context, googleId, event.sentAtMs, live = !event.historical).second.getOrNull() == true
@@ -576,6 +577,8 @@ internal class RcsReceiveCoordinator(
         const val REJECTED_PREFIX = "rejected:"
         const val PROVIDER_FLOOR_REFUSAL = "rejected:provider_floor"
         const val UNPROVEN_REFUSAL = "rejected:conversation_unproven"
+        const val OWNERSHIP_STALE_REFUSAL = "rejected:ownership_stale"
+        const val GATEWAY_UNAVAILABLE_REFUSAL = "rejected:gateway_unavailable"
 
         /** Refusal words Go puts in a non-ok gap page. Diagnostic codes 392-400 follow this order. */
         val GO_SWEEP_REFUSALS = listOf(

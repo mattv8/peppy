@@ -3245,6 +3245,34 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         assertNull(service.peekLiveTrigger("old"))
     }
 
+    @Test fun `retired lease cannot replace or enqueue triggers after bootstrap replacement`() {
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            bootstrapExecutor = QueueExecutor(),
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+        )
+        val service = createService().get()
+        val lease1 = LinkHandleLease(StatusHandle(LINKED_STATUS), 10L)
+        val lease2 = LinkHandleLease(StatusHandle(LINKED_STATUS), 11L)
+        val workerLease = GoogleMessagesLinkService::class.java.getDeclaredField("workerLease").apply { isAccessible = true }
+        val generation = GoogleMessagesLinkService::class.java.getDeclaredField("lifecycleGeneration").apply { isAccessible = true }.getLong(service)
+        val bootstrap = GoogleMessagesLinkService::class.java.getDeclaredMethod("currentBootstrap", Long::class.javaPrimitiveType).apply { isAccessible = true }
+        workerLease.set(service, lease1)
+        bootstrap.invoke(service, generation)
+        workerLease.set(service, lease2)
+        bootstrap.invoke(service, generation)
+
+        service.offerLiveTrigger("current", 1L, "new", lease2.generation)
+        service.offerLiveTrigger("current", 100L, "stale", lease1.generation)
+        assertEquals("new", service.peekLiveTrigger("current", lease2.generation)?.recordJson)
+        assertNull(service.peekLiveTrigger("current", lease1.generation))
+        service.offerLiveTrigger("absent", 100L, "stale", lease1.generation)
+        assertNull(service.peekLiveTrigger("absent"))
+        val drain = GoogleMessagesLinkService::class.java.getDeclaredField("targetedBootstrap").apply { isAccessible = true }.get(service)
+        val entries = drain.javaClass.getDeclaredField("entries").apply { isAccessible = true }.get(drain) as Map<*, *>
+        assertFalse(entries.containsKey("absent"))
+    }
+
     @Test fun `clearing a consumed live trigger leaves a newer replacement in place`() {
         val service = createService().get()
         service.offerLiveTrigger("google-b", 5L, "old")

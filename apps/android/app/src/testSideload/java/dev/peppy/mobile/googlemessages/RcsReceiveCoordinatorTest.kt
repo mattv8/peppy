@@ -51,15 +51,17 @@ class RcsReceiveCoordinatorTest {
         assertEquals(listOf(NativeRcsObservationProvenance.LIVE), core.provenances)
     }
 
-    @Test fun `owned live record is retained when proof is withdrawn`() {
-        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
-            onIngest = { _, _, _ -> NativeRcsIngestOutcome("rejected:conversation_unproven", null, outboxEnqueued = false) }
+    @Test fun `owned live record retains retryable refusals without requesting bootstrap`() {
+        for (refusal in listOf("conversation_unproven", "ownership_stale", "gateway_unavailable")) {
+            val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+                onIngest = { _, _, _ -> NativeRcsIngestOutcome("rejected:$refusal", null, outboxEnqueued = false) }
+            }
+            val requested = mutableListOf<String>()
+            val record = JSONObject(liveRecord("google-a")).getJSONObject("record").toString()
+            val coordinator = coordinator(core, bootstrapRequest = { requested += it })
+            assertFalse(coordinator.ingestOwnedLiveRecordJson(record))
+            assertTrue(requested.isEmpty())
         }
-        val requested = mutableListOf<String>()
-        val record = JSONObject(liveRecord("google-a")).getJSONObject("record").toString()
-        val coordinator = coordinator(core, bootstrapRequest = { requested += it })
-        assertFalse(coordinator.ingestOwnedLiveRecordJson(record))
-        assertEquals(listOf("google-a"), requested)
     }
 
     @Test fun `complete activity lookup records indexed and unindexed counts`() {

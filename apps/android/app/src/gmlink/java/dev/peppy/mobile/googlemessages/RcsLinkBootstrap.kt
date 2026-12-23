@@ -79,10 +79,12 @@ internal class RcsLinkBootstrap(
     private var continuationGoogleId: String? = null
     private val cooldownLock = Any()
     private val unresolvedCooldown = LinkedHashMap<String, UnresolvedMemo>()
+    private val probeContinuations = LinkedHashMap<String, ProbeContinuation>()
     private var cooldownGeneration = 0L
 
     fun invalidateUnresolvedCache() = synchronized(cooldownLock) {
         unresolvedCooldown.clear()
+        probeContinuations.clear()
         cooldownGeneration += 1
     }
 
@@ -101,7 +103,7 @@ internal class RcsLinkBootstrap(
         },
         sweep = { googleId -> LinkRuntime.resumeRcsReceiveConversation(lease, googleId, AtomicBoolean()) },
         current = current,
-        peekLiveTrigger = { googleId -> GoogleMessagesLinkService.peekLiveTrigger(googleId) },
+        peekLiveTrigger = { googleId -> GoogleMessagesLinkService.peekLiveTrigger(googleId, lease.generation) },
         clearLiveTrigger = { googleId, consumed -> GoogleMessagesLinkService.clearLiveTrigger(googleId, consumed) },
         requestMediaReceive = GoogleMessagesLinkService::requestRcsMediaReceive,
         requestUpload = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_BOOTSTRAP) },
@@ -119,8 +121,10 @@ internal class RcsLinkBootstrap(
         val owned = quietly { core.ownedGoogleIds() } ?: return transient("owned_failed")
         if (targetGoogleId != null && targetGoogleId in owned) {
             removeUnresolved(targetGoogleId)
-            flushPendingLiveTrigger(targetGoogleId)
-            return sweepConversation(targetGoogleId).toBootstrapResult()
+            clearProbeContinuation(targetGoogleId)
+            val recovery = sweepConversation(targetGoogleId)
+            val flushed = flushPendingLiveTrigger(targetGoogleId)
+            return if (flushed) recovery.toBootstrapResult() else RcsBootstrapResult.TRANSIENT
         }
         val candidates = eligibleCandidates(snapshot, targetGoogleId)
         if (targetGoogleId != null && candidates.isEmpty()) return RcsBootstrapResult.TRANSIENT
@@ -231,16 +235,27 @@ internal class RcsLinkBootstrap(
         liveTrigger: LiveTriggerRecord?,
         onReactionsIngested: () -> Unit,
     ): Attempt {
-        var cursor = ""
-        val seenCursors = mutableSetOf(cursor)
+        val saved = synchronized(cooldownLock) {
+            probeContinuations[candidate.googleId]?.takeIf { it.lastMessageMs == candidate.lastMessageMs }?.let {
+                it.copy(signals = it.signals?.let(::copyJsonArray))
+            } ?: run {
+                probeContinuations.remove(candidate.googleId)
+                null
+            }
+        }
+        var cursor = saved?.cursor ?: ""
+        val seenCursors = saved?.seenCursors?.toMutableSet() ?: mutableSetOf()
+        seenCursors.add(cursor)
         var page: JSONObject
         var records: JSONArray?
-        var signals: JSONArray? = null
+        val collectedSignals = saved?.signals ?: JSONArray()
+        val seenSignals = (0 until collectedSignals.length()).map { collectedSignals.get(it).toString() }.toMutableSet()
         var pages = 0
         while (true) {
             val pageJson = quietly { link.fetchGap(candidate.googleId, cursor) }
             val fetched = pageJson?.let { quietly { JSONObject(it) } }
             if (fetched == null || fetched.optString("code") != "ok") {
+                clearProbeContinuation(candidate.googleId)
                 val refusal = fetched?.optString("refusal").orEmpty()
                 if (refusal == "conversation_unsupported_type" || refusal == "conversation_missing") {
                     if (untargeted) recordUnresolved(candidate, resolveGeneration)
@@ -252,17 +267,29 @@ internal class RcsLinkBootstrap(
             page = fetched
             pages += 1
             records = page.optJSONArray("records")
-            if (signals == null && firstPageHasSignals(page)) signals = page.optJSONArray("signals")
+            page.optJSONArray("signals")?.let { signals ->
+                for (index in 0 until signals.length()) {
+                    if (collectedSignals.length() >= MAX_CREATE_PROBE_SIGNALS) break
+                    val signal = signals.get(index)
+                    if (seenSignals.add(signal.toString())) collectedSignals.put(signal)
+                }
+            }
             val newestMs = page.optLong("newest_ms")
             val nextCursor = page.optString("next_cursor")
-            if ((records?.length() ?: 0) > 0 || !page.optBoolean("has_more") ||
-                pages >= MAX_CREATE_PROBE_PAGES ||
-                (newestMs > 0L && newestMs < clock.nowMs() - MAX_CREATE_HISTORY_AGE_MS) ||
-                nextCursor.isEmpty() || !seenCursors.add(nextCursor)
-            ) break
+            val canContinue = (records?.length() ?: 0) == 0 && page.optBoolean("has_more") &&
+                !(newestMs > 0L && newestMs < clock.nowMs() - MAX_CREATE_HISTORY_AGE_MS) &&
+                nextCursor.isNotEmpty() && seenCursors.size < MAX_CREATE_PROBE_CURSORS && seenCursors.add(nextCursor)
+            if (!canContinue || pages >= MAX_CREATE_PROBE_PAGES) {
+                if (canContinue && pages >= MAX_CREATE_PROBE_PAGES) {
+                    saveProbeContinuation(candidate, nextCursor, collectedSignals, seenCursors, resolveGeneration)
+                } else {
+                    clearProbeContinuation(candidate.googleId)
+                }
+                break
+            }
             cursor = nextCursor
         }
-        val sawAnySignals = signals != null
+        val sawAnySignals = collectedSignals.length() > 0
         if (liveTrigger == null && (records == null || records.length() == 0)) {
             val newestMs = page.optLong("newest_ms")
             if (untargeted && (!page.optBoolean("has_more") ||
@@ -273,7 +300,7 @@ internal class RcsLinkBootstrap(
         }
         // Go marks non-empty pages as having more; core also forces it for signals. Preserve earlier signals
         // and sweep because below-floor records can otherwise make core finish recovery early.
-        if (sawAnySignals && !firstPageHasSignals(page)) page.put("signals", signals)
+        if (sawAnySignals) page.put("signals", copyJsonArray(collectedSignals))
         val tuple = quietly { core.tuple(snapshot) } ?: return transientAttempt("tuple_failed")
         val route = quietly { routeReader.currentRoute() } ?: return transientAttempt("route_unavailable")
         val proof = quietly { observe(candidate.googleId, snapshot, tuple, 1uL, route) }
@@ -292,31 +319,35 @@ internal class RcsLinkBootstrap(
             NativeRcsCreateAndClaimStatus.CREATED -> {
                 val conversationId = verdict.conversationId ?: return transientAttempt("claim_failed")
                 liveTrigger?.let { clearLiveTrigger(candidate.googleId, it) }
-                if (peekLiveTrigger(candidate.googleId) !== liveTrigger) flushPendingLiveTrigger(candidate.googleId)
                 removeUnresolved(candidate.googleId)
+                clearProbeContinuation(candidate.googleId)
                 recordGoogleMessagesLinkEvent(STEP_KIND, "created", 0)
                 recordGoogleMessagesLinkEvent(STEP_KIND, "claimed", 0)
-                val reactionFacts = LinkedHashMap<String, RcsReactionFacts>()
+                val liveReactionFacts = liveTrigger?.recordJson?.let { quietly { reactionFactsOf(it) } }
+                val pageReactionFacts = LinkedHashMap<String, RcsReactionFacts>()
                 (0 until (records?.length() ?: 0)).mapNotNull { records?.optJSONObject(it)?.toString() }
                     .mapNotNull { quietly { reactionFactsOf(it) } }
-                    .forEach { reactionFacts[it.googleMessageId] = it }
-                liveTrigger?.recordJson?.let { quietly { reactionFactsOf(it) } }
-                    ?.let { reactionFacts[it.googleMessageId] = it }
-                if (reactionFacts.values.map { ingestReactions(it) }.any { it }) onReactionsIngested()
+                    .filterNot { it.googleMessageId == liveReactionFacts?.googleMessageId }
+                    .forEach { pageReactionFacts[it.googleMessageId] = it }
+                if (pageReactionFacts.values.map { ingestReactions(it) }.any { it }) onReactionsIngested()
                 if (verdict.mediaReceiveNeeded) runCatching { requestMediaReceive() }
                 val recovery = if (verdict.needsMoreRecovery || sawAnySignals) {
                     sweepConversation(candidate.googleId)
                 } else {
                     RcsRecoveryResult.COMPLETE
                 }
-                Attempt.Claimed(conversationId, recovery)
+                if (liveReactionFacts != null && ingestReactions(liveReactionFacts)) onReactionsIngested()
+                val flushed = if (peekLiveTrigger(candidate.googleId) !== liveTrigger) flushPendingLiveTrigger(candidate.googleId) else true
+                Attempt.Claimed(conversationId, if (flushed) recovery else RcsRecoveryResult.INCOMPLETE)
             }
             NativeRcsCreateAndClaimStatus.ALREADY_RESOLVED -> {
+                clearProbeContinuation(candidate.googleId)
                 val conversationId = verdict.conversationId ?: return transientAttempt("claim_failed")
                 attemptResolved(conversationId, candidate, snapshot, lifecycleGeneration, liveTrigger)
             }
             NativeRcsCreateAndClaimStatus.NOT_READY -> transientAttempt("unresolved_deferred")
             NativeRcsCreateAndClaimStatus.NO_RECENT_MESSAGES -> {
+                clearProbeContinuation(candidate.googleId)
                 liveTrigger?.let { clearLiveTrigger(candidate.googleId, it) }
                 if (untargeted) recordUnresolved(candidate, resolveGeneration)
                 transientAttempt("create_no_recent_records")
@@ -324,6 +355,7 @@ internal class RcsLinkBootstrap(
             NativeRcsCreateAndClaimStatus.REFUSED -> {
                 verdict.refusalCode?.let { recordGoogleMessagesLinkEvent(REFUSAL_KIND, it, 0) }
                 if (verdict.refusalCode in PERMANENT_CREATE_REFUSALS) {
+                    clearProbeContinuation(candidate.googleId)
                     if (untargeted) recordUnresolved(candidate, resolveGeneration)
                     liveTrigger?.let { clearLiveTrigger(candidate.googleId, it) }
                 }
@@ -354,13 +386,18 @@ internal class RcsLinkBootstrap(
             core.claim(claimJson(conversationId, candidate.googleId, revision, tuple, lifecycleGeneration))
         } ?: return transientAttempt("claim_failed")
         if (outcome != NativeRcsLinkOwnershipClaimOutcome.CLAIMED) return transientAttempt("not_claimed")
+        val recovery = sweepConversation(candidate.googleId)
+        var flushed = true
         liveTrigger?.let {
-            if (deliverOwnedLiveTrigger(candidate.googleId, it.recordJson)) clearLiveTrigger(candidate.googleId, it)
+            flushed = deliverOwnedLiveTrigger(candidate.googleId, it.recordJson)
+            if (flushed) clearLiveTrigger(candidate.googleId, it)
         }
-        if (peekLiveTrigger(candidate.googleId) !== liveTrigger) flushPendingLiveTrigger(candidate.googleId)
+        if (peekLiveTrigger(candidate.googleId) !== liveTrigger) {
+            flushed = flushPendingLiveTrigger(candidate.googleId) && flushed
+        }
         removeUnresolved(candidate.googleId)
         recordGoogleMessagesLinkEvent(STEP_KIND, "claimed", 0)
-        return Attempt.Claimed(conversationId, sweepConversation(candidate.googleId))
+        return Attempt.Claimed(conversationId, if (flushed) recovery else RcsRecoveryResult.INCOMPLETE)
     }
 
     /** Ingests the record's reaction set. Returns true only when core published a changed set. A failure never aborts. */
@@ -371,12 +408,30 @@ internal class RcsLinkBootstrap(
             .getOrDefault(false)
     }
 
-    private fun flushPendingLiveTrigger(googleId: String) {
-        val pending = peekLiveTrigger(googleId) ?: return
-        if (deliverOwnedLiveTrigger(googleId, pending.recordJson)) clearLiveTrigger(googleId, pending)
+    private fun flushPendingLiveTrigger(googleId: String): Boolean {
+        val pending = peekLiveTrigger(googleId) ?: return true
+        if (!deliverOwnedLiveTrigger(googleId, pending.recordJson)) return false
+        clearLiveTrigger(googleId, pending)
+        return true
     }
 
-    private fun firstPageHasSignals(page: JSONObject): Boolean = (page.optJSONArray("signals")?.length() ?: 0) > 0
+    private fun clearProbeContinuation(googleId: String) = synchronized(cooldownLock) {
+        probeContinuations.remove(googleId)
+    }
+
+    private fun saveProbeContinuation(candidate: Candidate, cursor: String, signals: JSONArray, seenCursors: Set<String>, generation: Long) {
+        synchronized(cooldownLock) {
+            if (cooldownGeneration != generation) return
+            probeContinuations.remove(candidate.googleId)
+            while (probeContinuations.size >= MAX_UNRESOLVED_MEMO) {
+                val oldest = probeContinuations.keys.firstOrNull() ?: break
+                probeContinuations.remove(oldest)
+            }
+            probeContinuations[candidate.googleId] = ProbeContinuation(candidate.lastMessageMs, cursor, copyJsonArray(signals), seenCursors.toSet())
+        }
+    }
+
+    private fun copyJsonArray(source: JSONArray): JSONArray = JSONArray(source.toString())
 
     private fun isCooledDownLocked(candidate: Candidate, nowMs: Long): Boolean {
         val memo = unresolvedCooldown[candidate.googleId] ?: return false
@@ -470,6 +525,7 @@ internal class RcsLinkBootstrap(
     }
 
     private data class Candidate(val googleId: String, val number: String, val lastMessageMs: Long?)
+    private data class ProbeContinuation(val lastMessageMs: Long?, val cursor: String, val signals: JSONArray?, val seenCursors: Set<String>)
 
     private data class UnresolvedMemo(
         val number: String,
@@ -485,6 +541,8 @@ internal class RcsLinkBootstrap(
         internal const val MAX_UNRESOLVED_MEMO = 512
         internal const val MAX_CREATIONS_PER_RUN = 5
         private const val MAX_CREATE_PROBE_PAGES = 3
+        private const val MAX_CREATE_PROBE_CURSORS = 32
+        private const val MAX_CREATE_PROBE_SIGNALS = 64
         private const val MAX_CREATE_HISTORY_AGE_MS = 30L * 24L * 60L * 60L * 1000L
 
         private val PERMANENT_CREATE_REFUSALS = setOf(
