@@ -2476,7 +2476,10 @@ fn bootstrap_candidates_refuse_uk_and_us_national_aliases_as_unanchored() {
     // it before the national-alias guard runs. The UK formatted alias has no such anchor.
     assert!(matches!(
         resolved.as_slice(),
-        [RcsBootstrapResolution::Resolved { .. }, RcsBootstrapResolution::Unanchored]
+        [
+            RcsBootstrapResolution::Resolved { .. },
+            RcsBootstrapResolution::Unanchored
+        ]
     ));
 }
 
@@ -2497,12 +2500,13 @@ fn bootstrap_candidates_refuse_invalidated_and_identity_claimed_google_ids() {
         [ConversationId::new().to_string()],
     )
     .unwrap();
-    let candidate = |google_conversation_id: &'static str| peppy_client_core::RcsBootstrapCandidate {
-        participant_identity: "+14155552671",
-        google_conversation_id,
-        last_message_ms: Some(1_100_000_000),
-        live_trigger_sent_at_ms: None,
-    };
+    let candidate =
+        |google_conversation_id: &'static str| peppy_client_core::RcsBootstrapCandidate {
+            participant_identity: "+14155552671",
+            google_conversation_id,
+            last_message_ms: Some(1_100_000_000),
+            live_trigger_sent_at_ms: None,
+        };
     for google_conversation_id in ["google-invalidated", "google-identity"] {
         assert_eq!(
             client

@@ -255,13 +255,14 @@ pub use rcs_read::{
 pub use rcs_receive::{
     PageRcsProjection, RcsContextExpectation, RcsConversationMetadata, RcsConversationTransport,
     RcsCreateAndClaimOutcome, RcsCreateAndClaimRequest, RcsCreateFirstPage,
-    RcsCreateObservationInput, RcsCutover, RcsCutoverAlerts, RcsGroupSender, RcsIdentityOutcome, RcsIncomingAttachment,
-    RcsLinkOwnershipClaim, RcsLinkOwnershipClaimOutcome, RcsMessageStatusProjection,
-    RcsObservationProvenance, RcsOwnerUnlinkCutoverCandidate, RcsOwnership, RcsProjectedRecord,
-    RcsProjectedStatus, RcsProviderDetector, RcsProviderRouteReason, RcsProviderRow,
-    RcsProviderRowRoute, RcsProviderRowRouteResult, RcsReceiveAlert, RcsReceiveCode,
-    RcsReceiveContext, RcsReceiveOutcome, RcsReceiveOwner, RcsReceiveState, RcsRecoveryOutcome,
-    RcsRecoveryState, RcsResumeHint, RcsStatusApplication, RcsUnlinkCutoverGenerations,
+    RcsCreateObservationInput, RcsCutover, RcsCutoverAlerts, RcsGroupSender, RcsIdentityOutcome,
+    RcsIncomingAttachment, RcsLinkOwnershipClaim, RcsLinkOwnershipClaimOutcome,
+    RcsMessageStatusProjection, RcsObservationProvenance, RcsOwnerUnlinkCutoverCandidate,
+    RcsOwnership, RcsProjectedRecord, RcsProjectedStatus, RcsProviderDetector,
+    RcsProviderRouteReason, RcsProviderRow, RcsProviderRowRoute, RcsProviderRowRouteResult,
+    RcsReceiveAlert, RcsReceiveCode, RcsReceiveContext, RcsReceiveOutcome, RcsReceiveOwner,
+    RcsReceiveState, RcsRecoveryOutcome, RcsRecoveryState, RcsResumeHint, RcsStatusApplication,
+    RcsUnlinkCutoverGenerations,
 };
 pub use rcs_send::{CarrierOnlyProof, RcsPermit};
 pub use rcs_target::{

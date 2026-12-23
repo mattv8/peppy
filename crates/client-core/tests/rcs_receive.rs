@@ -3330,7 +3330,9 @@ fn metadata_value(config: &ClientConfig, key: &str) -> Option<String> {
 
 fn table_count(config: &ClientConfig, table: &str) -> i64 {
     sqlcipher(&config.database_path)
-        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
         .unwrap()
 }
 
@@ -3339,7 +3341,10 @@ fn create_and_claim_stores_the_live_and_history_records_and_reports_the_enqueue(
     let (_directory, client, config) = creation_gateway("rcs-create-created");
     let now = wall_clock_ms();
     let page = RcsCreateFirstPage {
-        records: vec![creation_input(historical_record("page-message", now - 2_000))],
+        records: vec![creation_input(historical_record(
+            "page-message",
+            now - 2_000,
+        ))],
         has_more: false,
         next_cursor: None,
         newest_ms: Some(now - 2_000),
@@ -3632,7 +3637,10 @@ fn create_refuses_a_google_thread_with_an_invalidated_mapping() {
     let outcome = client
         .create_and_claim_rcs_conversation(
             creation_request(
-                Some(historical_record("invalidated-live", wall_clock_ms() - 1_000)),
+                Some(historical_record(
+                    "invalidated-live",
+                    wall_clock_ms() - 1_000,
+                )),
                 None,
             ),
             CREATION_NOW_MS,

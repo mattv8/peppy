@@ -286,12 +286,11 @@ pub enum RcsGroupSender {
     SelfSent,
 }
 
-/// Merges the first page and the live record into one oldest-first batch, so a reply's parent is
-/// ingested before the reply. A message present in both keeps its `Live` provenance and takes the
-/// reply target and status from whichever source has them, preferring the live record.
+/// Merges the first page and live record, ordering in-batch parents before their replies.
 fn ordered_create_inputs(
     page_inputs: Vec<RcsCreateObservationInput>,
     live_input: Option<RcsCreateObservationInput>,
+    now_ms: i64,
 ) -> Vec<(RcsCreateObservationInput, RcsObservationProvenance)> {
     let mut by_id: BTreeMap<String, (RcsCreateObservationInput, RcsObservationProvenance)> =
         BTreeMap::new();
@@ -306,23 +305,97 @@ fn ordered_create_inputs(
             live.reply_to_google_message_id = live
                 .reply_to_google_message_id
                 .or(existing.reply_to_google_message_id);
-            live.status = live.status.or(existing.status);
+            live.status = match (live.status, existing.status) {
+                (Some(live), Some(existing)) => {
+                    let rank = |status| {
+                        status_rank(match status {
+                            RcsProjectedStatus::Sending => RcsMessageStatus::Sending,
+                            RcsProjectedStatus::Sent => RcsMessageStatus::Sent,
+                            RcsProjectedStatus::Failed => RcsMessageStatus::Failed,
+                            RcsProjectedStatus::Delivered => RcsMessageStatus::Delivered,
+                            RcsProjectedStatus::Read => RcsMessageStatus::Read,
+                        })
+                    };
+                    Some(if rank(live.status) >= rank(existing.status) {
+                        live
+                    } else {
+                        existing
+                    })
+                }
+                (live, existing) => live.or(existing),
+            };
         }
-        by_id.insert(google_message_id, (live, RcsObservationProvenance::Live));
-    }
-    let mut inputs: Vec<_> = by_id.into_values().collect();
-    let provenance_rank = |provenance: RcsObservationProvenance| {
-        u8::from(provenance == RcsObservationProvenance::Live)
-    };
-    inputs.sort_by(|(a, a_provenance), (b, b_provenance)| {
-        a.record
+        let provenance = if live
+            .record
             .sent_at_ms
-            .unwrap_or(i64::MAX)
-            .cmp(&b.record.sent_at_ms.unwrap_or(i64::MAX))
-            .then_with(|| provenance_rank(*a_provenance).cmp(&provenance_rank(*b_provenance)))
-            .then_with(|| a.record.google_message_id.cmp(&b.record.google_message_id))
-    });
-    inputs
+            .is_none_or(|ms| ms < now_ms.saturating_sub(RCS_CLAIM_BACKFILL_WINDOW_MS))
+        {
+            RcsObservationProvenance::Historical
+        } else {
+            RcsObservationProvenance::Live
+        };
+        by_id.insert(google_message_id, (live, provenance));
+    }
+    let mut inputs: Vec<_> = by_id.into_values().map(Some).collect();
+    let indices: BTreeMap<_, _> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.as_ref().unwrap().0.record.google_message_id.clone(), i))
+        .collect();
+    let keys: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let (input, provenance) = item.as_ref().unwrap();
+            (
+                input.record.sent_at_ms.unwrap_or(i64::MAX),
+                u8::from(*provenance == RcsObservationProvenance::Live),
+                input.record.google_message_id.clone(),
+                i,
+            )
+        })
+        .collect();
+    let mut children = vec![Vec::new(); inputs.len()];
+    let mut indegree = vec![0; inputs.len()];
+    for (i, item) in inputs.iter().enumerate() {
+        if let Some(parent) = item
+            .as_ref()
+            .unwrap()
+            .0
+            .reply_to_google_message_id
+            .as_ref()
+            .and_then(|id| indices.get(id))
+        {
+            children[*parent].push(i);
+            indegree[i] += 1;
+        }
+    }
+    let mut remaining: std::collections::BTreeSet<_> = keys.iter().cloned().collect();
+    let mut ready = std::collections::BinaryHeap::new();
+    for (i, key) in keys.iter().enumerate() {
+        if indegree[i] == 0 {
+            ready.push(std::cmp::Reverse(key.clone()));
+        }
+    }
+    let mut ordered = Vec::with_capacity(inputs.len());
+    while !remaining.is_empty() {
+        let key = ready
+            .pop()
+            .map(|std::cmp::Reverse(key)| key)
+            .unwrap_or_else(|| remaining.first().unwrap().clone());
+        if !remaining.remove(&key) {
+            continue;
+        }
+        let i = key.3;
+        ordered.push(inputs[i].take().unwrap());
+        for &child in &children[i] {
+            indegree[child] -= 1;
+            if indegree[child] == 0 && inputs[child].is_some() {
+                ready.push(std::cmp::Reverse(keys[child].clone()));
+            }
+        }
+    }
+    ordered
 }
 
 /// The acquisition source of an RCS observation. Callers must select this explicitly.
@@ -1439,7 +1512,7 @@ impl Client {
         publish_metadata(&tx, &ctx, conversation_id, None, false)?;
 
         let mut media_receive_needed = false;
-        let inputs = ordered_create_inputs(page_inputs, live_input);
+        let inputs = ordered_create_inputs(page_inputs, live_input, now_ms);
         for (input, provenance) in inputs {
             let RcsCreateObservationInput {
                 record,

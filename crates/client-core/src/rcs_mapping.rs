@@ -653,10 +653,8 @@ impl ReadOnlyAliasIndex {
             let is_polluted = match polluted.get(&holder) {
                 Some(value) => *value,
                 None => {
-                    let value = crate::rcs_group::is_polluted_group_holder(
-                        conn,
-                        crate::parse(&holder)?,
-                    )?;
+                    let value =
+                        crate::rcs_group::is_polluted_group_holder(conn, crate::parse(&holder)?)?;
                     polluted.insert(holder.clone(), value);
                     value
                 }
@@ -694,17 +692,13 @@ impl ReadOnlyAliasIndex {
         {
             return true;
         }
-        let own_region: Option<String> = number
-            .country()
-            .id()
-            .map(|id| id.as_ref().to_owned());
+        let own_region: Option<String> = number.country().id().map(|id| id.as_ref().to_owned());
         let regions: Vec<&str> = std::iter::once(self.vault_region.as_str())
             .chain(own_region.as_deref())
             .collect();
         self.non_plus_addresses.iter().any(|address| {
             regions.iter().any(|region| {
-                crate::conversation_match::canonical_address(address, Some(region))
-                    == e164_identity
+                crate::conversation_match::canonical_address(address, Some(region)) == e164_identity
             })
         })
     }
@@ -747,7 +741,11 @@ struct BootstrapBatch {
 }
 
 impl BootstrapBatch {
-    fn national_alias_matches(&self, conn: &Connection, e164_identity: &str) -> Result<bool, Error> {
+    fn national_alias_matches(
+        &self,
+        conn: &Connection,
+        e164_identity: &str,
+    ) -> Result<bool, Error> {
         let mut slot = self.alias_index.borrow_mut();
         if slot.is_none() {
             *slot = Some(ReadOnlyAliasIndex::load(conn)?);
@@ -784,22 +782,24 @@ fn resolve_bootstrap_candidate(
     {
         return Ok(RcsBootstrapResolution::AlreadyMappedElsewhere);
     }
+    if let (true, Some(floor_ms)) = (batch.ready, batch.floor_ms) {
+        let activity_ms = candidate
+            .last_message_ms
+            .into_iter()
+            .chain(candidate.live_trigger_sent_at_ms)
+            .max()
+            .unwrap_or(0);
+        if activity_ms <= floor_ms {
+            return Ok(RcsBootstrapResolution::Dormant);
+        }
+    }
     if batch.national_alias_matches(conn, &identity)? {
         return Ok(RcsBootstrapResolution::Unanchored);
     }
-    let (true, Some(floor_ms)) = (batch.ready, batch.floor_ms) else {
-        return Ok(RcsBootstrapResolution::Deferred);
-    };
-    let activity_ms = candidate
-        .last_message_ms
-        .into_iter()
-        .chain(candidate.live_trigger_sent_at_ms)
-        .max()
-        .unwrap_or(0);
-    Ok(if activity_ms > floor_ms {
+    Ok(if batch.ready && batch.floor_ms.is_some() {
         RcsBootstrapResolution::Create
     } else {
-        RcsBootstrapResolution::Dormant
+        RcsBootstrapResolution::Deferred
     })
 }
 

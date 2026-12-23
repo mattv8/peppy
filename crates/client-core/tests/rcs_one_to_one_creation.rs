@@ -144,6 +144,14 @@ impl Fixture {
         live: Option<RcsProjectedRecord>,
         page: Option<RcsCreateFirstPage>,
     ) -> RcsCreateAndClaimOutcome {
+        self.create_inputs(live.map(input), page)
+    }
+
+    fn create_inputs(
+        &self,
+        live: Option<RcsCreateObservationInput>,
+        page: Option<RcsCreateFirstPage>,
+    ) -> RcsCreateAndClaimOutcome {
         self.client
             .create_and_claim_rcs_conversation(
                 RcsCreateAndClaimRequest {
@@ -156,7 +164,7 @@ impl Fixture {
                     expected_link_generation: 4,
                     expected_session_generation: 7,
                     expected_context_revision: 1,
-                    live_record: live.map(input),
+                    live_record: live,
                     first_page: page,
                 },
                 self.now,
@@ -275,6 +283,81 @@ fn created(outcome: RcsCreateAndClaimOutcome) -> ConversationId {
         } => conversation_id,
         other => panic!("expected Created, got {other:?}"),
     }
+}
+
+#[test]
+fn old_live_record_is_imported_and_seen() {
+    let fixture = Fixture::new(now_ms() - 4 * DAY);
+    let conversation =
+        created(fixture.create(Some(record("old-live", fixture.now - WINDOW - 1)), None));
+    let messages = fixture.client.messages(conversation).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].payload.imported && messages[0].seen);
+    assert_eq!(
+        fixture.client.conversation_page(0, 10).unwrap().items[0].unread_count,
+        0
+    );
+}
+
+#[test]
+fn same_timestamp_reply_waits_for_live_duplicate_parent() {
+    let fixture = Fixture::new(now_ms() - DAY);
+    let at = fixture.now - 1_000;
+    let parent = record("z-parent", at);
+    let mut first_page = page(vec![record("a-reply", at), parent.clone()], false);
+    first_page.records[0].reply_to_google_message_id = Some("z-parent".into());
+    let conversation = created(fixture.create(Some(parent), Some(first_page)));
+    let messages = fixture.client.messages(conversation).unwrap();
+    let parent = messages
+        .iter()
+        .find(|m| m.payload.body == "z-parent")
+        .unwrap();
+    let reply = messages
+        .iter()
+        .find(|m| m.payload.body == "a-reply")
+        .unwrap();
+    assert_eq!(
+        reply.payload.reply_to,
+        Some(parent.payload.record.message_id)
+    );
+}
+
+#[test]
+fn same_timestamp_reply_cycle_commits_both_messages() {
+    let fixture = Fixture::new(now_ms() - DAY);
+    let at = fixture.now - 1_000;
+    let mut first_page = page(vec![record("a", at), record("b", at)], false);
+    first_page.records[0].reply_to_google_message_id = Some("b".into());
+    first_page.records[1].reply_to_google_message_id = Some("a".into());
+    let conversation = created(fixture.create(None, Some(first_page)));
+    assert_eq!(fixture.client.messages(conversation).unwrap().len(), 2);
+}
+
+#[test]
+fn duplicate_live_status_does_not_downgrade_page_status() {
+    let fixture = Fixture::new(now_ms() - DAY);
+    let mut outgoing = record("outgoing", fixture.now - 1_000);
+    outgoing.direction = Direction::Outgoing;
+    let status = |status| RcsStatusApplication {
+        google_message_id: "outgoing".into(),
+        google_conversation_id: GOOGLE.into(),
+        tmp_id: None,
+        status,
+    };
+    let mut live = input(outgoing.clone());
+    live.status = Some(status(RcsProjectedStatus::Sent));
+    let mut first_page = page(vec![outgoing], false);
+    first_page.records[0].status = Some(status(RcsProjectedStatus::Read));
+    let conversation = created(fixture.create_inputs(Some(live), Some(first_page)));
+    let message = &fixture.client.messages(conversation).unwrap()[0];
+    let rank: i64 = sql(&fixture.config)
+        .query_row(
+            "SELECT status_rank FROM rcs_message_status WHERE message_id=?",
+            [message.payload.record.message_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rank, 5);
 }
 
 #[test]
