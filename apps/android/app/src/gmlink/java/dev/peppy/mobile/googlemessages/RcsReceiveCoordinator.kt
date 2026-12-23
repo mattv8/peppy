@@ -44,8 +44,8 @@ internal class RcsReceiveCoordinator(
     private val requestUpload: () -> Unit = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_RECEIVE) },
     private val requestReactionUpload: () -> Unit = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_REACTION_RECEIVE) },
     private val requestMediaReceive: () -> Unit = GoogleMessagesLinkService::requestRcsMediaReceive,
-    /** Hands an unmapped live record to the targeted bootstrap with its sent time. Null keeps the plain [bootstrapRequest] path. */
-    private val bootstrapLiveRecord: ((String, Long?, String) -> Unit)? = null,
+    /** Hands an unmapped live record to targeted bootstrap, falling back to the ordinary request. */
+    private val bootstrapLiveRecord: (String, Long?, String) -> Unit = { googleId, _, _ -> bootstrapRequest(googleId) },
 ) : RcsReceiveSink {
     private val locks = ConcurrentHashMap<String, Any>()
     private val sweepLock = Any()
@@ -69,25 +69,39 @@ internal class RcsReceiveCoordinator(
         if (context == null) {
             if (event is LiveEvent.Record) {
                 val sentAtMs = runCatching { JSONObject(event.record).optLong("sent_at_ms").takeIf { it > 0L } }.getOrNull()
-                when {
-                    bootstrapLiveRecord != null -> bootstrapLiveRecord.invoke(googleId, sentAtMs, event.record)
-                    bootstrapRequest === DEFAULT_BOOTSTRAP_REQUEST -> GoogleMessagesLinkService.requestTargetedRcsBootstrapWithRecord(googleId, sentAtMs, event.record)
-                    else -> bootstrapRequest(googleId)
-                }
+                bootstrapLiveRecord(googleId, sentAtMs, event.record)
             }
             return
         }
+        ingestMappedEvent(context, event)
+    }
+
+    internal fun ingestOwnedLiveRecordJson(recordJson: String): Boolean {
+        if (!enabled()) return false
+        // Pending triggers store the record itself, while live callbacks contain an envelope.
+        val envelope = runCatching {
+            JSONObject().put("code", "ok").put("record", JSONObject(recordJson)).toString()
+        }.getOrNull() ?: return false
+        val event = (parseLiveEvent(recordJson) ?: parseLiveEvent(envelope)) as? LiveEvent.Record ?: return false
+        val context = runCatching { core.context(event.googleConversationId) }.getOrNull() ?: return false
+        return ingestMappedEvent(context, event)
+    }
+
+    private fun ingestMappedEvent(context: NativeRcsReceiveContext, event: LiveEvent): Boolean {
+        val googleId = event.googleConversationId
         // Unknown group senders get one snapshot re-read per record before the record is ingested unattributed.
         if (event is LiveEvent.Record && unknownGroupSender(event.record)) reconcileGroups()
         var invalidated = false
         var outboxEnqueued = false
         var reactionsIngested = false
         var mediaReceiveNeeded = false
+        var consumed = false
         synchronized(lock(context.conversationId)) {
-            if (!enabled()) return
+            if (!enabled()) return false
             when (event) {
                 is LiveEvent.Record -> runCatching {
                     val outcome = core.ingest(context, event.record, NativeRcsObservationProvenance.LIVE)
+                    consumed = outcome.recordOutcome != UNPROVEN_REFUSAL
                     if (outcome.outboxEnqueued) outboxEnqueued = true
                     if (ingestReactions(event.record)) reactionsIngested = true
                     // Wake receive downloads even on Duplicate so late attachments or upgraded media refs download immediately.
@@ -110,6 +124,7 @@ internal class RcsReceiveCoordinator(
         if (invalidated || outboxEnqueued) requestGatewayUpload()
         if (reactionsIngested) requestReactionGatewayUpload()
         if (mediaReceiveNeeded) requestMediaReceiveBestEffort()
+        return consumed
     }
 
     private fun requestGatewayUpload() {

@@ -3227,6 +3227,24 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         assertEquals("record-0", service.peekLiveTrigger("google-0")?.recordJson)
     }
 
+    @Test fun `first bootstrap retains current lease triggers and discards older lease triggers`() {
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            bootstrapExecutor = QueueExecutor(),
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+        )
+        installEngine(StatusHandle(LINKED_STATUS))
+        val service = createService().get()
+        val lease = checkNotNull(LinkRuntime.handleLease(context))
+        service.offerLiveTrigger("current", 1L, "current", lease.generation)
+        service.offerLiveTrigger("old", 1L, "old", lease.generation - 1)
+        val generation = GoogleMessagesLinkService::class.java.getDeclaredField("lifecycleGeneration").apply { isAccessible = true }.getLong(service)
+        GoogleMessagesLinkService::class.java.getDeclaredMethod("currentBootstrap", Long::class.javaPrimitiveType)
+            .apply { isAccessible = true }.invoke(service, generation)
+        assertNotNull(service.peekLiveTrigger("current"))
+        assertNull(service.peekLiveTrigger("old"))
+    }
+
     @Test fun `clearing a consumed live trigger leaves a newer replacement in place`() {
         val service = createService().get()
         service.offerLiveTrigger("google-b", 5L, "old")

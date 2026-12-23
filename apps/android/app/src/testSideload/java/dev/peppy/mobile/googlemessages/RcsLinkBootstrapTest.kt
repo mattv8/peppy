@@ -16,6 +16,7 @@ import uniffi.peppy_mobile_bindings.NativeRcsCreateAndClaimVerdict
 import uniffi.peppy_mobile_bindings.NativeRcsLinkOwnershipClaimOutcome
 import uniffi.peppy_mobile_bindings.NativeRcsMappingVerification
 import uniffi.peppy_mobile_bindings.NativeRcsMappingVerdict
+import uniffi.peppy_mobile_bindings.NativeRcsReactionEntry
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -49,6 +50,17 @@ class RcsLinkBootstrapTest {
         assertEquals(1, reasons { ++calls == 1 }.size)
         calls = 0
         assertEquals(1, reasons { ++calls <= 2 }.size)
+    }
+
+    @Test fun `stopping mid loop still publishes and uploads a committed creation`() {
+        val fixture = Fixture(
+            listOf(candidate("google-a", "+15550000001"), candidate("google-b", "+15550000002")),
+            resolution = { NativeRcsBootstrapResolution.Create },
+        )
+        var checks = 0
+        assertEquals(RcsBootstrapResult.STOPPED, fixture.bootstrap { ++checks <= 2 }.run())
+        assertEquals(listOf("publish", "upload"), fixture.wakes)
+        assertEquals(listOf(listOf("conv-new")), fixture.published)
     }
 
     @Test fun `ready run resolves observes verifies claims publishes and sweeps in order`() {
@@ -564,6 +576,22 @@ class RcsLinkBootstrapTest {
         assertEquals(listOf("google-5", "google-6", "google-0", "google-1", "google-2", "google-3", "google-4"), fixture.resolved)
     }
 
+    @Test fun `targeted retry does not change untargeted continuation`() {
+        val ids = (0 until 7).map { "google-$it" }
+        val fixture = Fixture(
+            ids.mapIndexed { index, id -> candidate(id, "+1555000%04d".format(index)) },
+            resolution = { NativeRcsBootstrapResolution.Create },
+        ).apply {
+            createVerdict = { createdVerdict(status = NativeRcsCreateAndClaimStatus.NOT_READY, conversationId = null) }
+        }
+        val bootstrap = fixture.bootstrap()
+        bootstrap.run()
+        bootstrap.run("google-0")
+        fixture.gapCalls.clear()
+        bootstrap.run()
+        assertEquals(ids.drop(5) + ids.take(3), fixture.gapCalls)
+    }
+
     @Test fun `live trigger reaches resolution and create, then clears once created`() {
         val record = """{"google_message_id":"live-1"}"""
         val fixture = Fixture(
@@ -607,7 +635,7 @@ class RcsLinkBootstrapTest {
 
     @Test fun `permanently refused create cools down on an untargeted run`() {
         val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
-            createVerdict = { createdVerdict(status = NativeRcsCreateAndClaimStatus.REFUSED, conversationId = null, refusalCode = "bad_identity") }
+            createVerdict = { createdVerdict(status = NativeRcsCreateAndClaimStatus.REFUSED, conversationId = null, refusalCode = "mapping_conflict") }
         }
         val bootstrap = fixture.bootstrap()
 
@@ -629,6 +657,113 @@ class RcsLinkBootstrapTest {
         fixture.resolved.clear()
         assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
         assertEquals(listOf("google-a"), fixture.resolved)
+    }
+
+    @Test fun `ineligible and ambiguous refusals retain live trigger and remain retryable`() {
+        for (code in listOf("ineligible_conversation", "google_conversation_ambiguous")) {
+            val fixture = Fixture(listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+                triggers["google-a"] = LiveTriggerRecord(777L, """{"google_message_id":"live-1"}""")
+                createVerdict = { createdVerdict(status = NativeRcsCreateAndClaimStatus.REFUSED, conversationId = null, refusalCode = code) }
+            }
+            val bootstrap = fixture.bootstrap()
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            assertTrue(fixture.triggers.containsKey("google-a"))
+            fixture.resolved.clear()
+            assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+            assertEquals(listOf("google-a"), fixture.resolved)
+        }
+    }
+
+    @Test fun `empty pages are probed and earlier signals are preserved`() {
+        val fixture = Fixture(listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+            gapPageByCursor = { _, cursor ->
+                if (cursor.isEmpty()) """{"code":"ok","records":[],"signals":[{"google_conversation_id":"google-a","sent_at_ms":123}],"has_more":true,"next_cursor":"next"}"""
+                else RECORD_PAGE
+            }
+        }
+        assertEquals(RcsBootstrapResult.COMPLETE, fixture.bootstrap().run())
+        assertEquals(listOf("", "next"), fixture.gapCursors)
+        val page = JSONObject(JSONObject(fixture.createRequests.single()).getString("firstPageJson"))
+        assertEquals(123L, page.getJSONArray("signals").getJSONObject(0).getLong("sent_at_ms"))
+        assertEquals(listOf("google-a"), fixture.swept)
+    }
+
+    @Test fun `probe cap does not cool down active empty pages`() {
+        val fixture = Fixture(listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+            gapPageByCursor = { _, cursor ->
+                JSONObject().put("code", "ok").put("records", JSONArray()).put("has_more", true)
+                    .put("newest_ms", nowMs).put("next_cursor", cursor + "x").toString()
+            }
+        }
+        val bootstrap = fixture.bootstrap()
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        assertEquals(3, fixture.gapCalls.size)
+        fixture.gapCalls.clear()
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        assertEquals(3, fixture.gapCalls.size)
+    }
+
+    @Test fun `owned target and newer mid-create trigger are delivered and cleared`() {
+        val owned = Fixture(listOf(candidate("google-a", "+15550000001")), owned = setOf("google-a")).apply {
+            triggers["google-a"] = LiveTriggerRecord(1L, "owned")
+        }
+        assertEquals(RcsBootstrapResult.COMPLETE, owned.bootstrap().run("google-a"))
+        assertEquals(listOf("owned"), owned.delivered)
+        assertTrue(owned.triggers.isEmpty())
+
+        val fixture = Fixture(listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+            triggers["google-a"] = LiveTriggerRecord(1L, "old")
+            createVerdict = {
+                triggers["google-a"] = LiveTriggerRecord(2L, "new")
+                createdVerdict()
+            }
+        }
+        assertEquals(RcsBootstrapResult.COMPLETE, fixture.bootstrap().run())
+        assertEquals(listOf("new"), fixture.delivered)
+        assertTrue(fixture.triggers.isEmpty())
+    }
+
+    @Test fun `resolved claim delivers original and newer pending live records`() {
+        val fixture = Fixture(listOf(candidate("google-a", "+15550000001"))).apply {
+            triggers["google-a"] = LiveTriggerRecord(1L, "old")
+            verifyOutcome = {
+                triggers["google-a"] = LiveTriggerRecord(2L, "new")
+                NativeRcsMappingVerdict(NativeRcsMappingVerification.MAPPED, null)
+            }
+        }
+        assertEquals(RcsBootstrapResult.COMPLETE, fixture.bootstrap().run())
+        assertEquals(listOf("old", "new"), fixture.delivered)
+        assertTrue(fixture.triggers.isEmpty())
+    }
+
+    @Test fun `owned delivery failure retains pending trigger`() {
+        val fixture = Fixture(listOf(candidate("google-a", "+15550000001")), owned = setOf("google-a")).apply {
+            triggers["google-a"] = LiveTriggerRecord(1L, "pending")
+            deliveryAccepted = false
+        }
+        assertEquals(RcsBootstrapResult.COMPLETE, fixture.bootstrap().run("google-a"))
+        assertEquals("pending", fixture.triggers["google-a"]?.recordJson)
+    }
+
+    @Test fun `live reaction set overrides page set without duplicate ingest`() {
+        val reaction = JSONObject().put("emoji", "👍").put("is_self", true)
+            .put("addresses", JSONArray()).put("unresolved_actors", 0)
+        for ((pageReactions, liveReactions, expected) in listOf(
+            Triple(JSONArray(), JSONArray().put(reaction), 1),
+            Triple(JSONArray().put(reaction), JSONArray(), 0),
+            Triple(JSONArray().put(reaction), null, 1),
+        )) {
+            val record = JSONObject().put("google_conversation_id", "google-a").put("google_message_id", "m")
+            val fixture = Fixture(listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+                gapPage = { JSONObject().put("code", "ok").put("records", JSONArray().put(JSONObject(record.toString()).put("reactions", pageReactions))).toString() }
+                triggers["google-a"] = LiveTriggerRecord(1L, JSONObject(record.toString()).apply {
+                    if (liveReactions != null) put("reactions", liveReactions)
+                }.toString())
+            }
+            fixture.bootstrap().run()
+            assertEquals(1, fixture.reactionSets.size)
+            assertEquals(expected, fixture.reactionSets.single().size)
+        }
     }
 
     private fun runWithDiagnostics(bootstrap: RcsLinkBootstrap): Pair<RcsBootstrapResult, List<String>> {
@@ -662,12 +797,17 @@ class RcsLinkBootstrapTest {
         }
         var recovery: (String) -> RcsRecoveryResult = { RcsRecoveryResult.COMPLETE }
         val gapCalls = mutableListOf<String>()
+        val gapCursors = mutableListOf<String>()
         var gapPage: (String) -> String = { RECORD_PAGE }
+        var gapPageByCursor: ((String, String) -> String)? = null
         var createVerdict: (String) -> NativeRcsCreateAndClaimVerdict = { createdVerdict() }
         val createRequests = mutableListOf<String>()
         val candidateInputs = mutableListOf<BootstrapCandidateInput>()
         val triggers = mutableMapOf<String, LiveTriggerRecord>()
         val wakes = mutableListOf<String>()
+        val delivered = mutableListOf<String>()
+        var deliveryAccepted = true
+        val reactionSets = mutableListOf<List<NativeRcsReactionEntry>>()
 
         fun bootstrap(current: () -> Boolean = { true }) = RcsLinkBootstrap(
             core = object : RcsBootstrapCorePort {
@@ -712,6 +852,10 @@ class RcsLinkBootstrapTest {
                     claims += json
                     return claimOutcome
                 }
+                override fun ingestReactions(googleConversationId: String, googleMessageId: String, reactions: List<NativeRcsReactionEntry>, observedAtMs: Long): Boolean {
+                    reactionSets += reactions
+                    return true
+                }
             },
             link = object : RcsBootstrapLinkPort {
                 override fun candidateSnapshot(): String {
@@ -727,7 +871,8 @@ class RcsLinkBootstrapTest {
                 override fun fetchGap(googleId: String, cursor: String): String {
                     events += "gap:$googleId"
                     gapCalls += googleId
-                    return gapPage(googleId)
+                    gapCursors += cursor
+                    return gapPageByCursor?.invoke(googleId, cursor) ?: gapPage(googleId)
                 }
 
                 override fun observe(request: String): String {
@@ -756,6 +901,7 @@ class RcsLinkBootstrapTest {
             requestMediaReceive = { wakes += "media" },
             requestUpload = { wakes += "upload" },
             requestReactionUpload = { wakes += "reaction_upload" },
+            deliverOwnedLiveTrigger = { _, record -> delivered += record; deliveryAccepted },
         )
     }
 }

@@ -39,6 +39,29 @@ private const val MINUTE = 60_000L
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RcsReceiveCoordinatorTest {
+    @Test fun `owned live record is consumed only for mapped conversations`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a")))
+        val requests = mutableListOf<String>()
+        val coordinator = coordinator(core, bootstrapRequest = { requests += it })
+        fun rawRecord(id: String) = JSONObject(liveRecord(id)).getJSONObject("record").toString()
+
+        assertTrue(coordinator.ingestOwnedLiveRecordJson(rawRecord("google-a")))
+        assertFalse(coordinator.ingestOwnedLiveRecordJson(rawRecord("google-b")))
+        assertTrue(requests.isEmpty())
+        assertEquals(listOf(NativeRcsObservationProvenance.LIVE), core.provenances)
+    }
+
+    @Test fun `owned live record is retained when proof is withdrawn`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            onIngest = { _, _, _ -> NativeRcsIngestOutcome("rejected:conversation_unproven", null, outboxEnqueued = false) }
+        }
+        val requested = mutableListOf<String>()
+        val record = JSONObject(liveRecord("google-a")).getJSONObject("record").toString()
+        val coordinator = coordinator(core, bootstrapRequest = { requested += it })
+        assertFalse(coordinator.ingestOwnedLiveRecordJson(record))
+        assertEquals(listOf("google-a"), requested)
+    }
+
     @Test fun `complete activity lookup records indexed and unindexed counts`() {
         val core = FakeCore(listOf(conv("core-a", "google-a"), conv("core-b", "google-b")))
         val google = FakeGoogle(emptyMap()).apply { activityJson = activity("google-a" to BASE) }
@@ -1615,6 +1638,18 @@ class RcsReceiveCoordinatorTest {
         assertEquals("message-1", JSONObject(record).getString("google_message_id"))
     }
 
+    @Test fun `unmapped record falls back to wrapped bootstrap request`() {
+        val requested = mutableListOf<String>()
+        val wrapped: (String) -> Unit = { requested.add(it) }
+        RcsReceiveCoordinator(
+            ApplicationProvider.getApplicationContext(),
+            core = FakeCore(emptyList()),
+            bootstrapRequest = wrapped,
+            reconcileGroups = { false },
+        ).receive(liveRecord("google-new"))
+        assertEquals(listOf("google-new"), requested)
+    }
+
     @Test fun `dropped live event keeps the plain bootstrap request`() {
         val legacy = mutableListOf<String>()
         val triggers = mutableListOf<String>()
@@ -1694,7 +1729,7 @@ class RcsReceiveCoordinatorTest {
         requestUpload: () -> Unit = {},
         requestReactionUpload: () -> Unit = {},
         requestMediaReceive: () -> Unit = {},
-        bootstrapLiveRecord: ((String, Long?, String) -> Unit)? = null,
+        bootstrapLiveRecord: (String, Long?, String) -> Unit = { googleId, _, _ -> bootstrapRequest(googleId) },
     ) = RcsReceiveCoordinator(
         ApplicationProvider.getApplicationContext(),
         core,
