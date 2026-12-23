@@ -12013,6 +12013,84 @@ public func FfiConverterTypeNativeRcsContextTuple_lift(_ buf: RustBuffer) throws
 }
 
 
+public struct NativeRcsCreateAndClaimVerdict: Equatable, Hashable {
+    public var status: NativeRcsCreateAndClaimStatus
+    public var conversationId: String?
+    public var ownershipGeneration: UInt64
+    public var proofTimeMs: Int64
+    public var needsMoreRecovery: Bool
+    public var mediaReceiveNeeded: Bool
+    public var outboxEnqueued: Bool
+    public var refusalCode: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(status: NativeRcsCreateAndClaimStatus, conversationId: String?, ownershipGeneration: UInt64, proofTimeMs: Int64, needsMoreRecovery: Bool, mediaReceiveNeeded: Bool, outboxEnqueued: Bool, refusalCode: String?) {
+        self.status = status
+        self.conversationId = conversationId
+        self.ownershipGeneration = ownershipGeneration
+        self.proofTimeMs = proofTimeMs
+        self.needsMoreRecovery = needsMoreRecovery
+        self.mediaReceiveNeeded = mediaReceiveNeeded
+        self.outboxEnqueued = outboxEnqueued
+        self.refusalCode = refusalCode
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeRcsCreateAndClaimVerdict: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRcsCreateAndClaimVerdict: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRcsCreateAndClaimVerdict {
+        return
+            try NativeRcsCreateAndClaimVerdict(
+                status: FfiConverterTypeNativeRcsCreateAndClaimStatus.read(from: &buf), 
+                conversationId: FfiConverterOptionString.read(from: &buf), 
+                ownershipGeneration: FfiConverterUInt64.read(from: &buf), 
+                proofTimeMs: FfiConverterInt64.read(from: &buf), 
+                needsMoreRecovery: FfiConverterBool.read(from: &buf), 
+                mediaReceiveNeeded: FfiConverterBool.read(from: &buf), 
+                outboxEnqueued: FfiConverterBool.read(from: &buf), 
+                refusalCode: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeRcsCreateAndClaimVerdict, into buf: inout [UInt8]) {
+        FfiConverterTypeNativeRcsCreateAndClaimStatus.write(value.status, into: &buf)
+        FfiConverterOptionString.write(value.conversationId, into: &buf)
+        FfiConverterUInt64.write(value.ownershipGeneration, into: &buf)
+        FfiConverterInt64.write(value.proofTimeMs, into: &buf)
+        FfiConverterBool.write(value.needsMoreRecovery, into: &buf)
+        FfiConverterBool.write(value.mediaReceiveNeeded, into: &buf)
+        FfiConverterBool.write(value.outboxEnqueued, into: &buf)
+        FfiConverterOptionString.write(value.refusalCode, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsCreateAndClaimVerdict_lift(_ buf: RustBuffer) throws -> NativeRcsCreateAndClaimVerdict {
+    return try FfiConverterTypeNativeRcsCreateAndClaimVerdict.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeRcsCreateAndClaimVerdict_lower(_ value: NativeRcsCreateAndClaimVerdict) -> RustBuffer {
+    return FfiConverterTypeNativeRcsCreateAndClaimVerdict.lower(value)
+}
+
+
 public struct NativeRcsCutover: Equatable, Hashable {
     public var ownershipGeneration: UInt64
     public var freezeDetectorFloor: Int64
@@ -12260,12 +12338,20 @@ public func FfiConverterTypeNativeRcsEligibilityPublication_lift(_ buf: RustBuff
 public struct NativeRcsIngestOutcome: Equatable, Hashable {
     public var recordOutcome: String
     public var statusOutcome: String?
+    /**
+     * True when this call added rows to the outbox, so the host should wake an upload pass.
+     */
+    public var outboxEnqueued: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(recordOutcome: String, statusOutcome: String?) {
+    public init(recordOutcome: String, statusOutcome: String?, 
+        /**
+         * True when this call added rows to the outbox, so the host should wake an upload pass.
+         */outboxEnqueued: Bool = false) {
         self.recordOutcome = recordOutcome
         self.statusOutcome = statusOutcome
+        self.outboxEnqueued = outboxEnqueued
     }
 
     
@@ -12285,13 +12371,15 @@ public struct FfiConverterTypeNativeRcsIngestOutcome: FfiConverterRustBuffer {
         return
             try NativeRcsIngestOutcome(
                 recordOutcome: FfiConverterString.read(from: &buf), 
-                statusOutcome: FfiConverterOptionString.read(from: &buf)
+                statusOutcome: FfiConverterOptionString.read(from: &buf), 
+                outboxEnqueued: FfiConverterBool.read(from: &buf)
         )
     }
 
     public static func write(_ value: NativeRcsIngestOutcome, into buf: inout [UInt8]) {
         FfiConverterString.write(value.recordOutcome, into: &buf)
         FfiConverterOptionString.write(value.statusOutcome, into: &buf)
+        FfiConverterBool.write(value.outboxEnqueued, into: &buf)
     }
 }
 
@@ -12481,13 +12569,21 @@ public struct NativeRcsMappingVerdict: Equatable, Hashable {
     public var verification: NativeRcsMappingVerification
     public var refusalCode: String?
     public var commandRetired: Bool
+    /**
+     * The verified local conversation; `None` when the mapping was refused.
+     */
+    public var conversationId: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(verification: NativeRcsMappingVerification, refusalCode: String?, commandRetired: Bool = false) {
+    public init(verification: NativeRcsMappingVerification, refusalCode: String?, commandRetired: Bool = false, 
+        /**
+         * The verified local conversation; `None` when the mapping was refused.
+         */conversationId: String? = nil) {
         self.verification = verification
         self.refusalCode = refusalCode
         self.commandRetired = commandRetired
+        self.conversationId = conversationId
     }
 
     
@@ -12508,7 +12604,8 @@ public struct FfiConverterTypeNativeRcsMappingVerdict: FfiConverterRustBuffer {
             try NativeRcsMappingVerdict(
                 verification: FfiConverterTypeNativeRcsMappingVerification.read(from: &buf), 
                 refusalCode: FfiConverterOptionString.read(from: &buf), 
-                commandRetired: FfiConverterBool.read(from: &buf)
+                commandRetired: FfiConverterBool.read(from: &buf), 
+                conversationId: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -12516,6 +12613,7 @@ public struct FfiConverterTypeNativeRcsMappingVerdict: FfiConverterRustBuffer {
         FfiConverterTypeNativeRcsMappingVerification.write(value.verification, into: &buf)
         FfiConverterOptionString.write(value.refusalCode, into: &buf)
         FfiConverterBool.write(value.commandRetired, into: &buf)
+        FfiConverterOptionString.write(value.conversationId, into: &buf)
     }
 }
 
@@ -18951,6 +19049,18 @@ public enum NativeRcsBootstrapResolution: Equatable, Hashable {
     case invalidIdentity
     case alreadyMappedElsewhere
     case unanchored
+    /**
+     * Eligible for a new 1:1 conversation.
+     */
+    case create
+    /**
+     * Known but too old to create a conversation for.
+     */
+    case dormant
+    /**
+     * Cannot decide yet; the host should retry after the link catches up.
+     */
+    case deferred
 
 
 
@@ -18986,6 +19096,12 @@ public struct FfiConverterTypeNativeRcsBootstrapResolution: FfiConverterRustBuff
         case 6: return .alreadyMappedElsewhere
         
         case 7: return .unanchored
+        
+        case 8: return .create
+        
+        case 9: return .dormant
+        
+        case 10: return .deferred
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -19023,6 +19139,18 @@ public struct FfiConverterTypeNativeRcsBootstrapResolution: FfiConverterRustBuff
         case .unanchored:
             writeInt(&buf, Int32(7))
         
+        
+        case .create:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .dormant:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .deferred:
+            writeInt(&buf, Int32(10))
+        
         }
     }
 }
@@ -19040,6 +19168,93 @@ public func FfiConverterTypeNativeRcsBootstrapResolution_lift(_ buf: RustBuffer)
 #endif
 @Sendable public func FfiConverterTypeNativeRcsBootstrapResolution_lower(_ value: NativeRcsBootstrapResolution) -> RustBuffer {
     return FfiConverterTypeNativeRcsBootstrapResolution.lower(value)
+}
+
+
+
+
+public enum NativeRcsCreateAndClaimStatus: Equatable, Hashable {
+    
+    case created
+    case alreadyResolved
+    case notReady
+    case noRecentMessages
+    case refused
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativeRcsCreateAndClaimStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRcsCreateAndClaimStatus: FfiConverterRustBuffer {
+    typealias SwiftType = NativeRcsCreateAndClaimStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRcsCreateAndClaimStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .created
+        
+        case 2: return .alreadyResolved
+        
+        case 3: return .notReady
+        
+        case 4: return .noRecentMessages
+        
+        case 5: return .refused
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeRcsCreateAndClaimStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .created:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .alreadyResolved:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .notReady:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .noRecentMessages:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .refused:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsCreateAndClaimStatus_lift(_ buf: RustBuffer) throws -> NativeRcsCreateAndClaimStatus {
+    return try FfiConverterTypeNativeRcsCreateAndClaimStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeRcsCreateAndClaimStatus_lower(_ value: NativeRcsCreateAndClaimStatus) -> RustBuffer {
+    return FfiConverterTypeNativeRcsCreateAndClaimStatus.lower(value)
 }
 
 
@@ -23687,6 +23902,20 @@ public func gatewayCommitRcsGroupCreate(client: NativeClient, commandId: String,
 })
 }
 /**
+ * Creates and claims the 1:1 conversation for one Google thread in one transaction. The optional
+ * `liveRecordJson` and `firstPageJson` are Go's `rcsReceiveRecord` and `rcsPageProjection`.
+ */
+public func gatewayCreateAndClaimRcsConversationJson(client: NativeClient, requestJson: String, nowMs: Int64)throws  -> NativeRcsCreateAndClaimVerdict  {
+    return try  FfiConverterTypeNativeRcsCreateAndClaimVerdict_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_gateway_create_and_claim_rcs_conversation_json(
+        FfiConverterTypeNativeClient_lower(client),
+        FfiConverterString.lower(requestJson),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
+/**
  * The create state of a conversation's group.
  */
 public func gatewayGroupCreateState(client: NativeClient, conversationId: String)throws  -> NativeGroupCreateState  {
@@ -23965,6 +24194,20 @@ public func gatewayRecordRcsTransportAck(client: NativeClient, commandId: String
 }
 }
 /**
+ * Resolves a JSON array of candidates with activity hints, in input order. Read-only: it never
+ * writes the store. Candidates carry `lastMessageMs` and `liveTriggerSentAtMs` when known.
+ */
+public func gatewayResolveRcsBootstrapCandidates(client: NativeClient, candidatesJson: String, nowMs: Int64)throws  -> [NativeRcsBootstrapResolution]  {
+    return try  FfiConverterSequenceTypeNativeRcsBootstrapResolution.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_gateway_resolve_rcs_bootstrap_candidates(
+        FfiConverterTypeNativeClient_lower(client),
+        FfiConverterString.lower(candidatesJson),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
+/**
  * Resolves a JSON array of `{participantIdentity, googleConversationId}` candidates in input
  * order. The core rejects more than 40 candidates.
  */
@@ -24240,6 +24483,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_commit_rcs_group_create() != 8439) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_func_gateway_create_and_claim_rcs_conversation_json() != 27244) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_group_create_state() != 41725) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -24316,6 +24562,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_transport_ack() != 45335) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_func_gateway_resolve_rcs_bootstrap_candidates() != 22147) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_resolve_rcs_bootstrap_conversations() != 9816) {

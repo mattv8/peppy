@@ -3,13 +3,14 @@ use crate::{
     with_client,
 };
 use peppy_client_core::{
-    Client, Conversation, ConversationId, Direction, Message, RcsContextExpectation, RcsCutover,
-    RcsGroupSender, RcsIdentityOutcome, RcsIncomingAttachment, RcsLinkOwnershipClaim,
-    RcsLinkOwnershipClaimOutcome, RcsObservationProvenance, RcsOwnerUnlinkCutoverCandidate,
-    RcsProjectedRecord, RcsProjectedStatus, RcsProviderDetector, RcsProviderRouteReason,
-    RcsProviderRow, RcsProviderRowRoute, RcsProviderRowRouteResult, RcsReceiveCode,
-    RcsReceiveContext, RcsReceiveOutcome, RcsReceiveOwner, RcsRecoveryOutcome,
-    RcsStatusApplication, RcsUnlinkCutoverGenerations, Transport,
+    Client, Conversation, ConversationId, Direction, Message, RcsContextExpectation,
+    RcsCreateFirstPage, RcsCreateObservationInput, RcsCutover, RcsGroupSender, RcsIdentityOutcome,
+    RcsIncomingAttachment, RcsLinkOwnershipClaim, RcsLinkOwnershipClaimOutcome,
+    RcsObservationProvenance, RcsOwnerUnlinkCutoverCandidate, RcsProjectedRecord,
+    RcsProjectedStatus, RcsProviderDetector, RcsProviderRouteReason, RcsProviderRow,
+    RcsProviderRowRoute, RcsProviderRowRouteResult, RcsReceiveCode, RcsReceiveContext,
+    RcsReceiveOutcome, RcsReceiveOwner, RcsRecoveryOutcome, RcsStatusApplication,
+    RcsUnlinkCutoverGenerations, Transport,
 };
 use serde::Deserialize;
 
@@ -526,9 +527,16 @@ mod tests {
 
 impl GoReceiveRecord {
     fn into_parts(self) -> Result<GoReceiveParts, MobileBindingsError> {
+        self.into_parts_checked(true)
+    }
+
+    fn into_parts_checked(
+        self,
+        check_body_cap: bool,
+    ) -> Result<GoReceiveParts, MobileBindingsError> {
         bounded_text(&self.google_message_id, GO_ID_CAP)?;
         bounded_text(&self.google_conversation_id, GO_ID_CAP)?;
-        if self.body.len() > GO_BODY_CAP {
+        if check_body_cap && self.body.len() > GO_BODY_CAP {
             return Err(MobileBindingsError::InvalidRequest);
         }
         if let Some(tmp_id) = self.tmp_id.as_deref() {
@@ -616,12 +624,121 @@ impl GoReceiveRecord {
     }
 }
 
+const GO_GAP_PAGE_JSON_CAP: usize = 8 * 1024 * 1024;
+
+/// Exact shape of Go's `rcsPageProjection` (`apps/android/googlemessages/gmlink/receive.go`).
+/// Fields the creation path does not read are kept only for `deny_unknown_fields`.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+struct GoGapPage {
+    code: String,
+    /// Absent stays `None` so an `ok` page missing the key is rejected; `null` reads as empty.
+    #[serde(default, deserialize_with = "present_vec")]
+    records: Option<Vec<GoReceiveRecord>>,
+    #[serde(default)]
+    signals: Option<Vec<serde::de::IgnoredAny>>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+    has_more: Option<bool>,
+    newest_ms: Option<i64>,
+    #[serde(rename = "skipped")]
+    _skipped: Option<i64>,
+    #[serde(default, rename = "refusal")]
+    _refusal: Option<String>,
+    #[serde(default, rename = "rpc_entered")]
+    _rpc_entered: bool,
+}
+
+/// Reads a list that may be `null` as empty. Paired with `#[serde(default)]` so a missing key stays
+/// `None`.
+fn present_vec<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<Vec<T>>::deserialize(deserializer).map(|items| Some(items.unwrap_or_default()))
+}
+
+/// Parses one live record for 1:1 creation. Group records are rejected.
+pub(crate) fn parse_go_receive_record_for_create(
+    json: &str,
+) -> Result<RcsCreateObservationInput, MobileBindingsError> {
+    if json.len() > GO_RECORD_JSON_CAP {
+        return Err(MobileBindingsError::InvalidRequest);
+    }
+    let record: GoReceiveRecord =
+        serde_json::from_str(json).map_err(|_| MobileBindingsError::InvalidRequest)?;
+    create_input(record, true)
+}
+
+/// Parses a first history page for 1:1 creation. A page whose `code` is not `ok` yields `None`.
+pub(crate) fn parse_go_gap_page_for_create(
+    json: &str,
+) -> Result<Option<RcsCreateFirstPage>, MobileBindingsError> {
+    if json.len() > GO_GAP_PAGE_JSON_CAP {
+        return Err(MobileBindingsError::InvalidRequest);
+    }
+    let page: GoGapPage =
+        serde_json::from_str(json).map_err(|_| MobileBindingsError::InvalidRequest)?;
+    if page.code != "ok" {
+        return Ok(None);
+    }
+    let (Some(records), Some(has_more), Some(newest_ms), Some(_)) =
+        (page.records, page.has_more, page.newest_ms, page._skipped)
+    else {
+        return Err(MobileBindingsError::InvalidRequest);
+    };
+    if page
+        .next_cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.len() > GO_CURSOR_CAP)
+    {
+        return Err(MobileBindingsError::InvalidRequest);
+    }
+    // A protocol-switch signal means the page does not describe the whole gap. Recovery must
+    // restart from page one, so the cursor is dropped and `has_more` is forced.
+    let has_signals = page
+        .signals
+        .as_ref()
+        .is_some_and(|signals| !signals.is_empty());
+    let records = records
+        .into_iter()
+        .map(|record| create_input(record, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(RcsCreateFirstPage {
+        records,
+        has_more: has_more || has_signals,
+        next_cursor: (!has_signals).then_some(page.next_cursor).flatten(),
+        newest_ms: (newest_ms > 0).then_some(newest_ms),
+    }))
+}
+
+/// `check_body_cap` is false only for first-page records: an old record above the cap is dropped
+/// by the core floor filter instead of rejecting the whole creation. Live ingest keeps the cap.
+fn create_input(
+    record: GoReceiveRecord,
+    check_body_cap: bool,
+) -> Result<RcsCreateObservationInput, MobileBindingsError> {
+    let parts = record.into_parts_checked(check_body_cap)?;
+    if parts.group_sender.is_some() {
+        return Err(MobileBindingsError::InvalidRequest);
+    }
+    Ok(RcsCreateObservationInput {
+        record: parts.record,
+        reply_to_google_message_id: parts.reply_to_google_message_id,
+        status: parts.status,
+    })
+}
+
 /// Closed record and status outcomes. Recovery progress is recorded only with
 /// `gateway_record_rcs_recovery_progress`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NativeRcsIngestOutcome {
     pub record_outcome: String,
     pub status_outcome: Option<String>,
+    /// True when this call added rows to the outbox, so the host should wake an upload pass.
+    #[uniffi(default = false)]
+    pub outbox_enqueued: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -875,7 +992,7 @@ fn ingest_go_record(
         RcsProjectedRecord,
         Option<RcsGroupSender>,
         Option<String>,
-    ) -> Result<RcsReceiveOutcome, peppy_client_core::Error>,
+    ) -> Result<(RcsReceiveOutcome, bool), peppy_client_core::Error>,
 ) -> Result<NativeRcsIngestOutcome, MobileBindingsError> {
     if go_record_json.len() > GO_RECORD_JSON_CAP {
         return Err(MobileBindingsError::InvalidRequest);
@@ -892,7 +1009,7 @@ fn ingest_go_record(
         status,
     } = go_record.into_parts()?;
     with_client(&owner.client, |client| {
-        let record_outcome = ingest(
+        let (record_outcome, record_enqueued) = ingest(
             client,
             conversation,
             ownership_generation,
@@ -904,16 +1021,25 @@ fn ingest_go_record(
             return Ok(NativeRcsIngestOutcome {
                 record_outcome: receive_outcome(record_outcome),
                 status_outcome: None,
+                outbox_enqueued: false,
             });
         }
-        let status_outcome = status
+        let status_applied = status
             .map(|status| {
-                client.apply_rcs_projected_status(conversation, ownership_generation, status)
+                client.apply_rcs_projected_status_with_progress(
+                    conversation,
+                    ownership_generation,
+                    status,
+                )
             })
             .transpose()?;
+        let status_enqueued = status_applied
+            .as_ref()
+            .is_some_and(|(_, enqueued)| *enqueued);
         Ok(NativeRcsIngestOutcome {
             record_outcome: receive_outcome(record_outcome),
-            status_outcome: status_outcome.map(receive_outcome),
+            status_outcome: status_applied.map(|(outcome, _)| receive_outcome(outcome)),
+            outbox_enqueued: record_enqueued || status_enqueued,
         })
     })
 }
@@ -1055,7 +1181,7 @@ impl NativeClient {
             ownership_generation,
             go_record_json,
             |client, conversation, generation, record, sender, reply| {
-                client.ingest_rcs_receive_observation_replying(
+                client.ingest_rcs_receive_observation_replying_with_progress(
                     conversation,
                     generation,
                     record,
@@ -1080,7 +1206,7 @@ impl NativeClient {
             ownership_generation,
             go_record_json,
             |client, conversation, generation, record, sender, reply| {
-                client.ingest_rcs_receive_observation_replying(
+                client.ingest_rcs_receive_observation_replying_with_progress(
                     conversation,
                     generation,
                     record,

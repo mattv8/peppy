@@ -1331,6 +1331,7 @@ fn mapping_verdict_names_the_core_refusal_for_diagnostics() {
             verification: NativeRcsMappingVerification::GoogleConversationAmbiguous,
             refusal_code: Some("google_conversation_ambiguous".into()),
             command_retired: false,
+            conversation_id: None,
         }
     );
 }
@@ -1369,6 +1370,7 @@ fn mapping_verdict_carries_no_refusal_for_a_mapped_conversation() {
             verification: NativeRcsMappingVerification::Mapped,
             refusal_code: None,
             command_retired: false,
+            conversation_id: Some(fixture.conversation_id.clone()),
         }
     );
 }
@@ -1400,6 +1402,7 @@ fn send_mapping_verdict_maps_the_commands_own_conversation() {
             verification: NativeRcsMappingVerification::Mapped,
             refusal_code: None,
             command_retired: false,
+            conversation_id: Some(fixture.conversation_id.clone()),
         }
     );
     let mapped = with_client(&fixture.gateway.client, |core| {
@@ -2059,6 +2062,93 @@ fn bootstrap_batch_json_rejects_unknown_fields_oversize_and_too_many_candidates(
     .to_string();
     assert!(matches!(
         gateway_resolve_rcs_bootstrap_conversations(fixture.gateway.clone(), too_many),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
+}
+
+#[test]
+fn bootstrap_candidates_with_activity_resolve_in_input_order() {
+    let fixture = fixture();
+    let candidates = json!([
+        {"participantIdentity": "   ", "googleConversationId": "conversation-local", "lastMessageMs": 1_000},
+        {"participantIdentity": "+12025550123", "googleConversationId": "conversation-local", "liveTriggerSentAtMs": 1_000},
+    ])
+    .to_string();
+    let resolutions =
+        gateway_resolve_rcs_bootstrap_candidates(fixture.gateway.clone(), candidates, 1_000)
+            .unwrap();
+    assert_eq!(resolutions.len(), 2);
+    assert_eq!(
+        resolutions[0],
+        NativeRcsBootstrapResolution::InvalidIdentity
+    );
+}
+
+#[test]
+fn bootstrap_candidates_with_activity_reject_unknown_fields_and_oversize() {
+    let fixture = fixture();
+    let unknown = json!([
+        {"participantIdentity": "peer-local", "googleConversationId": "conversation-local", "extra": true},
+    ])
+    .to_string();
+    assert!(matches!(
+        gateway_resolve_rcs_bootstrap_candidates(fixture.gateway.clone(), unknown, 1_000),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
+    let oversize = json!(
+        (0..40)
+            .map(|_| json!({"participantIdentity": "a".repeat(2_000), "googleConversationId": "conversation-local"}))
+            .collect::<Vec<_>>()
+    )
+    .to_string();
+    assert!(matches!(
+        gateway_resolve_rcs_bootstrap_candidates(fixture.gateway.clone(), oversize, 1_000),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
+}
+
+#[test]
+fn create_and_claim_request_rejects_unknown_fields_and_group_records() {
+    let fixture = fixture();
+    let base = json!({
+        "observationJson": serde_json::to_string(&fixture.observation).unwrap(),
+        "expectedLifecycleGeneration": 1,
+        "expectedLinkGeneration": 1,
+        "expectedSessionGeneration": 1,
+        "expectedContextRevision": 1,
+    });
+    let mut unknown = base.clone();
+    unknown["extra"] = json!(true);
+    assert!(matches!(
+        gateway_create_and_claim_rcs_conversation_json(
+            fixture.gateway.clone(),
+            unknown.to_string(),
+            1_000
+        ),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
+
+    let mut group = base;
+    group["liveRecordJson"] = json!(
+        json!({
+            "google_message_id": "message-1",
+            "google_conversation_id": "conversation-1",
+            "direction": "incoming",
+            "body": "synthetic body",
+            "sent_at_ms": 1_000,
+            "status": "",
+            "tmp_id": null,
+            "rcs_reported": true,
+            "sender_address": "+12025550123",
+        })
+        .to_string()
+    );
+    assert!(matches!(
+        gateway_create_and_claim_rcs_conversation_json(
+            fixture.gateway.clone(),
+            group.to_string(),
+            1_000
+        ),
         Err(MobileBindingsError::InvalidRequest)
     ));
 }

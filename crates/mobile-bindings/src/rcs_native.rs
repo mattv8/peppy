@@ -1,8 +1,10 @@
+use crate::rcs_receive::{parse_go_gap_page_for_create, parse_go_receive_record_for_create};
 use crate::{MobileBindingsError, NativeClient, NativePermitState, with_client};
 use peppy_client_core::{
     GroupCreateBegin, GroupCreateOutcome, GroupCreateState, NativeRcsCommitProjection,
     NativeRcsPreparation, NativeRcsPreparationTarget, NativeRcsTargetClass,
-    RCS_CANONICALIZER_REVISION, RcsBootstrapResolution, RcsMappingClass, RcsMappingObservation,
+    RCS_CANONICALIZER_REVISION, RcsBootstrapCandidate, RcsBootstrapResolution,
+    RcsCreateAndClaimOutcome, RcsCreateAndClaimRequest, RcsMappingClass, RcsMappingObservation,
     RcsMappingOutcome, RcsMappingRefusal, RcsTargetDecision, SendRefusalReason,
 };
 use serde::{Deserialize, Serialize};
@@ -42,6 +44,12 @@ pub enum NativeRcsBootstrapResolution {
     InvalidIdentity,
     AlreadyMappedElsewhere,
     Unanchored,
+    /// Eligible for a new 1:1 conversation.
+    Create,
+    /// Known but too old to create a conversation for.
+    Dormant,
+    /// Cannot decide yet; the host should retry after the link catches up.
+    Deferred,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -628,6 +636,9 @@ pub struct NativeRcsMappingVerdict {
     pub refusal_code: Option<String>,
     #[uniffi(default = false)]
     pub command_retired: bool,
+    /// The verified local conversation; `None` when the mapping was refused.
+    #[uniffi(default = None)]
+    pub conversation_id: Option<String>,
 }
 
 #[uniffi::export]
@@ -678,10 +689,11 @@ fn mapping_observation(
 
 fn mapping_verdict(outcome: RcsMappingOutcome, command_retired: bool) -> NativeRcsMappingVerdict {
     match outcome {
-        RcsMappingOutcome::Mapped(_) => NativeRcsMappingVerdict {
+        RcsMappingOutcome::Mapped(mapping) => NativeRcsMappingVerdict {
             verification: NativeRcsMappingVerification::Mapped,
             refusal_code: None,
             command_retired,
+            conversation_id: Some(mapping.conversation_id.to_string()),
         },
         RcsMappingOutcome::Refused(refusal) => NativeRcsMappingVerdict {
             verification: match refusal {
@@ -692,6 +704,7 @@ fn mapping_verdict(outcome: RcsMappingOutcome, command_retired: bool) -> NativeR
             },
             refusal_code: Some(refusal.code().to_owned()),
             command_retired,
+            conversation_id: None,
         },
     }
 }
@@ -1016,6 +1029,185 @@ fn native_bootstrap_resolution(resolution: RcsBootstrapResolution) -> NativeRcsB
             NativeRcsBootstrapResolution::AlreadyMappedElsewhere
         }
         RcsBootstrapResolution::Unanchored => NativeRcsBootstrapResolution::Unanchored,
+        RcsBootstrapResolution::Create => NativeRcsBootstrapResolution::Create,
+        RcsBootstrapResolution::Dormant => NativeRcsBootstrapResolution::Dormant,
+        RcsBootstrapResolution::Deferred => NativeRcsBootstrapResolution::Deferred,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BootstrapCandidateWithActivityJson {
+    participant_identity: String,
+    google_conversation_id: String,
+    #[serde(default)]
+    last_message_ms: Option<i64>,
+    #[serde(default)]
+    live_trigger_sent_at_ms: Option<i64>,
+}
+
+/// Resolves a JSON array of candidates with activity hints, in input order. Read-only: it never
+/// writes the store. Candidates carry `lastMessageMs` and `liveTriggerSentAtMs` when known.
+#[uniffi::export]
+pub fn gateway_resolve_rcs_bootstrap_candidates(
+    client: Arc<NativeClient>,
+    candidates_json: String,
+    now_ms: i64,
+) -> Result<Vec<NativeRcsBootstrapResolution>, MobileBindingsError> {
+    with_client(&client.client, |core| {
+        if candidates_json.len() > RCS_NATIVE_JSON_CAP {
+            return Err(peppy_client_core::Error::InvalidRequest(
+                "bootstrap candidates too large",
+            ));
+        }
+        let candidates =
+            serde_json::from_str::<Vec<BootstrapCandidateWithActivityJson>>(&candidates_json)
+                .map_err(|_| {
+                    peppy_client_core::Error::InvalidRequest("invalid bootstrap candidates")
+                })?;
+        let items = candidates
+            .iter()
+            .map(|candidate| RcsBootstrapCandidate {
+                participant_identity: candidate.participant_identity.as_str(),
+                google_conversation_id: candidate.google_conversation_id.as_str(),
+                last_message_ms: candidate.last_message_ms,
+                live_trigger_sent_at_ms: candidate.live_trigger_sent_at_ms,
+            })
+            .collect::<Vec<_>>();
+        core.resolve_rcs_bootstrap_candidates(&items, now_ms)
+    })
+    .map(|resolutions| {
+        resolutions
+            .into_iter()
+            .map(native_bootstrap_resolution)
+            .collect()
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum NativeRcsCreateAndClaimStatus {
+    Created,
+    AlreadyResolved,
+    NotReady,
+    NoRecentMessages,
+    Refused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeRcsCreateAndClaimVerdict {
+    pub status: NativeRcsCreateAndClaimStatus,
+    pub conversation_id: Option<String>,
+    pub ownership_generation: u64,
+    pub proof_time_ms: i64,
+    pub needs_more_recovery: bool,
+    pub media_receive_needed: bool,
+    pub outbox_enqueued: bool,
+    pub refusal_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateAndClaimRequestJson {
+    observation_json: String,
+    expected_lifecycle_generation: u64,
+    expected_link_generation: u64,
+    expected_session_generation: u64,
+    expected_context_revision: u64,
+    #[serde(default)]
+    live_record_json: Option<String>,
+    #[serde(default)]
+    first_page_json: Option<String>,
+}
+
+/// Creates and claims the 1:1 conversation for one Google thread in one transaction. The optional
+/// `liveRecordJson` and `firstPageJson` are Go's `rcsReceiveRecord` and `rcsPageProjection`.
+#[uniffi::export]
+pub fn gateway_create_and_claim_rcs_conversation_json(
+    client: Arc<NativeClient>,
+    request_json: String,
+    now_ms: i64,
+) -> Result<NativeRcsCreateAndClaimVerdict, MobileBindingsError> {
+    if request_json.len() > RCS_NATIVE_SNAPSHOT_CAP {
+        return Err(MobileBindingsError::InvalidRequest);
+    }
+    let request: CreateAndClaimRequestJson =
+        serde_json::from_str(&request_json).map_err(|_| MobileBindingsError::InvalidRequest)?;
+    let live_record = request
+        .live_record_json
+        .as_deref()
+        .map(parse_go_receive_record_for_create)
+        .transpose()?;
+    let first_page = request
+        .first_page_json
+        .as_deref()
+        .map(parse_go_gap_page_for_create)
+        .transpose()?
+        .flatten();
+    with_client(&client.client, |core| {
+        let observation = mapping_observation(&request.observation_json)?;
+        core.create_and_claim_rcs_conversation(
+            RcsCreateAndClaimRequest {
+                observation,
+                expected_lifecycle_generation: request.expected_lifecycle_generation,
+                expected_link_generation: request.expected_link_generation,
+                expected_session_generation: request.expected_session_generation,
+                expected_context_revision: request.expected_context_revision,
+                live_record,
+                first_page,
+            },
+            now_ms,
+        )
+    })
+    .map(create_and_claim_verdict)
+}
+
+fn create_and_claim_verdict(outcome: RcsCreateAndClaimOutcome) -> NativeRcsCreateAndClaimVerdict {
+    match outcome {
+        RcsCreateAndClaimOutcome::Created {
+            conversation_id,
+            ownership_generation,
+            proof_time_ms,
+            needs_more_recovery,
+            media_receive_needed,
+            outbox_enqueued,
+        } => NativeRcsCreateAndClaimVerdict {
+            conversation_id: Some(conversation_id.to_string()),
+            ownership_generation,
+            proof_time_ms,
+            needs_more_recovery,
+            media_receive_needed,
+            outbox_enqueued,
+            ..create_and_claim_empty(NativeRcsCreateAndClaimStatus::Created)
+        },
+        RcsCreateAndClaimOutcome::AlreadyResolved { conversation_id } => {
+            NativeRcsCreateAndClaimVerdict {
+                conversation_id: Some(conversation_id.to_string()),
+                ..create_and_claim_empty(NativeRcsCreateAndClaimStatus::AlreadyResolved)
+            }
+        }
+        RcsCreateAndClaimOutcome::NotReady => {
+            create_and_claim_empty(NativeRcsCreateAndClaimStatus::NotReady)
+        }
+        RcsCreateAndClaimOutcome::NoRecentMessages => {
+            create_and_claim_empty(NativeRcsCreateAndClaimStatus::NoRecentMessages)
+        }
+        RcsCreateAndClaimOutcome::Refused { code } => NativeRcsCreateAndClaimVerdict {
+            refusal_code: Some(code.to_owned()),
+            ..create_and_claim_empty(NativeRcsCreateAndClaimStatus::Refused)
+        },
+    }
+}
+
+fn create_and_claim_empty(status: NativeRcsCreateAndClaimStatus) -> NativeRcsCreateAndClaimVerdict {
+    NativeRcsCreateAndClaimVerdict {
+        status,
+        conversation_id: None,
+        ownership_generation: 0,
+        proof_time_ms: 0,
+        needs_more_recovery: false,
+        media_receive_needed: false,
+        outbox_enqueued: false,
+        refusal_code: None,
     }
 }
 
