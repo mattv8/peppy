@@ -55,6 +55,10 @@ internal class RcsReceiveCoordinator(
         if (!enabled()) return
         val event = parseLiveEvent(recordJson) ?: return
         val googleId = event.googleConversationId
+        if (event is LiveEvent.Dropped) {
+            bootstrapRequest(googleId)
+            return
+        }
         var context = runCatching { core.context(googleId) }.getOrNull()
         if (context == null && event is LiveEvent.Record && reconcileGroups()) {
             // An unmapped group record: the fresh snapshot may have linked or created its group. Retry once.
@@ -84,11 +88,12 @@ internal class RcsReceiveCoordinator(
                     if (outcome.recordOutcome == UNPROVEN_REFUSAL) bootstrapRequest(googleId)
                 }
                 is LiveEvent.ProtocolSwitch -> {
-                    invalidated = invalidateWithFreshContext(context, googleId, null).second.getOrNull() == true
+                    invalidated = invalidateWithFreshContext(context, googleId, event.sentAtMs, live = !event.historical).second.getOrNull() == true
                     if (invalidated) {
                         recordGoogleMessagesLinkEvent("recovery", "live_switch_invalidated", 0)
                     }
                 }
+                is LiveEvent.Dropped -> Unit
             }
         }
         if (invalidated) requestGatewayUpload()
@@ -280,7 +285,7 @@ internal class RcsReceiveCoordinator(
             }
             for (signal in page.signals) {
                 if (!active(cancelled, current)) return aborted("cancelled")
-                val (updatedContext, result) = invalidateWithFreshContext(context, signal.googleConversationId, signal.sentAtMs)
+                val (updatedContext, result) = invalidateWithFreshContext(context, signal.googleConversationId, signal.sentAtMs, live = false)
                 context = updatedContext
                 val signalInvalidated = result.getOrElse { return aborted("signal_failed") }
                 if (signalInvalidated) {
@@ -312,8 +317,11 @@ internal class RcsReceiveCoordinator(
         currentContext: NativeRcsReceiveContext,
         signalGoogleId: String,
         sentAtMs: Long?,
+        live: Boolean = false,
     ): Pair<NativeRcsReceiveContext, Result<Boolean>> {
-        val first = runCatching { core.invalidate(currentContext, signalGoogleId, sentAtMs) }
+        fun invalidate(context: NativeRcsReceiveContext) =
+            if (live) core.invalidateLive(context, signalGoogleId, sentAtMs) else core.invalidate(context, signalGoogleId, sentAtMs)
+        val first = runCatching { invalidate(currentContext) }
         if (first.isSuccess) return currentContext to first
         val refreshed = runCatching { core.context(currentContext.googleConversationId) }.getOrNull()
         if (refreshed != null && refreshed.conversationId == currentContext.conversationId &&
@@ -321,7 +329,7 @@ internal class RcsReceiveCoordinator(
             refreshed.expectation.linkGeneration == currentContext.expectation.linkGeneration &&
             refreshed.expectation.sessionGeneration == currentContext.expectation.sessionGeneration &&
             refreshed.expectation.contextRevision > currentContext.expectation.contextRevision) {
-            return refreshed to runCatching { core.invalidate(refreshed, signalGoogleId, sentAtMs) }
+            return refreshed to runCatching { invalidate(refreshed) }
         }
         return currentContext to first
     }
@@ -445,7 +453,8 @@ internal class RcsReceiveCoordinator(
                 val hasAttachments = record.optJSONArray("attachments")?.let { it.length() > 0 } == true
                 LiveEvent.Record(record.getString("google_conversation_id"), record.toString(), hasAttachments)
             }
-            "protocol_switch" -> LiveEvent.ProtocolSwitch(envelope.getString("google_conversation_id"))
+            "protocol_switch" -> LiveEvent.ProtocolSwitch(envelope.getString("google_conversation_id"), envelope.optLong("sent_at_ms").takeIf { it > 0 }, envelope.optBoolean("historical", false))
+            "conversation_unsupported" -> envelope.optString("google_conversation_id").takeIf { it.isNotBlank() }?.let { LiveEvent.Dropped(it) }
             else -> null
         }
     }.getOrNull()
@@ -522,7 +531,8 @@ internal class RcsReceiveCoordinator(
     private sealed interface LiveEvent {
         val googleConversationId: String
         data class Record(override val googleConversationId: String, val record: String, val hasAttachments: Boolean) : LiveEvent
-        data class ProtocolSwitch(override val googleConversationId: String) : LiveEvent
+        data class ProtocolSwitch(override val googleConversationId: String, val sentAtMs: Long?, val historical: Boolean = false) : LiveEvent
+        data class Dropped(override val googleConversationId: String) : LiveEvent
     }
 
     private companion object {
@@ -564,6 +574,7 @@ internal interface RcsReceiveCore {
     /** Fenced hint removal that keeps the gap open for a later trigger. */
     fun clearHint(context: NativeRcsReceiveContext): String
     fun invalidate(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?): Boolean
+    fun invalidateLive(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?): Boolean
 
     /** Publishes the record's full reaction set; true only when core published a changed set. */
     fun ingestReactions(googleConversationId: String, googleMessageId: String, reactions: List<NativeRcsReactionEntry>, observedAtMs: Long): Boolean
@@ -581,4 +592,6 @@ private class GeneratedRcsReceiveCore(private val context: Context) : RcsReceive
     override fun clearHint(context: NativeRcsReceiveContext) = client().gatewayClearRcsRecoveryHint(context.conversationId, context.ownershipGeneration)
     override fun invalidate(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?) =
         client().gatewayInvalidateRcsContextForGoogleEvent(context.conversationId, googleId, context.expectation, eventAtMs) != null
+    override fun invalidateLive(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?) =
+        client().gatewayInvalidateRcsContextForLiveGoogleEvent(context.conversationId, googleId, context.expectation, eventAtMs) != null
 }

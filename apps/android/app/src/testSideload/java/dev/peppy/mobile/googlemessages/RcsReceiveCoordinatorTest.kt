@@ -661,6 +661,62 @@ class RcsReceiveCoordinatorTest {
 
         assertEquals(listOf("google-a" to null), core.invalidations)
         assertTrue(core.ingestedRecords.isEmpty())
+        assertEquals(1, core.liveInvalidations)
+        assertEquals(0, core.historicalInvalidations)
+    }
+
+    @Test fun `live switch passes positive timestamp and suppresses invalid timestamps`() {
+        for (timestamp in listOf(null, 0L, -1L, 123L)) {
+            val core = FakeCore(listOf(conv("core-a", "google-a")))
+            val event = JSONObject().put("code", "protocol_switch").put("google_conversation_id", "google-a")
+            if (timestamp != null) event.put("sent_at_ms", timestamp)
+            coordinator(core).receive(event.toString())
+            assertEquals(listOf("google-a" to timestamp?.takeIf { it > 0 }), core.invalidations)
+            assertEquals(1, core.liveInvalidations)
+            assertEquals(0, core.historicalInvalidations)
+        }
+    }
+
+    @Test fun `unsupported conversation requests bootstrap without core or reconciliation`() {
+        val core = FakeCore(emptyList()).apply { failOnUse = true }
+        val requests = mutableListOf<String>()
+        val coordinator = coordinator(core, bootstrapRequest = { requests.add(it) }, reconcileGroups = { error("unexpected reconcile") })
+        coordinator.receive("""{"code":"conversation_unsupported","google_conversation_id":"google-a"}""")
+        coordinator.receive("""{"code":"conversation_unsupported"}""")
+        coordinator.receive("""{"code":"conversation_unsupported","google_conversation_id":" "}""")
+        assertEquals(listOf("google-a"), requests)
+        assertEquals(0, core.contextCalls.get())
+    }
+
+    @Test fun `historical switch uses historical invalidation including revision retry`() {
+        for (historical in listOf(false, true)) {
+            for (retry in listOf(false, true)) {
+                val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+                    fenceInvalidation = retry
+                    if (retry) beforeInvalidate = { revision = 20u }
+                }
+                val event = JSONObject().put("code", "protocol_switch")
+                    .put("google_conversation_id", "google-a").put("sent_at_ms", 123L)
+                    .put("historical", historical)
+                coordinator(core).receive(event.toString())
+                val attempts = if (retry) 2 else 1
+                assertEquals(if (historical) attempts else 0, core.historicalInvalidations)
+                assertEquals(if (historical) 0 else attempts, core.liveInvalidations)
+                assertEquals(List(attempts) { "google-a" to 123L }, core.invalidations)
+                if (retry) assertEquals(listOf(19uL, 20uL), core.invalidationRevisions)
+            }
+        }
+    }
+
+    @Test fun `live switch retries with live invalidation after revision increases`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            fenceInvalidation = true
+            beforeInvalidate = { revision = 20u }
+        }
+        coordinator(core).receive(protocolSwitch("google-a"))
+        assertEquals(listOf(19uL, 20uL), core.invalidationRevisions)
+        assertEquals(2, core.liveInvalidations)
+        assertEquals(0, core.historicalInvalidations)
     }
 
     @Test fun `live protocol switch records invalidation but no signal age`() {
@@ -870,6 +926,8 @@ class RcsReceiveCoordinatorTest {
         assertTrue(records.linkReasons().contains(256L))
         assertEquals(false, records.linkReasons().contains(260L))
         assertEquals(listOf(19uL, 20uL), core.invalidationRevisions)
+        assertEquals(2, core.historicalInvalidations)
+        assertEquals(0, core.liveInvalidations)
         assertEquals(1, uploads.get())
     }
 
@@ -1635,8 +1693,11 @@ private class FakeCore(initial: List<Conv>) : RcsReceiveCore {
     fun addConversation(conversation: Conv) { conversations += conversation }
 
     var failOnUse = false
+    var liveInvalidations = 0
+    var historicalInvalidations = 0
     var contextsFailure: Throwable? = null
     val contextsCalls = AtomicInteger()
+    val contextCalls = AtomicInteger()
     var progressRejection: String? = null
     var completionRejection: String? = null
     var clearRejection: String? = null
@@ -1666,8 +1727,9 @@ private class FakeCore(initial: List<Conv>) : RcsReceiveCore {
 
     fun conversation(conversationId: String): Conv = conversations.single { it.conversationId == conversationId }
 
-    override fun context(googleId: String): NativeRcsReceiveContext? = used {
-        if (contextAvailable) conversations.firstOrNull { it.googleId == googleId }?.let(::snapshot) else null
+    override fun context(googleId: String): NativeRcsReceiveContext? {
+        contextCalls.incrementAndGet()
+        return used { if (contextAvailable) conversations.firstOrNull { it.googleId == googleId }?.let(::snapshot) else null }
     }
 
     override fun contexts(): List<NativeRcsReceiveContext> = used {
@@ -1741,7 +1803,17 @@ private class FakeCore(initial: List<Conv>) : RcsReceiveCore {
         reactionIngestResult
     }
 
-    override fun invalidate(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?): Boolean = used {
+    override fun invalidateLive(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?): Boolean {
+        liveInvalidations++
+        return invalidateImpl(context, googleId, eventAtMs)
+    }
+
+    override fun invalidate(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?): Boolean {
+        historicalInvalidations++
+        return invalidateImpl(context, googleId, eventAtMs)
+    }
+
+    private fun invalidateImpl(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?): Boolean = used {
             invalidations += googleId to eventAtMs
             invalidationRevisions += context.expectation.contextRevision
             beforeInvalidate?.invoke()

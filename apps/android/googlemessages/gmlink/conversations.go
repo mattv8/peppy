@@ -1087,7 +1087,11 @@ func (link *Link) drainAbsenceEvents() {
 }
 
 func (link *Link) currentSupportedRcsConversationLocked(id string, generation, streamEpoch uint64) *gmproto.Conversation {
-	if id == "" || !link.conversationIndexComplete || link.conversationIndexGeneration != generation || link.conversationIndexStreamEpoch != streamEpoch || link.pendingConversationEvents != 0 {
+	return link.supportedRcsConversationLocked(id, generation, streamEpoch, true)
+}
+
+func (link *Link) supportedRcsConversationLocked(id string, generation, streamEpoch uint64, requireDrained bool) *gmproto.Conversation {
+	if id == "" || !link.conversationIndexComplete || link.conversationIndexGeneration != generation || link.conversationIndexStreamEpoch != streamEpoch || (requireDrained && link.pendingConversationEvents != 0) {
 		return nil
 	}
 	conversation := link.conversationRecords[id]

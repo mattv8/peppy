@@ -225,6 +225,19 @@ fn candidate(
         )));
     }
     let Some(mapping) = rcs_mapping::get(conn, message.record.conversation_id)? else {
+        if matches!(kind, CandidateKind::Media)
+            && !rcs_group::is_group_conversation(conn, message.record.conversation_id)?
+            && let [recipient] = message.recipients.as_slice()
+        {
+            return Ok(Some((
+                PendingNativeRcsCommand {
+                    command_id,
+                    conversation_id: message.record.conversation_id,
+                    recipient: recipient.clone(),
+                },
+                false,
+            )));
+        }
         return group_candidate(conn, command_id, &message)
             .map(|candidate| candidate.map(|candidate| (candidate, false)));
     };

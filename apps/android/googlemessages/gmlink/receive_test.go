@@ -7,6 +7,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -373,12 +374,23 @@ func TestRcsProjectionMapsPinnedStatuses(t *testing.T) {
 func TestRcsProjectionEmitsContentFreeProtocolSwitchSignal(t *testing.T) {
 	message := &libgm.WrappedMessage{Message: &gmproto.Message{
 		ConversationID: "conversation-1",
-		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS},
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT},
 	}}
 
 	got := projectRcsMessage(message, nil)
 	if got != (rcsProjection{Code: "protocol_switch", GoogleConversationID: "conversation-1"}) {
 		t.Fatalf("projection = %#v", got)
+	}
+	message.Message.Timestamp = 1735689600123456
+	got = projectRcsMessage(message, nil)
+	encoded, err := json.Marshal(got)
+	if err != nil || string(encoded) != `{"code":"protocol_switch","google_conversation_id":"conversation-1","sent_at_ms":1735689600123}` {
+		t.Fatalf("timestamped projection = %s, error = %v", encoded, err)
+	}
+	message.Message.Timestamp = -1000
+	got = projectRcsMessage(message, nil)
+	if got.SentAtMS != 0 {
+		t.Fatalf("negative timestamp projected: %#v", got)
 	}
 }
 
@@ -436,15 +448,7 @@ func TestFetchRcsGapKeepsProtocolSwitchSignalsAndText(t *testing.T) {
 		status gmproto.MessageStatusType
 	}{
 		{"text", gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT},
-		{"rcs", gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_RCS},
-		{"encrypted rcs", gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS},
-		{"encrypted rcs info", gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS_INFO},
-		{"group rcs to encrypted", gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_RCS_TO_E2EE},
-		{"group encrypted to rcs", gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_E2EE_TO_RCS},
-		{"text to encrypted", gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE},
 		{"encrypted text", gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT},
-		{"rcs to encrypted", gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_RCS_TO_E2EE},
-		{"encrypted to rcs", gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_RCS},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -622,6 +626,123 @@ func TestLinkProjectsLiveMessageAndStatusAsOwnedRecords(t *testing.T) {
 	}
 }
 
+func TestLiveMessageProjectsDuringConversationQueueBurst(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		t.Run(fmt.Sprintf("conversation_before_%t", before), func(t *testing.T) {
+			host := &diagnosticTestHost{}
+			link := receiveWiringLink(host)
+			link.conversationCandidates = make(map[string][]conversationSummary)
+			link.conversationTargets = make(map[string][]string)
+			if before {
+				link.queueEventFor(7, typingConversation("conversation-1", true))
+			}
+			link.queueEventFor(7, textMessage(gmproto.MessageStatusType_INCOMING_COMPLETE))
+			link.queueEventFor(7, typingConversation("conversation-1", true))
+			drainQueuedEvents(link)
+			var projection rcsProjection
+			if len(host.rcsRecords) != 1 || json.Unmarshal([]byte(host.rcsRecords[0]), &projection) != nil || projection.Code != "ok" || projection.Record == nil {
+				t.Fatalf("records = %v, events = %v", host.rcsRecords, host.events)
+			}
+			for _, event := range host.events {
+				if event == (eventCode{"receive", "live_dropped_pending_events"}) {
+					t.Fatalf("unexpected pending-events diagnostic")
+				}
+			}
+		})
+	}
+	t.Run("downgrade_before_message", func(t *testing.T) {
+		host := &diagnosticTestHost{}
+		link := receiveWiringLink(host)
+		link.conversationCandidates = make(map[string][]conversationSummary)
+		link.conversationTargets = make(map[string][]string)
+		downgrade := typingConversation("conversation-1", true)
+		downgrade.Type = gmproto.ConversationType_SMS
+		link.queueEventFor(7, downgrade)
+		link.queueEventFor(7, textMessage(gmproto.MessageStatusType_INCOMING_COMPLETE))
+		link.queueEventFor(7, typingConversation("conversation-1", true))
+		drainQueuedEvents(link)
+		if len(host.rcsRecords) != 1 || host.rcsRecords[0] != `{"code":"conversation_unsupported","google_conversation_id":"conversation-1"}` {
+			t.Fatalf("records = %v, events = %v", host.rcsRecords, host.events)
+		}
+	})
+}
+
+func TestLiveProjectionPreservesHistoricalControlSignalOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		message    *libgm.WrappedMessage
+		historical bool
+		wantCode   string
+	}{
+		{"old downgrade", protocolSwitchMessage(gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT), true, "protocol_switch"},
+		{"live downgrade", protocolSwitchMessage(gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT), false, "protocol_switch"},
+		{"old message", textMessage(gmproto.MessageStatusType_INCOMING_COMPLETE), true, "ok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &ownedRecordHost{}
+			link := receiveWiringLink(host)
+			tc.message.IsOld = tc.historical
+			link.queueEventFor(7, tc.message)
+			drainQueuedEvents(link)
+			if len(host.rcsRecords) != 1 {
+				t.Fatalf("records = %v", host.rcsRecords)
+			}
+			var envelope map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(host.rcsRecords[0]), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if string(envelope["code"]) != `"`+tc.wantCode+`"` {
+				t.Fatalf("envelope = %s", host.rcsRecords[0])
+			}
+			wantHistorical := tc.historical && tc.wantCode == "protocol_switch"
+			if value, present := envelope["historical"]; present != wantHistorical || (present && string(value) != "true") {
+				t.Fatalf("historical = %s, present = %t", value, present)
+			}
+			if tc.wantCode == "ok" && (!strings.Contains(string(envelope["record"]), `"body":"synthetic body"`) || strings.Contains(string(envelope["record"]), "historical")) {
+				t.Fatalf("record = %s", envelope["record"])
+			}
+		})
+	}
+}
+
+func TestOldDowngradeTombstoneWithEmptyConversationOmitsHistorical(t *testing.T) {
+	host := &ownedRecordHost{}
+	link := receiveWiringLink(host)
+	message := protocolSwitchMessage(gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT)
+	message.Message.ConversationID = ""
+	message.IsOld = true
+	link.queueEventFor(7, message)
+	drainQueuedEvents(link)
+	if len(host.rcsRecords) != 1 || host.rcsRecords[0] != `{"code":"conversation_missing"}` {
+		t.Fatalf("records = %v", host.rcsRecords)
+	}
+}
+
+func TestUpgradeTombstoneDiagnosticDroppedAfterStreamRetirement(t *testing.T) {
+	host := &diagnosticTestHost{}
+	link := receiveWiringLink(host)
+	link.outputCond = sync.NewCond(&link.outputMu)
+	link.outputActive = 1
+	link.projectRcsEventFor(queuedEvent{generation: 7, streamEpoch: 3}, protocolSwitchMessage(gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_RCS))
+	if len(link.outputQueue) != 1 || link.outputQueue[0].code != "upgrade_tombstone_ignored" {
+		t.Fatalf("outputs = %+v", link.outputQueue)
+	}
+	output := link.outputQueue[0]
+	if !link.outputAdmitted(output) {
+		t.Fatal("current stream diagnostic was not admitted")
+	}
+	link.mu.Lock()
+	link.streamEpoch++
+	link.mu.Unlock()
+	if link.outputAdmitted(output) {
+		t.Fatal("retired stream diagnostic was admitted")
+	}
+	link.deliverOutput(output)
+	if len(host.events) != 0 {
+		t.Fatalf("events = %v", host.events)
+	}
+}
+
 func TestLinkProjectsUnsupportedAndTombstoneWithoutContent(t *testing.T) {
 	host := &ownedRecordHost{}
 	link := receiveWiringLink(host)
@@ -635,7 +756,7 @@ func TestLinkProjectsUnsupportedAndTombstoneWithoutContent(t *testing.T) {
 		link.queueEventFor(7, event)
 		drainQueuedEvents(link)
 	}
-	if len(host.rcsRecords) != 2 || host.rcsRecords[0] != `{"code":"unsupported_message"}` || host.rcsRecords[1] != `{"code":"protocol_switch","google_conversation_id":"conversation-1"}` {
+	if len(host.rcsRecords) != 2 || host.rcsRecords[0] != `{"code":"unsupported_message"}` || host.rcsRecords[1] != `{"code":"protocol_switch","google_conversation_id":"conversation-1","sent_at_ms":1735689600123}` {
 		t.Fatalf("records = %v", host.rcsRecords)
 	}
 }
@@ -674,7 +795,7 @@ func TestCarrierTransitionTombstonesRemainLiveAndHistoryControlSignals(t *testin
 				if len(host.rcsRecords) != 1 {
 					t.Fatalf("live control records = %v, want exactly one", host.rcsRecords)
 				}
-				if got := host.rcsRecords[0]; got != `{"code":"protocol_switch","google_conversation_id":"conversation-1"}` {
+				if got := host.rcsRecords[0]; got != `{"code":"protocol_switch","google_conversation_id":"conversation-1","sent_at_ms":1735689600123}` {
 					t.Fatalf("live record = %s", got)
 				}
 			})
@@ -713,7 +834,6 @@ func TestLinkProjectsProtocolSwitchAfterConversationBecomesSMS(t *testing.T) {
 
 func TestLinkProjectsE2EEProtocolSwitchWithoutCompleteIndex(t *testing.T) {
 	for _, status := range []gmproto.MessageStatusType{
-		gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS,
 		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT,
 	} {
 		t.Run(status.String(), func(t *testing.T) {
@@ -752,7 +872,7 @@ func TestLinkDoesNotLeakUnsupportedBody(t *testing.T) {
 	link.queueEventFor(7, textMessage(gmproto.MessageStatusType_INCOMING_COMPLETE))
 	drainQueuedEvents(link)
 
-	if len(host.rcsRecords) != 1 || host.rcsRecords[0] != `{"code":"conversation_unsupported"}` || strings.Contains(host.rcsRecords[0], "synthetic body") {
+	if len(host.rcsRecords) != 1 || host.rcsRecords[0] != `{"code":"conversation_unsupported","google_conversation_id":"conversation-1"}` || strings.Contains(host.rcsRecords[0], "synthetic body") {
 		t.Fatalf("records = %v", host.rcsRecords)
 	}
 }

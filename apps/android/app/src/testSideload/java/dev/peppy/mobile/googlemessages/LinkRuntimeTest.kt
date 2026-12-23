@@ -52,6 +52,7 @@ class LinkRuntimeTest : GatewayTestBase() {
             "live_dropped_conversation_missing", "live_dropped_unsupported_type",
             "live_dropped_verification_unavailable", "live_dropped_index_incomplete",
             "live_dropped_pending_events", "live_dropped_conversation_id_empty",
+            "upgrade_tombstone_ignored",
         )
         drops.forEach { assertTrue(isDiagnosticOnlyLinkEvent("receive", it)) }
         listOf("identified", "unidentified").forEach { assertTrue(isDiagnosticOnlyLinkEvent("conversation_scan", it)) }
@@ -940,6 +941,20 @@ class LinkRuntimeTest : GatewayTestBase() {
         assertEquals(1, records.size)
         assertTrue(records.single().endsWith("29=381"))
         assertEquals(before, LinkRuntime.changes.value)
+    }
+
+    @Test
+    fun `upgrade tombstone event records without signalling the service`() {
+        val (host, queued) = handleWithQueuedCallbacks()
+        val before = LinkRuntime.changes.value
+        val records = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            host.eventOwned("receive", "upgrade_tombstone_ignored", 0, 0, 0)
+            assertEquals(1, queued.size)
+            queued.runAll()
+        }
+        assertEquals(before, LinkRuntime.changes.value)
+        assertTrue(records.single().endsWith("29=479"))
     }
 
     @Test

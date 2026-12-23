@@ -2542,6 +2542,13 @@ impl Client {
                 rcs_mapping::invalidate_all_mappings(&tx, "link_lifecycle_terminal")?;
                 rcs_mapping::clear_accepted_carrier_route(&tx)?;
                 rcs_read::clear_read_state(&tx)?;
+                tx.execute(
+                    "DELETE FROM metadata WHERE k LIKE ?",
+                    [format!(
+                        "{}%",
+                        rcs_receive::RCS_CONSUMED_SWITCH_SIGNAL_PREFIX
+                    )],
+                )?;
             }
             tx.execute(
                 "DELETE FROM metadata WHERE k LIKE 'rcs_carrier_only_proof_v1/%'",
@@ -18652,6 +18659,7 @@ fn unattempted_route_probe_message(
         || rcs_group::is_group_conversation(conn, conversation_id)?
         || rcs_mapping::has_live_mapping(conn, conversation_id)?
         || send_retention_blocked(conn, command_id)?
+        || !rcs_media::ledger_rows(conn, command_id)?.is_empty()
     {
         return Err(Error::InvalidRequest("carrier route probe required"));
     }

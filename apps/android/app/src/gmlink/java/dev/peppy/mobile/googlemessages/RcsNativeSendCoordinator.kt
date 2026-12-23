@@ -12,6 +12,8 @@ internal class RcsNativeSendCoordinator(
     private val canonicalizerRevision: Int,
     private val routeChangeRevoker: RcsNativeRouteChangeRevoker,
     private val onRefusalRecorded: () -> Unit = {},
+    private val hasActiveReceiveLane: (String) -> Boolean = { true },
+    private val onReceiveLaneReopened: (String) -> Unit = {},
 ) {
     private val executing = AtomicBoolean(false)
 
@@ -35,6 +37,7 @@ internal class RcsNativeSendCoordinator(
         var admitted = false
         var ticketOutstanding = false
         var routeChangeRegistration: AutoCloseable? = null
+        var reopenedReceiveLane: String? = null
         try {
             trace.reason = if (trace.group) "refused" else "route_unavailable"
             val route = routeReader.currentRoute() ?: return RcsNativeSendOutcome.REFUSED
@@ -96,10 +99,14 @@ internal class RcsNativeSendCoordinator(
                     RcsNativeGroupVerification.Refused -> return trace.refused("proof_refused")
                 }
             } else {
+                val hadLane = runCatching { hasActiveReceiveLane(target.googleConversationId) }.getOrDefault(true)
                 val verification = lease.verifySendMapping(command.commandId, observation)
                 if (verification != RcsNativeMappingVerification.Mapped) {
                     if (verification == RcsNativeMappingVerification.RetiredRefused) notifyRefusalRecorded()
                     return trace.refused("target_mapping_refused")
+                }
+                if (!hadLane && runCatching { hasActiveReceiveLane(target.googleConversationId) }.getOrDefault(false)) {
+                    reopenedReceiveLane = target.googleConversationId
                 }
             }
             trace.reason = "facts_failed"
@@ -159,6 +166,7 @@ internal class RcsNativeSendCoordinator(
             runCatching { committed?.close() }
             runCatching { preparation?.close() }
             runCatching { lease?.close() }
+            reopenedReceiveLane?.let { runCatching { onReceiveLaneReopened(it) } }
         }
     }
 

@@ -435,7 +435,8 @@ internal fun isDiagnosticOnlyLinkEvent(kind: String, code: String): Boolean =
         (code.startsWith("probe_miss_") || code == "probe_dedup_would_match" || code == "superseded_retry")) ||
         (kind == "receive" && (code == "live_dropped_conversation_missing" || code == "live_dropped_unsupported_type" ||
             code == "live_dropped_verification_unavailable" || code == "live_dropped_index_incomplete" ||
-            code == "live_dropped_pending_events" || code == "live_dropped_conversation_id_empty")) ||
+            code == "live_dropped_pending_events" || code == "live_dropped_conversation_id_empty" ||
+            code == "upgrade_tombstone_ignored")) ||
         isConversationScanCount(kind, code)
 
 private fun isConversationScanCount(kind: String, code: String): Boolean =

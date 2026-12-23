@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 const MAX_DETECTORS_PER_CONVERSATION: i64 = 1_024;
 const RCS_PROVIDER_GUARD_BAND_MS: i64 = 120_000;
+pub(crate) const RCS_CONSUMED_SWITCH_SIGNAL_PREFIX: &str = "rcs_consumed_switch_signal_v1/";
 const RCS_CLAIM_BACKFILL_WINDOW_MS: i64 = 15 * 60 * 1_000;
 /// How old a mirrored row may be while the capture still waits for the link to deliver its
 /// message. Shorter than the delay before the capture's next pass, so the row is decided then.
@@ -2559,6 +2560,40 @@ impl Client {
         expected: RcsContextExpectation,
         event_at_ms: Option<i64>,
     ) -> Result<Option<u64>, Error> {
+        self.invalidate_rcs_context_for_google_event_inner(
+            conversation_id,
+            google_conversation_id,
+            expected,
+            event_at_ms,
+            true,
+        )
+    }
+
+    /// Live switches are authoritative even when their timestamp predates the current proof.
+    pub fn invalidate_rcs_context_for_live_google_event(
+        &self,
+        conversation_id: ConversationId,
+        google_conversation_id: &str,
+        expected: RcsContextExpectation,
+        event_at_ms: Option<i64>,
+    ) -> Result<Option<u64>, Error> {
+        self.invalidate_rcs_context_for_google_event_inner(
+            conversation_id,
+            google_conversation_id,
+            expected,
+            event_at_ms,
+            false,
+        )
+    }
+
+    fn invalidate_rcs_context_for_google_event_inner(
+        &self,
+        conversation_id: ConversationId,
+        google_conversation_id: &str,
+        expected: RcsContextExpectation,
+        event_at_ms: Option<i64>,
+        apply_guard_band: bool,
+    ) -> Result<Option<u64>, Error> {
         let mut store = self.lock()?;
         let (conn, ctx) = store.parts();
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2607,9 +2642,34 @@ impl Client {
         let Some(verified_at_ms) = verified_at_ms else {
             return Err(Error::InvalidRequest("RCS mapping is not current"));
         };
-        if matches!(event_at_ms, Some(event_at_ms) if event_at_ms > 0 && event_at_ms <= verified_at_ms.saturating_sub(RCS_PROVIDER_GUARD_BAND_MS))
+        if apply_guard_band
+            && matches!(event_at_ms, Some(event_at_ms) if event_at_ms > 0 && event_at_ms <= verified_at_ms.saturating_sub(RCS_PROVIDER_GUARD_BAND_MS))
         {
             return Ok(None);
+        }
+        if let Some(timestamp) = event_at_ms.filter(|timestamp| *timestamp > 0) {
+            let key = format!("{RCS_CONSUMED_SWITCH_SIGNAL_PREFIX}{conversation_id}");
+            let stored: Option<String> = tx
+                .query_row("SELECT v FROM metadata WHERE k=?", [&key], |row| row.get(0))
+                .optional()?;
+            let stored_timestamp = stored
+                .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+                .and_then(|value| {
+                    (value.get("google_conversation_id")?.as_str()? == google_conversation_id)
+                        .then(|| value.get("sent_at_ms")?.as_i64())
+                        .flatten()
+                });
+            if stored_timestamp.is_some_and(|stored| timestamp <= stored) {
+                return Ok(None);
+            }
+            let value = serde_json::json!({
+                "google_conversation_id": google_conversation_id,
+                "sent_at_ms": timestamp,
+            });
+            tx.execute(
+                "INSERT INTO metadata(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                params![key, value.to_string()],
+            )?;
         }
         let revision = expected
             .context_revision
@@ -2621,6 +2681,10 @@ impl Client {
             [serde_json::to_string(&context).map_err(|_| Error::Database)?],
         )?;
         crate::rcs_mapping::invalidate_mapping(&tx, conversation_id, "google_event")?;
+        let mut state = recovery_state_or_proof_floor(&tx, conversation_id)?;
+        state.incomplete = true;
+        state.resume_hint = None;
+        write_recovery_state(&tx, conversation_id, Some(&state))?;
         // Peers learn of the withdrawal now instead of at the next lifecycle record. An
         // observation before linked-since would be ignored by them, and a failed publication
         // must not undo the invalidation.

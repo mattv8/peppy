@@ -1410,6 +1410,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     
     func gatewayInvalidateRcsContextForGoogleEvent(conversationId: String, googleConversationId: String, expected: NativeRcsContextExpectation, eventAtMs: Int64?) throws  -> UInt64?
     
+    func gatewayInvalidateRcsContextForLiveGoogleEvent(conversationId: String, googleConversationId: String, expected: NativeRcsContextExpectation, eventAtMs: Int64?) throws  -> UInt64?
+    
     /**
      * Marks a trusted host download as retryable/terminal without allowing a caller to fabricate
      * `Stored`; stored requires a real hosted descriptor through `gateway_finalize_rcs_media_download`.
@@ -4326,6 +4328,19 @@ open func gatewayInvalidateRcsContextForGoogleEvent(conversationId: String, goog
     return try  FfiConverterOptionUInt64.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_invalidate_rcs_context_for_google_event(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(conversationId),
+        FfiConverterString.lower(googleConversationId),
+        FfiConverterTypeNativeRcsContextExpectation_lower(expected),
+        FfiConverterOptionInt64.lower(eventAtMs),uniffiCallStatus
+    )
+})
+}
+    
+open func gatewayInvalidateRcsContextForLiveGoogleEvent(conversationId: String, googleConversationId: String, expected: NativeRcsContextExpectation, eventAtMs: Int64?)throws  -> UInt64?  {
+    return try  FfiConverterOptionUInt64.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_invalidate_rcs_context_for_live_google_event(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(conversationId),
         FfiConverterString.lower(googleConversationId),
@@ -25081,6 +25096,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_invalidate_rcs_context_for_google_event() != 63863) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_invalidate_rcs_context_for_live_google_event() != 21171) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_mark_rcs_media_download_state() != 59055) {

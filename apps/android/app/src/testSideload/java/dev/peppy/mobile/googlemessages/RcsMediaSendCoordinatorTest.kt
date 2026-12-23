@@ -120,6 +120,15 @@ class RcsMediaSendCoordinatorTest {
         assertEquals(0, h.statusChanges)
     }
 
+    @Test fun `carrier only attachment waits without outcome status or rediscovery`() {
+        val h = Harness(nativeOutcome = RcsNativeSendOutcome.CARRIER_ONLY)
+        h.coordinator.submit(h.attachment.copy(uploadRequired = false)); h.executor.runAll()
+        assertEquals(listOf("native_send"), h.events)
+        assertTrue(h.outcomes.isEmpty())
+        assertEquals(0, h.statusChanges)
+        assertEquals(0, h.rediscoveries)
+    }
+
     @Test fun `terminal progress callback can queue the next discovery after identity release`() {
         val executor = QueueExecutor()
         val queue = RcsMediaTransferQueue(executor)
@@ -525,8 +534,9 @@ class RcsMediaSendCoordinatorTest {
             override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) = error("unused")
         }, object : RcsMediaSendGo {
             override fun upload(path: File, attachment: RcsMediaAttachment): RcsMediaUploadResult { events += "upload"; return RcsMediaUploadResult(uploadCode, if (uploadCode == "ok") "ref" else null) }
-        }, { _, _, _ -> events += "native_send"; nativeOutcome }, { 1L }, { statusChanges++ }, sendCaption = { _, _ -> error("unused") })
+        }, { _, _, _ -> events += "native_send"; nativeOutcome }, { 1L }, { statusChanges++ }, rediscover = { rediscoveries++ }, sendCaption = { _, _ -> error("unused") })
         var statusChanges = 0
+        var rediscoveries = 0
     }
     private class QueueExecutor : Executor { private val tasks = ArrayDeque<Runnable>(); override fun execute(command: Runnable) { tasks += command }; fun runAll() { while (tasks.isNotEmpty()) tasks.removeFirst().run() } }
 }
