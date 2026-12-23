@@ -261,6 +261,12 @@ class GatewayWorkTest {
         )
     }
 
+    @Test fun rcsBootstrapCauseIsAppendedWithStableCode() {
+        assertEquals(34L, GatewayEnqueueCause.RCS_BOOTSTRAP.code)
+        assertEquals(GatewayEnqueueCause.RCS_BOOTSTRAP, GatewayEnqueueCause.entries.last())
+        assertEquals(GatewayEnqueueCause.entries.size, GatewayEnqueueCause.entries.map { it.code }.toSet().size)
+    }
+
     @Test fun pendingPeriodicRegistrationDeduplicatesRetriesAsyncFailureAndIgnoresStaleFailure() {
         val context = testContext()
         val first = WorkManager.getInstance(context)

@@ -493,6 +493,10 @@ internal object GoogleMessagesLinkDiagnosticReason {
         ("read" to "markers_applied") to 477L,
         ("bootstrap" to "unresolved_unanchored") to 478L,
         ("receive" to "upgrade_tombstone_ignored") to 479L,
+        ("bootstrap" to "unresolved_deferred") to 480L,
+        ("bootstrap" to "unresolved_dormant") to 481L,
+        ("bootstrap" to "create_no_recent_records") to 482L,
+        ("bootstrap" to "created") to 483L,
     )
 }
 

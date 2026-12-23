@@ -3214,6 +3214,41 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             .also(serviceControllers::add)
     }
 
+    @Test fun `live trigger store keeps the newest record and evicts the oldest conversation past the cap`() {
+        val service = createService().get()
+        service.offerLiveTrigger("google-a", 2_000L, "newer")
+        service.offerLiveTrigger("google-a", 1_000L, "older")
+        assertEquals("newer", service.peekLiveTrigger("google-a")?.recordJson)
+
+        for (index in 0 until 63) service.offerLiveTrigger("google-$index", 1L, "record-$index")
+        assertNotNull(service.peekLiveTrigger("google-a"))
+        service.offerLiveTrigger("google-63", 1L, "record-63")
+        assertNull(service.peekLiveTrigger("google-a"))
+        assertEquals("record-0", service.peekLiveTrigger("google-0")?.recordJson)
+    }
+
+    @Test fun `clearing a consumed live trigger leaves a newer replacement in place`() {
+        val service = createService().get()
+        service.offerLiveTrigger("google-b", 5L, "old")
+        val consumed = checkNotNull(service.peekLiveTrigger("google-b"))
+        service.offerLiveTrigger("google-b", 6L, "new")
+
+        service.clearLiveTrigger("google-b", consumed)
+        assertEquals("new", service.peekLiveTrigger("google-b")?.recordJson)
+
+        service.clearLiveTrigger("google-b", checkNotNull(service.peekLiveTrigger("google-b")))
+        assertNull(service.peekLiveTrigger("google-b"))
+    }
+
+    @Test fun `destroying the service clears pending live triggers`() {
+        val controller = createService()
+        val service = controller.get()
+        service.offerLiveTrigger("google-c", 1L, "record")
+
+        controller.destroy()
+        assertNull(service.peekLiveTrigger("google-c"))
+    }
+
     private fun startService() = createService().startCommand(0, 1)
 
     /**

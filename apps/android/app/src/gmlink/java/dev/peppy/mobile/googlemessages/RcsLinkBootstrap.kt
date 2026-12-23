@@ -1,6 +1,8 @@
 package dev.peppy.mobile.googlemessages
 
 import android.content.Context
+import dev.peppy.mobile.GatewayEnqueueCause
+import dev.peppy.mobile.GatewayWork
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
 import dev.peppy.mobile.gateway.NativeGateway
 import java.util.concurrent.atomic.AtomicBoolean
@@ -8,28 +10,47 @@ import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.peppy_mobile_bindings.NativeClient
 import uniffi.peppy_mobile_bindings.NativeRcsBootstrapResolution
+import uniffi.peppy_mobile_bindings.NativeRcsCreateAndClaimStatus
+import uniffi.peppy_mobile_bindings.NativeRcsCreateAndClaimVerdict
 import uniffi.peppy_mobile_bindings.NativeRcsLinkOwnershipClaimOutcome
 import uniffi.peppy_mobile_bindings.NativeRcsMappingVerification
 import uniffi.peppy_mobile_bindings.NativeRcsMappingVerdict
+import uniffi.peppy_mobile_bindings.NativeRcsReactionEntry
+import uniffi.peppy_mobile_bindings.gatewayCreateAndClaimRcsConversationJson
 import uniffi.peppy_mobile_bindings.gatewayNextRcsContextTuple
 import uniffi.peppy_mobile_bindings.gatewayNextRcsMappingRevision
+import uniffi.peppy_mobile_bindings.gatewayResolveRcsBootstrapCandidates
 import uniffi.peppy_mobile_bindings.gatewayResolveRcsBootstrapConversations
 import uniffi.peppy_mobile_bindings.gatewayVerifyRcsMappingVerdict
 import uniffi.peppy_mobile_bindings.rcsCanonicalizerRevision
 
+/** One candidate handed to core resolution, with the live trigger's sent time when a live record is waiting. */
+internal data class BootstrapCandidateInput(
+    val participantIdentity: String,
+    val googleConversationId: String,
+    val lastMessageMs: Long?,
+    val liveTriggerSentAtMs: Long?,
+)
+
 internal interface RcsBootstrapCorePort {
     fun ownedGoogleIds(): Set<String>
     fun resolve(candidates: List<Pair<String, String>>): List<NativeRcsBootstrapResolution>
+    fun resolveCandidates(candidates: List<BootstrapCandidateInput>, nowMs: Long): List<NativeRcsBootstrapResolution> =
+        resolve(candidates.map { it.participantIdentity to it.googleConversationId })
     fun tuple(snapshot: JSONObject): RcsNativeContextTuple
     fun revision(conversationId: String): ULong
     fun lifecycleGeneration(): ULong?
     fun verify(observation: String, nowMs: Long): NativeRcsMappingVerdict
     fun claim(json: String): NativeRcsLinkOwnershipClaimOutcome
+    fun createAndClaim(requestJson: String, nowMs: Long): NativeRcsCreateAndClaimVerdict =
+        NativeRcsCreateAndClaimVerdict(NativeRcsCreateAndClaimStatus.REFUSED, null, 0uL, 0L, false, false, false, "ineligible_conversation")
+    fun ingestReactions(googleConversationId: String, googleMessageId: String, reactions: List<NativeRcsReactionEntry>, observedAtMs: Long): Boolean = false
 }
 
 internal interface RcsBootstrapLinkPort {
     fun candidateSnapshot(): String
     fun observe(request: String): String
+    fun fetchGap(googleId: String, cursor: String = ""): String = "{\"code\":\"unavailable\"}"
 }
 
 internal interface RcsBootstrapClock { fun nowMs(): Long }
@@ -48,6 +69,11 @@ internal class RcsLinkBootstrap(
     private val publish: (Collection<String>) -> Unit = {},
     private val sweep: (String) -> RcsRecoveryResult = { RcsRecoveryResult.ABORTED },
     private val current: () -> Boolean = { true },
+    private val peekLiveTrigger: (String) -> LiveTriggerRecord? = { null },
+    private val clearLiveTrigger: (String, LiveTriggerRecord) -> Unit = { _, _ -> },
+    private val requestMediaReceive: () -> Unit = {},
+    private val requestUpload: () -> Unit = {},
+    private val requestReactionUpload: () -> Unit = {},
 ) {
     private var continuationGoogleId: String? = null
     private val cooldownLock = Any()
@@ -64,6 +90,7 @@ internal class RcsLinkBootstrap(
         object : RcsBootstrapLinkPort {
             override fun candidateSnapshot() = lease.handle.conversationCandidateSnapshot()
             override fun observe(request: String) = lease.handle.bootstrapRcsObservation(request)
+            override fun fetchGap(googleId: String, cursor: String) = lease.handle.fetchRcsGap(googleId, cursor)
         },
         RcsNativeAndroidRouteReader(context, RcsNativeClock(System::currentTimeMillis)),
         publish = { ids ->
@@ -73,6 +100,11 @@ internal class RcsLinkBootstrap(
         },
         sweep = { googleId -> LinkRuntime.resumeRcsReceiveConversation(lease, googleId, AtomicBoolean()) },
         current = current,
+        peekLiveTrigger = { googleId -> GoogleMessagesLinkService.peekLiveTrigger(googleId) },
+        clearLiveTrigger = { googleId, consumed -> GoogleMessagesLinkService.clearLiveTrigger(googleId, consumed) },
+        requestMediaReceive = GoogleMessagesLinkService::requestRcsMediaReceive,
+        requestUpload = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_BOOTSTRAP) },
+        requestReactionUpload = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_REACTION_RECEIVE) },
     )
 
     fun run(targetGoogleId: String? = null): RcsBootstrapResult {
@@ -92,6 +124,9 @@ internal class RcsLinkBootstrap(
         val claimed = mutableListOf<String>()
         var transient = false
         var attempted = 0
+        var creationsAttempted = 0
+        var hitCreationCap = false
+        var reactionsIngested = false
         var targetResult: RcsBootstrapResult? = null
         val unowned = candidates.filter { it.googleId !in owned }
         val (resolveGeneration, attemptedCandidates) = if (targetGoogleId == null) {
@@ -108,24 +143,49 @@ internal class RcsLinkBootstrap(
             recordGoogleMessagesLinkEvent(STEP_KIND, if (candidates.isEmpty()) "no_candidates" else "all_owned", 0)
         }
         if (attemptedCandidates.isNotEmpty()) {
-            val resolutions = quietly { core.resolve(attemptedCandidates.map { it.number to it.googleId }) }
-                ?: return transient("resolve_failed")
+            val triggers = attemptedCandidates.associate { it.googleId to peekLiveTrigger(it.googleId) }
+            val resolutions = quietly {
+                core.resolveCandidates(
+                    attemptedCandidates.map { BootstrapCandidateInput(it.number, it.googleId, it.lastMessageMs, triggers[it.googleId]?.sentAtMs) },
+                    clock.nowMs(),
+                )
+            } ?: return transient("resolve_failed")
             for ((candidate, resolution) in attemptedCandidates.zip(resolutions)) {
                 if (!current()) {
                     if (targetGoogleId == null) recordGoogleMessagesLinkEvent(STEP_KIND, "stopped", 0)
                     return RcsBootstrapResult.STOPPED
                 }
                 if (attempted == MAX_CANDIDATES) break
+                val creation = resolution is NativeRcsBootstrapResolution.Create
+                if (creation && targetGoogleId == null && creationsAttempted >= MAX_CREATIONS_PER_RUN) {
+                    // Capped creations stay behind the continuation so the next untargeted run reaches them first.
+                    transient = true
+                    hitCreationCap = true
+                    continue
+                }
                 attempted += 1
-                continuationGoogleId = candidate.googleId
-                val outcome = attempt(candidate, resolution, snapshot, lifecycleGeneration, resolveGeneration, targetGoogleId == null)
+                if (!hitCreationCap) continuationGoogleId = candidate.googleId
+                if (creation) creationsAttempted += 1
+                val outcome = attempt(
+                    candidate,
+                    resolution,
+                    snapshot,
+                    lifecycleGeneration,
+                    resolveGeneration,
+                    targetGoogleId == null,
+                    triggers[candidate.googleId],
+                ) { reactionsIngested = true }
                 val result = outcome.toBootstrapResult()
                 if (result == RcsBootstrapResult.TRANSIENT) transient = true
                 if (targetGoogleId != null) targetResult = result
                 if (outcome is Attempt.Claimed) claimed += outcome.conversationId
             }
         }
-        if (claimed.isNotEmpty()) publish(claimed)
+        if (claimed.isNotEmpty()) {
+            publish(claimed)
+            runCatching { requestUpload() }
+        }
+        if (reactionsIngested) runCatching { requestReactionUpload() }
         if (!current()) {
             if (targetGoogleId == null) recordGoogleMessagesLinkEvent(STEP_KIND, "stopped", 0)
             return RcsBootstrapResult.STOPPED
@@ -142,11 +202,107 @@ internal class RcsLinkBootstrap(
         lifecycleGeneration: ULong,
         resolveGeneration: Long,
         untargeted: Boolean,
+        liveTrigger: LiveTriggerRecord?,
+        onReactionsIngested: () -> Unit,
     ): Attempt {
+        if (resolution is NativeRcsBootstrapResolution.Create) {
+            return attemptCreate(candidate, snapshot, lifecycleGeneration, resolveGeneration, untargeted, liveTrigger, onReactionsIngested)
+        }
         val conversationId = (resolution as? NativeRcsBootstrapResolution.Resolved)?.conversationId ?: run {
             if (untargeted && resolution.shouldCooldown()) recordUnresolved(candidate, resolveGeneration)
             return transientAttempt(resolution.diagnosticCode())
         }
+        return attemptResolved(conversationId, candidate, snapshot, lifecycleGeneration, liveTrigger)
+    }
+
+    /** Creates and claims a conversation for an unindexed 1:1 peer, from the gap page's first page and any live record. */
+    private fun attemptCreate(
+        candidate: Candidate,
+        snapshot: JSONObject,
+        lifecycleGeneration: ULong,
+        resolveGeneration: Long,
+        untargeted: Boolean,
+        liveTrigger: LiveTriggerRecord?,
+        onReactionsIngested: () -> Unit,
+    ): Attempt {
+        val firstPageJson = quietly { link.fetchGap(candidate.googleId, "") }
+        val page = firstPageJson?.let { quietly { JSONObject(it) } }
+        if (page == null || page.optString("code") != "ok") {
+            val refusal = page?.optString("refusal").orEmpty()
+            if (refusal == "conversation_unsupported_type" || refusal == "conversation_missing") {
+                if (untargeted) recordUnresolved(candidate, resolveGeneration)
+                liveTrigger?.let { clearLiveTrigger(candidate.googleId, it) }
+                return transientAttempt("not_mapped")
+            }
+            return transientAttempt("observe_failed")
+        }
+        val records = page.optJSONArray("records")
+        if (liveTrigger == null && (records == null || records.length() == 0)) {
+            if (untargeted) recordUnresolved(candidate, resolveGeneration)
+            return transientAttempt("create_no_recent_records")
+        }
+        val tuple = quietly { core.tuple(snapshot) } ?: return transientAttempt("tuple_failed")
+        val route = quietly { routeReader.currentRoute() } ?: return transientAttempt("route_unavailable")
+        val proof = quietly { observe(candidate.googleId, snapshot, tuple, 1uL, route) }
+            ?: return transientAttempt("observe_failed")
+        val request = JSONObject()
+            .put("observationJson", proof)
+            .put("expectedLifecycleGeneration", lifecycleGeneration.toLong())
+            .put("expectedLinkGeneration", tuple.linkGeneration.toLong())
+            .put("expectedSessionGeneration", tuple.sessionGeneration.toLong())
+            .put("expectedContextRevision", tuple.contextRevision.toLong())
+            .put("firstPageJson", firstPageJson)
+        liveTrigger?.let { request.put("liveRecordJson", it.recordJson) }
+        val verdict = quietly { core.createAndClaim(request.toString(), clock.nowMs()) }
+            ?: return transientAttempt("claim_failed")
+        return when (verdict.status) {
+            NativeRcsCreateAndClaimStatus.CREATED -> {
+                val conversationId = verdict.conversationId ?: return transientAttempt("claim_failed")
+                liveTrigger?.let { clearLiveTrigger(candidate.googleId, it) }
+                removeUnresolved(candidate.googleId)
+                recordGoogleMessagesLinkEvent(STEP_KIND, "created", 0)
+                recordGoogleMessagesLinkEvent(STEP_KIND, "claimed", 0)
+                val recordJsons = listOfNotNull(liveTrigger?.recordJson) +
+                    (0 until (records?.length() ?: 0)).mapNotNull { records?.optJSONObject(it)?.toString() }
+                val ingested = recordJsons.map { ingestReactions(it) }
+                if (ingested.any { it }) onReactionsIngested()
+                if (verdict.mediaReceiveNeeded) runCatching { requestMediaReceive() }
+                val recovery = if (verdict.needsMoreRecovery || firstPageHasSignals(page)) {
+                    sweepConversation(candidate.googleId)
+                } else {
+                    RcsRecoveryResult.COMPLETE
+                }
+                Attempt.Claimed(conversationId, recovery)
+            }
+            NativeRcsCreateAndClaimStatus.ALREADY_RESOLVED -> {
+                val conversationId = verdict.conversationId ?: return transientAttempt("claim_failed")
+                attemptResolved(conversationId, candidate, snapshot, lifecycleGeneration, liveTrigger)
+            }
+            NativeRcsCreateAndClaimStatus.NOT_READY -> transientAttempt("unresolved_deferred")
+            NativeRcsCreateAndClaimStatus.NO_RECENT_MESSAGES -> {
+                liveTrigger?.let { clearLiveTrigger(candidate.googleId, it) }
+                if (untargeted) recordUnresolved(candidate, resolveGeneration)
+                transientAttempt("create_no_recent_records")
+            }
+            NativeRcsCreateAndClaimStatus.REFUSED -> {
+                verdict.refusalCode?.let { recordGoogleMessagesLinkEvent(REFUSAL_KIND, it, 0) }
+                if (verdict.refusalCode.orEmpty() !in TRANSIENT_CREATE_REFUSALS) {
+                    if (untargeted) recordUnresolved(candidate, resolveGeneration)
+                    liveTrigger?.let { clearLiveTrigger(candidate.googleId, it) }
+                }
+                transientAttempt("not_mapped")
+            }
+        }
+    }
+
+    /** Shared by a resolved conversation and an already-resolved create: observe, verify, claim, then sweep. */
+    private fun attemptResolved(
+        conversationId: String,
+        candidate: Candidate,
+        snapshot: JSONObject,
+        lifecycleGeneration: ULong,
+        liveTrigger: LiveTriggerRecord?,
+    ): Attempt {
         val tuple = quietly { core.tuple(snapshot) } ?: return transientAttempt("tuple_failed")
         val revision = quietly { core.revision(conversationId) } ?: return transientAttempt("revision_failed")
         val route = quietly { routeReader.currentRoute() } ?: return transientAttempt("route_unavailable")
@@ -161,10 +317,22 @@ internal class RcsLinkBootstrap(
             core.claim(claimJson(conversationId, candidate.googleId, revision, tuple, lifecycleGeneration))
         } ?: return transientAttempt("claim_failed")
         if (outcome != NativeRcsLinkOwnershipClaimOutcome.CLAIMED) return transientAttempt("not_claimed")
+        liveTrigger?.let { clearLiveTrigger(candidate.googleId, it) }
         removeUnresolved(candidate.googleId)
         recordGoogleMessagesLinkEvent(STEP_KIND, "claimed", 0)
         return Attempt.Claimed(conversationId, sweepConversation(candidate.googleId))
     }
+
+    /** Ingests the record's reaction set. Returns true only when core published a changed set. A failure never aborts. */
+    private fun ingestReactions(record: String): Boolean {
+        val facts = quietly { reactionFactsOf(record) } ?: return false
+        return runCatching {
+            core.ingestReactions(facts.googleConversationId, facts.googleMessageId, facts.reactions, clock.nowMs())
+        }.onFailure { recordGoogleMessagesLinkEvent("reaction", "ingest_failed", 0) }
+            .getOrDefault(false)
+    }
+
+    private fun firstPageHasSignals(page: JSONObject): Boolean = (page.optJSONArray("signals")?.length() ?: 0) > 0
 
     private fun isCooledDownLocked(candidate: Candidate, nowMs: Long): Boolean {
         val memo = unresolvedCooldown[candidate.googleId] ?: return false
@@ -271,6 +439,10 @@ internal class RcsLinkBootstrap(
         private const val REFUSAL_KIND = "bootstrap_refusal"
         internal const val UNRESOLVED_COOLDOWN_MS = 6L * 60L * 60L * 1000L
         internal const val MAX_UNRESOLVED_MEMO = 512
+        internal const val MAX_CREATIONS_PER_RUN = 5
+
+        /** Create refusals a retry can clear. Any other refusal is permanent for this candidate. */
+        private val TRANSIENT_CREATE_REFUSALS = setOf("stale_observation", "link_unavailable", "gateway_unavailable", "retired_context")
     }
 }
 
@@ -279,9 +451,12 @@ private fun NativeRcsBootstrapResolution.shouldCooldown(): Boolean = when (this)
     is NativeRcsBootstrapResolution.Unanchored,
     is NativeRcsBootstrapResolution.Ambiguous,
     is NativeRcsBootstrapResolution.InvalidIdentity,
-    is NativeRcsBootstrapResolution.AlreadyMappedElsewhere -> true
+    is NativeRcsBootstrapResolution.AlreadyMappedElsewhere,
+    is NativeRcsBootstrapResolution.Dormant -> true
     is NativeRcsBootstrapResolution.Uncertain,
-    is NativeRcsBootstrapResolution.Resolved -> false
+    is NativeRcsBootstrapResolution.Resolved,
+    is NativeRcsBootstrapResolution.Create,
+    is NativeRcsBootstrapResolution.Deferred -> false
 }
 
 private fun NativeRcsBootstrapResolution.diagnosticCode(): String = when (this) {
@@ -291,7 +466,10 @@ private fun NativeRcsBootstrapResolution.diagnosticCode(): String = when (this) 
     is NativeRcsBootstrapResolution.InvalidIdentity -> "unresolved_invalid_identity"
     is NativeRcsBootstrapResolution.AlreadyMappedElsewhere -> "unresolved_mapped_elsewhere"
     is NativeRcsBootstrapResolution.Unanchored -> "unresolved_unanchored"
+    is NativeRcsBootstrapResolution.Deferred -> "unresolved_deferred"
+    is NativeRcsBootstrapResolution.Dormant -> "unresolved_dormant"
     is NativeRcsBootstrapResolution.Resolved -> error("resolved bootstrap resolution has no diagnostic code")
+    is NativeRcsBootstrapResolution.Create -> error("create bootstrap resolution has no unresolved diagnostic code")
 }
 
 /** Per-candidate outcome. Refused is a terminal decision; Transient is retried on a later trigger. */
@@ -314,9 +492,20 @@ private class GeneratedRcsBootstrapCorePort(client: NativeClient?) : RcsBootstra
     override fun resolve(candidates: List<Pair<String, String>>) = gatewayResolveRcsBootstrapConversations(client, JSONArray().apply {
         candidates.forEach { (identity, googleId) -> put(JSONObject().put("participantIdentity", identity).put("googleConversationId", googleId)) }
     }.toString())
+    override fun resolveCandidates(candidates: List<BootstrapCandidateInput>, nowMs: Long) = gatewayResolveRcsBootstrapCandidates(client, JSONArray().apply {
+        candidates.forEach { candidate ->
+            put(JSONObject().put("participantIdentity", candidate.participantIdentity).put("googleConversationId", candidate.googleConversationId).apply {
+                candidate.lastMessageMs?.let { put("lastMessageMs", it) }
+                candidate.liveTriggerSentAtMs?.let { put("liveTriggerSentAtMs", it) }
+            })
+        }
+    }.toString(), nowMs)
     override fun tuple(snapshot: JSONObject) = gatewayNextRcsContextTuple(client, snapshot.optString("run_incarnation"), snapshot.optLong("generation").toULong(), snapshot.optLong("stream_epoch").toULong(), snapshot.optString("pairing_evidence_id")).let { RcsNativeContextTuple(it.linkGeneration, it.sessionGeneration, it.contextRevision) }
     override fun revision(conversationId: String) = gatewayNextRcsMappingRevision(client, conversationId)
     override fun lifecycleGeneration() = client.gatewayRcsLinkLifecycleGeneration()
     override fun verify(observation: String, nowMs: Long) = gatewayVerifyRcsMappingVerdict(client, observation, nowMs)
     override fun claim(json: String) = client.gatewayClaimRcsLinkOwnershipJson(json).outcome
+    override fun createAndClaim(requestJson: String, nowMs: Long) = gatewayCreateAndClaimRcsConversationJson(client, requestJson, nowMs)
+    override fun ingestReactions(googleConversationId: String, googleMessageId: String, reactions: List<NativeRcsReactionEntry>, observedAtMs: Long) =
+        client.ingestRcsMessageReactions(googleConversationId, googleMessageId, reactions, observedAtMs)
 }

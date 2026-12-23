@@ -35,7 +35,7 @@ internal class RcsReceiveCoordinator(
     context: Context,
     private val core: RcsReceiveCore = GeneratedRcsReceiveCore(context.applicationContext),
     private val enabled: () -> Boolean = GoogleMessagesLinkService::nativeRcsEnabled,
-    private val bootstrapRequest: (String) -> Unit = GoogleMessagesLinkService::requestTargetedRcsBootstrap,
+    private val bootstrapRequest: (String) -> Unit = DEFAULT_BOOTSTRAP_REQUEST,
     /** One fresh complete snapshot ingest for group records; false when no complete snapshot was available. */
     private val reconcileGroups: () -> Boolean = GoogleMessagesLinkService::requestRcsGroupReconcile,
     private val nowMs: () -> Long = System::currentTimeMillis,
@@ -44,6 +44,8 @@ internal class RcsReceiveCoordinator(
     private val requestUpload: () -> Unit = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_RECEIVE) },
     private val requestReactionUpload: () -> Unit = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_REACTION_RECEIVE) },
     private val requestMediaReceive: () -> Unit = GoogleMessagesLinkService::requestRcsMediaReceive,
+    /** Hands an unmapped live record to the targeted bootstrap with its sent time. Null keeps the plain [bootstrapRequest] path. */
+    private val bootstrapLiveRecord: ((String, Long?, String) -> Unit)? = null,
 ) : RcsReceiveSink {
     private val locks = ConcurrentHashMap<String, Any>()
     private val sweepLock = Any()
@@ -65,12 +67,20 @@ internal class RcsReceiveCoordinator(
             context = runCatching { core.context(googleId) }.getOrNull()
         }
         if (context == null) {
-            if (event is LiveEvent.Record) bootstrapRequest(googleId)
+            if (event is LiveEvent.Record) {
+                val sentAtMs = runCatching { JSONObject(event.record).optLong("sent_at_ms").takeIf { it > 0L } }.getOrNull()
+                when {
+                    bootstrapLiveRecord != null -> bootstrapLiveRecord.invoke(googleId, sentAtMs, event.record)
+                    bootstrapRequest === DEFAULT_BOOTSTRAP_REQUEST -> GoogleMessagesLinkService.requestTargetedRcsBootstrapWithRecord(googleId, sentAtMs, event.record)
+                    else -> bootstrapRequest(googleId)
+                }
+            }
             return
         }
         // Unknown group senders get one snapshot re-read per record before the record is ingested unattributed.
         if (event is LiveEvent.Record && unknownGroupSender(event.record)) reconcileGroups()
         var invalidated = false
+        var outboxEnqueued = false
         var reactionsIngested = false
         var mediaReceiveNeeded = false
         synchronized(lock(context.conversationId)) {
@@ -78,6 +88,7 @@ internal class RcsReceiveCoordinator(
             when (event) {
                 is LiveEvent.Record -> runCatching {
                     val outcome = core.ingest(context, event.record, NativeRcsObservationProvenance.LIVE)
+                    if (outcome.outboxEnqueued) outboxEnqueued = true
                     if (ingestReactions(event.record)) reactionsIngested = true
                     // Wake receive downloads even on Duplicate so late attachments or upgraded media refs download immediately.
                     if (event.hasAttachments && !outcome.recordOutcome.startsWith(REJECTED_PREFIX)) {
@@ -96,7 +107,7 @@ internal class RcsReceiveCoordinator(
                 is LiveEvent.Dropped -> Unit
             }
         }
-        if (invalidated) requestGatewayUpload()
+        if (invalidated || outboxEnqueued) requestGatewayUpload()
         if (reactionsIngested) requestReactionGatewayUpload()
         if (mediaReceiveNeeded) requestMediaReceiveBestEffort()
     }
@@ -224,21 +235,20 @@ internal class RcsReceiveCoordinator(
         tally: SweepTally? = null,
     ): Recovery {
         val invalidated = AtomicBoolean()
+        val outboxEnqueued = AtomicBoolean()
         val reactionsIngested = AtomicBoolean()
         val mediaReceiveNeeded = AtomicBoolean()
         val pages = AtomicInteger()
         val result = synchronized(lock(initial.conversationId)) {
-            traverse(handle, initial, cancelled, current, invalidated, reactionsIngested, mediaReceiveNeeded, pages, tally)
+            traverse(handle, initial, cancelled, current, invalidated, outboxEnqueued, reactionsIngested, mediaReceiveNeeded, pages, tally)
         }
         when (result) {
             RcsRecoveryResult.ABORTED -> recordGoogleMessagesLinkEvent("link", "rcs_recovery_aborted", 0)
             RcsRecoveryResult.INCOMPLETE -> recordGoogleMessagesLinkEvent("link", "rcs_recovery_incomplete", 0)
             RcsRecoveryResult.COMPLETE -> Unit
         }
-        when {
-            invalidated.get() -> requestGatewayUpload()
-            reactionsIngested.get() -> requestReactionGatewayUpload()
-        }
+        if (invalidated.get() || outboxEnqueued.get()) requestGatewayUpload()
+        if (reactionsIngested.get()) requestReactionGatewayUpload()
         if (mediaReceiveNeeded.get()) requestMediaReceiveBestEffort()
         return Recovery(result, pages.get())
     }
@@ -254,6 +264,7 @@ internal class RcsReceiveCoordinator(
         cancelled: AtomicBoolean,
         current: () -> Boolean,
         invalidated: AtomicBoolean,
+        outboxEnqueued: AtomicBoolean,
         reactionsIngested: AtomicBoolean,
         mediaReceiveNeeded: AtomicBoolean,
         pages: AtomicInteger,
@@ -281,7 +292,7 @@ internal class RcsReceiveCoordinator(
                     reconcileGroups()
                     rereadDone = true
                 }
-                if (record.sentAtMs >= floorMs && ingestAborts(context, record, reactionsIngested, mediaReceiveNeeded)) return aborted("ingest_refused")
+                if (record.sentAtMs >= floorMs && ingestAborts(context, record, outboxEnqueued, reactionsIngested, mediaReceiveNeeded)) return aborted("ingest_refused")
             }
             for (signal in page.signals) {
                 if (!active(cancelled, current)) return aborted("cancelled")
@@ -380,6 +391,7 @@ internal class RcsReceiveCoordinator(
     private fun ingestAborts(
         context: NativeRcsReceiveContext,
         record: PageRecord,
+        outboxEnqueued: AtomicBoolean,
         reactionsIngested: AtomicBoolean,
         mediaReceiveNeeded: AtomicBoolean,
     ): Boolean {
@@ -388,6 +400,7 @@ internal class RcsReceiveCoordinator(
                 if (ingestReactions(record.json)) reactionsIngested.set(true)
             }
         }.getOrNull() ?: return true
+        if (outcome.outboxEnqueued) outboxEnqueued.set(true)
         if (record.hasAttachments && !outcome.recordOutcome.startsWith(REJECTED_PREFIX)) {
             mediaReceiveNeeded.set(true)
         }
@@ -536,6 +549,7 @@ internal class RcsReceiveCoordinator(
     }
 
     private companion object {
+        val DEFAULT_BOOTSTRAP_REQUEST: (String) -> Unit = { GoogleMessagesLinkService.requestTargetedRcsBootstrap(it) }
         const val SLACK_MS = 15 * 60 * 1000L
         const val TWO_MINUTES_MS = 2 * 60 * 1000L
         const val HOUR_MS = 60 * 60 * 1000L

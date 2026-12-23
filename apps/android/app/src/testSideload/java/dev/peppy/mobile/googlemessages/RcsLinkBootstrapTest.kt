@@ -11,6 +11,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import uniffi.peppy_mobile_bindings.NativeRcsBootstrapResolution
+import uniffi.peppy_mobile_bindings.NativeRcsCreateAndClaimStatus
+import uniffi.peppy_mobile_bindings.NativeRcsCreateAndClaimVerdict
 import uniffi.peppy_mobile_bindings.NativeRcsLinkOwnershipClaimOutcome
 import uniffi.peppy_mobile_bindings.NativeRcsMappingVerification
 import uniffi.peppy_mobile_bindings.NativeRcsMappingVerdict
@@ -467,6 +469,174 @@ class RcsLinkBootstrapTest {
         assertTrue(fixture.events.isEmpty())
     }
 
+    @Test fun `untargeted create probes the gap page, claims, and wakes upload only after publish`() {
+        val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create })
+
+        assertEquals(RcsBootstrapResult.COMPLETE, fixture.bootstrap().run())
+
+        assertEquals(listOf("google-a"), fixture.gapCalls)
+        assertTrue(fixture.events.indexOf("gap:google-a") < fixture.events.indexOf("observe:google-a"))
+        assertEquals(listOf("create:google-a"), fixture.events.filter { it.startsWith("create:") })
+        assertEquals(listOf("publish", "upload"), fixture.wakes)
+        assertEquals(listOf(listOf("conv-new")), fixture.published)
+        assertTrue(fixture.swept.isEmpty())
+    }
+
+    @Test fun `created sweeps only when more recovery or first page signals are pending`() {
+        val pending = listOf(
+            Triple(true, RECORD_PAGE, listOf("google-a")),
+            Triple(false, PAGE_WITH_SIGNAL, listOf("google-a")),
+            Triple(false, RECORD_PAGE, emptyList<String>()),
+        )
+        for ((needsMoreRecovery, page, expectedSwept) in pending) {
+            val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+                gapPage = { page }
+                createVerdict = { createdVerdict(needsMoreRecovery = needsMoreRecovery) }
+            }
+            fixture.bootstrap().run()
+            assertEquals("needsMoreRecovery=$needsMoreRecovery page=$page", expectedSwept, fixture.swept)
+        }
+    }
+
+    @Test fun `created with media needed requests media receive`() {
+        val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+            createVerdict = { createdVerdict(mediaReceiveNeeded = true) }
+        }
+
+        fixture.bootstrap().run()
+
+        assertTrue(fixture.wakes.contains("media"))
+    }
+
+    @Test fun `empty gap page without a live trigger cools down and skips tuple and observe`() {
+        val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+            gapPage = { EMPTY_PAGE }
+        }
+        val bootstrap = fixture.bootstrap()
+
+        val (first, firstCodes) = runWithDiagnostics(bootstrap)
+        assertEquals(RcsBootstrapResult.TRANSIENT, first)
+        assertEquals(listOf("482"), firstCodes.takeLast(1))
+        assertTrue(fixture.events.none { it == "tuple" || it == "observe:google-a" })
+
+        fixture.resolved.clear()
+        assertEquals(RcsBootstrapResult.COMPLETE, bootstrap.run())
+        assertTrue(fixture.resolved.isEmpty())
+    }
+
+    @Test fun `dormant cools down while deferred does not`() {
+        val dormant = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Dormant })
+        val dormantBootstrap = dormant.bootstrap()
+        val (dormantFirst, dormantCodes) = runWithDiagnostics(dormantBootstrap)
+        assertEquals(RcsBootstrapResult.TRANSIENT, dormantFirst)
+        assertEquals(listOf("481"), dormantCodes)
+        dormant.resolved.clear()
+        assertEquals(RcsBootstrapResult.COMPLETE, dormantBootstrap.run())
+        assertTrue(dormant.resolved.isEmpty())
+
+        val deferred = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Deferred })
+        val deferredBootstrap = deferred.bootstrap()
+        val (deferredFirst, deferredCodes) = runWithDiagnostics(deferredBootstrap)
+        assertEquals(RcsBootstrapResult.TRANSIENT, deferredFirst)
+        assertEquals(listOf("480"), deferredCodes)
+        deferred.resolved.clear()
+        assertEquals(RcsBootstrapResult.TRANSIENT, deferredBootstrap.run())
+        assertEquals(listOf("google-a"), deferred.resolved)
+    }
+
+    @Test fun `untargeted creations are capped per run without cooling down or advancing past the capped candidates`() {
+        val ids = (0 until 7).map { "google-$it" }
+        val fixture = Fixture(
+            candidates = ids.mapIndexed { index, id -> candidate(id, "+1555000%04d".format(index)) },
+            resolution = { NativeRcsBootstrapResolution.Create },
+        ).apply {
+            createVerdict = { createdVerdict(status = NativeRcsCreateAndClaimStatus.NOT_READY, conversationId = null) }
+        }
+        val bootstrap = fixture.bootstrap()
+
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        assertEquals(ids.take(5), fixture.gapCalls)
+
+        fixture.gapCalls.clear()
+        fixture.resolved.clear()
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        assertEquals(listOf("google-5", "google-6", "google-0", "google-1", "google-2"), fixture.gapCalls)
+        assertEquals(listOf("google-5", "google-6", "google-0", "google-1", "google-2", "google-3", "google-4"), fixture.resolved)
+    }
+
+    @Test fun `live trigger reaches resolution and create, then clears once created`() {
+        val record = """{"google_message_id":"live-1"}"""
+        val fixture = Fixture(
+            candidates = listOf(candidate("google-a", "+15550000001", lastMessageMs = 100L)),
+            resolution = { NativeRcsBootstrapResolution.Create },
+        ).apply { triggers["google-a"] = LiveTriggerRecord(777L, record) }
+
+        assertEquals(RcsBootstrapResult.COMPLETE, fixture.bootstrap().run())
+
+        val input = fixture.candidateInputs.single()
+        assertEquals(777L, input.liveTriggerSentAtMs)
+        assertEquals(100L, input.lastMessageMs)
+        assertEquals(record, JSONObject(fixture.createRequests.single()).getString("liveRecordJson"))
+        assertTrue(fixture.events.contains("clear:google-a"))
+        assertTrue(fixture.triggers.isEmpty())
+    }
+
+    @Test fun `not ready create keeps the live trigger`() {
+        val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+            triggers["google-a"] = LiveTriggerRecord(777L, """{"google_message_id":"live-1"}""")
+            createVerdict = { createdVerdict(status = NativeRcsCreateAndClaimStatus.NOT_READY, conversationId = null) }
+        }
+
+        assertEquals(RcsBootstrapResult.TRANSIENT, fixture.bootstrap().run())
+
+        assertTrue(fixture.triggers.containsKey("google-a"))
+        assertTrue(fixture.events.none { it == "clear:google-a" })
+    }
+
+    @Test fun `already resolved create verifies and claims the existing conversation`() {
+        val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+            createVerdict = { createdVerdict(status = NativeRcsCreateAndClaimStatus.ALREADY_RESOLVED, conversationId = "conv-existing") }
+        }
+
+        assertEquals(RcsBootstrapResult.COMPLETE, fixture.bootstrap().run())
+
+        assertTrue(fixture.events.contains("verify"))
+        assertEquals("conv-existing", JSONObject(fixture.claims.single()).getString("conversationId"))
+        assertEquals(listOf(listOf("conv-existing")), fixture.published)
+    }
+
+    @Test fun `permanently refused create cools down on an untargeted run`() {
+        val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+            createVerdict = { createdVerdict(status = NativeRcsCreateAndClaimStatus.REFUSED, conversationId = null, refusalCode = "bad_identity") }
+        }
+        val bootstrap = fixture.bootstrap()
+
+        val (first, codes) = runWithDiagnostics(bootstrap)
+        assertEquals(RcsBootstrapResult.TRANSIENT, first)
+        assertEquals("196", codes.last())
+        fixture.resolved.clear()
+        assertEquals(RcsBootstrapResult.COMPLETE, bootstrap.run())
+        assertTrue(fixture.resolved.isEmpty())
+    }
+
+    @Test fun `transiently refused create does not cool down`() {
+        val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001")), resolution = { NativeRcsBootstrapResolution.Create }).apply {
+            createVerdict = { createdVerdict(status = NativeRcsCreateAndClaimStatus.REFUSED, conversationId = null, refusalCode = "gateway_unavailable") }
+        }
+        val bootstrap = fixture.bootstrap()
+
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        fixture.resolved.clear()
+        assertEquals(RcsBootstrapResult.TRANSIENT, bootstrap.run())
+        assertEquals(listOf("google-a"), fixture.resolved)
+    }
+
+    private fun runWithDiagnostics(bootstrap: RcsLinkBootstrap): Pair<RcsBootstrapResult, List<String>> {
+        val records = mutableListOf<String>()
+        val result = SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) { bootstrap.run() }
+        return result to records.map { it.substringAfterLast("29=") }
+    }
+
     private class Fixture(
         var candidates: List<JSONObject>,
         var owned: Set<String> = emptySet(),
@@ -491,6 +661,13 @@ class RcsLinkBootstrapTest {
             NativeRcsMappingVerdict(NativeRcsMappingVerification.MAPPED, null)
         }
         var recovery: (String) -> RcsRecoveryResult = { RcsRecoveryResult.COMPLETE }
+        val gapCalls = mutableListOf<String>()
+        var gapPage: (String) -> String = { RECORD_PAGE }
+        var createVerdict: (String) -> NativeRcsCreateAndClaimVerdict = { createdVerdict() }
+        val createRequests = mutableListOf<String>()
+        val candidateInputs = mutableListOf<BootstrapCandidateInput>()
+        val triggers = mutableMapOf<String, LiveTriggerRecord>()
+        val wakes = mutableListOf<String>()
 
         fun bootstrap(current: () -> Boolean = { true }) = RcsLinkBootstrap(
             core = object : RcsBootstrapCorePort {
@@ -501,6 +678,16 @@ class RcsLinkBootstrapTest {
                         events += "resolve:$googleId"
                         resolved += googleId
                     } }
+                }
+                override fun resolveCandidates(candidates: List<BootstrapCandidateInput>, nowMs: Long): List<NativeRcsBootstrapResolution> {
+                    candidateInputs += candidates
+                    return resolve(candidates.map { it.participantIdentity to it.googleConversationId })
+                }
+                override fun createAndClaim(requestJson: String, nowMs: Long): NativeRcsCreateAndClaimVerdict {
+                    val googleId = JSONObject(requestJson).getString("observationJson").removePrefix("proof-")
+                    events += "create:$googleId"
+                    createRequests += requestJson
+                    return createVerdict(requestJson)
                 }
                 override fun tuple(snapshot: JSONObject): RcsNativeContextTuple {
                     events += "tuple"
@@ -537,6 +724,12 @@ class RcsLinkBootstrapTest {
                         .toString()
                 }
 
+                override fun fetchGap(googleId: String, cursor: String): String {
+                    events += "gap:$googleId"
+                    gapCalls += googleId
+                    return gapPage(googleId)
+                }
+
                 override fun observe(request: String): String {
                     val googleId = JSONObject(request).getString("google_conversation_id")
                     events += "observe:$googleId"
@@ -552,12 +745,32 @@ class RcsLinkBootstrapTest {
                 RcsNativeRouteEvidence("route", 1, "+15550009999", RcsNativeOwnNumberSource.SubscriptionManagerPhoneNumber, "US", 800L)
             },
             clock = object : RcsBootstrapClock { override fun nowMs() = this@Fixture.nowMs },
-            publish = { ids -> events += "publish:$ids"; published += ids.toList() },
+            publish = { ids -> events += "publish:$ids"; published += ids.toList(); wakes += "publish" },
             sweep = { id -> events += "sweep:$id"; swept += id; recovery(id) },
             current = current,
+            peekLiveTrigger = { googleId -> triggers[googleId] },
+            clearLiveTrigger = { googleId, consumed ->
+                events += "clear:$googleId"
+                if (triggers[googleId] === consumed) triggers.remove(googleId)
+            },
+            requestMediaReceive = { wakes += "media" },
+            requestUpload = { wakes += "upload" },
+            requestReactionUpload = { wakes += "reaction_upload" },
         )
     }
 }
+
+private const val EMPTY_PAGE = """{"code":"ok","records":[],"signals":[],"has_more":false}"""
+private const val RECORD_PAGE = """{"code":"ok","records":[{"google_message_id":"m-1"}],"signals":[],"has_more":false}"""
+private const val PAGE_WITH_SIGNAL = """{"code":"ok","records":[{"google_message_id":"m-1"}],"signals":[{"google_conversation_id":"google-a"}],"has_more":false}"""
+
+private fun createdVerdict(
+    status: NativeRcsCreateAndClaimStatus = NativeRcsCreateAndClaimStatus.CREATED,
+    conversationId: String? = "conv-new",
+    needsMoreRecovery: Boolean = false,
+    mediaReceiveNeeded: Boolean = false,
+    refusalCode: String? = null,
+) = NativeRcsCreateAndClaimVerdict(status, conversationId, 7uL, 1_000L, needsMoreRecovery, mediaReceiveNeeded, true, refusalCode)
 
 private fun participant(number: String, self: Boolean = false) = JSONObject()
     .put("raw_number", number)
