@@ -305,6 +305,7 @@ func (d *hostDB) PurgeAccount(ctx context.Context, network, accountID string) er
 	defer tx.Rollback()
 	for _, query := range []string{
 		`DELETE FROM events WHERE network = ? AND account_id = ?`,
+		`DELETE FROM events_quarantine WHERE network = ? AND account_id = ?`,
 		`UPDATE sends SET network = '', account_id = '', state = 'finished', result = NULL WHERE network = ? AND account_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, query, network, accountID); err != nil {

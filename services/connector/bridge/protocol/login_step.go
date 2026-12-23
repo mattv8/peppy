@@ -155,7 +155,7 @@ func (s Complete) Validate() error {
 	if s.Type != "complete" {
 		return invalid("step type")
 	}
-	if err := checkText(s.AccountID, 1, 128); err != nil {
+	if err := checkAccountID(s.AccountID); err != nil {
 		return err
 	}
 	return checkText(s.DisplayName, 1, 128)

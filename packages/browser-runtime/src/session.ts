@@ -90,6 +90,7 @@ function exportedAttachment(value: CoreResult, outputId: string, path: string, f
 export class BrowserSession {
   private phaseValue: BrowserSessionPhase = "closed";
   private generationValue = 0;
+  private searchIndexCommitsValue = 0;
   private files: readonly string[] = [];
   private committedPaths = new Set<string>();
   private wrappedIdentity?: string;
@@ -136,6 +137,7 @@ export class BrowserSession {
 
   public get phase(): BrowserSessionPhase { return this.phaseValue; }
   public get generation(): number { return this.generationValue; }
+  public get visibleGeneration(): number { return this.generationValue - this.searchIndexCommitsValue; }
   public get signal(): AbortSignal { return this.lifetime.signal; }
   public publicIdentity(): BrowserPublicIdentity | undefined { return this.publicIdentityValue ? { ...this.publicIdentityValue } : undefined; }
 
@@ -279,6 +281,7 @@ export class BrowserSession {
   /** Trusted Worker-internal operation; the SharedWorker entry must never route UI messages here. */
   public async mutate(command: string, args: Record<string, unknown>): Promise<CoreResult> {
     this.requireReady();
+    const indexOnly = command === "advance_search_index";
     let checkpoint: CheckpointInput | undefined;
     try {
       const result = await this.runtime.mutate({
@@ -289,10 +292,10 @@ export class BrowserSession {
         },
         capture: async generation => checkpoint = await this.capture(generation),
       });
-      this.applyCheckpoint(checkpoint, result.generation);
+      this.applyCheckpoint(checkpoint, result.generation, indexOnly ? 1 : 0);
       return result.value;
     } catch (error: unknown) {
-      this.applyHandledCheckpoint(checkpoint, error);
+      this.applyHandledCheckpoint(checkpoint, error, indexOnly);
       throw error;
     }
   }
@@ -819,13 +822,16 @@ export class BrowserSession {
     }
   }
 
-  private applyHandledCheckpoint(checkpoint: CheckpointInput | undefined, error: unknown): void {
-    if (checkpoint && error instanceof CoreRejectedError) this.applyCheckpoint(checkpoint, this.generationValue + 1);
+  private applyHandledCheckpoint(checkpoint: CheckpointInput | undefined, error: unknown, indexOnly = false): void {
+    if (checkpoint && error instanceof CoreRejectedError) {
+      this.applyCheckpoint(checkpoint, checkpoint.expectedGeneration + 1, indexOnly ? 1 : 0);
+    }
   }
 
-  private applyCheckpoint(checkpoint: CheckpointInput | undefined, generation: number): void {
+  private applyCheckpoint(checkpoint: CheckpointInput | undefined, generation: number, searchIndexDelta = 0): void {
     if (!checkpoint) throw new CheckpointError("storage-unavailable");
     this.generationValue = generation;
+    this.searchIndexCommitsValue += searchIndexDelta;
     this.files = [...checkpoint.files.map(file => file.path), ...(checkpoint.retainedCipherPaths ?? [])];
     this.committedPaths = new Set(this.files);
     this.wrappedIdentity = decodeWrappedIdentity(checkpoint.wrappedCredentials);

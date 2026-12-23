@@ -459,6 +459,65 @@ describe("PluginsSettings", () => {
     expect(document.getElementById("plugin-install-warning")).toHaveTextContent("This plugin can send what it reads to the internet");
   });
 
+  it("uses the phone notice above an empty reads list for a phone-only plugin", async () => {
+    renderCard(fakePlugins({ pick: vi.fn(async () => preview({ manifest: { ...preview().manifest, permissions: ["phone:rules", "phone:sends"] } })) }));
+    chooseFrom("zip");
+    await waitFor(() => expect(document.getElementById("plugin-install-body")).toHaveAttribute("data-egress", "phone"));
+    const warning = document.getElementById("plugin-install-warning");
+    expect(warning).toHaveTextContent("This plugin can act on your phone");
+    expect(warning).toHaveTextContent("It can change how your phone handles some texts, listed below.");
+    expect(warning).not.toHaveTextContent("on this computer");
+    expect(warning).not.toHaveAttribute("data-tone", "warning");
+    expect(screen.getByText("Nothing from your messages or contacts.")).toBeInTheDocument();
+    expect(Array.from(document.querySelectorAll("#plugin-install-phone b")).map(label => label.textContent)).toEqual(["Organize texts you receive", "Hold or refuse texts you send"]);
+  });
+
+  it("shows only the rules row for a rules-only plugin", async () => {
+    renderCard(fakePlugins({ pick: vi.fn(async () => preview({ manifest: { ...preview().manifest, permissions: ["phone:rules"] } })) }));
+    chooseFrom("zip");
+    await waitFor(() => expect(document.getElementById("plugin-install-body")).toHaveAttribute("data-egress", "phone"));
+    const warning = document.getElementById("plugin-install-warning");
+    expect(warning).toHaveTextContent("This plugin can act on your phone");
+    expect(warning).toHaveTextContent("It can change how your phone handles some texts, listed below.");
+    expect(warning).not.toHaveTextContent("on this computer");
+    expect(warning).not.toHaveAttribute("data-tone");
+    expect(screen.getByText("Nothing from your messages or contacts.")).toBeInTheDocument();
+    expect(Array.from(document.querySelectorAll("#plugin-install-phone b")).map(label => label.textContent)).toEqual(["Organize texts you receive"]);
+  });
+
+  it("marks only the sends row new when an update adds phone sends to a rules-only plugin", async () => {
+    const update = preview({
+      kind: "update",
+      requiresApproval: true,
+      manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0", permissions: ["phone:rules", "phone:sends"] },
+      current: { version: "1.2.0", permissions: ["phone:rules"], origins: [], contributes: {} },
+      added: { permissions: ["phone:sends"], origins: [], contributions: [] },
+    });
+    renderCard(fakePlugins({ pick: vi.fn(async () => update) }));
+    chooseFrom("zip");
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
+    expect(document.getElementById("plugin-install-body")).toHaveAttribute("data-egress", "phone");
+    const warning = document.getElementById("plugin-install-warning");
+    expect(warning).toHaveTextContent("This plugin can act on your phone");
+    expect(warning).not.toHaveTextContent("on this computer");
+    expect(warning).not.toHaveAttribute("data-tone");
+    expect(document.getElementById("plugin-install-phone-note")).toBeInTheDocument();
+    const rows = Array.from(document.querySelectorAll("#plugin-install-phone b"));
+    expect(rows.map(label => label.textContent)).toEqual(["Organize texts you receive", "Hold or refuse texts you send"]);
+    expect(rows.map(label => label.hasAttribute("data-grant-new"))).toEqual([false, true]);
+  });
+
+  it("uses the connects notice, not sends, when phone permissions plus an origin read nothing on this computer", async () => {
+    renderCard(fakePlugins({ pick: vi.fn(async () => preview({ manifest: { ...preview().manifest, permissions: ["phone:rules", "phone:sends"], origins: ["https://api.example"] } })) }));
+    chooseFrom("zip");
+    await waitFor(() => expect(document.getElementById("plugin-install-body")).toHaveAttribute("data-egress", "connects"));
+    expect(document.getElementById("plugin-install-warning")).toHaveTextContent("This plugin can connect to the internet");
+    expect(document.getElementById("plugin-install-warning")).toHaveAttribute("data-tone", "warning");
+    expect(document.getElementById("plugin-install-phone-note")).toBeInTheDocument();
+    expect(screen.getByText("Nothing from your messages or contacts.")).toBeInTheDocument();
+    expect(Array.from(document.querySelectorAll("#plugin-install-phone b")).map(label => label.textContent)).toEqual(["Organize texts you receive", "Hold or refuse texts you send"]);
+  });
+
   it("closes consent without an alert when native approval is declined", async () => {
     const install = vi.fn(async () => Promise.reject(Object.assign(new Error("cancelled"), { code: "plugin-approval-declined" })));
     renderCard(fakePlugins({ pick: vi.fn(async () => preview()), install }));

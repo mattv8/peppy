@@ -573,6 +573,41 @@ func TestInFlightSendsAfterReopen(t *testing.T) {
 	}
 }
 
+// quarantinedEvent is a legacy event row moved out of the pending queue during schema migration.
+type quarantinedEvent struct {
+	Seq       uint64
+	Network   string
+	AccountID string
+	Body      []byte
+	Reason    string
+}
+
+// quarantinedEvents returns all quarantined legacy event rows in sequence order.
+func quarantinedEvents(t *testing.T, db HostDB) []quarantinedEvent {
+	t.Helper()
+	h, ok := db.(*hostDB)
+	if !ok {
+		t.Fatal("quarantine inspection requires the SQLite host store")
+	}
+	rows, err := h.h.db.Query(`SELECT seq, network, account_id, body, reason FROM events_quarantine ORDER BY seq`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var events []quarantinedEvent
+	for rows.Next() {
+		var event quarantinedEvent
+		if err := rows.Scan(&event.Seq, &event.Network, &event.AccountID, &event.Body, &event.Reason); err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
 func eventFor(network, accountID string) protocol.Event {
 	ev := testEvent("x")
 	ev.Network = network
@@ -758,6 +793,84 @@ func TestHostDBMigratesPreviousSchema(t *testing.T) {
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("reopen after migration: %+v %v", pending, err)
 	}
+}
+
+func TestHostDBQuarantinesInvalidLegacyEvents(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "store")
+	if err := ensureDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	k := newKeyring(t, 41)
+	key, err := k.hostKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := openKeyed(ctx, filepath.Join(dir, hostFileName), key)
+	clear(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, schema := range []string{hostMetaSchema, hostSchemaV2, hostUpgradeV2, `INSERT INTO meta (key, value) VALUES ('schema_version', 3); UPDATE meta SET value = 4 WHERE key = 'next_seq'`} {
+		if _, err := legacy.db.ExecContext(ctx, schema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oversized := strings.Repeat("😀", 100)
+	events := []protocol.Event{eventFor("whatsapp", oversized), eventFor("whatsapp", "acc-valid"), eventFor("whatsapp", "acc-valid")}
+	events[2].Kind = "legacy_kind"
+	var bodies [][]byte
+	for i, event := range events {
+		event.Seq = protocol.DecimalU64(i + 1)
+		body, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodies = append(bodies, body)
+		if _, err := legacy.db.ExecContext(ctx, `INSERT INTO events (seq, network, account_id, body) VALUES (?, ?, ?, ?)`, i+1, event.Network, event.AccountID, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := legacy.close(); err != nil {
+		t.Fatal(err)
+	}
+	h := openTestHost(t, dir, k)
+	var version int
+	if err := h.(*hostDB).h.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version); err != nil || version != 4 {
+		t.Fatalf("schema version = %d, err = %v", version, err)
+	}
+	pending, err := h.Pending(ctx, 0, 10)
+	if err != nil || len(pending) != 1 || pending[0].Seq != 2 {
+		t.Fatalf("pending = %+v, err = %v", pending, err)
+	}
+	checkQuarantine := func(want int) {
+		t.Helper()
+		rows := quarantinedEvents(t, h)
+		count := 0
+		for _, row := range rows {
+			seq := int(row.Seq)
+			if seq != 1 && seq != 3 {
+				t.Fatalf("unexpected sequence %d", seq)
+			}
+			if row.Network != events[seq-1].Network || row.AccountID != events[seq-1].AccountID || !bytes.Equal(row.Body, bodies[seq-1]) || row.Reason == "" || (want == 1 && seq != 1) {
+				t.Fatalf("quarantined row %d not preserved", seq)
+			}
+			count++
+		}
+		if count != want {
+			t.Fatalf("quarantine count = %d", count)
+		}
+	}
+	checkQuarantine(2)
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h = openTestHost(t, dir, k)
+	checkQuarantine(2)
+	if err := h.PurgeAccount(ctx, "whatsapp", "acc-valid"); err != nil {
+		t.Fatal(err)
+	}
+	checkQuarantine(1)
 }
 
 func TestHostDBMaxSeq(t *testing.T) {

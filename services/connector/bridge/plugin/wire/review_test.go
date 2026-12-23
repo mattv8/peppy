@@ -190,6 +190,7 @@ func TestOversizeRequestIsNotSent(t *testing.T) {
 // and checks the peak goroutine count against the baseline plus MaxInFlight.
 func TestGoroutinesStayBoundedWhenPeerNeverReads(t *testing.T) {
 	const slack = 8
+	runtime.GC()
 	t.Run("handlers finish at once", func(t *testing.T) {
 		fa, fb := socketPair(t)
 		defer fb.Close()
@@ -211,6 +212,7 @@ func TestGoroutinesStayBoundedWhenPeerNeverReads(t *testing.T) {
 	})
 
 	t.Run("handlers ignore cancellation", func(t *testing.T) {
+		runtime.GC()
 		var entered atomic.Int32
 		release := make(chan struct{})
 		releaseOnce := sync.OnceFunc(func() { close(release) })
@@ -248,6 +250,86 @@ func TestGoroutinesStayBoundedWhenPeerNeverReads(t *testing.T) {
 		if entered.Load() > MaxInFlight {
 			t.Fatalf("%d handlers ran, want at most %d", entered.Load(), MaxInFlight)
 		}
+	})
+}
+
+func TestCloseDiscardsQueuedWorkAndReleasesSlots(t *testing.T) {
+	t.Run("queued work", func(t *testing.T) {
+		fa, fb := socketPair(t)
+		defer fb.Close()
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		defer releaseOnce()
+		server := NewConn(fa, Options{MaxInFlight: 2, Handler: func(context.Context, string, json.RawMessage) (any, error) {
+			entered <- struct{}{}
+			<-release
+			return nil, nil
+		}})
+		defer server.Close()
+		server.handleRequest(rawRequest("running"))
+		select {
+		case <-entered:
+		case <-time.After(waitLimit):
+			t.Fatal("handler did not start")
+		}
+
+		// Model a second worker between completing its prior work and receiving again.
+		server.mu.Lock()
+		server.workers = 2
+		server.mu.Unlock()
+		body := json.RawMessage(`{"secret":"queued"}`)
+		server.handleRequest(Envelope{V: Version, ID: newID(), M: "queued", B: body})
+		if n := len(server.work); n != 1 {
+			t.Fatalf("queued work = %d, want 1", n)
+		}
+		server.Close()
+		if n := len(server.work); n != 0 {
+			t.Fatalf("queued work after Close = %d, want 0", n)
+		}
+		if !bytes.Equal(body, make([]byte, len(body))) {
+			t.Fatal("queued body was not cleared")
+		}
+		releaseOnce()
+		waitFor(t, "all slots released", func() bool { return occupiedLen(server) == 0 })
+		select {
+		case <-entered:
+			t.Fatal("queued work invoked the handler")
+		default:
+		}
+	})
+
+	t.Run("concurrent admission and close", func(t *testing.T) {
+		fa, fb := socketPair(t)
+		defer fb.Close()
+		release := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		defer releaseOnce()
+		server := NewConn(fa, Options{MaxInFlight: 128, Handler: func(context.Context, string, json.RawMessage) (any, error) {
+			<-release
+			return nil, nil
+		}})
+		defer server.Close()
+		started := make(chan struct{})
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			close(started)
+			for i := 0; i < 100; i++ {
+				server.handleRequest(rawRequest("flood"))
+			}
+		}()
+		<-started
+		server.Close()
+		if n := len(server.work); n != 0 {
+			t.Fatalf("queued work after Close = %d, want 0", n)
+		}
+		<-finished
+		if n := len(server.work); n != 0 {
+			t.Fatalf("queued work after admissions finished = %d, want 0", n)
+		}
+		releaseOnce()
+		waitFor(t, "all slots released", func() bool { return occupiedLen(server) == 0 })
 	})
 }
 

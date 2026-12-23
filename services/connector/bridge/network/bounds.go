@@ -39,6 +39,16 @@ func invalid(field string) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, field)
 }
 
+// checkAccountID requires a valid account identifier: 1..validate.AccountIDMaxRunes characters
+// and 1..validate.AccountIDMaxBytes bytes, without NUL. The byte cap matches the store's
+// identifier budget, so any ID accepted here is also accepted by every store path.
+func checkAccountID(field, value string) error {
+	if !validate.AccountID(value) {
+		return invalid(field)
+	}
+	return nil
+}
+
 // checkText requires valid UTF-8 without NUL whose length in characters lies in min..max.
 func checkText(field, value string, min, max int) error {
 	if !validate.Text(value, min, max) {

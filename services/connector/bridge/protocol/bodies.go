@@ -185,7 +185,7 @@ func (b AccountState) Validate() error {
 	if err := validateNetworkID(b.Network); err != nil {
 		return err
 	}
-	if err := checkText(b.AccountID, 1, 128); err != nil {
+	if err := checkAccountID(b.AccountID); err != nil {
 		return err
 	}
 	if !oneOf(b.State, "connected", "connecting", "logged_out", "bad_credentials", "paused") {
@@ -211,7 +211,7 @@ func (b Event) Validate() error {
 	if err := validateNetworkID(b.Network); err != nil {
 		return err
 	}
-	if err := checkText(b.AccountID, 1, 128); err != nil {
+	if err := checkAccountID(b.AccountID); err != nil {
 		return err
 	}
 	if !oneOf(b.Kind, "message", "message_update", "reactions", "read", "conversation") {
@@ -255,7 +255,7 @@ func (b MediaFetch) Validate() error {
 	if err := validateNetworkID(b.Network); err != nil {
 		return err
 	}
-	if err := checkText(b.AccountID, 1, 128); err != nil {
+	if err := checkAccountID(b.AccountID); err != nil {
 		return err
 	}
 	if err := checkText(b.MediaRef, 1, 512); err != nil {
@@ -334,7 +334,7 @@ func (b Send) Validate() error {
 	if err := validateNetworkID(b.Network); err != nil {
 		return err
 	}
-	if err := checkText(b.AccountID, 1, 128); err != nil {
+	if err := checkAccountID(b.AccountID); err != nil {
 		return err
 	}
 	if err := checkText(b.ConversationRef, 1, 256); err != nil {
@@ -385,7 +385,7 @@ func (b Logout) Validate() error {
 	if err := validateNetworkID(b.Network); err != nil {
 		return err
 	}
-	return checkText(b.AccountID, 1, 128)
+	return checkAccountID(b.AccountID)
 }
 
 // Pause pauses every network. Its body is empty.

@@ -106,7 +106,7 @@ func (s AccountState) Validate() error {
 	if err := checkNetworkID("network id", s.Network); err != nil {
 		return err
 	}
-	if err := checkText("account id", s.AccountID, 1, 128); err != nil {
+	if err := checkAccountID("account id", s.AccountID); err != nil {
 		return err
 	}
 	if !oneOf(s.State, AccountConnected, AccountConnecting, AccountLoggedOut, AccountBadCredentials, AccountPaused) {
@@ -146,7 +146,7 @@ func (e Event) Validate() error {
 	if err := checkNetworkID("network id", e.Network); err != nil {
 		return err
 	}
-	if err := checkText("account id", e.AccountID, 1, 128); err != nil {
+	if err := checkAccountID("account id", e.AccountID); err != nil {
 		return err
 	}
 	if !oneOf(e.Kind, EventMessage, EventMessageUpdate, EventReactions, EventRead, EventConversation) {
@@ -185,7 +185,7 @@ func (r SendRequest) Validate() error {
 	if err := checkNetworkID("network id", r.Network); err != nil {
 		return err
 	}
-	if err := checkText("account id", r.AccountID, 1, 128); err != nil {
+	if err := checkAccountID("account id", r.AccountID); err != nil {
 		return err
 	}
 	if err := checkText("conversation ref", r.ConversationRef, 1, 256); err != nil {
@@ -259,7 +259,7 @@ func (r MediaRequest) Validate() error {
 	if err := checkNetworkID("network id", r.Network); err != nil {
 		return err
 	}
-	if err := checkText("account id", r.AccountID, 1, 128); err != nil {
+	if err := checkAccountID("account id", r.AccountID); err != nil {
 		return err
 	}
 	if err := checkText("media ref", r.MediaRef, 1, 512); err != nil {

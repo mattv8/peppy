@@ -5,19 +5,24 @@ use peppy_plugin_api::{ActionResult, validate_tree};
 
 const MAX_TEXT_CHARS: usize = 4_000;
 const MAX_NOTICE_CHARS: usize = 280;
+const MIN_NOTICE_CHARS: usize = 1;
 const MAX_NAME_BYTES: usize = 255;
 const MAX_ATTACHMENT_BYTES: usize = 1024 * 1024;
 const MAX_ID_BYTES: usize = 255;
 
 /// Checks an `ActionResult` returned by a guest handler against the contract's limits.
+///
+/// The text rules mirror `packages/plugin-sdk/src/validate.ts` exactly: `notice` text is 1 to 280
+/// characters with no control characters at all (including `\n` and `\t`); `insert` and `copy` text
+/// is at most 4,000 characters and may contain only tab and newline among the control characters.
 pub fn validate_action_result(result: &ActionResult) -> Result<(), String> {
     match result {
         ActionResult::None {} => Ok(()),
         ActionResult::Render { tree } => validate_tree(tree),
         ActionResult::Insert { text } | ActionResult::Copy { text } => {
-            within_chars(text, MAX_TEXT_CHARS, "text")
+            validate_insert_or_copy_text(text)
         }
-        ActionResult::Notice { text, .. } => within_chars(text, MAX_NOTICE_CHARS, "notice text"),
+        ActionResult::Notice { text, .. } => validate_notice_text(text),
         ActionResult::Attach {
             name, bytes_base64, ..
         } => {
@@ -33,9 +38,35 @@ pub fn validate_action_result(result: &ActionResult) -> Result<(), String> {
     }
 }
 
-fn within_chars(text: &str, limit: usize, label: &str) -> Result<(), String> {
-    if text.chars().count() > limit {
-        return Err(format!("{label} exceeds {limit} characters"));
+/// Notice text: 1 to `MAX_NOTICE_CHARS` characters with no control characters. Mirrors the
+/// `notice` rule in `packages/plugin-sdk/src/validate.ts`, which sets `min: 1` (no `lineBreaks`),
+/// so tab and newline are rejected here along with every other control character.
+fn validate_notice_text(text: &str) -> Result<(), String> {
+    let count = text.chars().count();
+    if !(MIN_NOTICE_CHARS..=MAX_NOTICE_CHARS).contains(&count) {
+        return Err(format!(
+            "notice text must be {MIN_NOTICE_CHARS} to {MAX_NOTICE_CHARS} characters"
+        ));
+    }
+    if text.chars().any(char::is_control) {
+        return Err("notice text must not contain control characters".to_owned());
+    }
+    Ok(())
+}
+
+/// `insert`/`copy` text: at most `MAX_TEXT_CHARS` characters, with no control characters other than tab
+/// and newline. Mirrors the `lineBreaks: true` rule in `packages/plugin-sdk/src/validate.ts`.
+fn validate_insert_or_copy_text(text: &str) -> Result<(), String> {
+    if text.chars().count() > MAX_TEXT_CHARS {
+        return Err(format!("text exceeds {MAX_TEXT_CHARS} characters"));
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(
+            "text must not contain control characters other than tab and newline".to_owned(),
+        );
     }
     Ok(())
 }

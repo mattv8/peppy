@@ -232,6 +232,26 @@ describe("validateActionResult", () => {
     expect(validateActionResult({ kind: "attach", name: "dir/a.png", mediaType: "image/png", bytesBase64: "iVBORw==" })).not.toEqual([]);
     expect(validateActionResult({ kind: "attach", name: "a.png", mediaType: "image/png", bytesBase64: "not base64!" })).not.toEqual([]);
   });
+
+  it("requires notice text to be 1 to 280 characters with no control characters", () => {
+    expect(validateActionResult({ kind: "notice", tone: "info", text: "x".repeat(280) })).toEqual([]);
+    expect(validateActionResult({ kind: "notice", tone: "info", text: "" }).join(" ")).toContain("1 to 280");
+    expect(validateActionResult({ kind: "notice", tone: "info", text: "x".repeat(281) }).join(" ")).toContain("1 to 280");
+    for (const text of ["a\u0000b", "a\tb", "a\nb", "a\u001bb", "a\u007fb"]) {
+      expect(validateActionResult({ kind: "notice", tone: "info", text }).join(" ")).toContain("control");
+    }
+  });
+
+  it("allows only tab and newline among control characters in insert and copy text", () => {
+    expect(validateActionResult({ kind: "insert", text: "line1\nline2\tend" })).toEqual([]);
+    expect(validateActionResult({ kind: "copy", text: "line1\nline2\tend" })).toEqual([]);
+    expect(validateActionResult({ kind: "insert", text: "a\u0000b" }).join(" ")).toContain("control");
+    expect(validateActionResult({ kind: "insert", text: "\u001b[31mred\u001b[0m" }).join(" ")).toContain("control");
+    expect(validateActionResult({ kind: "copy", text: "a\u007fb" }).join(" ")).toContain("control");
+    expect(validateActionResult({ kind: "copy", text: "\r\n" }).join(" ")).toContain("control");
+    expect(validateActionResult({ kind: "insert", text: "x".repeat(4000) })).toEqual([]);
+    expect(validateActionResult({ kind: "copy", text: "x".repeat(4001) }).join(" ")).toContain("4000");
+  });
 });
 
 describe("Rust parity rules", () => {

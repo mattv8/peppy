@@ -31,6 +31,25 @@ function expectCode(run: () => unknown, code: string): void {
   expect((thrown as PluginHarnessError).code).toBe(code);
 }
 
+/**
+ * Runs `work` and asserts it does not leak a host `unhandledRejection`. The guest prelude runs in a
+ * `node:vm` context that shares the host's V8 isolate and event loop, so a dangling rejected promise
+ * surfaces as a host `unhandledRejection` one macrotask later; this drains microtasks/macrotasks to detect it.
+ */
+async function expectNoUnhandledRejection(work: () => void): Promise<void> {
+  const rejections: unknown[] = [];
+  const listener = (reason: unknown): void => { rejections.push(reason); };
+  process.on("unhandledRejection", listener);
+  try {
+    work();
+    await new Promise<void>((resolve) => setImmediate(() => resolve()));
+    await new Promise<void>((resolve) => setTimeout(() => resolve(), 10));
+  } finally {
+    process.off("unhandledRejection", listener);
+  }
+  expect(rejections).toEqual([]);
+}
+
 const registerView = `peppy.register({ views: { inbox: {
   render() { return peppy.ui.tree(peppy.ui.text("hi")); },
   action(ctx, event) { return { kind: "none" }; }
@@ -166,6 +185,78 @@ describe("createHarness", () => {
   it("rejects an asynchronous handler", () => {
     const source = `peppy.register({ views: { inbox: { render: async function () { return { version: 1, root: { type: "divider" } }; }, action() { return { kind: "none" }; } } } });`;
     expectCode(() => harnessFor(source).render({ kind: "view", id: "inbox" }), "invalid_return");
+  });
+
+  it("contains a rejected promise returned by a handler without an unhandledRejection", async () => {
+    const source = `peppy.register({ views: { inbox: { render() { return Promise.reject(new Error("boom")); }, action() { return { kind: "none" }; } } } });`;
+    await expectNoUnhandledRejection(() => {
+      expectCode(() => harnessFor(source).render({ kind: "view", id: "inbox" }), "invalid_return");
+    });
+  });
+
+  it("contains an async handler that throws without an unhandledRejection", async () => {
+    const source = `peppy.register({ views: { inbox: { render: async function () { throw new Error("async boom"); }, action() { return { kind: "none" }; } } } });`;
+    await expectNoUnhandledRejection(() => {
+      expectCode(() => harnessFor(source).render({ kind: "view", id: "inbox" }), "invalid_return");
+    });
+  });
+
+  it("contains a rejected promise returned by an action handler without an unhandledRejection", async () => {
+    const source = `peppy.register({ views: { inbox: { render() { return peppy.ui.tree(peppy.ui.text("hi")); }, action() { return Promise.reject(new Error("boom")); } } } });`;
+    await expectNoUnhandledRejection(() => {
+      expectCode(() => harnessFor(source).action({ kind: "view", id: "inbox" }, { type: "click", id: "x" }), "invalid_return");
+    });
+  });
+
+  it("contains a rejected promise returned by a message-action run without an unhandledRejection", async () => {
+    const messageManifest: PluginManifest = { ...manifest, contributes: { messageActions: [{ id: "translate", title: "Translate" }] } };
+    const source = `peppy.register({ messageActions: { translate: { run() { return Promise.reject(new Error("boom")); } } } });`;
+    const harness = createHarness({ manifest: messageManifest, source });
+    await expectNoUnhandledRejection(() => {
+      expectCode(() => harness.run({ kind: "messageAction", id: "translate" }, { messageId: "m1" }), "invalid_return");
+    });
+  });
+
+  it("rejects a plain thenable return without an unhandledRejection", async () => {
+    const source = `peppy.register({ views: { inbox: { render() { return { then: function () {} }; }, action() { return { kind: "none" }; } } } });`;
+    await expectNoUnhandledRejection(() => {
+      expectCode(() => harnessFor(source).render({ kind: "view", id: "inbox" }), "invalid_return");
+    });
+  });
+
+  it("does not throw when a thenable's catch accessor throws", async () => {
+    const source = `peppy.register({ views: { inbox: { render() { return { then: function () {}, get catch() { throw new Error("nope"); } }; }, action() { return { kind: "none" }; } } } });`;
+    await expectNoUnhandledRejection(() => {
+      expectCode(() => harnessFor(source).render({ kind: "view", id: "inbox" }), "invalid_return");
+    });
+  });
+
+  it.each([
+    ["a catch that throws", `class Sub extends Promise { catch() { throw new Error("nope"); } }`, `Sub.reject(new Error("boom"))`],
+    ["a deleted catch", `class Sub extends Promise {} Sub.prototype.catch = undefined;`, `Sub.reject(new Error("boom"))`],
+    ["a catch accessor that throws", `class Sub extends Promise {} Object.defineProperty(Sub.prototype, "catch", { get() { throw new Error("nope"); } });`, `Sub.reject(new Error("boom"))`],
+  ])("contains a rejected promise subclass with %s without an unhandledRejection", async (_name, declarations, value) => {
+    const source = `${declarations}
+      peppy.register({ views: { inbox: { render() { return ${value}; }, action() { return { kind: "none" }; } } } });`;
+    await expectNoUnhandledRejection(() => {
+      expectCode(() => harnessFor(source).render({ kind: "view", id: "inbox" }), "invalid_return");
+    });
+  });
+
+  it("never calls a plain thenable's catch or then", () => {
+    const touched: string[] = [];
+    const source = `peppy.register({ views: { inbox: {
+      render() {
+        return {
+          then: function () { peppy.storage.set("then", 1); },
+          catch: function () { peppy.storage.set("catch", 1); }
+        };
+      },
+      action() { return { kind: "none" }; }
+    } } });`;
+    const harness = harnessFor(source, { host: (_method, args) => { touched.push((args as { key: string }).key); return {}; } });
+    expectCode(() => harness.render({ kind: "view", id: "inbox" }), "invalid_return");
+    expect(touched).toEqual([]);
   });
 
   it("stops a handler that runs past the time limit", () => {

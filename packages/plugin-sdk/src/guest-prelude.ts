@@ -6,6 +6,10 @@
  */
 export const GUEST_PRELUDE = `(function (native) {
   "use strict";
+  var NativePromise = Promise;
+  var promiseThen = Promise.prototype.then;
+  var objectSetPrototypeOf = Object.setPrototypeOf;
+  var noop = function () {};
   var handlers = null;
   var registered = false;
 
@@ -22,6 +26,16 @@ export const GUEST_PRELUDE = `(function (native) {
   }
   function messageOf(error) {
     return error !== null && typeof error === "object" && "message" in error ? String(error.message) : String(error);
+  }
+  function containRejection(promise) {
+    try {
+      promiseThen.call(promise, undefined, noop);
+    } catch (_) {
+      try {
+        objectSetPrototypeOf(promise, NativePromise.prototype);
+        promiseThen.call(promise, undefined, noop);
+      } catch (_) {}
+    }
   }
   function failure(code, message) {
     return JSON.stringify({ ok: false, error: { code: code, message: String(message).slice(0, 500) } });
@@ -138,7 +152,18 @@ export const GUEST_PRELUDE = `(function (native) {
     } catch (error) {
       return failure("handler_threw", messageOf(error));
     }
-    if (value === undefined || (value !== null && typeof value === "object" && typeof value.then === "function")) {
+    var isNativePromise = false;
+    var isThenable = false;
+    try {
+      isNativePromise = value instanceof NativePromise;
+      isThenable = !isNativePromise && value !== null && typeof value === "object" && typeof value.then === "function";
+    } catch (_) {
+      isThenable = true;
+    }
+    if (value === undefined || isNativePromise || isThenable) {
+      if (isNativePromise) {
+        containRejection(value);
+      }
       return failure("invalid_return", "handlers must return a value synchronously");
     }
     return JSON.stringify({ ok: true, value: value });

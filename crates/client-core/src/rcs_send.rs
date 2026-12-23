@@ -87,8 +87,11 @@ pub(crate) fn record_carrier_only_proof(
         .observed_at_ms
         .checked_add(RCS_MAPPING_FRESHNESS_MS)
         .ok_or(Error::InvalidRequest("carrier-only proof is not current"))?;
+    // Record under the merge survivor so admission (which redirects through the survivor) can find
+    // the proof for a queued command that retains a merged-away conversation id.
+    let conversation_id = crate::conversation_merge::survivor_or_self(conn, proof.conversation_id)?;
     if proof.subscription_id.is_empty()
-        || rcs_mapping::has_live_mapping(conn, proof.conversation_id)?
+        || rcs_mapping::has_live_mapping(conn, conversation_id)?
         || !rcs_mapping::context_matches_carrier_proof(
             conn,
             proof.link_generation,
@@ -120,10 +123,16 @@ pub(crate) fn record_carrier_only_proof(
     conn.execute(
         "INSERT INTO metadata(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
         params![
-            proof_key(proof.conversation_id),
+            proof_key(conversation_id),
             serde_json::to_string(&stored).map_err(|_| Error::Database)?
         ],
     )?;
+    if conversation_id != proof.conversation_id {
+        conn.execute(
+            "DELETE FROM metadata WHERE k=?",
+            [proof_key(proof.conversation_id)],
+        )?;
+    }
     Ok(())
 }
 
@@ -168,11 +177,7 @@ pub(crate) fn carrier_admission_with_route(
     diagnostic: bool,
 ) -> Result<CarrierAdmission, Error> {
     // A queued command against a merged-away carrier group obeys the surviving group's rules.
-    let conversation_id = if crate::conversation_match::table_exists(conn, "conversation_merges")? {
-        crate::conversation_merge::survivor(conn, conversation_id)?
-    } else {
-        conversation_id
-    };
+    let conversation_id = crate::conversation_merge::survivor_or_self(conn, conversation_id)?;
     let mapping = rcs_group::group_mapping(conn, conversation_id)?;
     // Hold without a mapping or when another gateway replaced a former owner's link.
     if crate::group_metadata::link_held_elsewhere(
@@ -503,9 +508,18 @@ pub(crate) fn invalidate_carrier_only_proof(
     conn: &Connection,
     conversation_id: ConversationId,
 ) -> Result<(), Error> {
+    let survivor = crate::conversation_merge::survivor_or_self(conn, conversation_id)?;
     conn.execute(
-        "DELETE FROM metadata WHERE k=?",
-        [proof_key(conversation_id)],
+        "DELETE FROM metadata
+         WHERE k = ?1 OR k = ?2 OR k IN (
+             SELECT ?3 || source_id FROM conversation_merges WHERE target_id = ?4
+         )",
+        params![
+            proof_key(conversation_id),
+            proof_key(survivor),
+            CARRIER_ONLY_PROOF_PREFIX,
+            survivor.to_string(),
+        ],
     )?;
     Ok(())
 }

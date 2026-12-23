@@ -161,6 +161,60 @@
       "target": "tree",
       "reason": "Images are package-relative png, jpg, jpeg or webp files.",
       "value": { "version": 1, "root": { "type": "image", "src": "assets/anim.gif", "alt": "Animation" } }
+    },
+    {
+      "name": "action-empty-notice",
+      "target": "action",
+      "reason": "Notice text must be non-empty.",
+      "value": { "kind": "notice", "tone": "info", "text": "" }
+    },
+    {
+      "name": "action-notice-newline",
+      "target": "action",
+      "reason": "Notice text must not contain newlines or tabs.",
+      "value": { "kind": "notice", "tone": "info", "text": "line1\nline2" }
+    },
+    {
+      "name": "action-notice-tab",
+      "target": "action",
+      "reason": "Notice text must not contain tabs.",
+      "value": { "kind": "notice", "tone": "info", "text": "a\tb" }
+    },
+    {
+      "name": "action-notice-ansi-escape",
+      "target": "action",
+      "reason": "Notice text must not contain ANSI escape sequences or other control characters.",
+      "value": { "kind": "notice", "tone": "info", "text": "Bad\u001b[31mred\u001b[0m" }
+    },
+    {
+      "name": "action-notice-nul",
+      "target": "action",
+      "reason": "Notice text must not contain NUL bytes.",
+      "value": { "kind": "notice", "tone": "info", "text": "Bad\u0000" }
+    },
+    {
+      "name": "action-insert-nul",
+      "target": "action",
+      "reason": "Insert text must not contain NUL bytes.",
+      "value": { "kind": "insert", "text": "Bad\u0000NUL" }
+    },
+    {
+      "name": "action-insert-ansi-escape",
+      "target": "action",
+      "reason": "Insert text must not contain ANSI escape sequences or control characters other than tab and newline.",
+      "value": { "kind": "insert", "text": "Bad\u001b[31mred\u001b[0m" }
+    },
+    {
+      "name": "action-copy-del",
+      "target": "action",
+      "reason": "Copy text must not contain the DEL control character.",
+      "value": { "kind": "copy", "text": "Bad\u007f" }
+    },
+    {
+      "name": "action-copy-ansi-escape",
+      "target": "action",
+      "reason": "Copy text must not contain ANSI escape sequences or control characters other than tab and newline.",
+      "value": { "kind": "copy", "text": "\u001b[2J\u001b[H" }
     }
   ]
 }
