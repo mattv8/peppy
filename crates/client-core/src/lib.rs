@@ -237,9 +237,10 @@ pub use rcs_capability::{
     RcsLinkStatusProjection,
 };
 pub use rcs_mapping::{
-    RCS_MAPPING_FRESHNESS_MS, RCS_MAPPING_PROOF_VERSION, RcsBootstrapResolution,
-    RcsConversationType, RcsLinkState, RcsMapping, RcsMappingClass, RcsMappingObservation,
-    RcsMappingOutcome, RcsMappingProof, RcsMappingRefusal, RcsParticipantObservation, RcsSendMode,
+    RCS_MAPPING_FRESHNESS_MS, RCS_MAPPING_PROOF_VERSION, RcsBootstrapCandidate,
+    RcsBootstrapResolution, RcsConversationType, RcsLinkState, RcsMapping, RcsMappingClass,
+    RcsMappingObservation, RcsMappingOutcome, RcsMappingProof, RcsMappingRefusal,
+    RcsParticipantObservation, RcsSendMode,
 };
 pub use rcs_native::{
     LocalRcsTargetSnapshot, NativeCarrierRouteBinding, NativeOwnNumberSource,
@@ -253,13 +254,15 @@ pub use rcs_read::{
 };
 pub use rcs_receive::{
     PageRcsProjection, RcsContextExpectation, RcsConversationMetadata, RcsConversationTransport,
-    RcsCutover, RcsCutoverAlerts, RcsGroupSender, RcsIdentityOutcome, RcsIncomingAttachment,
-    RcsLinkOwnershipClaim, RcsLinkOwnershipClaimOutcome, RcsMessageStatusProjection,
-    RcsObservationProvenance, RcsOwnerUnlinkCutoverCandidate, RcsOwnership, RcsProjectedRecord,
-    RcsProjectedStatus, RcsProviderDetector, RcsProviderRouteReason, RcsProviderRow,
-    RcsProviderRowRoute, RcsProviderRowRouteResult, RcsReceiveAlert, RcsReceiveCode,
-    RcsReceiveContext, RcsReceiveOutcome, RcsReceiveOwner, RcsReceiveState, RcsRecoveryOutcome,
-    RcsRecoveryState, RcsResumeHint, RcsStatusApplication, RcsUnlinkCutoverGenerations,
+    RcsCreateAndClaimOutcome, RcsCreateAndClaimRequest, RcsCreateFirstPage,
+    RcsCreateObservationInput, RcsCutover, RcsCutoverAlerts, RcsGroupSender, RcsIdentityOutcome,
+    RcsIncomingAttachment, RcsLinkOwnershipClaim, RcsLinkOwnershipClaimOutcome,
+    RcsMessageStatusProjection, RcsObservationProvenance, RcsOwnerUnlinkCutoverCandidate,
+    RcsOwnership, RcsProjectedRecord, RcsProjectedStatus, RcsProviderDetector,
+    RcsProviderRouteReason, RcsProviderRow, RcsProviderRowRoute, RcsProviderRowRouteResult,
+    RcsReceiveAlert, RcsReceiveCode, RcsReceiveContext, RcsReceiveOutcome, RcsReceiveOwner,
+    RcsReceiveState, RcsRecoveryOutcome, RcsRecoveryState, RcsResumeHint, RcsStatusApplication,
+    RcsUnlinkCutoverGenerations,
 };
 pub use rcs_send::{CarrierOnlyProof, RcsPermit};
 pub use rcs_target::{
@@ -2161,6 +2164,23 @@ impl Client {
         candidates: &[(&str, &str)],
     ) -> Result<Vec<RcsBootstrapResolution>, Error> {
         rcs_mapping::resolve_rcs_bootstrap_conversations(&self.lock()?.conn, candidates)
+    }
+
+    /// Resolves bootstrap candidates for 1:1 creation without writing to the store. Each result
+    /// says whether the candidate resolves, must wait, or is dormant.
+    pub fn resolve_rcs_bootstrap_candidates(
+        &self,
+        candidates: &[RcsBootstrapCandidate<'_>],
+        now_ms: i64,
+    ) -> Result<Vec<RcsBootstrapResolution>, Error> {
+        let store = self.lock()?;
+        rcs_mapping::resolve_rcs_bootstrap_candidates(
+            &store.conn,
+            &store.keys,
+            store.config.device_id,
+            candidates,
+            now_ms,
+        )
     }
 
     /// Returns the durable lifecycle fence required by link-ownership claims.
@@ -15085,7 +15105,7 @@ fn aggregate_decoder_progress(
 }
 
 /// Whether an unlocked epoch still awaits decoder recovery. One marker lookup per epoch.
-fn decoder_recovery_pending_for(
+pub(crate) fn decoder_recovery_pending_for(
     conn: &Connection,
     keys: &BTreeMap<u32, EpochKeys>,
 ) -> Result<bool, Error> {
@@ -15147,7 +15167,7 @@ fn run_post_recovery_seal(s: &mut Store) -> Result<(), Error> {
 }
 
 /// The epoch whose finished recovery still owes its post-recovery sealing, if any.
-fn post_recovery_seal_owed(conn: &Connection) -> Result<Option<u32>, Error> {
+pub(crate) fn post_recovery_seal_owed(conn: &Connection) -> Result<Option<u32>, Error> {
     get_meta(conn, POST_RECOVERY_SEAL_KEY)?
         .map(|value| value.parse::<u32>().map_err(|_| Error::Database))
         .transpose()

@@ -273,7 +273,9 @@ class DiagnosticsLogTest {
             "408:live_dropped_verification_unavailable", "409:live_dropped_index_incomplete",
             "410:live_dropped_pending_events", "411:identified", "412:unidentified",
             "413:owned_indexed", "414:owned_unindexed", "415:no_candidates",
-            "416:stopped", "417:all_owned", "478:unresolved_unanchored", "418:live_dropped_conversation_id_empty").forEach {
+            "416:stopped", "417:all_owned", "478:unresolved_unanchored", "418:live_dropped_conversation_id_empty",
+            "479:upgrade_tombstone_ignored", "480:unresolved_deferred", "481:unresolved_dormant",
+            "482:create_no_recent_records", "483:created").forEach {
             assertTrue(header.contains(it))
         }
         assertTrue(header.contains("gateway_enqueue(reason=cause)"))
@@ -283,6 +285,7 @@ class DiagnosticsLogTest {
         assertTrue(header.contains("gateway_enqueue_causes=$causes"))
         assertTrue(header.contains("32:rcs_read"))
         assertTrue(header.contains("33:rcs_reaction_result"))
+        assertTrue(header.contains("34:rcs_bootstrap"))
         assertTrue(header.contains("gateway_phases=28:rcs_reads"))
         assertTrue(header.contains("read(466:marked,467:already_read,468:not_latest,469:not_latest_from_me,470:busy,471:unavailable,472:rejected,473:outcome_unknown,474:dropped,475:markers,476:markers_taken,477:markers_applied)"))
         assertTrue(header.contains("28:rcs_group_member_capability,29:rcs_group_member_result"))

@@ -3214,6 +3214,87 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             .also(serviceControllers::add)
     }
 
+    @Test fun `live trigger store keeps the newest record and evicts the oldest conversation past the cap`() {
+        val service = createService().get()
+        service.offerLiveTrigger("google-a", 2_000L, "newer")
+        service.offerLiveTrigger("google-a", 1_000L, "older")
+        assertEquals("newer", service.peekLiveTrigger("google-a")?.recordJson)
+
+        for (index in 0 until 63) service.offerLiveTrigger("google-$index", 1L, "record-$index")
+        assertNotNull(service.peekLiveTrigger("google-a"))
+        service.offerLiveTrigger("google-63", 1L, "record-63")
+        assertNull(service.peekLiveTrigger("google-a"))
+        assertEquals("record-0", service.peekLiveTrigger("google-0")?.recordJson)
+    }
+
+    @Test fun `first bootstrap retains current lease triggers and discards older lease triggers`() {
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            bootstrapExecutor = QueueExecutor(),
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+        )
+        installEngine(StatusHandle(LINKED_STATUS))
+        val service = createService().get()
+        val lease = checkNotNull(LinkRuntime.handleLease(context))
+        service.offerLiveTrigger("current", 1L, "current", lease.generation)
+        service.offerLiveTrigger("old", 1L, "old", lease.generation - 1)
+        val generation = GoogleMessagesLinkService::class.java.getDeclaredField("lifecycleGeneration").apply { isAccessible = true }.getLong(service)
+        GoogleMessagesLinkService::class.java.getDeclaredMethod("currentBootstrap", Long::class.javaPrimitiveType)
+            .apply { isAccessible = true }.invoke(service, generation)
+        assertNotNull(service.peekLiveTrigger("current"))
+        assertNull(service.peekLiveTrigger("old"))
+    }
+
+    @Test fun `retired lease cannot replace or enqueue triggers after bootstrap replacement`() {
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            bootstrapExecutor = QueueExecutor(),
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+        )
+        val service = createService().get()
+        val lease1 = LinkHandleLease(StatusHandle(LINKED_STATUS), 10L)
+        val lease2 = LinkHandleLease(StatusHandle(LINKED_STATUS), 11L)
+        val workerLease = GoogleMessagesLinkService::class.java.getDeclaredField("workerLease").apply { isAccessible = true }
+        val generation = GoogleMessagesLinkService::class.java.getDeclaredField("lifecycleGeneration").apply { isAccessible = true }.getLong(service)
+        val bootstrap = GoogleMessagesLinkService::class.java.getDeclaredMethod("currentBootstrap", Long::class.javaPrimitiveType).apply { isAccessible = true }
+        workerLease.set(service, lease1)
+        bootstrap.invoke(service, generation)
+        workerLease.set(service, lease2)
+        bootstrap.invoke(service, generation)
+
+        service.offerLiveTrigger("current", 1L, "new", lease2.generation)
+        service.offerLiveTrigger("current", 100L, "stale", lease1.generation)
+        assertEquals("new", service.peekLiveTrigger("current", lease2.generation)?.recordJson)
+        assertNull(service.peekLiveTrigger("current", lease1.generation))
+        service.offerLiveTrigger("absent", 100L, "stale", lease1.generation)
+        assertNull(service.peekLiveTrigger("absent"))
+        val drain = GoogleMessagesLinkService::class.java.getDeclaredField("targetedBootstrap").apply { isAccessible = true }.get(service)
+        val entries = drain.javaClass.getDeclaredField("entries").apply { isAccessible = true }.get(drain) as Map<*, *>
+        assertFalse(entries.containsKey("absent"))
+    }
+
+    @Test fun `clearing a consumed live trigger leaves a newer replacement in place`() {
+        val service = createService().get()
+        service.offerLiveTrigger("google-b", 5L, "old")
+        val consumed = checkNotNull(service.peekLiveTrigger("google-b"))
+        service.offerLiveTrigger("google-b", 6L, "new")
+
+        service.clearLiveTrigger("google-b", consumed)
+        assertEquals("new", service.peekLiveTrigger("google-b")?.recordJson)
+
+        service.clearLiveTrigger("google-b", checkNotNull(service.peekLiveTrigger("google-b")))
+        assertNull(service.peekLiveTrigger("google-b"))
+    }
+
+    @Test fun `destroying the service clears pending live triggers`() {
+        val controller = createService()
+        val service = controller.get()
+        service.offerLiveTrigger("google-c", 1L, "record")
+
+        controller.destroy()
+        assertNull(service.peekLiveTrigger("google-c"))
+    }
+
     private fun startService() = createService().startCommand(0, 1)
 
     /**

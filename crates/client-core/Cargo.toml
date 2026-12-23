@@ -74,6 +74,10 @@ name = "rcs_receive"
 path = "tests/rcs_receive.rs"
 
 [[test]]
+name = "rcs_one_to_one_creation"
+path = "tests/rcs_one_to_one_creation.rs"
+
+[[test]]
 name = "rcs_group_receive"
 path = "tests/rcs_group_receive.rs"
 

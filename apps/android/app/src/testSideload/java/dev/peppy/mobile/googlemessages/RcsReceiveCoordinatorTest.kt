@@ -39,6 +39,31 @@ private const val MINUTE = 60_000L
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RcsReceiveCoordinatorTest {
+    @Test fun `owned live record is consumed only for mapped conversations`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a")))
+        val requests = mutableListOf<String>()
+        val coordinator = coordinator(core, bootstrapRequest = { requests += it })
+        fun rawRecord(id: String) = JSONObject(liveRecord(id)).getJSONObject("record").toString()
+
+        assertTrue(coordinator.ingestOwnedLiveRecordJson(rawRecord("google-a")))
+        assertFalse(coordinator.ingestOwnedLiveRecordJson(rawRecord("google-b")))
+        assertTrue(requests.isEmpty())
+        assertEquals(listOf(NativeRcsObservationProvenance.LIVE), core.provenances)
+    }
+
+    @Test fun `owned live record retains retryable refusals without requesting bootstrap`() {
+        for (refusal in listOf("conversation_unproven", "ownership_stale", "gateway_unavailable")) {
+            val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+                onIngest = { _, _, _ -> NativeRcsIngestOutcome("rejected:$refusal", null, outboxEnqueued = false) }
+            }
+            val requested = mutableListOf<String>()
+            val record = JSONObject(liveRecord("google-a")).getJSONObject("record").toString()
+            val coordinator = coordinator(core, bootstrapRequest = { requested += it })
+            assertFalse(coordinator.ingestOwnedLiveRecordJson(record))
+            assertTrue(requested.isEmpty())
+        }
+    }
+
     @Test fun `complete activity lookup records indexed and unindexed counts`() {
         val core = FakeCore(listOf(conv("core-a", "google-a"), conv("core-b", "google-b")))
         val google = FakeGoogle(emptyMap()).apply { activityJson = activity("google-a" to BASE) }
@@ -839,7 +864,7 @@ class RcsReceiveCoordinatorTest {
         assertEquals(0, ordinaryUploads.get())
     }
 
-    @Test fun `mixed historical reactions and invalidation request only one upload`() {
+    @Test fun `mixed historical reactions and invalidation request one upload and one reaction upload`() {
         val uploads = AtomicInteger()
         val reactionUploads = AtomicInteger()
         val core = FakeCore(listOf(conv("core-a", "google-a")))
@@ -854,7 +879,7 @@ class RcsReceiveCoordinatorTest {
         assertEquals(RcsRecoveryResult.ABORTED, coordinator(core, requestUpload = { uploads.incrementAndGet() }, requestReactionUpload = { reactionUploads.incrementAndGet() }).resumeConversation(google, "google-a"))
         assertEquals(1, core.reactionIngests.size)
         assertEquals(1, uploads.get())
-        assertEquals(0, reactionUploads.get())
+        assertEquals(1, reactionUploads.get())
     }
 
     @Test fun `history signal that invalidates requests one upload after its abort diagnostics`() {
@@ -1599,6 +1624,101 @@ class RcsReceiveCoordinatorTest {
         assertEquals(1, core.ingestedRecords.size)
     }
 
+    @Test fun `unmapped live record hands its sent time and record to the live-trigger request`() {
+        val legacy = mutableListOf<String>()
+        val triggers = mutableListOf<Triple<String, Long?, String>>()
+        coordinator(
+            FakeCore(emptyList()),
+            bootstrapRequest = legacy::add,
+            bootstrapLiveRecord = { googleId, sentAtMs, record -> triggers += Triple(googleId, sentAtMs, record) },
+        ).receive(liveRecord("google-new", sentAtMs = 2_000L))
+
+        assertTrue(legacy.isEmpty())
+        val (googleId, sentAtMs, record) = triggers.single()
+        assertEquals("google-new", googleId)
+        assertEquals(2_000L, sentAtMs)
+        assertEquals("message-1", JSONObject(record).getString("google_message_id"))
+    }
+
+    @Test fun `unmapped record falls back to wrapped bootstrap request`() {
+        val requested = mutableListOf<String>()
+        val wrapped: (String) -> Unit = { requested.add(it) }
+        RcsReceiveCoordinator(
+            ApplicationProvider.getApplicationContext(),
+            core = FakeCore(emptyList()),
+            bootstrapRequest = wrapped,
+            reconcileGroups = { false },
+        ).receive(liveRecord("google-new"))
+        assertEquals(listOf("google-new"), requested)
+    }
+
+    @Test fun `dropped live event keeps the plain bootstrap request`() {
+        val legacy = mutableListOf<String>()
+        val triggers = mutableListOf<String>()
+        coordinator(
+            FakeCore(emptyList()),
+            bootstrapRequest = legacy::add,
+            bootstrapLiveRecord = { googleId, _, _ -> triggers += googleId },
+        ).receive("""{"code":"conversation_unsupported","google_conversation_id":"google-a"}""")
+
+        assertEquals(listOf("google-a"), legacy)
+        assertTrue(triggers.isEmpty())
+    }
+
+    @Test fun `live duplicate that core enqueued wakes one gateway upload`() {
+        val uploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            onIngest = { _, _, _ -> NativeRcsIngestOutcome("duplicate", null, outboxEnqueued = true) }
+        }
+        coordinator(core, requestUpload = { uploads.incrementAndGet() }).receive(liveRecord("google-a"))
+        assertEquals(1, uploads.get())
+    }
+
+    @Test fun `live duplicate that core did not enqueue wakes no upload`() {
+        val uploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            onIngest = { _, _, _ -> NativeRcsIngestOutcome("duplicate", null, outboxEnqueued = false) }
+        }
+        coordinator(core, requestUpload = { uploads.incrementAndGet() }).receive(liveRecord("google-a"))
+        assertEquals(0, uploads.get())
+    }
+
+    @Test fun `recovery wakes one gateway upload when the traversal enqueued outbox rows`() {
+        val uploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            onIngest = { _, _, _ -> NativeRcsIngestOutcome("inserted", null, outboxEnqueued = true) }
+        }
+        val google = FakeGoogle(mapOf("google-a" to listOf(Msg("msg-1", BASE + 1_000))))
+        coordinator(core, requestUpload = { uploads.incrementAndGet() }).resume(google)
+        assertEquals(1, uploads.get())
+    }
+
+    @Test fun `recovery wakes no upload when the traversal enqueued no outbox rows`() {
+        val uploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            onIngest = { _, _, _ -> NativeRcsIngestOutcome("duplicate", null, outboxEnqueued = false) }
+        }
+        val google = FakeGoogle(mapOf("google-a" to listOf(Msg("msg-1", BASE + 1_000))))
+        coordinator(core, requestUpload = { uploads.incrementAndGet() }).resume(google)
+        assertEquals(0, uploads.get())
+    }
+
+    @Test fun `recovery wakes upload and reaction upload independently when both happen`() {
+        val uploads = AtomicInteger()
+        val reactionUploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            onIngest = { _, _, _ -> NativeRcsIngestOutcome("inserted", null, outboxEnqueued = true) }
+        }
+        val google = FakeGoogle(emptyMap()).apply { fetchHook = { _, _ -> reactedGapPage("google-a", BASE + 1_000) } }
+        coordinator(
+            core,
+            requestUpload = { uploads.incrementAndGet() },
+            requestReactionUpload = { reactionUploads.incrementAndGet() },
+        ).resume(google)
+        assertEquals(1, uploads.get())
+        assertEquals(1, reactionUploads.get())
+    }
+
     private fun protocolSwitch(googleId: String) = JSONObject().put("code", "protocol_switch").put("google_conversation_id", googleId).toString()
 
     private fun coordinator(
@@ -1611,6 +1731,7 @@ class RcsReceiveCoordinatorTest {
         requestUpload: () -> Unit = {},
         requestReactionUpload: () -> Unit = {},
         requestMediaReceive: () -> Unit = {},
+        bootstrapLiveRecord: (String, Long?, String) -> Unit = { googleId, _, _ -> bootstrapRequest(googleId) },
     ) = RcsReceiveCoordinator(
         ApplicationProvider.getApplicationContext(),
         core,
@@ -1622,6 +1743,7 @@ class RcsReceiveCoordinatorTest {
         requestUpload,
         requestReactionUpload,
         requestMediaReceive,
+        bootstrapLiveRecord,
     )
 
     private fun assertRecoveryAbort(code: Long, recoveryAbort: Boolean = true, action: () -> RcsRecoveryResult): RcsRecoveryResult {

@@ -50,8 +50,11 @@ object LinkRuntime {
                             return@synchronized LinkOpenResult.Unreadable(filterReasonCode(error.message))
                         }
                         try {
-                            val coordinator = RcsReceiveCoordinator(context.applicationContext)
-                            val handle = engine.open(state, host(context.applicationContext, store, nextHandleGeneration(), coordinator))
+                            val generation = nextHandleGeneration()
+                            val coordinator = RcsReceiveCoordinator(context.applicationContext, bootstrapLiveRecord = { googleId, sentAtMs, recordJson ->
+                                GoogleMessagesLinkService.requestTargetedRcsBootstrapWithRecord(googleId, sentAtMs, recordJson, generation)
+                            })
+                            val handle = engine.open(state, host(context.applicationContext, store, generation, coordinator))
                             synchronized(this) {
                                 handleGeneration += 1
                                 cachedHandle = handle
@@ -145,8 +148,11 @@ object LinkRuntime {
                 if (!engine.available) return@synchronized null
                 val store = store(context)
                 val state = runCatching { store.read() }.getOrNull() ?: return@synchronized null
-                val coordinator = RcsReceiveCoordinator(context.applicationContext)
-                val handle = runCatching { engine.open(state, host(context.applicationContext, store, nextHandleGeneration(), coordinator)) }.getOrNull() ?: return@synchronized null
+                val generation = nextHandleGeneration()
+                val coordinator = RcsReceiveCoordinator(context.applicationContext, bootstrapLiveRecord = { googleId, sentAtMs, recordJson ->
+                    GoogleMessagesLinkService.requestTargetedRcsBootstrapWithRecord(googleId, sentAtMs, recordJson, generation)
+                })
+                val handle = runCatching { engine.open(state, host(context.applicationContext, store, generation, coordinator)) }.getOrNull() ?: return@synchronized null
                 handleGeneration += 1
                 cachedHandle = handle
                 receiveCoordinator = coordinator
@@ -196,6 +202,14 @@ object LinkRuntime {
             receiveCoordinator
         } ?: return RcsRecoveryResult.ABORTED
         return coordinator.resumeConversation(lease.handle, googleConversationId, cancelled) { ownsLease(lease) }
+    }
+
+    internal fun ingestOwnedRcsLiveRecord(lease: LinkHandleLease, recordJson: String): Boolean {
+        val coordinator = synchronized(this) {
+            if (!ownsLease(lease)) return false
+            receiveCoordinator
+        } ?: return false
+        return coordinator.ingestOwnedLiveRecordJson(recordJson)
     }
 
     /** Calls native work on the exact captured owner, never a handle opened after retirement. */

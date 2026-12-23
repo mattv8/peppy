@@ -829,6 +829,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_commit_rcs_group_create(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_create_and_claim_rcs_conversation_json(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_group_create_state(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_has_pending_rcs_media_caption(
@@ -880,6 +882,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_submitted(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_transport_ack(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_resolve_rcs_bootstrap_candidates(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_resolve_rcs_bootstrap_conversations(
     ): Int
@@ -2386,6 +2390,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_commit_rcs_group_create(`client`: Long,`commandId`: RustBuffer.ByValue,`resultJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_create_and_claim_rcs_conversation_json(`client`: Long,`requestJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_group_create_state(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_has_pending_rcs_media_caption(`client`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -2438,6 +2444,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_transport_ack(`client`: Long,`commandId`: RustBuffer.ByValue,`ackAtMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_resolve_rcs_bootstrap_candidates(`client`: Long,`candidatesJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_resolve_rcs_bootstrap_conversations(`client`: Long,`candidatesJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_settle_rcs_group_create(`client`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -2721,6 +2729,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_commit_rcs_group_create() and 0xFFFF) != 8439) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_create_and_claim_rcs_conversation_json() and 0xFFFF) != 27244) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_group_create_state() and 0xFFFF) != 41725) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2797,6 +2808,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_transport_ack() and 0xFFFF) != 45335) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_resolve_rcs_bootstrap_candidates() and 0xFFFF) != 22147) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_resolve_rcs_bootstrap_conversations() and 0xFFFF) != 9816) {
@@ -17292,6 +17306,74 @@ public object FfiConverterTypeNativeRcsContextTuple: FfiConverterRustBuffer<Nati
 
 
 
+data class NativeRcsCreateAndClaimVerdict (
+    var `status`: NativeRcsCreateAndClaimStatus
+    , 
+    var `conversationId`: kotlin.String?
+    , 
+    var `ownershipGeneration`: kotlin.ULong
+    , 
+    var `proofTimeMs`: kotlin.Long
+    , 
+    var `needsMoreRecovery`: kotlin.Boolean
+    , 
+    var `mediaReceiveNeeded`: kotlin.Boolean
+    , 
+    var `outboxEnqueued`: kotlin.Boolean
+    , 
+    var `refusalCode`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeRcsCreateAndClaimVerdict: FfiConverterRustBuffer<NativeRcsCreateAndClaimVerdict> {
+    override fun read(buf: ByteBuffer): NativeRcsCreateAndClaimVerdict {
+        return NativeRcsCreateAndClaimVerdict(
+            FfiConverterTypeNativeRcsCreateAndClaimStatus.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeRcsCreateAndClaimVerdict) = (
+            FfiConverterTypeNativeRcsCreateAndClaimStatus.allocationSize(value.`status`) +
+            FfiConverterOptionalString.allocationSize(value.`conversationId`) +
+            FfiConverterULong.allocationSize(value.`ownershipGeneration`) +
+            FfiConverterLong.allocationSize(value.`proofTimeMs`) +
+            FfiConverterBoolean.allocationSize(value.`needsMoreRecovery`) +
+            FfiConverterBoolean.allocationSize(value.`mediaReceiveNeeded`) +
+            FfiConverterBoolean.allocationSize(value.`outboxEnqueued`) +
+            FfiConverterOptionalString.allocationSize(value.`refusalCode`)
+    )
+
+    override fun write(value: NativeRcsCreateAndClaimVerdict, buf: ByteBuffer) {
+            FfiConverterTypeNativeRcsCreateAndClaimStatus.write(value.`status`, buf)
+            FfiConverterOptionalString.write(value.`conversationId`, buf)
+            FfiConverterULong.write(value.`ownershipGeneration`, buf)
+            FfiConverterLong.write(value.`proofTimeMs`, buf)
+            FfiConverterBoolean.write(value.`needsMoreRecovery`, buf)
+            FfiConverterBoolean.write(value.`mediaReceiveNeeded`, buf)
+            FfiConverterBoolean.write(value.`outboxEnqueued`, buf)
+            FfiConverterOptionalString.write(value.`refusalCode`, buf)
+    }
+}
+
+
+
 data class NativeRcsCutover (
     var `ownershipGeneration`: kotlin.ULong
     , 
@@ -17476,6 +17558,11 @@ data class NativeRcsIngestOutcome (
     var `recordOutcome`: kotlin.String
     , 
     var `statusOutcome`: kotlin.String?
+    , 
+    /**
+     * True when this call added rows to the outbox, so the host should wake an upload pass.
+     */
+    var `outboxEnqueued`: kotlin.Boolean = false 
     
 ){
     
@@ -17494,17 +17581,20 @@ public object FfiConverterTypeNativeRcsIngestOutcome: FfiConverterRustBuffer<Nat
         return NativeRcsIngestOutcome(
             FfiConverterString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
     override fun allocationSize(value: NativeRcsIngestOutcome) = (
             FfiConverterString.allocationSize(value.`recordOutcome`) +
-            FfiConverterOptionalString.allocationSize(value.`statusOutcome`)
+            FfiConverterOptionalString.allocationSize(value.`statusOutcome`) +
+            FfiConverterBoolean.allocationSize(value.`outboxEnqueued`)
     )
 
     override fun write(value: NativeRcsIngestOutcome, buf: ByteBuffer) {
             FfiConverterString.write(value.`recordOutcome`, buf)
             FfiConverterOptionalString.write(value.`statusOutcome`, buf)
+            FfiConverterBoolean.write(value.`outboxEnqueued`, buf)
     }
 }
 
@@ -17647,6 +17737,11 @@ data class NativeRcsMappingVerdict (
     var `refusalCode`: kotlin.String?
     , 
     var `commandRetired`: kotlin.Boolean = false 
+    , 
+    /**
+     * The verified local conversation; `None` when the mapping was refused.
+     */
+    var `conversationId`: kotlin.String? = null 
     
 ){
     
@@ -17666,19 +17761,22 @@ public object FfiConverterTypeNativeRcsMappingVerdict: FfiConverterRustBuffer<Na
             FfiConverterTypeNativeRcsMappingVerification.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
     override fun allocationSize(value: NativeRcsMappingVerdict) = (
             FfiConverterTypeNativeRcsMappingVerification.allocationSize(value.`verification`) +
             FfiConverterOptionalString.allocationSize(value.`refusalCode`) +
-            FfiConverterBoolean.allocationSize(value.`commandRetired`)
+            FfiConverterBoolean.allocationSize(value.`commandRetired`) +
+            FfiConverterOptionalString.allocationSize(value.`conversationId`)
     )
 
     override fun write(value: NativeRcsMappingVerdict, buf: ByteBuffer) {
             FfiConverterTypeNativeRcsMappingVerification.write(value.`verification`, buf)
             FfiConverterOptionalString.write(value.`refusalCode`, buf)
             FfiConverterBoolean.write(value.`commandRetired`, buf)
+            FfiConverterOptionalString.write(value.`conversationId`, buf)
     }
 }
 
@@ -22306,6 +22404,24 @@ sealed class NativeRcsBootstrapResolution {
     object Unanchored : NativeRcsBootstrapResolution()
     
     
+    /**
+     * Eligible for a new 1:1 conversation.
+     */
+    object Create : NativeRcsBootstrapResolution()
+    
+    
+    /**
+     * Known but too old to create a conversation for.
+     */
+    object Dormant : NativeRcsBootstrapResolution()
+    
+    
+    /**
+     * Cannot decide yet; the host should retry after the link catches up.
+     */
+    object Deferred : NativeRcsBootstrapResolution()
+    
+    
 
     
 
@@ -22331,6 +22447,9 @@ public object FfiConverterTypeNativeRcsBootstrapResolution : FfiConverterRustBuf
             5 -> NativeRcsBootstrapResolution.InvalidIdentity
             6 -> NativeRcsBootstrapResolution.AlreadyMappedElsewhere
             7 -> NativeRcsBootstrapResolution.Unanchored
+            8 -> NativeRcsBootstrapResolution.Create
+            9 -> NativeRcsBootstrapResolution.Dormant
+            10 -> NativeRcsBootstrapResolution.Deferred
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
     }
@@ -22379,6 +22498,24 @@ public object FfiConverterTypeNativeRcsBootstrapResolution : FfiConverterRustBuf
                 4UL
             )
         }
+        is NativeRcsBootstrapResolution.Create -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is NativeRcsBootstrapResolution.Dormant -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is NativeRcsBootstrapResolution.Deferred -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
     }
 
     override fun write(value: NativeRcsBootstrapResolution, buf: ByteBuffer) {
@@ -22412,7 +22549,56 @@ public object FfiConverterTypeNativeRcsBootstrapResolution : FfiConverterRustBuf
                 buf.putInt(7)
                 Unit
             }
+            is NativeRcsBootstrapResolution.Create -> {
+                buf.putInt(8)
+                Unit
+            }
+            is NativeRcsBootstrapResolution.Dormant -> {
+                buf.putInt(9)
+                Unit
+            }
+            is NativeRcsBootstrapResolution.Deferred -> {
+                buf.putInt(10)
+                Unit
+            }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+enum class NativeRcsCreateAndClaimStatus {
+    
+    CREATED,
+    ALREADY_RESOLVED,
+    NOT_READY,
+    NO_RECENT_MESSAGES,
+    REFUSED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeRcsCreateAndClaimStatus: FfiConverterRustBuffer<NativeRcsCreateAndClaimStatus> {
+    override fun read(buf: ByteBuffer) = try {
+        NativeRcsCreateAndClaimStatus.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: NativeRcsCreateAndClaimStatus) = 4UL
+
+    override fun write(value: NativeRcsCreateAndClaimStatus, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
     }
 }
 
@@ -26636,6 +26822,24 @@ public object FfiConverterSequenceTypeNativeRcsBootstrapResolution: FfiConverter
     
 
         /**
+         * Creates and claims the 1:1 conversation for one Google thread in one transaction. The optional
+         * `liveRecordJson` and `firstPageJson` are Go's `rcsReceiveRecord` and `rcsPageProjection`.
+         */
+    @Throws(MobileBindingsException::class) fun `gatewayCreateAndClaimRcsConversationJson`(`client`: NativeClient, `requestJson`: kotlin.String, `nowMs`: kotlin.Long): NativeRcsCreateAndClaimVerdict {
+            return FfiConverterTypeNativeRcsCreateAndClaimVerdict.lift(
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_gateway_create_and_claim_rcs_conversation_json(
+    
+        
+        FfiConverterTypeNativeClient.lower(`client`),
+        FfiConverterString.lower(`requestJson`),
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    )
+    }
+    
+
+        /**
          * The create state of a conversation's group.
          */
     @Throws(MobileBindingsException::class) fun `gatewayGroupCreateState`(`client`: NativeClient, `conversationId`: kotlin.String): NativeGroupCreateState {
@@ -27015,6 +27219,24 @@ public object FfiConverterSequenceTypeNativeRcsBootstrapResolution: FfiConverter
         FfiConverterLong.lower(`ackAtMs`),_status)
 }
     
+    
+
+        /**
+         * Resolves a JSON array of candidates with activity hints, in input order. Read-only: it never
+         * writes the store. Candidates carry `lastMessageMs` and `liveTriggerSentAtMs` when known.
+         */
+    @Throws(MobileBindingsException::class) fun `gatewayResolveRcsBootstrapCandidates`(`client`: NativeClient, `candidatesJson`: kotlin.String, `nowMs`: kotlin.Long): List<NativeRcsBootstrapResolution> {
+            return FfiConverterSequenceTypeNativeRcsBootstrapResolution.lift(
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_gateway_resolve_rcs_bootstrap_candidates(
+    
+        
+        FfiConverterTypeNativeClient.lower(`client`),
+        FfiConverterString.lower(`candidatesJson`),
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    )
+    }
     
 
         /**

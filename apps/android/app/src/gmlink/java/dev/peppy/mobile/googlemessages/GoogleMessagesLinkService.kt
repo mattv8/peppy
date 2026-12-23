@@ -84,6 +84,9 @@ private data class ReceiveRunToken(val lease: LinkHandleLease, val run: Long)
 /** The group-member contribution of one status publish: the run it was sampled in, or null when that run ended and the sample is dropped. */
 private class MemberSample(val token: ReceiveRunToken?)
 
+/** A live record that arrived for a conversation with no mapping yet, kept for the targeted bootstrap that follows. */
+internal data class LiveTriggerRecord(val sentAtMs: Long?, val recordJson: String, val leaseGeneration: Long? = null)
+
 class GoogleMessagesLinkService : Service() {
     private val lock = Any()
     @Volatile private var foregroundUpdatesFenced = false
@@ -124,6 +127,8 @@ class GoogleMessagesLinkService : Service() {
     private var eligibilityScheduled = false
     private var bootstrapLease: LinkHandleLease? = null
     private var bootstrap: RcsLinkBootstrap? = null
+    /** Newest live record per unmapped conversation, bounded by [MAX_LIVE_TRIGGERS]; guarded by [lock]. */
+    private val liveTriggers = LinkedHashMap<String, LiveTriggerRecord>()
     private lateinit var targetedBootstrap: RcsTargetedBootstrapDrain
     @Volatile private var lastBootstrapAtMs: Long? = null
     private val readinessLock = Any()
@@ -376,7 +381,10 @@ class GoogleMessagesLinkService : Service() {
 
     override fun onDestroy() {
         // Fence in-flight work before teardown cleanup runs and before cancelWorker() detaches the handle.
-        synchronized(lock) { cancelled = true }
+        synchronized(lock) {
+            cancelled = true
+            liveTriggers.clear()
+        }
         typingRetirementListener?.invoke()
         typingRetirementListener = null
         typingBridge.stop()
@@ -703,6 +711,39 @@ class GoogleMessagesLinkService : Service() {
         requestRcsBootstrap()
     }
 
+    /** Keeps the newest record per conversation, evicting the oldest conversation past [MAX_LIVE_TRIGGERS], then offers the bootstrap. */
+    internal fun offerLiveTrigger(googleConversationId: String, sentAtMs: Long?, recordJson: String, leaseGeneration: Long? = null) {
+        synchronized(lock) {
+            val currentGeneration = maxOf(workerLease?.generation ?: 0L, bootstrapLease?.generation ?: 0L).takeIf { it > 0L }
+            if (leaseGeneration != null && currentGeneration != null && leaseGeneration < currentGeneration) return
+            val effectiveGeneration = leaseGeneration ?: workerLease?.generation
+            val existing = liveTriggers[googleConversationId]
+            val newGeneration = effectiveGeneration ?: Long.MIN_VALUE
+            val oldGeneration = existing?.leaseGeneration ?: Long.MIN_VALUE
+            val keepNew = existing == null || newGeneration > oldGeneration ||
+                (newGeneration == oldGeneration && (sentAtMs ?: Long.MIN_VALUE) >= (existing.sentAtMs ?: Long.MIN_VALUE))
+            if (keepNew) {
+                liveTriggers.remove(googleConversationId)
+                while (liveTriggers.size >= MAX_LIVE_TRIGGERS) {
+                    val oldest = liveTriggers.keys.firstOrNull() ?: break
+                    liveTriggers.remove(oldest)
+                }
+                liveTriggers[googleConversationId] = LiveTriggerRecord(sentAtMs, recordJson, effectiveGeneration)
+            }
+        }
+        offerTargetedBootstrap(googleConversationId)
+    }
+
+    internal fun peekLiveTrigger(googleConversationId: String, leaseGeneration: Long? = null): LiveTriggerRecord? =
+        synchronized(lock) { liveTriggers[googleConversationId]?.takeIf { leaseGeneration == null || it.leaseGeneration == null || it.leaseGeneration == leaseGeneration } }
+
+    /** Removes the trigger only when it is still [consumed], so a newer arrival during the bootstrap survives. */
+    internal fun clearLiveTrigger(googleConversationId: String, consumed: LiveTriggerRecord) {
+        synchronized(lock) {
+            if (liveTriggers[googleConversationId] === consumed) liveTriggers.remove(googleConversationId)
+        }
+    }
+
     /**
      * Ingests the current complete candidate snapshot into core so groups link, pause, withdraw, or create.
      * Reads only the link handle and the gateway client; no lease is held across the Go call.
@@ -843,6 +884,7 @@ class GoogleMessagesLinkService : Service() {
         return synchronized(lock) {
             if (bootstrapLease !== lease) {
                 bootstrapLease = lease
+                liveTriggers.entries.removeIf { it.value.leaseGeneration?.let { gen -> gen < lease.generation } == true }
                 bootstrap = deps.bootstrapFactory(applicationContext, lease) {
                     isCurrent(generation) && LinkRuntime.ownsObservationLease(lease)
                 }
@@ -1041,6 +1083,7 @@ class GoogleMessagesLinkService : Service() {
     private fun cancelWorker() {
         if (::typingBridge.isInitialized) typingBridge.stop()
         cancelled = true
+        synchronized(lock) { liveTriggers.clear() }
         synchronized(receiveSweepLock) {
             receiveRunGeneration += 1
             receiveRunLease = null
@@ -1504,6 +1547,7 @@ class GoogleMessagesLinkService : Service() {
         private const val PAIRING_WAIT_MS = 200L
         private const val FULL_BOOTSTRAP_INTERVAL_MS = 5 * 60 * 1000L
         private const val MAX_PENDING_SHAPE_DIAGNOSTICS = 8
+        private const val MAX_LIVE_TRIGGERS = 64
         private const val MAX_PAIRING_WAIT_MS = 30_000L + 30_000L + 300_000L + 30_000L
         private val STOP_CODES = setOf("link_closed", "unlink_in_progress", "pair_cancelled", "run_refused")
         private val ATTENTION_STATES = setOf("needs_relink", "signed_out")
@@ -1560,6 +1604,13 @@ class GoogleMessagesLinkService : Service() {
         internal fun stopActiveWorker() { active?.cancelWorker() }
         internal fun requestTargetedRcsBootstrap(googleConversationId: String) {
             active?.offerTargetedBootstrap(googleConversationId)
+        }
+        internal fun requestTargetedRcsBootstrapWithRecord(googleConversationId: String, sentAtMs: Long?, recordJson: String, leaseGeneration: Long? = null) {
+            active?.offerLiveTrigger(googleConversationId, sentAtMs, recordJson, leaseGeneration)
+        }
+        internal fun peekLiveTrigger(googleId: String, leaseGeneration: Long? = null): LiveTriggerRecord? = active?.peekLiveTrigger(googleId, leaseGeneration)
+        internal fun clearLiveTrigger(googleId: String, consumed: LiveTriggerRecord) {
+            active?.clearLiveTrigger(googleId, consumed)
         }
         internal fun requestRcsGroupReconcile(): Boolean = active?.reconcileRcsGroupsFromLease() ?: false
         fun cancelAttention(context: Context) { NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID) }

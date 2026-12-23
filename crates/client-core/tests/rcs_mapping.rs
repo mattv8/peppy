@@ -2329,3 +2329,194 @@ fn national_sms_thread_with_third_party_remains_uncertain() {
         RcsMappingOutcome::Refused(RcsMappingRefusal::PeppyConversationUncertain)
     );
 }
+
+fn publish_linked_gateway(gateway: &SendGateway, linked_since_ms: i64) {
+    gateway
+        .client
+        .publish_rcs_capability(
+            &RcsLinkStatusEvent {
+                gateway_device_id: gateway.config.device_id,
+                state: RcsCapabilityState::Linked,
+                availability: true,
+                health: true,
+                phone_responsive: true,
+                observed_at_ms: 1_000,
+                capability_revision: 1,
+                feature_bits: 0,
+                linked_since_ms: Some(linked_since_ms),
+            },
+            &[],
+            1_000,
+        )
+        .unwrap();
+}
+
+fn bootstrap_candidate(
+    identity: &str,
+    last_message_ms: Option<i64>,
+    live_trigger_sent_at_ms: Option<i64>,
+) -> peppy_client_core::RcsBootstrapCandidate<'_> {
+    peppy_client_core::RcsBootstrapCandidate {
+        participant_identity: identity,
+        google_conversation_id: "google-conversation",
+        last_message_ms,
+        live_trigger_sent_at_ms,
+    }
+}
+
+#[test]
+fn bootstrap_candidates_wait_until_the_link_is_caught_up() {
+    let gateway = send_gateway("rcs-candidate-deferred");
+    publish_linked_gateway(&gateway, 1_000_000_000);
+    let candidates = [bootstrap_candidate(THREAD_PEER, Some(1_100_000_000), None)];
+    assert_eq!(
+        gateway
+            .client
+            .resolve_rcs_bootstrap_candidates(&candidates, 1_500_000_000)
+            .unwrap(),
+        vec![RcsBootstrapResolution::Deferred]
+    );
+}
+
+#[test]
+fn bootstrap_candidates_create_or_stay_dormant_by_activity_after_the_floor() {
+    let gateway = send_gateway("rcs-candidate-create");
+    publish_linked_gateway(&gateway, 1_000_000_000);
+    catch_up_initial_replay(&gateway.client, 0);
+    // The floor is linked_since minus the 15-minute backfill window: 999_100_000 at this time.
+    let candidates = [
+        bootstrap_candidate(THREAD_PEER, Some(1_100_000_000), None),
+        bootstrap_candidate(THREAD_OTHER, Some(900_000_000), None),
+        bootstrap_candidate(THREAD_OTHER, Some(900_000_000), Some(1_100_000_000)),
+    ];
+    assert_eq!(
+        gateway
+            .client
+            .resolve_rcs_bootstrap_candidates(&candidates, 1_500_000_000)
+            .unwrap(),
+        vec![
+            RcsBootstrapResolution::Create,
+            RcsBootstrapResolution::Dormant,
+            RcsBootstrapResolution::Create,
+        ]
+    );
+}
+
+#[test]
+fn bootstrap_candidates_resolve_an_existing_thread_without_creating() {
+    let (_directory, _config, client, conversation) = client_with_participant(THREAD_PEER);
+    let candidates = [bootstrap_candidate(THREAD_PEER, Some(1_100_000_000), None)];
+    assert_eq!(
+        client
+            .resolve_rcs_bootstrap_candidates(&candidates, 1_500_000_000)
+            .unwrap(),
+        vec![RcsBootstrapResolution::Resolved {
+            conversation_id: conversation
+        }]
+    );
+}
+
+#[test]
+fn bootstrap_candidates_refuse_own_and_non_e164_identities() {
+    let (_directory, client) = thread_gateway("rcs-candidate-refused");
+    let candidates = [
+        bootstrap_candidate("2025550123", Some(1_100_000_000), None),
+        bootstrap_candidate(THREAD_OWN, Some(1_100_000_000), None),
+    ];
+    assert_eq!(
+        client
+            .resolve_rcs_bootstrap_candidates(&candidates, 1_500_000_000)
+            .unwrap(),
+        vec![
+            RcsBootstrapResolution::Missing,
+            RcsBootstrapResolution::Missing
+        ]
+    );
+}
+
+#[test]
+fn bootstrap_candidates_reject_batches_over_the_limit() {
+    let (_directory, client) = thread_gateway_without_own_number("rcs-candidate-limit");
+    let candidates = vec![bootstrap_candidate(THREAD_PEER, None, None); 41];
+    assert!(matches!(
+        client.resolve_rcs_bootstrap_candidates(&candidates, 1_500_000_000),
+        Err(peppy_client_core::Error::InvalidRequest(_))
+    ));
+}
+
+#[test]
+fn bootstrap_candidates_refuse_uk_and_us_national_aliases_as_unanchored() {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let cfg = config(&directory, "rcs-candidate-national-alias", &vault);
+    let client = unlocked(&cfg, &vault);
+    seed_contact_book(&client, &cfg, "book-us", "US");
+    capture_thread_sms(
+        &client,
+        "thread-us-national",
+        "sms-us-national",
+        Direction::Incoming,
+        "8018649994",
+    );
+    capture_thread_sms(
+        &client,
+        "thread-uk-national",
+        "sms-uk-national",
+        Direction::Incoming,
+        "020-7946-0018",
+    );
+    let candidates = [
+        bootstrap_candidate("+18018649994", Some(1_100_000_000), None),
+        bootstrap_candidate("+442079460018", Some(1_100_000_000), None),
+    ];
+    let resolved = client
+        .resolve_rcs_bootstrap_candidates(&candidates, 1_500_000_000)
+        .unwrap();
+    // The US digits thread is the same number in the vault region, so the ordinary lookup resolves
+    // it before the national-alias guard runs. The UK formatted alias has no such anchor.
+    assert!(matches!(
+        resolved.as_slice(),
+        [
+            RcsBootstrapResolution::Resolved { .. },
+            RcsBootstrapResolution::Unanchored
+        ]
+    ));
+}
+
+#[test]
+fn bootstrap_candidates_refuse_invalidated_and_identity_claimed_google_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let cfg = config(&directory, "rcs-candidate-google-claimed", &vault);
+    let client = unlocked(&cfg, &vault);
+    let conn = encrypted_mapping_connection(&cfg);
+    conn.execute(
+        "INSERT INTO rcs_conversation_mappings(peppy_conversation_id,google_conversation_id,class,proof_version,proof_hash,mapping_revision,verified_at_ms,invalidated_at_ms,invalidation_code) VALUES(?1,'google-invalidated','one_to_one',1,zeroblob(32),1,1,2,'context_changed')",
+        [ConversationId::new().to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO rcs_message_identities(google_message_id,google_conversation_id,conversation_id,ownership_generation,message_id) VALUES('retained-message','google-identity',?1,1,NULL)",
+        [ConversationId::new().to_string()],
+    )
+    .unwrap();
+    let candidate =
+        |google_conversation_id: &'static str| peppy_client_core::RcsBootstrapCandidate {
+            participant_identity: "+14155552671",
+            google_conversation_id,
+            last_message_ms: Some(1_100_000_000),
+            live_trigger_sent_at_ms: None,
+        };
+    for google_conversation_id in ["google-invalidated", "google-identity"] {
+        assert_eq!(
+            client
+                .resolve_rcs_bootstrap_candidates(
+                    &[candidate(google_conversation_id)],
+                    1_500_000_000
+                )
+                .unwrap(),
+            vec![RcsBootstrapResolution::AlreadyMappedElsewhere],
+            "{google_conversation_id}"
+        );
+    }
+}

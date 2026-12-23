@@ -3274,3 +3274,410 @@ fn link_owned_context_exposes_watermark_and_resume_hint() {
         expected
     );
 }
+
+/// The peer of a 1:1 creation. A creation needs an E.164 identity, unlike the claim fixtures.
+const CREATION_PARTICIPANT: &str = "+14155552671";
+
+/// The clock for `create_and_claim_rcs_conversation`. The observations in these tests are dated
+/// 1_000, so they are fresh at this instant, and the creation floor comes from the gateway's
+/// wall-clock link time.
+const CREATION_NOW_MS: i64 = 1_000;
+
+/// A linked gateway whose initial replay is caught up, with no conversations yet.
+fn creation_gateway(name: &str) -> (tempfile::TempDir, Client, ClientConfig) {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let config = config(&directory, name, &vault);
+    let client = common::unlocked(&config, &vault);
+    publish_current_gateway(&client, &config);
+    let now = wall_clock_ms();
+    client
+        .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, now, now)
+        .unwrap();
+    catch_up_initial_replay(&client, 0);
+    (directory, client, config)
+}
+
+fn creation_input(record: RcsProjectedRecord) -> RcsCreateObservationInput {
+    RcsCreateObservationInput {
+        record,
+        reply_to_google_message_id: None,
+        status: None,
+    }
+}
+
+fn creation_request(
+    live_record: Option<RcsProjectedRecord>,
+    first_page: Option<RcsCreateFirstPage>,
+) -> RcsCreateAndClaimRequest {
+    RcsCreateAndClaimRequest {
+        observation: claim_observation(CREATION_PARTICIPANT, 1),
+        expected_lifecycle_generation: 1,
+        expected_link_generation: 4,
+        expected_session_generation: 7,
+        expected_context_revision: 1,
+        live_record: live_record.map(creation_input),
+        first_page,
+    }
+}
+
+fn metadata_value(config: &ClientConfig, key: &str) -> Option<String> {
+    sqlcipher(&config.database_path)
+        .query_row("SELECT v FROM metadata WHERE k=?", [key], |row| row.get(0))
+        .optional()
+        .unwrap()
+}
+
+fn table_count(config: &ClientConfig, table: &str) -> i64 {
+    sqlcipher(&config.database_path)
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn create_and_claim_stores_the_live_and_history_records_and_reports_the_enqueue() {
+    let (_directory, client, config) = creation_gateway("rcs-create-created");
+    let now = wall_clock_ms();
+    let page = RcsCreateFirstPage {
+        records: vec![creation_input(historical_record(
+            "page-message",
+            now - 2_000,
+        ))],
+        has_more: false,
+        next_cursor: None,
+        newest_ms: Some(now - 2_000),
+    };
+    let outcome = client
+        .create_and_claim_rcs_conversation(
+            creation_request(
+                Some(historical_record("live-message", now - 1_000)),
+                Some(page),
+            ),
+            CREATION_NOW_MS,
+        )
+        .unwrap();
+    let RcsCreateAndClaimOutcome::Created {
+        conversation_id,
+        ownership_generation,
+        needs_more_recovery,
+        media_receive_needed,
+        outbox_enqueued,
+        ..
+    } = outcome
+    else {
+        panic!("expected a created conversation, got {outcome:?}");
+    };
+    assert_eq!(ownership_generation, 1);
+    assert!(!needs_more_recovery);
+    assert!(!media_receive_needed);
+    assert!(outbox_enqueued);
+    assert_eq!(client.messages(conversation_id).unwrap().len(), 2);
+    let address_rows: i64 = sqlcipher(&config.database_path)
+        .query_row(
+            "SELECT COUNT(*) FROM addresses WHERE conversation_id=?",
+            [conversation_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(address_rows >= 1);
+}
+
+#[test]
+fn create_without_recent_messages_writes_nothing() {
+    let (_directory, client, config) = creation_gateway("rcs-create-none");
+    let before = metadata_value(&config, "rcs_mapping_context_v1");
+    let stale = wall_clock_ms() - 3 * 60 * 60 * 1_000;
+    let outcome = client
+        .create_and_claim_rcs_conversation(
+            creation_request(Some(historical_record("stale-live", stale)), None),
+            CREATION_NOW_MS,
+        )
+        .unwrap();
+    assert_eq!(outcome, RcsCreateAndClaimOutcome::NoRecentMessages);
+    for table in [
+        "messages",
+        "addresses",
+        "rcs_conversation_mappings",
+        "rcs_lane_ownership",
+    ] {
+        assert_eq!(table_count(&config, table), 0, "{table}");
+    }
+    assert_eq!(metadata_value(&config, "rcs_mapping_context_v1"), before);
+}
+
+#[test]
+fn create_waits_until_the_initial_replay_is_caught_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let config = config(&directory, "rcs-create-not-ready", &vault);
+    let client = common::unlocked(&config, &vault);
+    publish_current_gateway(&client, &config);
+    let now = wall_clock_ms();
+    client
+        .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, now, now)
+        .unwrap();
+    let outcome = client
+        .create_and_claim_rcs_conversation(
+            creation_request(Some(historical_record("live", now - 1_000)), None),
+            CREATION_NOW_MS,
+        )
+        .unwrap();
+    assert_eq!(outcome, RcsCreateAndClaimOutcome::NotReady);
+    assert_eq!(table_count(&config, "messages"), 0);
+}
+
+#[test]
+fn create_reports_an_already_resolved_thread_and_writes_nothing() {
+    let (_directory, client, config) = creation_gateway("rcs-create-resolved");
+    let existing = ConversationId::new();
+    capture_from(&client, existing, CREATION_PARTICIPANT, "participant-row");
+    let messages_before = table_count(&config, "messages");
+    let now = wall_clock_ms();
+    let outcome = client
+        .create_and_claim_rcs_conversation(
+            creation_request(Some(historical_record("live", now - 1_000)), None),
+            CREATION_NOW_MS,
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        RcsCreateAndClaimOutcome::AlreadyResolved {
+            conversation_id: existing
+        }
+    );
+    assert_eq!(table_count(&config, "messages"), messages_before);
+    assert_eq!(table_count(&config, "rcs_conversation_mappings"), 0);
+}
+
+#[test]
+fn ingest_progress_reports_outbox_growth_and_leaves_unchanged_duplicates_quiet() {
+    let (gateway, generation) = link_owned_gateway();
+    let now = wall_clock_ms();
+    let record = RcsProjectedRecord {
+        direction: Direction::Incoming,
+        ..historical_record("progress-incoming", now - 1_000)
+    };
+    let (outcome, enqueued) = gateway
+        .client
+        .ingest_rcs_receive_observation_replying_with_progress(
+            gateway.conversation,
+            generation,
+            record.clone(),
+            None,
+            RcsObservationProvenance::Live,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, RcsReceiveOutcome::Inserted);
+    assert!(enqueued);
+
+    let (outcome, enqueued) = gateway
+        .client
+        .ingest_rcs_receive_observation_replying_with_progress(
+            gateway.conversation,
+            generation,
+            record.clone(),
+            None,
+            RcsObservationProvenance::Live,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, RcsReceiveOutcome::Duplicate);
+    assert!(!enqueued);
+
+    let reported = RcsProjectedRecord {
+        rcs_reported: true,
+        ..record
+    };
+    let (outcome, enqueued) = gateway
+        .client
+        .ingest_rcs_receive_observation_replying_with_progress(
+            gateway.conversation,
+            generation,
+            reported,
+            None,
+            RcsObservationProvenance::Live,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, RcsReceiveOutcome::Duplicate);
+    assert!(enqueued);
+}
+
+#[test]
+fn status_progress_reports_outbox_only_when_the_status_is_stored() {
+    let (gateway, generation) = link_owned_gateway();
+    let now = wall_clock_ms();
+    let outgoing = RcsProjectedRecord {
+        direction: Direction::Outgoing,
+        ..historical_record("progress-outgoing", now - 1_000)
+    };
+    gateway
+        .client
+        .ingest_rcs_receive_observation_replying_with_progress(
+            gateway.conversation,
+            generation,
+            outgoing,
+            None,
+            RcsObservationProvenance::Live,
+            None,
+        )
+        .unwrap();
+    let application = RcsStatusApplication {
+        google_message_id: "progress-outgoing".into(),
+        google_conversation_id: CLAIM_GOOGLE_ID.into(),
+        tmp_id: None,
+        status: RcsProjectedStatus::Delivered,
+    };
+    let (outcome, enqueued) = gateway
+        .client
+        .apply_rcs_projected_status_with_progress(
+            gateway.conversation,
+            generation,
+            application.clone(),
+        )
+        .unwrap();
+    assert_eq!(outcome, RcsReceiveOutcome::StatusApplied);
+    assert!(enqueued);
+
+    let (outcome, enqueued) = gateway
+        .client
+        .apply_rcs_projected_status_with_progress(gateway.conversation, generation, application)
+        .unwrap();
+    assert_eq!(outcome, RcsReceiveOutcome::StatusUnchanged);
+    assert!(!enqueued);
+}
+
+#[test]
+fn create_refuses_a_google_thread_that_already_maps_to_another_peer() {
+    let (_directory, client, config) = creation_gateway("rcs-create-conflict");
+    let now = wall_clock_ms();
+    let first = client
+        .create_and_claim_rcs_conversation(
+            creation_request(Some(historical_record("first-live", now - 1_000)), None),
+            CREATION_NOW_MS,
+        )
+        .unwrap();
+    assert!(matches!(first, RcsCreateAndClaimOutcome::Created { .. }));
+    let mappings_before = table_count(&config, "rcs_conversation_mappings");
+    let mut second = creation_request(Some(historical_record("second-live", now - 1_000)), None);
+    second.observation = claim_observation("+14155552672", 1);
+    let outcome = client
+        .create_and_claim_rcs_conversation(second, CREATION_NOW_MS)
+        .unwrap();
+    assert_eq!(
+        outcome,
+        RcsCreateAndClaimOutcome::Refused {
+            code: peppy_client_core::RcsMappingRefusal::MappingConflict.code()
+        }
+    );
+    assert_eq!(
+        table_count(&config, "rcs_conversation_mappings"),
+        mappings_before
+    );
+}
+
+#[test]
+fn create_and_claim_resolves_live_reply_to_first_page_parent_and_keeps_live_provenance() {
+    let (_directory, client, _config) = creation_gateway("rcs-create-reply");
+    let now = wall_clock_ms();
+    let mut request = creation_request(
+        Some(historical_record("reply-1", now - 1_000)),
+        Some(RcsCreateFirstPage {
+            records: vec![
+                creation_input(historical_record("parent-1", now - 2_000)),
+                creation_input(historical_record("reply-1", now - 1_000)),
+            ],
+            has_more: false,
+            next_cursor: None,
+            newest_ms: Some(now - 1_000),
+        }),
+    );
+    request.live_record = Some(RcsCreateObservationInput {
+        reply_to_google_message_id: Some("parent-1".into()),
+        ..creation_input(historical_record("reply-1", now - 1_000))
+    });
+    let outcome = client
+        .create_and_claim_rcs_conversation(request, CREATION_NOW_MS)
+        .unwrap();
+    let RcsCreateAndClaimOutcome::Created {
+        conversation_id, ..
+    } = outcome
+    else {
+        panic!("expected a created conversation, got {outcome:?}");
+    };
+    let messages = client.messages(conversation_id).unwrap();
+    assert_eq!(messages.len(), 2);
+    let reply = messages
+        .iter()
+        .find(|message| message.payload.reply_to.is_some())
+        .expect("the live reply is stored with its reply target");
+    let parent = messages
+        .iter()
+        .find(|message| Some(message.payload.record.message_id) == reply.payload.reply_to)
+        .expect("the reply target is stored");
+    assert!(parent.payload.reply_to.is_none());
+    assert!(parent.payload.imported);
+    assert!(parent.seen);
+    assert!(!reply.payload.imported);
+    assert!(!reply.seen);
+}
+
+#[test]
+fn create_refuses_a_google_thread_with_an_invalidated_mapping() {
+    let (_directory, client, config) = creation_gateway("rcs-create-invalidated");
+    sqlcipher(&config.database_path)
+        .execute(
+            "INSERT INTO rcs_conversation_mappings(peppy_conversation_id,google_conversation_id,class,proof_version,proof_hash,mapping_revision,verified_at_ms,invalidated_at_ms,invalidation_code) VALUES(?1,?2,'one_to_one',1,zeroblob(32),1,1,2,'context_changed')",
+            [ConversationId::new().to_string(), CLAIM_GOOGLE_ID.to_string()],
+        )
+        .unwrap();
+    let outcome = client
+        .create_and_claim_rcs_conversation(
+            creation_request(
+                Some(historical_record(
+                    "invalidated-live",
+                    wall_clock_ms() - 1_000,
+                )),
+                None,
+            ),
+            CREATION_NOW_MS,
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        RcsCreateAndClaimOutcome::Refused {
+            code: peppy_client_core::RcsMappingRefusal::MappingConflict.code()
+        }
+    );
+    assert_eq!(table_count(&config, "messages"), 0);
+}
+
+#[test]
+fn create_refuses_a_google_thread_with_retained_message_identities() {
+    let (_directory, client, config) = creation_gateway("rcs-create-identities");
+    sqlcipher(&config.database_path)
+        .execute(
+            "INSERT INTO rcs_message_identities(google_message_id,google_conversation_id,conversation_id,ownership_generation,message_id) VALUES('retained-message',?1,?2,1,NULL)",
+            [CLAIM_GOOGLE_ID.to_string(), ConversationId::new().to_string()],
+        )
+        .unwrap();
+    let outcome = client
+        .create_and_claim_rcs_conversation(
+            creation_request(
+                Some(historical_record("retained-live", wall_clock_ms() - 1_000)),
+                None,
+            ),
+            CREATION_NOW_MS,
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        RcsCreateAndClaimOutcome::Refused {
+            code: peppy_client_core::RcsMappingRefusal::MappingConflict.code()
+        }
+    );
+    assert_eq!(table_count(&config, "messages"), 0);
+}

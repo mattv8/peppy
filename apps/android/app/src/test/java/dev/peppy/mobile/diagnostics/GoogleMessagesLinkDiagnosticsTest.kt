@@ -334,6 +334,13 @@ class GoogleMessagesLinkDiagnosticsTest {
         assertEquals(values.size, values.toSet().size)
     }
 
+    @Test fun bootstrap_creation_diagnostic_codes_are_appended() {
+        assertEquals(480L, GoogleMessagesLinkDiagnosticReason.codes["bootstrap" to "unresolved_deferred"])
+        assertEquals(481L, GoogleMessagesLinkDiagnosticReason.codes["bootstrap" to "unresolved_dormant"])
+        assertEquals(482L, GoogleMessagesLinkDiagnosticReason.codes["bootstrap" to "create_no_recent_records"])
+        assertEquals(483L, GoogleMessagesLinkDiagnosticReason.codes["bootstrap" to "created"])
+    }
+
     @Test fun `reply diagnostics append stable codes`() {
         assertEquals(339L, GoogleMessagesLinkDiagnosticReason.codes["receive" to "reply_unresolved"])
         assertEquals(340L, GoogleMessagesLinkDiagnosticReason.codes["reply" to "native_target_unresolved"])

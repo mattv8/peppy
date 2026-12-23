@@ -82,6 +82,7 @@ fn go_wire_record_ingests_status_replays_and_checkpoints_only_explicitly() {
             .unwrap();
         assert_eq!(result.record_outcome, expected);
         assert_eq!(result.status_outcome.as_deref(), Some(expected_status));
+        assert_eq!(result.outbox_enqueued, expected == "inserted");
         let output = format!("{result:?}");
         for identifier in ["message-1", "conversation-1", "tmp-1", "synthetic body"] {
             assert!(!output.contains(identifier));
@@ -123,6 +124,7 @@ fn go_wire_record_empty_status_and_original_go_sample_are_accepted() {
         .unwrap();
     assert_eq!(result.record_outcome, "inserted");
     assert_eq!(result.status_outcome, None);
+    assert!(result.outbox_enqueued);
     // Go always emits the status key. Empty string means no inline application;
     // omitting it is not Go's wire shape and is rejected by the required-key test.
     let fixture = self::fixture();
@@ -136,6 +138,52 @@ fn go_wire_record_empty_status_and_original_go_sample_are_accepted() {
         .unwrap();
     assert_eq!(result.record_outcome, "unmatched_outgoing");
     assert_eq!(result.status_outcome.as_deref(), Some("status_applied"));
+}
+
+#[test]
+fn ingest_outbox_flag_committing_and_non_committing_rejections() {
+    let fixture = fixture();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+        )
+        .unwrap();
+    // A second linked gateway makes the current-gateway uniqueness check fail after ownership is
+    // claimed, so the record is rejected with gateway_unavailable and a metadata alert commits.
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    connection
+        .execute(
+            "INSERT INTO rcs_link_status_projection(gateway_device_id,state,availability,health,phone_responsive,observed_at_ms,capability_revision,feature_bits,producer_sequence) VALUES(?,'linked',1,1,1,?,1,1,1)",
+            rusqlite::params![DeviceId::new().to_string(), now_ms],
+        )
+        .unwrap();
+
+    let committing = fixture
+        .client
+        .gateway_ingest_go_rcs_record_json(
+            fixture.conversation_id.clone(),
+            fixture.generation,
+            go_incoming(""),
+        )
+        .unwrap();
+    assert_eq!(committing.record_outcome, "rejected:gateway_unavailable");
+    assert_eq!(committing.status_outcome, None);
+    assert!(committing.outbox_enqueued);
+
+    let non_committing = fixture
+        .client
+        .gateway_ingest_go_rcs_record_json(
+            fixture.conversation_id.clone(),
+            fixture.generation + 1,
+            go_incoming(""),
+        )
+        .unwrap();
+    assert_eq!(non_committing.record_outcome, "rejected:ownership_stale");
+    assert!(!non_committing.outbox_enqueued);
 }
 
 #[test]
@@ -157,6 +205,206 @@ fn go_record_with_reaction_facts_still_ingests_the_message() {
             .unwrap();
         assert_eq!(result.record_outcome, "unmatched_outgoing");
     }
+}
+
+#[test]
+fn ingest_outbox_flag_follows_store_changes_across_replays() {
+    let fixture = fixture();
+    let incoming = |rcs_reported: bool, status: &str| {
+        let mut value: serde_json::Value = serde_json::from_str(GO_RECORD).unwrap();
+        value["direction"] = json!("incoming");
+        value["status"] = json!(status);
+        value["rcs_reported"] = json!(rcs_reported);
+        value.to_string()
+    };
+    let ingest = |go_record_json: String| {
+        fixture
+            .client
+            .gateway_ingest_go_rcs_record_json(
+                fixture.conversation_id.clone(),
+                fixture.generation,
+                go_record_json,
+            )
+            .unwrap()
+    };
+
+    let inserted = ingest(incoming(false, ""));
+    assert_eq!(inserted.record_outcome, "inserted");
+    assert!(inserted.outbox_enqueued);
+
+    let unchanged = ingest(incoming(false, ""));
+    assert_eq!(unchanged.record_outcome, "duplicate");
+    assert!(!unchanged.outbox_enqueued);
+
+    let rising = ingest(incoming(true, ""));
+    assert_eq!(rising.record_outcome, "duplicate");
+    assert!(rising.outbox_enqueued);
+}
+
+#[test]
+fn go_gap_page_and_live_record_parse_for_creation() {
+    let record = serde_json::from_str::<serde_json::Value>(GO_RECORD).unwrap();
+    let page = json!({
+        "code": "ok",
+        "records": [record],
+        "signals": [],
+        "next_cursor": "AAAAAAAAAAFtZXNzYWdlLTE",
+        "has_more": true,
+        "newest_ms": 1735689600123_i64,
+        "skipped": 2,
+        "rpc_entered": true,
+    });
+    let parsed = crate::rcs_receive::parse_go_gap_page_for_create(&page.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed.records.len(), 1);
+    assert!(parsed.has_more);
+    assert_eq!(
+        parsed.next_cursor.as_deref(),
+        Some("AAAAAAAAAAFtZXNzYWdlLTE")
+    );
+    assert_eq!(parsed.newest_ms, Some(1735689600123));
+
+    let refused = json!({"code": "refused", "records": [], "refusal": "rpc_failed"});
+    assert!(
+        crate::rcs_receive::parse_go_gap_page_for_create(&refused.to_string())
+            .unwrap()
+            .is_none()
+    );
+    let unknown = json!({"code": "ok", "records": [], "unexpected": true});
+    assert!(matches!(
+        crate::rcs_receive::parse_go_gap_page_for_create(&unknown.to_string()),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
+
+    let group_record = incoming_group_record_json();
+    assert!(matches!(
+        crate::rcs_receive::parse_go_receive_record_for_create(&group_record),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
+}
+
+fn go_record_value() -> serde_json::Value {
+    serde_json::from_str(GO_RECORD).unwrap()
+}
+
+fn gap_page(record: serde_json::Value) -> String {
+    json!({
+        "code": "ok",
+        "records": [record],
+        "signals": [],
+        "has_more": false,
+        "newest_ms": 0,
+        "skipped": 0,
+    })
+    .to_string()
+}
+
+fn parse_gap_page(
+    json: &str,
+) -> Result<Option<peppy_client_core::RcsCreateFirstPage>, MobileBindingsError> {
+    crate::rcs_receive::parse_go_gap_page_for_create(json)
+}
+
+#[test]
+fn go_gap_page_with_signals_forces_page_one_resweep() {
+    let page = json!({
+        "code": "ok",
+        "records": [],
+        "signals": [{"code": "protocol_switch", "google_conversation_id": "g1", "sent_at_ms": 1000}],
+        "next_cursor": "cur-2",
+        "has_more": false,
+        "newest_ms": 0,
+        "skipped": 0,
+    });
+    let parsed = parse_gap_page(&page.to_string()).unwrap().unwrap();
+    assert!(parsed.has_more);
+    assert_eq!(parsed.next_cursor, None);
+}
+
+#[test]
+fn go_gap_page_rejects_truncated_ok_envelope_and_accepts_failure_pages() {
+    assert!(matches!(
+        parse_gap_page(&json!({"code": "ok"}).to_string()),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
+    assert!(
+        parse_gap_page(&json!({"code": "refused", "refusal": "rpc_failed"}).to_string())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn go_gap_page_allows_oversize_body_for_core_floor_filter() {
+    let mut record = go_record_value();
+    record["body"] = json!("b".repeat(20_000));
+    let parsed = parse_gap_page(&gap_page(record.clone())).unwrap().unwrap();
+    assert_eq!(parsed.records.len(), 1);
+    assert!(matches!(
+        crate::rcs_receive::parse_go_receive_record_for_create(&record.to_string()),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
+}
+
+#[test]
+fn go_gap_page_rejects_group_record() {
+    let group: serde_json::Value = serde_json::from_str(&incoming_group_record_json()).unwrap();
+    assert!(matches!(
+        parse_gap_page(&gap_page(group)),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
+}
+
+#[test]
+fn ingest_outbox_flag_status_only_and_rejected() {
+    let fixture = fixture();
+    let incoming = |status: &str| {
+        let mut value = go_record_value();
+        value["direction"] = json!("incoming");
+        value["status"] = json!(status);
+        value.to_string()
+    };
+
+    let first = fixture
+        .client
+        .gateway_ingest_go_rcs_record_json(
+            fixture.conversation_id.clone(),
+            fixture.generation,
+            incoming("sent"),
+        )
+        .unwrap();
+    assert_eq!(first.record_outcome, "inserted");
+
+    let advanced = fixture
+        .client
+        .gateway_ingest_go_rcs_record_json(
+            fixture.conversation_id.clone(),
+            fixture.generation,
+            incoming("delivered"),
+        )
+        .unwrap();
+    assert_eq!(advanced.record_outcome, "duplicate");
+    assert_eq!(advanced.status_outcome.as_deref(), Some("status_applied"));
+    assert!(advanced.outbox_enqueued);
+
+    let rejected = fixture
+        .client
+        .gateway_ingest_go_rcs_record_json(
+            fixture.conversation_id.clone(),
+            fixture.generation + 1,
+            incoming("read"),
+        )
+        .unwrap();
+    assert!(rejected.record_outcome.starts_with("rejected:"));
+    assert!(!rejected.outbox_enqueued);
+}
+
+fn incoming_group_record_json() -> String {
+    let mut value: serde_json::Value = serde_json::from_str(GO_RECORD).unwrap();
+    value["direction"] = json!("incoming");
+    value["sender_address"] = json!("+12025550123");
+    value.to_string()
 }
 
 #[test]
