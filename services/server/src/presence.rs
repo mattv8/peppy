@@ -148,35 +148,6 @@ pub async fn revoke_best_effort(db: &sqlx::PgPool, vault_id: Uuid, device_id: Uu
     }
 }
 
-pub async fn lookup(
-    tx: &mut Transaction<'_, Postgres>,
-    vault_id: Uuid,
-    device_id: Uuid,
-    revoked: bool,
-) -> Result<Option<DevicePresence>, sqlx::Error> {
-    if revoked {
-        return Ok(None);
-    }
-    let row = sqlx::query("SELECT CASE WHEN p.last_seen_at IS NULL THEN NULL ELSE GREATEST(0, EXTRACT(EPOCH FROM now() - p.last_seen_at))::bigint END age_seconds, EXISTS(SELECT 1 FROM device_sockets s WHERE s.vault_id=$1 AND s.device_id=$2 AND s.responsive AND s.lease_until > now()) connected FROM device_presence p WHERE p.vault_id=$1 AND p.device_id=$2")
-        .bind(vault_id).bind(device_id).fetch_optional(&mut **tx).await?;
-    Ok(row
-        .and_then(|row| {
-            row.get::<Option<i64>, _>("age_seconds")
-                .map(|age_seconds| DevicePresence {
-                    state: if row.get("connected") {
-                        PresenceState::Connected
-                    } else {
-                        PresenceState::Seen
-                    },
-                    last_seen_age_seconds: Some(age_seconds as u64),
-                })
-        })
-        .or(Some(DevicePresence {
-            state: PresenceState::Never,
-            last_seen_age_seconds: None,
-        })))
-}
-
 /// Reads a roster projection in a separate scoped transaction so optional
 /// hosted grants/schema cannot poison the caller's durable roster transaction.
 pub async fn lookup_many_best_effort(

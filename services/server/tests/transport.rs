@@ -157,7 +157,7 @@ async fn presence_caps_sockets_and_revocation_invalidates_renewal() {
 }
 
 #[tokio::test]
-async fn presence_batch_and_direct_lookup_keep_never_seen_devices_never() {
+async fn presence_batch_lookup_keep_never_seen_devices_never() {
     let server = TestServer::start().await;
     let batch = presence::lookup_many_best_effort(
         &server.pool,
@@ -167,14 +167,6 @@ async fn presence_batch_and_direct_lookup_keep_never_seen_devices_never() {
     .await;
     assert_eq!(batch[&server.owner_device].state, PresenceState::Never);
     assert_eq!(batch[&server.owner_device].last_seen_age_seconds, None);
-
-    let mut tx = scope::begin(&server.pool, server.vault).await.unwrap();
-    let direct = presence::lookup(&mut tx, server.vault, server.owner_device, false)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(direct.state, PresenceState::Never);
-    assert_eq!(direct.last_seen_age_seconds, None);
 }
 
 struct TestServer {
