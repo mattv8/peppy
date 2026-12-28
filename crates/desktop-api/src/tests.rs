@@ -267,17 +267,15 @@ fn media_page_projections_preserve_sender_timestamp_and_order() {
         ],
         next_cursor: Some(incoming.cursor.clone()),
     };
-    let normal = serde_json::to_value(media_page_view(page.clone())).unwrap();
     let status =
         serde_json::to_value(media_page_view_with_media_status(&client, page).unwrap()).unwrap();
-    assert_eq!(normal, status);
-    assert_eq!(normal["items"][0]["senderAddress"], "+15555550100");
-    assert_eq!(normal["items"][0]["timestamp"], "12");
+    assert_eq!(status["items"][0]["senderAddress"], "+15555550100");
+    assert_eq!(status["items"][0]["timestamp"], "12");
     for index in 1..4 {
-        assert_eq!(normal["items"][index]["timestamp"], "");
+        assert_eq!(status["items"][index]["timestamp"], "");
     }
-    assert!(normal["items"][1].get("senderAddress").is_none());
-    assert!(normal["items"][0].get("mediaMeta").is_none());
+    assert!(status["items"][1].get("senderAddress").is_none());
+    assert!(status["items"][0].get("mediaMeta").is_none());
     let around = MediaPageAround {
         target: incoming,
         newer: vec![outgoing, zero],
@@ -285,15 +283,13 @@ fn media_page_projections_preserve_sender_timestamp_and_order() {
         newer_cursor: None,
         older_cursor: None,
     };
-    let normal_around = serde_json::to_value(media_page_around_view(around.clone())).unwrap();
     let status_around =
         serde_json::to_value(media_page_around_view_with_media_status(&client, around).unwrap())
             .unwrap();
-    assert_eq!(normal_around, status_around);
-    assert_eq!(normal_around["target"], normal["items"][0]);
-    assert_eq!(normal_around["newer"][0], normal["items"][1]);
-    assert_eq!(normal_around["newer"][1], normal["items"][2]);
-    assert_eq!(normal_around["older"][0], normal["items"][3]);
+    assert_eq!(status_around["target"], status["items"][0]);
+    assert_eq!(status_around["newer"][0], status["items"][1]);
+    assert_eq!(status_around["newer"][1], status["items"][2]);
+    assert_eq!(status_around["older"][0], status["items"][3]);
 
     let db = rusqlite::Connection::open(dir.path().join("media.db")).unwrap();
     db.execute_batch(

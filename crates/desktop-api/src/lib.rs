@@ -1337,42 +1337,12 @@ pub fn media_page_around_view_with_media_status(
     })
 }
 
-pub fn media_page_view(page: MediaPage) -> MediaPageView {
-    MediaPageView {
-        items: page.items.into_iter().map(media_page_item_view).collect(),
-        next_cursor: page.next_cursor.map(cursor_view),
-    }
-}
-
-pub fn media_page_around_view(page: MediaPageAround) -> MediaPageAroundView {
-    MediaPageAroundView {
-        target: media_page_item_view(page.target),
-        newer: page.newer.into_iter().map(media_page_item_view).collect(),
-        older: page.older.into_iter().map(media_page_item_view).collect(),
-        newer_cursor: page.newer_cursor.map(cursor_view),
-        older_cursor: page.older_cursor.map(cursor_view),
-    }
-}
-
 fn cursor_view(cursor: peppy_client_core::MediaCursor) -> MediaCursorView {
     MediaCursorView {
         sort_at_ms: cursor.sort_at_ms.to_string(),
         local_order: cursor.local_order.to_string(),
         message_id: cursor.message_id.to_string(),
         attachment_position: cursor.attachment_position,
-    }
-}
-
-fn media_page_item_view(item: peppy_client_core::MediaPageItem) -> MediaPageItemView {
-    MediaPageItemView {
-        message_id: item.message.record.message_id.to_string(),
-        sender_address: (item.message.direction == Direction::Incoming)
-            .then_some(item.message.sender_address)
-            .flatten(),
-        timestamp: positive_ms_to_decimal(item.message.sent_at_ms).unwrap_or_default(),
-        attachment: attachment_view(&item.attachment, None, None),
-        media_meta: item.media_meta.map(media_metadata_view),
-        cursor: cursor_view(item.cursor),
     }
 }
 
