@@ -15,13 +15,6 @@ pub enum AttachmentRetentionClass {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum HostedAttachmentState {
-    Available,
-    RemovedByStoragePolicy,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
 pub enum AttachmentUseKind {
     MessageHistory,
     PendingSend,
@@ -63,20 +56,6 @@ pub enum AttachmentRetentionErrorCode {
 /// Header required on retention-sensitive mutations by a ready device.
 pub const ATTACHMENT_RETENTION_PROTOCOL_HEADER: &str = "Peppy-Attachment-Retention-Protocol";
 pub const ATTACHMENT_RETENTION_PROTOCOL_VERSION: &str = "1";
-
-/// Mutation families that must carry the current retention-protocol header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetentionProtocolMutation {
-    AttachmentReserve,
-    AttachmentUpload,
-    AttachmentFinalize,
-    AttachmentUseRegistration,
-    AttachmentUseRelease,
-    AttachmentPublish,
-    EventWrite,
-    Enrollment,
-    Revocation,
-}
 
 /// Returns true only for the currently supported protocol signal. Server
 /// handlers atomically withdraw device readiness before processing a mutation
@@ -180,8 +159,6 @@ pub struct AttachmentUseResponse {
     pub kind: AttachmentUseKind,
     pub state: AttachmentUseState,
 }
-
-pub const ATTACHMENT_USE_SUCCESS_STATUS_CODE: u16 = 200;
 
 impl ReleaseAttachmentUseRequest {
     pub fn validate(&self) -> Result<(), AttachmentRetentionErrorCode> {
@@ -359,10 +336,5 @@ mod tests {
         let reason: StorageCleanupUnavailableReason =
             serde_json::from_value(json!("legacy_cleanup_block")).unwrap();
         assert_eq!(reason, StorageCleanupUnavailableReason::Unknown);
-    }
-
-    #[test]
-    fn attachment_use_success_contract_is_http_ok_for_replays() {
-        assert_eq!(ATTACHMENT_USE_SUCCESS_STATUS_CODE, 200);
     }
 }
