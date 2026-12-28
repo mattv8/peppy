@@ -50,10 +50,11 @@ hosted still builds or starts.
 
   Changes limited to tests, docs, or private items need no companion.
 - The `platform-companion` public workflow runs on `pull_request_target` for
-  pull requests into `production`. It sends only the pull request number to the
-  private `companion-sync` workflow, which reconciles every open public pull
-  request. It maintains one companion per relevant public pull request on
-  `automation/public-pr-<N>`: a draft whose
+  pull requests into `production`. It skips title and description edits and
+  unrelated labels, which cannot change a companion. It sends only the pull
+  request number to the private `companion-sync` workflow, which reconciles
+  every open public pull request. It maintains one companion per relevant public
+  pull request on `automation/public-pr-<N>`: a draft whose
   `peppy-platform/docker/source-pins.json` pins the public head commit. The
   companion is repinned on every public push and to the merge commit after the
   public pull request merges, then marked ready for review. Its grants,

@@ -113,6 +113,9 @@ expect_text "$WORKFLOW" 'permissions: {}'
 expect_text "$WORKFLOW" 'runs-on: ubuntu-24.04'
 expect_text "$WORKFLOW" 'timeout-minutes: 5'
 expect_text "$WORKFLOW" 'environment: production'
+expect_text "$WORKFLOW" 'if: >-'
+expect_text "$WORKFLOW" "(github.event.action != 'edited' || github.event.changes.base) &&"
+expect_text "$WORKFLOW" "(!endsWith(github.event.action, 'labeled') || endsWith(github.event.label.name, 'platform-companion'))"
 expect_text "$WORKFLOW" 'persist-credentials: false'
 expect_no_text "$WORKFLOW" 'ref:'
 expect_text "$WORKFLOW" 'GH_TOKEN: ${{ secrets.PEPPY_AUTOMATION_TOKEN }}'
