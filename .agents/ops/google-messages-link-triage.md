@@ -282,7 +282,7 @@ Reading a capture, by the first boundary reached:
 
 Turn on the logs before the test. Both apps keep a retained log, and turning recording off keeps it.
 
-- Phone: **Settings → Advanced → Diagnostics**, turn on **Verbose sync logging**, reproduce the problem, then **Share log**. The share sheet sends a `diagnostics-<uuid>.log.txt` snapshot.
+- Phone: **Settings → Advanced → Diagnostics**, reproduce the problem, then **Share log**. The share sheet sends a `diagnostics-<uuid>.log.txt` snapshot.
 - Desktop: **Settings → Diagnostics**, turn on **Verbose logging**, reproduce the problem, then **Export log** and save the `peppy-diagnostics-YYYYMMDDTHHMMSSZ.log.txt` file. Paths and limits are in [desktop diagnostics](../apps/desktop.md#diagnostics).
 
 Both apps read the typing core counters only while Diagnostics is on. On the phone, the first read after the typing bridge is created, or after a read while Diagnostics was off, sets a baseline. On the desktop, the first read after a session starts, or after a read while recording was off, does the same. A baseline records nothing, so a cause that rose before it is absent from the log. The phone reads after enable, open, and seal. The desktop reads at a typing send, a live-typing context change (enable or disable), and an inbound typing frame, so a rise appears at the next of those reads.
@@ -345,7 +345,7 @@ These pairings come from the count sites in the core and the desktop record site
 
 ## Reading the link's diagnostics
 
-On the phone, diagnostics are off unless enabled in **Settings → Advanced → Diagnostics**. Event 29 and the desktop events are in the [typing indicators](#typing-indicators) section, and they are written to the export file, not logcat. When on, each link event also goes to logcat as `PeppyRcsDiagnostics: reason=<n>`, with `n` from the append-only table in [GoogleMessagesLinkDiagnostics.kt](../../apps/android/app/src/main/java/dev/peppy/mobile/diagnostics/GoogleMessagesLinkDiagnostics.kt). Other diagnostic events, including provider-capture reasons from `SyncDiagnosticReason`, appear only in the exported file.
+On the phone, diagnostics are always on and written to the export file, not logcat. Event 29 and the desktop events are in the [typing indicators](#typing-indicators) section. Each link event also goes to logcat as `PeppyRcsDiagnostics: reason=<n>` in debug builds, with `n` from the append-only table in [GoogleMessagesLinkDiagnostics.kt](../../apps/android/app/src/main/java/dev/peppy/mobile/diagnostics/GoogleMessagesLinkDiagnostics.kt). Other diagnostic events, including provider-capture reasons from `SyncDiagnosticReason`, appear only in the exported file.
 
 | Pattern | Meaning |
 | --- | --- |
