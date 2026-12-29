@@ -11,6 +11,10 @@ jobs:
   notify:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # Titles, descriptions and other labels cannot change a companion; a new base branch can.
+    if: >-
+      (github.event.action != 'edited' || github.event.changes.base) &&
+      (!endsWith(github.event.action, 'labeled') || endsWith(github.event.label.name, 'platform-companion'))
     environment: production
     permissions: {}
     steps:
