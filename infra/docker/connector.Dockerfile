@@ -4,7 +4,7 @@
 # UIDs: peppy-connector (Rust runtime, entrypoint) and peppy-connector-bridge (Go host, the only
 # process with egress). A companion image replaces only the bridge binary.
 
-FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS rust-build
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS rust-build
 ARG TARGETPLATFORM
 WORKDIR /src
 RUN apt-get update \
@@ -21,7 +21,7 @@ RUN --mount=type=cache,id=peppy-cargo-registry,target=/usr/local/cargo/registry 
     && cp /src/target/release/peppy-connector /out/peppy-connector
 
 # The bridge uses cgo (SQLCipher), so it builds with the Debian toolchain of the golang image.
-FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS bridge-build
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS bridge-build
 ARG TARGETPLATFORM
 WORKDIR /src/bridge
 COPY services/connector/bridge/go.mod services/connector/bridge/go.sum ./
@@ -34,7 +34,7 @@ RUN --mount=type=cache,id=peppy-connector-go-mod-${TARGETPLATFORM},target=/go/pk
     && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/peppy-connector-bridge ./cmd/peppy-connector-bridge
 RUN mkdir -p /out && test -x /out/peppy-connector-bridge
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 # The shell and coreutils run the state-init step; curl runs the worker health check.
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl libssl3 \
