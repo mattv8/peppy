@@ -28,7 +28,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
-notify-rust = { version = "=4.19.0", features = ["images_no_default_features"] }
+notify-rust = { version = "=4.19.1", features = ["images_no_default_features"] }
 tauri-plugin-autostart = "2.7.0"
 tauri-plugin-single-instance = "2.5.2"
 tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"], optional = true }
