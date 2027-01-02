@@ -597,12 +597,12 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("androidx.work:work-runtime-ktx:2.12.0")
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
-    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.exifinterface:exifinterface:1.3.2")
     implementation("androidx.credentials:credentials:1.5.0")
     implementation("androidx.credentials:credentials-play-services-auth:1.5.0")
     implementation("com.google.android.libraries.identity.googleid:googleid:1.2.1")
-    implementation("com.google.zxing:core:3.5.4")
+    implementation("com.google.zxing:core:3.6.0")
     // Offline, on-device QR decoding. CameraX 1.7.0 needs minSdk 24 and compileSdk 36 or newer;
     // ML Kit barcode-scanning 17.3.0 bundles the decoder and makes no cloud request.
     implementation("androidx.camera:camera-camera2:1.7.0")

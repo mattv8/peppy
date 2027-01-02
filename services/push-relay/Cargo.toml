@@ -28,6 +28,6 @@ uuid.workspace = true
 [dev-dependencies]
 aws-lc-rs = "=1.20.0"
 http-body-util.workspace = true
-pem = "=4.0.0"
+pem = "=4.0.1"
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 tower.workspace = true

@@ -28,7 +28,7 @@ The build process can be controlled through several environment variables:
 
 When building libsodium from source, these variables apply:
 
-- **`SODIUM_DIST_DIR`**: Path to a local directory containing libsodium distribution archives (`.tar.gz` files with `.minisig` signatures). Useful for offline builds or using specific versions.
+- **`SODIUM_DIST_DIR`**: Path to a local directory containing libsodium distribution archives (`.tar.gz` files with `.minisig2` signatures). Useful for offline builds or using specific versions.
 - **`SODIUM_DISABLE_PIE`**: When set (any value), disables Position Independent Executable during compilation.
 - **`SODIUM_LDFLAGS`**: Additional linker flags to pass when building libsodium.
 - **`NUM_JOBS`**: Number of parallel jobs to use during compilation (passed to `make -j`).
@@ -41,7 +41,12 @@ On Windows, if libsodium is not found via environment variables or pkg-config, p
 - MinGW targets: `i686-pc-windows-gnu`, `x86_64-pc-windows-gnu`
 
 #### WebAssembly/WASI
-Compiling to WebAssembly/WASI targets requires the Zig compiler to be installed. The build automatically configures the appropriate flags for WASI compilation.
+Compiling to WebAssembly/WASI targets requires Zig to be installed. The build automatically configures the appropriate flags for WASI compilation.
+
+- `wasm32-wasip1` requires Zig 0.17 or later.
+- `wasm32-wasip3` requires Zig 0.18 or later.
+
+The `wasm32-wasip2` target is not supported.
 
 By default, it targets the `lime1` CPU, a conservative feature set meant to be widely supported by WebAssembly runtimes.
 
@@ -67,22 +72,23 @@ For cross-compilation to non-WebAssembly targets, consider using `cargo zigbuild
 The `wasi-component` feature enables building libsodium as a WASI component. This provides a high-level, type-safe interface for WebAssembly hosts.
 
 **Requirements:**
-- Rust 1.82 or later (for native `wasm32-wasip2` target support)
-- Zig compiler (for building libsodium C code)
+- Rust 1.100 or later (for the `wasm32-wasip3` target)
+- Zig 0.18 or later (for building libsodium C code). Until 0.18 is released, use a development build.
+- A runtime that supports WASI 0.3, such as Wasmtime
 
 **Build command:**
 ```bash
-cargo build --target wasm32-wasip2 --features wasi-component
+cargo rustc --release --target wasm32-wasip3 --features wasi-component --crate-type cdylib
 ```
 
-The WIT interface is defined in `wit/libsodium.wit` (package `libsodium:crypto@1.0.22`) and exposes the same comprehensive API as the WAI interface, organized into separate interfaces for each cryptographic primitive.
+The WIT interface is defined in `wit/libsodium.wit` (package `libsodium:crypto@1.0.23`) and exposes the same comprehensive API as the WAI interface, organized into separate interfaces for each cryptographic primitive.
 
 ### Wasmer WAI Support
 
 The `wasmer-wai` feature enables building libsodium with WAI (WebAssembly Interfaces) support for the Wasmer runtime with WASIX. This provides an alternative interface format for Wasmer's ecosystem.
 
 **Requirements:**
-- Zig compiler (for building libsodium C code)
+- Zig 0.17 or later (for building libsodium C code)
 
 **Build command:**
 ```bash
@@ -107,6 +113,7 @@ The WAI interface is defined in `wai/libsodium.wai` (generated from `wit/libsodi
 - Box (X25519-XSalsa20-Poly1305, X25519-XChaCha20-Poly1305)
 - Sealed boxes (anonymous encryption)
 - Digital signatures (Ed25519, Ed25519ph)
+- Post-quantum signatures (ML-DSA-44, SLH-DSA-SHA2-128s)
 - Key exchange (X25519)
 
 **Hashing and authentication:**

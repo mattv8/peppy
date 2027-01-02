@@ -190,7 +190,7 @@ mkdir "$plugin_work/build" "$plugin_work/plugins"
 chmod 0755 "$plugin_work/plugins"
 docker run --rm --platform "linux/$bridge_arch" -e CGO_ENABLED=1 -e GOFLAGS=-mod=readonly \
   -v "$plugin_src:/src:ro" -v "$plugin_work/build:/out" -w /src \
-  golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f \
+  golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e \
   go build -trimpath -buildvcs=false -o /out/peppy-network-fake ./cmd/peppy-network-fake
 test -s "$plugin_work/build/peppy-network-fake"
 

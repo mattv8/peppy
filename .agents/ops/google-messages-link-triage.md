@@ -280,12 +280,12 @@ Reading a capture, by the first boundary reached:
 
 ### Getting both logs
 
-Turn on the logs before the test. Both apps keep a retained log, and turning recording off keeps it.
+Recording is always on in both apps, so no setting needs turning on before the test. Both apps keep a retained log.
 
-- Phone: **Settings → Advanced → Diagnostics**, turn on **Verbose sync logging**, reproduce the problem, then **Share log**. The share sheet sends a `diagnostics-<uuid>.log.txt` snapshot.
-- Desktop: **Settings → Diagnostics**, turn on **Verbose logging**, reproduce the problem, then **Export log** and save the `peppy-diagnostics-YYYYMMDDTHHMMSSZ.log.txt` file. Paths and limits are in [desktop diagnostics](../apps/desktop.md#diagnostics).
+- Phone: **Settings → Advanced → Diagnostics**, reproduce the problem, then **Save log**. The save picker writes a file it suggests as `peppy-diagnostics.txt`.
+- Desktop: **Settings → Diagnostics**, reproduce the problem, then **Save log** and save the `peppy-diagnostics-YYYYMMDDTHHMMSSZ.log.txt` file. Paths and limits are in [desktop diagnostics](../apps/desktop.md#diagnostics).
 
-Both apps read the typing core counters only while Diagnostics is on. On the phone, the first read after the typing bridge is created, or after a read while Diagnostics was off, sets a baseline. On the desktop, the first read after a session starts, or after a read while recording was off, does the same. A baseline records nothing, so a cause that rose before it is absent from the log. The phone reads after enable, open, and seal. The desktop reads at a typing send, a live-typing context change (enable or disable), and an inbound typing frame, so a rise appears at the next of those reads.
+Both apps read the typing core counters at the typing events below. On the phone, the first read after the typing bridge is created sets a baseline. On the desktop, the first read after a session starts does the same. A baseline records nothing, so a cause that rose before it is absent from the log. The phone reads after enable, open, and seal. The desktop reads at a typing send, a live-typing context change (enable or disable), and an inbound typing frame, so a rise appears at the next of those reads.
 
 ### Event 29: typing cause counters
 
@@ -345,7 +345,7 @@ These pairings come from the count sites in the core and the desktop record site
 
 ## Reading the link's diagnostics
 
-On the phone, diagnostics are off unless enabled in **Settings → Advanced → Diagnostics**. Event 29 and the desktop events are in the [typing indicators](#typing-indicators) section, and they are written to the export file, not logcat. When on, each link event also goes to logcat as `PeppyRcsDiagnostics: reason=<n>`, with `n` from the append-only table in [GoogleMessagesLinkDiagnostics.kt](../../apps/android/app/src/main/java/dev/peppy/mobile/diagnostics/GoogleMessagesLinkDiagnostics.kt). Other diagnostic events, including provider-capture reasons from `SyncDiagnosticReason`, appear only in the exported file.
+On the phone, diagnostics are always on and written to the export file, not logcat. Event 29 and the desktop events are in the [typing indicators](#typing-indicators) section. Each link event also goes to logcat as `PeppyRcsDiagnostics: reason=<n>` in debug builds, with `n` from the append-only table in [GoogleMessagesLinkDiagnostics.kt](../../apps/android/app/src/main/java/dev/peppy/mobile/diagnostics/GoogleMessagesLinkDiagnostics.kt). Other diagnostic events, including provider-capture reasons from `SyncDiagnosticReason`, appear only in the exported file.
 
 | Pattern | Meaning |
 | --- | --- |
@@ -383,7 +383,12 @@ On the phone, diagnostics are off unless enabled in **Settings → Advanced → 
 | 235 to 238 | Other per-candidate `bootstrap/*` resolution outcomes: `235` `unresolved_ambiguous`, `236` `unresolved_uncertain` (indexed thread also holds a group or third party), `237` `unresolved_invalid_identity`, `238` `unresolved_mapped_elsewhere` (Peppy conversation already mapped to another Google chat). |
 | 239 | `bootstrap/claimed`: bootstrap resolved, verified, and claimed ownership of the Google chat, then ran targeted receive recovery. |
 | 240 to 254 | `bootstrap_refusal/*`: verify-step refusals matching `210`–`224` (`240` `stale_observation` through `254` `recipient_mismatch`, including `247` `peppy_conversation_missing`), followed by `196` (`bootstrap/not_mapped`). |
+| 480 | `bootstrap/unresolved_deferred`: a candidate eligible for a new 1:1 conversation could not be decided yet (the link has not replayed enough history, or a create-and-claim returned `not_ready`); the host retries after the link catches up. |
+| 481 | `bootstrap/unresolved_dormant`: the candidate's newest activity is at or below the recovery floor, so it is too old to create a conversation for. |
+| 482 | `bootstrap/create_no_recent_records`: a bounded history probe found no projectable recent records before core create-and-claim ran (it may save a continuation cursor when more pages remain within the age window, so it does not prove history is exhausted). |
+| 483 | `bootstrap/created`: create-and-claim created a new 1:1 conversation for the candidate, followed by `239` (`bootstrap/claimed`); a targeted receive sweep runs only when `needsMoreRecovery` or probe signals require it. |
 | 418 | `receive/live_dropped_conversation_id_empty`: live message event not projected because its conversation ID was empty. |
+| 479 | `receive/upgrade_tombstone_ignored`: an RCS upgrade tombstone was ignored. It carries no message text and is not counted as a dropped message. |
 | 419 to 422 | `group_member/pending_failed`, `begin_failed`, `refused`, `owner_not_current`: the pending list or the attempt could not be read, core refused the attempt before any Google call, or the link's owner was not current. See [group member changes](#group-member-changes). |
 | 423 to 429 | Refusals before any Google call. `prepare_failed` (threw), `prepare_busy`, `prepare_members_changed`, `prepare_already_member`, `prepare_not_member`, `prepare_refused` (any other prepare reply), and `owner_changed` (the lease moved after prepare). |
 | 430 to 435 | Commit. `commit_failed` (threw after the call was entered, so `unknown`), `done`, `commit_not_done` (Google `FAILURE`), `commit_rejected` and `commit_expired` (refused before the call), and `outcome_unknown` (an unclear reply). `done`, `commit_failed` and `outcome_unknown` fence the group. |

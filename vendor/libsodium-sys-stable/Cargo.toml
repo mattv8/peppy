@@ -12,13 +12,25 @@
 [package]
 edition = "2021"
 name = "libsodium-sys-stable"
-version = "1.24.6"
+version = "1.25.0"
 authors = [
     "dnaq",
     "jedisct1",
 ]
 build = "build.rs"
 links = "sodium"
+include = [
+    "/src/**/*.rs",
+    "/build.rs",
+    "/LATEST.tar.gz",
+    "/LATEST.tar.gz.minisig2",
+    "/wit/*.wit",
+    "/wai/*.wai",
+    "/README.md",
+    "/LICENSE",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
 autolib = false
 autobins = false
 autoexamples = false
@@ -54,22 +66,6 @@ wasmer-wai = ["wai-bindgen-rust"]
 name = "libsodium_sys"
 path = "src/lib.rs"
 
-[[example]]
-name = "wasi_component_test"
-path = "examples/wasi_component_test.rs"
-
-[[example]]
-name = "wasmer_wai_test"
-path = "examples/wasmer_wai_test.rs"
-
-[[test]]
-name = "test"
-path = "tests/test.rs"
-
-[[test]]
-name = "wasi_component_test"
-path = "tests/wasi_component_test.rs"
-
 [dependencies.libc]
 version = "0.2"
 default-features = false
@@ -79,34 +75,34 @@ version = "0.2.3"
 optional = true
 
 [dependencies.wit-bindgen]
-version = "0.63"
+version = "0.64"
 features = ["macros"]
 optional = true
 default-features = false
 
 [build-dependencies.cc]
-version = "1.11.1"
+version = "1.15.0"
 
 [build-dependencies.libflate]
-version = "2.3.2"
+version = "2.3.3"
 
 [build-dependencies.minisign-verify]
-version = "0.3.0"
+version = "0.3.2"
 
 [build-dependencies.pkg-config]
 version = "0.3.34"
 
 [build-dependencies.tar]
-version = "0.4.46"
+version = "0.4.47"
 
 [build-dependencies.ureq]
-version = "3.5.2"
+version = "3.6.0"
 default-features = false
 
 [build-dependencies.vcpkg]
 version = "0.2.15"
 
 [build-dependencies.zip]
-version = "9.5"
+version = "9.10"
 features = ["deflate"]
 default-features = false

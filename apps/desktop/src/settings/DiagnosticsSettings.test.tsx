@@ -755,6 +755,27 @@ describe("DiagnosticsSettings", () => {
     expect(document.getElementById("diagnostics-report-send")).toHaveFocus();
   });
 
+  it("falls back to the Diagnostics heading when Done dismisses a result after logs are cleared", async () => {
+    const bridge = bridgeWith({ canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 1 });
+    bridge.clear_diagnostics_log.mockResolvedValueOnce({ ...base, canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 0 });
+    await renderLoaded(bridge);
+    fireEvent.change(document.getElementById("diagnostics-report-topic")!, { target: { value: "other" } });
+    fireEvent.click(screen.getByRole("button", { name: peppyCopy.diagnostics_send_report }));
+    await screen.findByText("PEPPY-23456789");
+
+    fireEvent.click(clearButton());
+    fireEvent.click(document.getElementById("diagnostics-clear-confirm")!);
+    await waitFor(() => expect(document.getElementById("diagnostics-report-send")).toBeDisabled());
+
+    const dismiss = document.getElementById("diagnostics-report-dismiss")!;
+    dismiss.focus();
+    expect(dismiss).toHaveFocus();
+    fireEvent.click(dismiss);
+
+    expect(document.getElementById("diagnostics-report-result")).toBeNull();
+    expect(document.getElementById("settings-diagnostics-title")).toHaveFocus();
+  });
+
   it("keeps the copy status visually hidden and shows a copy failure as an alert", async () => {
     const bridge = bridgeWith({ canSendReport: true, ingestHost: "logs.example.test", retainedBytes: 1 });
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) } });

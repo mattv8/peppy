@@ -86,14 +86,14 @@
     },
     {
       "path": "github.com/mattn/go-sqlite3",
-      "version": "v1.14.53",
+      "version": "v1.14.55",
       "licenseFile": "LICENSE",
       "licenseFamily": "MIT",
       "distributed": false
     },
     {
       "path": "github.com/petermattis/goid",
-      "version": "v0.0.0-20261109124353-7cfa343ad0ab",
+      "version": "v0.0.0-20261216001037-62aa10022a66",
       "licenseFile": "LICENSE",
       "licenseFamily": "Apache-2.0",
       "distributed": false
@@ -193,7 +193,7 @@
     },
     {
       "path": "go.mau.fi/util",
-      "version": "v0.11.1",
+      "version": "v0.12.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "MPL-2.0",
       "distributed": true,
@@ -209,7 +209,7 @@
     },
     {
       "path": "golang.org/x/crypto",
-      "version": "v0.59.0",
+      "version": "v0.61.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": true,
@@ -218,7 +218,7 @@
     },
     {
       "path": "golang.org/x/exp",
-      "version": "v0.0.0-20261113113407-e3970619a1a4",
+      "version": "v0.0.0-20261214193729-c46b427933ef",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": true,
@@ -250,14 +250,14 @@
     },
     {
       "path": "golang.org/x/mod",
-      "version": "v0.43.0",
+      "version": "v0.44.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": false
     },
     {
       "path": "golang.org/x/net",
-      "version": "v0.62.0",
+      "version": "v0.65.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": true,
@@ -273,7 +273,7 @@
     },
     {
       "path": "golang.org/x/sys",
-      "version": "v0.50.0",
+      "version": "v0.51.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": true,
@@ -282,21 +282,21 @@
     },
     {
       "path": "golang.org/x/telemetry",
-      "version": "v0.0.0-20261009151841-97e8ea77aa2a",
+      "version": "v0.0.0-20261209163622-71384a4e5764",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": false
     },
     {
       "path": "golang.org/x/term",
-      "version": "v0.48.0",
+      "version": "v0.49.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": false
     },
     {
       "path": "golang.org/x/text",
-      "version": "v0.44.0",
+      "version": "v0.45.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": true,
@@ -305,7 +305,7 @@
     },
     {
       "path": "golang.org/x/tools",
-      "version": "v0.52.1-0.20261106145633-d407941a339a",
+      "version": "v0.54.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": false

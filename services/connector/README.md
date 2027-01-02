@@ -68,7 +68,7 @@ If you return to the old Compose file, restore its single `PEPPY_CONNECTOR_IMAGE
 layout uses the same image for the initializer, worker, and bridge, so it requires an image
 trusted with core secrets.
 
-An older bridge cannot open a store upgraded to bridge schema 3. Keep the store and key if a
+An older bridge cannot open a store upgraded to a newer bridge schema. Keep the store and key if a
 downgrade fails. Removing either would lose the durable send history and pending cleanup state.
 
 To build the image locally, add the build overlay. It supplies `peppy-connector:local` for all
