@@ -189,7 +189,7 @@ Those follow their own retention.
 
 ## Privacy
 
-Hosted's private server-log and host-metric ingest is operated from separate, private infrastructure; any change to what it collects still needs the Hosted privacy policy update through a platform companion PR.
+Hosted's private observability ingest (server logs, host metrics, traces, application metrics, ...) is operated from separate, private infrastructure; any change to what it collects still needs the Hosted privacy policy update through a platform companion PR.
 
 ## Container and proxy logs
 

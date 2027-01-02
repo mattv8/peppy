@@ -9,7 +9,7 @@ real_build_rs="$repo_root/vendor/libsodium-sys-stable/build.rs"
 temp_dir=$(mktemp -d)
 trap 'rm -rf "$temp_dir"' EXIT
 
-msvc_name='libsodium-1.0.22-stable-msvc'
+msvc_name='libsodium-1.0.23-stable-msvc'
 
 fail() {
   echo "test-prepare-windows-libsodium: $*" >&2
@@ -87,9 +87,9 @@ make_fixture() {
   chmod +x "$fixture/bin/curl"
   cp "$real_build_rs" "$fixture/vendor/libsodium-sys-stable/build.rs"
   printf 'pinned tarball\n' > "$fixture/vendor/libsodium-sys-stable/LATEST.tar.gz"
-  printf 'pinned signature\n' > "$fixture/vendor/libsodium-sys-stable/LATEST.tar.gz.minisig"
+  printf 'pinned signature\n' > "$fixture/vendor/libsodium-sys-stable/LATEST.tar.gz.minisig2"
   printf 'zip payload\n' > "$fixture/origin/$msvc_name.zip"
-  printf 'zip signature\n' > "$fixture/origin/$msvc_name.zip.minisig"
+  printf 'zip signature\n' > "$fixture/origin/$msvc_name.zip.minisig2"
   : > "$fixture/curl.log"
   : > "$fixture/github-env"
 }
@@ -165,11 +165,11 @@ printf 'stale tarball\n' > "$dist/LATEST.tar.gz"
 run_prepare "$happy"
 
 cmp -s "$dist/LATEST.tar.gz" "$happy/vendor/libsodium-sys-stable/LATEST.tar.gz" || fail 'LATEST.tar.gz was not refreshed from the vendored copy'
-cmp -s "$dist/LATEST.tar.gz.minisig" "$happy/vendor/libsodium-sys-stable/LATEST.tar.gz.minisig" || fail 'LATEST.tar.gz.minisig was not copied from the vendored copy'
+cmp -s "$dist/LATEST.tar.gz.minisig2" "$happy/vendor/libsodium-sys-stable/LATEST.tar.gz.minisig2" || fail 'LATEST.tar.gz.minisig2 was not copied from the vendored copy'
 grep -q 'LATEST' "$happy/curl.log" && fail 'curl must never fetch LATEST archives'
 [[ $(wc -l < "$happy/curl.log") -eq 2 ]] || fail 'expected exactly two curl calls for the MSVC pair'
 cmp -s "$dist/$msvc_name.zip" "$happy/origin/$msvc_name.zip" || fail 'MSVC zip was not fetched'
-cmp -s "$dist/$msvc_name.zip.minisig" "$happy/origin/$msvc_name.zip.minisig" || fail 'MSVC minisig was not fetched'
+cmp -s "$dist/$msvc_name.zip.minisig2" "$happy/origin/$msvc_name.zip.minisig2" || fail 'MSVC minisig2 was not fetched'
 expect_env_line "$happy/github-env" "SODIUM_DIST_DIR=$dist"
 expect_no_part_files "$dist"
 

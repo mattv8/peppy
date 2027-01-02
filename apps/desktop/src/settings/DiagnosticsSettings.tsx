@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ExternalLink, Info, Modal } from "@peppy/desktop-ui";
 import type { DiagnosticCategory } from "@peppy/desktop-ui/bridge-contracts";
 import { formatCopy, peppyCopy } from "../generated/peppyCopy";
@@ -45,7 +45,18 @@ export function DiagnosticsSettings({ bridge, browserHost = false, openExternalU
   const topicRef = useRef<HTMLSelectElement>(null);
   const sendRef = useRef<HTMLButtonElement>(null);
   const resultRef = useRef<HTMLHeadingElement>(null);
-  useEffect(() => { if (report) resultRef.current?.focus(); }, [report]);
+  const restoreSendFocusRef = useRef(false);
+  useLayoutEffect(() => {
+    if (report) {
+      restoreSendFocusRef.current = false;
+      resultRef.current?.focus();
+    } else if (restoreSendFocusRef.current) {
+      restoreSendFocusRef.current = false;
+      const send = sendRef.current;
+      if (send && !send.disabled) send.focus();
+      else titleRef.current?.focus();
+    }
+  }, [report]);
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 2_000);
@@ -180,7 +191,7 @@ export function DiagnosticsSettings({ bridge, browserHost = false, openExternalU
         <div id="diagnostics-report-result-actions">
           <button id="diagnostics-report-copy" type="button" className="secondary-button" data-copied={copied} aria-disabled={actionsBusy || undefined} onClick={() => { if (!actionsBusy) void copyReportId(); }}>{copied ? peppyCopy.diagnostics_report_copied : peppyCopy.diagnostics_report_copy_id}</button>
           {feedbackLink("diagnostics-report-feedback", feedbackUrl, peppyCopy.diagnostics_report_feedback, "diagnostics-report-feedback-note")}
-          <button id="diagnostics-report-dismiss" type="button" className="secondary-button" aria-disabled={actionsBusy || undefined} onClick={() => { if (!actionsBusy) { dismissReport(); sendRef.current?.focus(); } }}>{peppyCopy.diagnostics_report_done}</button>
+          <button id="diagnostics-report-dismiss" type="button" className="secondary-button" aria-disabled={actionsBusy || undefined} onClick={() => { if (!actionsBusy) { restoreSendFocusRef.current = true; dismissReport(); } }}>{peppyCopy.diagnostics_report_done}</button>
         </div>
         <p id="diagnostics-report-copy-status" className="visually-hidden" role="status">{copied ? peppyCopy.diagnostics_report_copied : ""}</p>
         {copyError && <p id="diagnostics-report-copy-error" className="settings-error" role={alertRole("copy")}>{peppyCopy.diagnostics_report_copy_failed}</p>}

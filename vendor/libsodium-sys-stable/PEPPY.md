@@ -1,18 +1,18 @@
 # Peppy vendored `libsodium-sys-stable`
 
 This directory is a maintained local copy of crates.io package
-[`libsodium-sys-stable` 1.24.6](https://crates.io/crates/libsodium-sys-stable/1.24.6),
+[`libsodium-sys-stable` 1.25.0](https://crates.io/crates/libsodium-sys-stable/1.25.0),
 licensed under MIT OR Apache-2.0. The downloaded crate archive SHA-256 is:
 
-`b6513f7ca2de7338a74fab1e69ffaee2bf9897d111d571915355251e0ca661f5`
+`44b92e309c5766e7a95a7d313efe0121a1a461a75842cd718ac873b70bae6b34`
 
 All retained upstream source, build, license, manifest-original, test, example,
 and bundled libsodium source archive and signature files, except `build.rs`, are
-byte-for-byte copies of that package. `LATEST.tar.gz` and `LATEST.tar.gz.minisig`
-are required build inputs for the maintained bundled libsodium 1.0.22 source. The
-upstream `Cargo.lock` is intentionally omitted because its `.gitignore` excludes it.
+byte-for-byte copies of that package. `LATEST.tar.gz` and `LATEST.tar.gz.minisig2`
+are required build inputs for the maintained bundled libsodium 1.0.23 source. The
+upstream `Cargo.lock` is intentionally omitted.
 
-The upstream `Cargo.toml` requires build dependency `zip` version `9.5` or
+The upstream `Cargo.toml` requires build dependency `zip` version `9.10` or
 newer within the compatible major version, retaining `deflate` and disabled
 default features. The earlier Peppy pin is no longer needed.
 

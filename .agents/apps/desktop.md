@@ -67,23 +67,22 @@ Plugins call five phone host methods: `phone.gateways`, `phone.rules.get`, `phon
 
 ## Diagnostics
 
-Diagnostics is off by default. Turn on **Verbose logging** in **Settings → Diagnostics**; it is the last category in the Settings navigation. It appears only where the host provides the four diagnostics commands, so the desktop app has it and the web app does not. The commands are not on the locked-app allowlist in [lib.rs](../../apps/desktop/src-tauri/src/lib.rs), so the section works only while the app is unlocked. Android keeps its Diagnostics entry on a locked screen; the desktop does not.
+Recording is always on in **Settings → Diagnostics**; it is the last category in the Settings navigation. It appears wherever the host provides the diagnostics commands (both desktop and web; the local-folder paths and native save dialog below are desktop-specific). The desktop commands are not on the locked-app allowlist in [lib.rs](../../apps/desktop/src-tauri/src/lib.rs), so the section works only while the app is unlocked. Android keeps its Diagnostics entry on a locked screen; the desktop does not.
 
-When recording is on, the recorder writes content-free numeric records for the live socket, typing sends, inbound typing, floating-head typing, the core's typing cause counters, database faults, and draft send and sync stages. The records hold numbers only: no message text, contacts, identifiers, or credentials. The core counters are read only while recording is on, so turn it on before the test.
+The recorder writes content-free numeric records for the live socket, typing sends, inbound typing, floating-head typing, the core's typing cause counters, database faults, and draft send and sync stages. The records hold numbers only: no message text, contacts, identifiers, or credentials. The core counters are read at the typing events described in [typing indicators](../ops/google-messages-link-triage.md#typing-indicators).
 
 The log lives in the `diagnostics` folder under the app's local data directory. Tauri resolves that directory as the platform's local data folder joined with the bundle identifier. For the base development identifier in [tauri.conf.json](../../apps/desktop/src-tauri/tauri.conf.json), that gives:
 
 - macOS: `~/Library/Application Support/org.peppy.desktop.dev/diagnostics/`
 - Windows: `%LOCALAPPDATA%\org.peppy.desktop.dev\diagnostics\`
 
-Trusted production installers from GitHub Releases use the identifier `org.peppy.desktop`, so their folder is `org.peppy.desktop/diagnostics/` under the same parent. The App Store build is sandboxed ([entitlements.plist](../../packaging/macos/app-store/entitlements.plist)) and uses the same identifier, so its folder is inside the app container: `~/Library/Containers/org.peppy.desktop/Data/Library/Application Support/org.peppy.desktop/diagnostics/`. That path was not checked on a running build. The folder holds `current.log` and `previous.log`, 2 MiB each and 4 MiB in total. When a record would take `current.log` past 2 MiB, `previous.log` is replaced by it and a new `current.log` starts. The switch is saved as `enabled` (`1` or `0`). No log files are created while recording is off. On first use, the recorder drops invalid, oversize, and unterminated lines and trims the files to their caps. On macOS and other Unix systems the files are created with mode `0600`.
+Trusted production installers from GitHub Releases use the identifier `org.peppy.desktop`, so their folder is `org.peppy.desktop/diagnostics/` under the same parent. The App Store build is sandboxed ([entitlements.plist](../../packaging/macos/app-store/entitlements.plist)) and uses the same identifier, so its folder is inside the app container: `~/Library/Containers/org.peppy.desktop/Data/Library/Application Support/org.peppy.desktop/diagnostics/`. That path was not checked on a running build. The folder holds `current.log` and `previous.log`, 2 MiB each and 4 MiB in total. When a record would take `current.log` past 2 MiB, `previous.log` is replaced by it and a new `current.log` starts. On first use, the recorder drops invalid, oversize, and unterminated lines and trims the files to their caps. On macOS and other Unix systems the files are created with mode `0600`.
 
 Settings → Diagnostics shows, in order:
 
-- **Verbose logging** turns recording on or off. Turning it off drops records still queued. The help dialog says it adds overhead.
-- A status list with **Recording**, **Retained log size**, and **Dropped events**. Dropped events counts records the recorder did not keep: invalid or oversize records, records refused by a full queue of 256, and records queued when the switch changed.
-- **Export log** stages a snapshot, then opens a native save dialog titled "Export diagnostic log" with the suggested name `peppy-diagnostics-YYYYMMDDTHHMMSSZ.log.txt` (UTC). The file holds the header line, one state record (event 24), and the newest retained records within 4 MiB. Export works whether recording is on or off. Cancelling writes nothing. The button stays disabled until a log exists.
-- **Clear logs** deletes `current.log`, `previous.log`, and any staged export. Recording keeps its current state. Clearing cannot erase copies that were already exported.
+- A status list with **Retained log size** and **Dropped events**. Dropped events counts records the recorder did not keep: invalid or oversize records, records refused by a full queue of 256, and records queued when the log is cleared.
+- **Save log** stages a snapshot, then opens a native save dialog titled "Export diagnostic log" with the suggested name `peppy-diagnostics-YYYYMMDDTHHMMSSZ.log.txt` (UTC). The file holds the header line, one state record (event 24), and the newest retained records within 4 MiB. Cancelling writes nothing. The button stays disabled until a log exists.
+- **Clear logs** deletes `current.log`, `previous.log`, and any staged export. Recording continues. Clearing cannot erase copies that were already exported.
 
 Each record is one line:
 
@@ -91,7 +90,7 @@ Each record is one line:
 event=<code> session=<token> timestamp_ms=<ms> trace=0 <field>=<value> ...
 ```
 
-`session` is random per app process, `timestamp_ms` counts from app start, and `trace` is `0` except on draft send records (event 37). A foreground send gets one nonzero `trace` number from a per-process counter, so its records correlate within one app run; the number is not a draft, message, or contact identifier. A send that starts while recording is off still gets a number, so records written after recording is switched on mid-send keep it. Values are integers. The state record (event 24) writes `session` and `timestamp_ms` as `0`, `34` as the dropped count, and `35` as `1` when recording is on or `0` when it is off. A line is at most 512 bytes, including its newline.
+`session` is random per app process, `timestamp_ms` counts from app start, and `trace` is `0` except on draft send records (event 37). A foreground send gets one nonzero `trace` number from a per-process counter, so its records correlate within one app run; the number is not a draft, message, or contact identifier. Values are integers. The state record (event 24) writes `session` and `timestamp_ms` as `0`, `34` as the dropped count, and `35` as `1` when recording is on or `0` when it is off. A line is at most 512 bytes, including its newline.
 
 The first line of an export is `schema=2 platform=desktop version=<app version>`, followed by the event, field, and value tables, `draft_stages=`, `draft_reasons=`, `live_typing_causes=`, and `database_fault_kinds=`. The desktop header records the app version but no source commit, so the commit check used for phone exports does not apply here.
 

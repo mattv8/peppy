@@ -8,6 +8,6 @@ version = 3
 
 [[package]]
 name = "libsodium-sys-stable"
-version = "1.24.6"
+version = "1.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6513f7ca2de7338a74fab1e69ffaee2bf9897d111d571915355251e0ca661f5"
+checksum = "44b92e309c5766e7a95a7d313efe0121a1a461a75842cd718ac873b70bae6b34"

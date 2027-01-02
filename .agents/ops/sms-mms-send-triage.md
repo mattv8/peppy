@@ -127,14 +127,14 @@ adb shell 'dumpsys package dev.peppy.mobile | grep -E "versionCode=|versionName=
 adb shell 'dumpsys activity services dev.peppy.mobile | grep -E "ServiceRecord|isForeground|createTime|lastActivity" | cut -c1-260'
 ```
 
-Ask the user to export the phone's diagnostics from **Settings → Advanced → Diagnostics → Share log**, then pull the newest file:
+Ask the user to save the phone's diagnostics from **Settings → Advanced → Diagnostics → Save log** into Downloads, list the newest files, and pull the actual filename saved (the picker suggests `peppy-diagnostics.txt` and may add a number if that name already exists):
 
 ```sh
 adb shell 'ls -lt /sdcard/Download | head -5'
-adb pull /sdcard/Download/diagnostics-<uuid>.log.txt .opencode/sessions/<task>/
+adb pull /sdcard/Download/<saved-file> .opencode/sessions/<task>/
 ```
 
-The desktop app keeps its own log with the same record format. The user exports it from **Settings → Diagnostics → Export log** on the computer, and it is not pulled over `adb`. Its header has `platform=desktop` and no source commit. Desktop event and field numbers are in [diagnostics.rs](../../apps/desktop/src-tauri/src/diagnostics.rs), and [desktop diagnostics](../apps/desktop.md#diagnostics) describes the export.
+The desktop app keeps its own log with the same record format. The user exports it from **Settings → Diagnostics → Save log** on the computer, and it is not pulled over `adb`. Its header has `platform=desktop` and no source commit. Desktop event and field numbers are in [diagnostics.rs](../../apps/desktop/src-tauri/src/diagnostics.rs), and [desktop diagnostics](../apps/desktop.md#diagnostics) describes the export.
 
 The first line of the phone export records `version=`, `source=<commit>`, and `dirty=`. Compare that commit with the checkout before reading code:
 
@@ -174,7 +174,7 @@ Interpret it with these limits in mind:
 
 - A run of buckets with only `http_fail` means Peppy could not reach its server. A send requested from another device cannot reach the phone during that time. It also shows the phone's connectivity was poor, which is useful corroboration when a carrier send failed in the same period.
 - A dispatch phase with long wall time and a few milliseconds of CPU was waiting on the core client lock, usually behind SMS capture. It was not composing or sending.
-- Events 35 and 36 record how many commands each dispatch phase submitted and refused, how many were waiting (see `99` in the table, which is not a pending count), and why each waiting command waited. Each waiting command counts under one reason. A command that an earlier budget or effect gate stopped before examination is not counted. Both records are written only while Diagnostics is on, carry no IDs or message content, and are covered by unit tests only; their output on a phone is not established. Do not report a missing count as zero.
+- Events 35 and 36 record how many commands each dispatch phase submitted and refused, how many were waiting (see `99` in the table, which is not a pending count), and why each waiting command waited. Each waiting command counts under one reason. A command that an earlier budget or effect gate stopped before examination is not counted. Both records carry no IDs or message content, and are covered by unit tests only; their output on a phone is not established. Do not report a missing count as zero.
 - A successful dispatch phase means the phase returned. It is not evidence that anything was sent.
 
 Limits of inspection on a release build:

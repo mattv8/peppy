@@ -16,8 +16,8 @@ usage() {
 
 readonly vendor_dir='vendor/libsodium-sys-stable'
 readonly build_rs="$vendor_dir/build.rs"
-readonly expected_build_rs_sha256='8d4993cfbf41ed2140715869aa1e7e00e9638484a146ce07922548c1512d019e'
-readonly msvc_basename='libsodium-1.0.22-stable-msvc'
+readonly expected_build_rs_sha256='48e253478e46d16c39cf4d9caa4c72d0391062746429ebfcf4535846591e1bf4'
+readonly msvc_basename='libsodium-1.0.23-stable-msvc'
 readonly base_url='https://download.libsodium.org/libsodium/releases'
 
 dist_dir="${RUNNER_TEMP:?RUNNER_TEMP must be set}/libsodium-dist"
@@ -75,7 +75,7 @@ if [[ ${actual_build_rs_sha256%% *} != "$expected_build_rs_sha256" ]]; then
   exit 1
 fi
 
-for vendored in LATEST.tar.gz LATEST.tar.gz.minisig; do
+for vendored in LATEST.tar.gz LATEST.tar.gz.minisig2; do
   if [[ ! -s "$vendor_dir/$vendored" ]]; then
     echo "checked-in libsodium archive is missing or empty: $vendor_dir/$vendored" >&2
     exit 1
@@ -122,8 +122,8 @@ fetch_file() {
 }
 
 copy_vendored LATEST.tar.gz
-copy_vendored LATEST.tar.gz.minisig
-for file in "${msvc_basename}.zip" "${msvc_basename}.zip.minisig"; do
+copy_vendored LATEST.tar.gz.minisig2
+for file in "${msvc_basename}.zip" "${msvc_basename}.zip.minisig2"; do
   fetch_file "$file"
 done
 
